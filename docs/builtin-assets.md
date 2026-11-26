@@ -8,7 +8,9 @@ user-library directory recursively.
 The motion baseline is commit `2c4de3980425ac10ff172a5724438fe1a8a076eb`, the repository state
 used at the start of the 2026-09-08 refactor audit. It contains 31 discoverable motions. The
 generated GVHMR result `assets/motions/mimic/GVHMR/hmr4d_results.pt` is explicitly rejected because
-its motion loading is not reliable, leaving **30 bundled motions across 58 required files**.
+its motion loading is not reliable, leaving **30 bundled motions across 62 required files** (58 at
+the baseline; the holosoma clips' shared `source.yaml` has since become one copy per clip, see
+`baseline_changes` below).
 
 ## Human motions
 
