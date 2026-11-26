@@ -185,8 +185,8 @@ def _ensure_freejoint(model, robot: URDFRobotModel):
                 wrapper.append(child)
 
     fd2, tmp_new = tempfile.mkstemp(suffix=".xml", prefix="hhtools_im_free_", dir=urdf_dir)
-    os.close(fd2)
     try:
+        os.close(fd2)
         tree.write(tmp_new, encoding="utf-8", xml_declaration=True)
         new_model = mujoco.MjModel.from_xml_path(tmp_new)
         # Snapshot the XML *before* unlinking so callers (the collision

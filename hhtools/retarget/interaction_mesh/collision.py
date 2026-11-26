@@ -274,9 +274,9 @@ def build_collision_model_with_hfield(
     new_model : mujoco.MjModel
         Same ``nq``/``nv`` as *base_model*, with extra worldbody geoms.
     tmp_files : list[Path]
-        Temporary files produced (currently the hfield .bin if any);
-        callers should pass these to :func:`cleanup_terrain_files` once
-        the retarget run finishes.
+        Always empty: the heightfield ``.bin`` is deleted as soon as the model
+        is compiled.  Kept so callers that pass it to
+        :func:`cleanup_terrain_files` keep working.
     """
     import mujoco
 
@@ -313,59 +313,71 @@ def build_collision_model_with_hfield(
     if add_ground:
         _add_ground_plane(wb, z=ground_z)
 
-    tmp_files: list[Path] = []
-    if terrain is not None:
-        nx, ny = int(terrain.shape[0]), int(terrain.shape[1])
-        dx_m = float(terrain.dx)
-        x_min = float(terrain.min_point[0])
-        y_min = float(terrain.min_point[1])
-        x_max = x_min + (nx - 1) * dx_m
-        y_max = y_min + (ny - 1) * dx_m
-        clean_hf = sanitize_hfield(terrain.hf)
-        z_min_g = float(clean_hf.min())
-        z_max_g = float(clean_hf.max())
-
-        fd_bin, tmp_bin = tempfile.mkstemp(
-            suffix=".bin", prefix="hhtools_terrain_hfield_", dir=urdf_dir,
-        )
-        os.close(fd_bin)
-        _dump_hfield_to_bin(clean_hf, tmp_bin)
-        tmp_files.append(Path(tmp_bin))
-
-        _add_hfield_geom(
-            root, wb,
-            hf_name="hhtools_terrain_hf",
-            hf_geom_name="hhtools_terrain_hf_geom",
-            hf_file=Path(tmp_bin),
-            nx=nx,
-            ny=ny,
-            dx=dx_m,
-            z_min=z_min_g,
-            z_max=z_max_g,
-            x_center=0.5 * (x_min + x_max),
-            y_center=0.5 * (y_min + y_max),
-            base_thickness=base_thickness,
-        )
-
-    fd2, tmp_out = tempfile.mkstemp(
-        suffix=".xml", prefix="hhtools_collision_scene_", dir=urdf_dir,
-    )
-    os.close(fd2)
+    # Scratch files live only for this compile: the compiled model carries the
+    # heights (``hfield_data``), so nothing reads the heightfield file afterwards.
+    # Both files sit in the robot folder: the scene XML so the URDF's relative
+    # mesh paths resolve, and the heightfield next to it so that a
+    # ``<compiler strippath="true"/>`` (which reduces the hfield path to its
+    # basename, resolved beside the XML) still finds it.  Each path is recorded
+    # before anything else can fail, and both are deleted as soon as the compile
+    # returns or fails.
+    scratch: list[str] = []
     try:
-        tree.write(tmp_out, encoding="utf-8", xml_declaration=True)
-        new_model = mujoco.MjModel.from_xml_path(tmp_out)
-    except Exception as exc:
-        _log.error("Collision scene compilation failed: %s", exc)
-        raise
+        if terrain is not None:
+            nx, ny = int(terrain.shape[0]), int(terrain.shape[1])
+            dx_m = float(terrain.dx)
+            x_min = float(terrain.min_point[0])
+            y_min = float(terrain.min_point[1])
+            x_max = x_min + (nx - 1) * dx_m
+            y_max = y_min + (ny - 1) * dx_m
+            clean_hf = sanitize_hfield(terrain.hf)
+            z_min_g = float(clean_hf.min())
+            z_max_g = float(clean_hf.max())
+
+            fd_bin, raw_bin = tempfile.mkstemp(
+                suffix=".bin", prefix="hhtools_terrain_hfield_", dir=urdf_dir,
+            )
+            scratch.append(raw_bin)
+            os.close(fd_bin)
+            tmp_bin = Path(raw_bin)
+            _dump_hfield_to_bin(clean_hf, tmp_bin)
+
+            _add_hfield_geom(
+                root, wb,
+                hf_name="hhtools_terrain_hf",
+                hf_geom_name="hhtools_terrain_hf_geom",
+                hf_file=tmp_bin,
+                nx=nx,
+                ny=ny,
+                dx=dx_m,
+                z_min=z_min_g,
+                z_max=z_max_g,
+                x_center=0.5 * (x_min + x_max),
+                y_center=0.5 * (y_min + y_max),
+                base_thickness=base_thickness,
+            )
+
+        fd2, tmp_out = tempfile.mkstemp(
+            suffix=".xml", prefix="hhtools_collision_scene_", dir=urdf_dir,
+        )
+        scratch.append(tmp_out)
+        os.close(fd2)
+        try:
+            tree.write(tmp_out, encoding="utf-8", xml_declaration=True)
+            new_model = mujoco.MjModel.from_xml_path(tmp_out)
+        except Exception as exc:
+            _log.error("Collision scene compilation failed: %s", exc)
+            raise
     finally:
-        _safe_unlink(tmp_out)
+        for path in scratch:
+            _safe_unlink(path)
 
     _log.info(
         "Collision scene: nq=%d nv=%d ngeom=%d (base ngeom=%d, hfield=%s)",
         new_model.nq, new_model.nv, new_model.ngeom, base_model.ngeom,
         "yes" if terrain is not None else "no",
     )
-    return new_model, tmp_files
+    return new_model, []
 
 
 # ---------------------------------------------------------------------------
