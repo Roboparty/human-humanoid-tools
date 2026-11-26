@@ -22,7 +22,7 @@ const manifestPath = join(repositoryRoot, 'configs', 'builtin-assets.json')
 const outputRoot = resolve(desktopRoot, '.builtin')
 const stagingRoot = resolve(desktopRoot, `.builtin.staging-${process.pid}`)
 const expectedMotionEntries = 30
-const expectedMotionFiles = 58
+const expectedMotionFiles = 62
 const expectedRobots = 7
 
 function fail(message) {

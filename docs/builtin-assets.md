@@ -28,8 +28,12 @@ its motion loading is not reliable, leaving **30 bundled motions across 58 requi
 | `meshmimic` | parc_ms | `BOXES_0_0_opt_dm_dm`; `BOXES_1_0_opt_dm_dm`; `beyond_reverse_vault_003_aug001_dm_aug8`; `beyond_speed_vault_005_aug007_flipped_dm_aug1`; `dec2024_teaser_0_0_opt_dm`; `dec2024_teaser_2000_0_opt_dm`; `dec2024_teaser_500_0_opt_dm` |
 
 The manifest lists every required sidecar explicitly: OMOMO object meshes, OmniContact capture and
-object files, holosoma heightfield sidecars and terrain meshes, parc_ms terrain meshes, and the
-shared `holosoma/source.yaml`. Analysis caches under `.hhtools_analysis` are never release assets.
+object files, holosoma heightfield sidecars, terrain meshes and per-clip `source.yaml` manifests,
+and parc_ms terrain meshes. Analysis caches under `.hhtools_analysis` are never release assets.
+
+`baseline.commit` is the audited reference tree. Any later change to the set of bundled motion
+files is listed in `baseline_changes` (path, `added` or `removed`, reason); the verifier rejects a
+tree that differs from the baseline in any other way.
 
 ## Robots
 
