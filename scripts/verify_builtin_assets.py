@@ -21,7 +21,7 @@ sys.path.insert(0, str(REPOSITORY_ROOT))
 
 DEFAULT_MANIFEST = REPOSITORY_ROOT / "configs" / "builtin-assets.json"
 EXPECTED_MOTION_ENTRIES = 30
-EXPECTED_MOTION_FILES = 58
+EXPECTED_MOTION_FILES = 62
 EXPECTED_ROBOTS = 7
 
 
@@ -124,6 +124,32 @@ def motion_packaging_paths(payload: dict[str, Any]) -> tuple[str, ...]:
     return tuple(paths)
 
 
+def _baseline_changes(payload: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """Return the reviewed ``(added, removed)`` motion paths since the audited baseline.
+
+    The baseline commit stays the audited reference; each later change to the
+    set of bundled motion files is listed explicitly with a reason, so the
+    allowlist can never drift from the tree without a reviewed manifest edit.
+    """
+
+    changes = payload.get("baseline_changes", [])
+    if not isinstance(changes, list):
+        raise BuiltinAssetManifestError("baseline_changes must be an array")
+    added: set[str] = set()
+    removed: set[str] = set()
+    for change in changes:
+        if not isinstance(change, dict) or not str(change.get("reason") or "").strip():
+            raise BuiltinAssetManifestError("every baseline change needs a path, kind and reason")
+        path = _safe_relative(change.get("path"), prefix="assets/motions")
+        kind = change.get("change")
+        if kind not in {"added", "removed"}:
+            raise BuiltinAssetManifestError(f"baseline change for {path} must be added or removed")
+        if path in added or path in removed:
+            raise BuiltinAssetManifestError(f"duplicate baseline change: {path}")
+        (added if kind == "added" else removed).add(path)
+    return added, removed
+
+
 def _validate_motion_entries(payload: dict[str, Any], repository: Path) -> tuple[str, ...]:
     motions = payload.get("motions")
     if not isinstance(motions, list) or len(motions) != EXPECTED_MOTION_ENTRIES:
@@ -178,9 +204,22 @@ def _validate_motion_entries(payload: dict[str, Any], repository: Path) -> tuple
         excluded_paths.add(_safe_relative(exclusion.get("path"), prefix="assets/motions"))
     if set(paths) & excluded_paths:
         raise BuiltinAssetManifestError("excluded motion files cannot also be packaged")
+    added_paths, removed_paths = _baseline_changes(payload)
+    if added_paths & excluded_paths or removed_paths & excluded_paths:
+        raise BuiltinAssetManifestError("a baseline change cannot also be an exclusion")
+    if not added_paths <= set(paths):
+        raise BuiltinAssetManifestError("every added baseline path must be packaged")
+    if removed_paths & set(paths):
+        raise BuiltinAssetManifestError("a removed baseline path cannot be packaged")
 
     baseline_paths = _git_paths(repository, revision)
     reviewed_paths = set(paths) | excluded_paths
+    if baseline_paths is not None:
+        if added_paths & baseline_paths:
+            raise BuiltinAssetManifestError("an added baseline path already exists in the baseline")
+        if not removed_paths <= baseline_paths:
+            raise BuiltinAssetManifestError("a removed baseline path is not in the baseline")
+        baseline_paths = (baseline_paths - removed_paths) | added_paths
     if baseline_paths is not None and reviewed_paths != baseline_paths:
         missing = sorted(baseline_paths - reviewed_paths)
         extra = sorted(reviewed_paths - baseline_paths)

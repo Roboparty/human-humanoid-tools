@@ -4,11 +4,11 @@ Clip layout — mirrors ``intermimic/OMOMO/<clip>/<clip>.pkl`` so each clip sits
 in its own folder and is self-identifying by stem:
 
     assets/motions/meshmimic/holosoma/
-    ├── source.yaml                            # shared manifest (skeleton, fps, license)
     ├── parkour_1/
     │   ├── parkour_1.npy                      # (T, 53, 3) float32, world-frame joint positions
+    │   ├── source.yaml                        # manifest (skeleton, fps, license)
     │   └── terrain.obj                        # static triangle mesh, same world frame
-    ├── parkour_2/{parkour_2.npy, terrain.obj}
+    ├── parkour_2/{parkour_2.npy, source.yaml, terrain.obj}
     └── ...
 
 Source: the holosoma climb demo bundle (``holosoma/src/holosoma_retargeting/
@@ -19,12 +19,13 @@ bone exposed and two extra sole markers (``LeftFootMod`` / ``RightFootMod``)
 that the holosoma interaction-mesh Laplacian uses to form a heel-ankle-forefoot
 triangle per foot.
 
-Why a shared ``source.yaml`` rather than a per-clip metadata file:
-every clip under ``meshmimic/holosoma/`` comes from the same capture rig with
-the same skeleton, framerate, and coordinate conventions, so the adapter
-resolves those exactly once per folder. The clip directory is then pure data
-(``<clip>.npy`` + ``terrain.obj``) and stays trivially easy to add / remove /
-re-import.
+Manifest location: every clip under ``meshmimic/holosoma/`` comes from the
+same capture rig with the same skeleton, framerate, and coordinate conventions,
+so the upstream layout keeps one ``source.yaml`` at the dataset root. The adapter
+still accepts that layout (it reads the nearest ``source.yaml``, walking up from
+the clip folder), but the bundled clips each carry an identical copy: the Agent
+registers one clip folder at a time and every file that shapes the result must
+be inside that folder so it is part of the bundle's content hash.
 
 Rotations policy: ``joint_positions.npy`` holds global joint **positions only**,
 no orientations. We follow the existing hhtools convention established by
@@ -48,9 +49,9 @@ CLI / library plumbing:
   auto-discovered by the viewer library scan.
 * When the viewer calls the adapter it instantiates it rooted at the clip
   folder (``EphemeralCache._convert`` uses ``entry.source_path.parent``), so
-  the adapter looks one level up for ``source.yaml``. When the CLI or tests
-  instantiate at the dataset root directly (``meshmimic/holosoma/``) the
-  same lookup finds ``source.yaml`` in place.
+  the adapter finds the clip's own ``source.yaml`` (or, for the upstream
+  layout, the one a level up). Instantiating at the dataset root
+  (``meshmimic/holosoma/``) resolves the manifest per clip the same way.
 """
 
 from __future__ import annotations
@@ -102,7 +103,7 @@ def _find_source_yaml(start: Path) -> Path:
         current = current.parent
     raise FileNotFoundError(
         f"{_SOURCE_MANIFEST_NAME} not found at or above {start}. "
-        "meshmimic/holosoma clips require a shared manifest describing the "
+        "meshmimic/holosoma clips require a source.yaml manifest describing the "
         "skeleton topology, framerate, and coordinate conventions."
     )
 
@@ -229,8 +230,8 @@ class MeshmimicHolosomaAdapter(DatasetAdapter):
     viewer library already carves the tree into ``folder_label · clip`` entries;
     the adapter is therefore happy to be rooted at either the dataset directory
     (``meshmimic/holosoma/``) or a specific clip directory
-    (``meshmimic/holosoma/parkour_1/``). The shared ``source.yaml`` is found by
-    walking up from ``self.root`` so both cases resolve identically.
+    (``meshmimic/holosoma/parkour_1/``). Each clip's ``source.yaml`` is found by
+    walking up from the clip folder, so both cases resolve identically.
     """
 
     name = "meshmimic_holosoma"
