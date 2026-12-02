@@ -67,6 +67,7 @@
       "files": [
         "assets/motions/meshmimic/holosoma/parkour_1/parkour_1.npy",
         "assets/motions/meshmimic/holosoma/parkour_1/parkour_1.pkl",
+        "assets/motions/meshmimic/holosoma/parkour_1/source.yaml",
         "assets/motions/meshmimic/holosoma/parkour_1/terrain.obj"
       ]
     },
@@ -79,6 +80,7 @@
       "files": [
         "assets/motions/meshmimic/holosoma/parkour_2/parkour_2.npy",
         "assets/motions/meshmimic/holosoma/parkour_2/parkour_2.pkl",
+        "assets/motions/meshmimic/holosoma/parkour_2/source.yaml",
         "assets/motions/meshmimic/holosoma/parkour_2/terrain.obj"
       ]
     },
@@ -91,6 +93,7 @@
       "files": [
         "assets/motions/meshmimic/holosoma/parkour_3/parkour_3.npy",
         "assets/motions/meshmimic/holosoma/parkour_3/parkour_3.pkl",
+        "assets/motions/meshmimic/holosoma/parkour_3/source.yaml",
         "assets/motions/meshmimic/holosoma/parkour_3/terrain.obj"
       ]
     },
@@ -103,6 +106,7 @@
       "files": [
         "assets/motions/meshmimic/holosoma/parkour_4/parkour_4.npy",
         "assets/motions/meshmimic/holosoma/parkour_4/parkour_4.pkl",
+        "assets/motions/meshmimic/holosoma/parkour_4/source.yaml",
         "assets/motions/meshmimic/holosoma/parkour_4/terrain.obj"
       ]
     },
@@ -115,6 +119,7 @@
       "files": [
         "assets/motions/meshmimic/holosoma/parkour_5/parkour_5.npy",
         "assets/motions/meshmimic/holosoma/parkour_5/parkour_5.pkl",
+        "assets/motions/meshmimic/holosoma/parkour_5/source.yaml",
         "assets/motions/meshmimic/holosoma/parkour_5/terrain.obj"
       ]
     },
@@ -346,13 +351,43 @@
       ]
     }
   ],
-  "motion_shared_files": [
-    "assets/motions/meshmimic/holosoma/source.yaml"
-  ],
+  "motion_shared_files": [],
   "baseline_exclusions": [
     {
       "path": "assets/motions/mimic/GVHMR/hmr4d_results.pt",
       "reason": "Generated GVHMR output with a known motion-loading problem; not a stable built-in sample."
+    }
+  ],
+  "baseline_changes": [
+    {
+      "path": "assets/motions/meshmimic/holosoma/source.yaml",
+      "change": "removed",
+      "reason": "Moved into every holosoma clip folder; the copies are identical."
+    },
+    {
+      "path": "assets/motions/meshmimic/holosoma/parkour_1/source.yaml",
+      "change": "added",
+      "reason": "Each holosoma clip carries its own copy of the shared source manifest so the clip folder is a self-contained bundle the Agent can register and hash."
+    },
+    {
+      "path": "assets/motions/meshmimic/holosoma/parkour_2/source.yaml",
+      "change": "added",
+      "reason": "Each holosoma clip carries its own copy of the shared source manifest so the clip folder is a self-contained bundle the Agent can register and hash."
+    },
+    {
+      "path": "assets/motions/meshmimic/holosoma/parkour_3/source.yaml",
+      "change": "added",
+      "reason": "Each holosoma clip carries its own copy of the shared source manifest so the clip folder is a self-contained bundle the Agent can register and hash."
+    },
+    {
+      "path": "assets/motions/meshmimic/holosoma/parkour_4/source.yaml",
+      "change": "added",
+      "reason": "Each holosoma clip carries its own copy of the shared source manifest so the clip folder is a self-contained bundle the Agent can register and hash."
+    },
+    {
+      "path": "assets/motions/meshmimic/holosoma/parkour_5/source.yaml",
+      "change": "added",
+      "reason": "Each holosoma clip carries its own copy of the shared source manifest so the clip folder is a self-contained bundle the Agent can register and hash."
     }
   ],
   "robots": [
