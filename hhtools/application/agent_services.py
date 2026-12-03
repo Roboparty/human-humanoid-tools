@@ -41,6 +41,7 @@ def assemble_agent_services(
     agent_json_cli_available: bool,
     max_batch_items: int,
     max_batch_total_frames: int,
+    agent_runtime_lease: Any | None = None,
 ) -> SimpleNamespace:
     services = SimpleNamespace()
 
@@ -897,6 +898,15 @@ def assemble_agent_services(
         services.agent_retarget_service,
         scheduler,
         executor=agent_executor,
+        owner_id=agent_runtime_lease.owner_id if agent_runtime_lease is not None else None,
+        owner_alive=(
+            agent_runtime_lease.is_owner_alive if agent_runtime_lease is not None else None
+        ),
+        can_recover_unowned=(
+            (lambda: agent_runtime_lease.can_recover_unowned)
+            if agent_runtime_lease is not None
+            else True
+        ),
     )
     services.agent_artifact_export_service = ArtifactExportService(
         services.agent_job_manager,

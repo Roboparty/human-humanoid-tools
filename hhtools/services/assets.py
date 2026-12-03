@@ -500,36 +500,36 @@ class AssetRegistry:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._database_path, timeout=30.0)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=30000")
         return connection
 
     def _initialize_database(self) -> None:
+        from ._sqlite import initialize_sqlite_wal
+
+        def _setup(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS assets (
+                    asset_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    root_id TEXT NOT NULL,
+                    logical_path TEXT NOT NULL,
+                    dataset TEXT,
+                    reference_model TEXT,
+                    recommended_backend TEXT,
+                    registered_at TEXT NOT NULL,
+                    manifest_json TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute("CREATE INDEX IF NOT EXISTS assets_kind_idx ON assets(kind)")
+            connection.execute("CREATE INDEX IF NOT EXISTS assets_category_idx ON assets(category)")
+            connection.execute("CREATE INDEX IF NOT EXISTS assets_dataset_idx ON assets(dataset)")
+
         try:
-            with self._connect() as connection:
-                connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS assets (
-                        asset_id TEXT PRIMARY KEY,
-                        kind TEXT NOT NULL,
-                        category TEXT NOT NULL,
-                        display_name TEXT NOT NULL,
-                        root_id TEXT NOT NULL,
-                        logical_path TEXT NOT NULL,
-                        dataset TEXT,
-                        reference_model TEXT,
-                        recommended_backend TEXT,
-                        registered_at TEXT NOT NULL,
-                        manifest_json TEXT NOT NULL
-                    )
-                    """
-                )
-                connection.execute("CREATE INDEX IF NOT EXISTS assets_kind_idx ON assets(kind)")
-                connection.execute(
-                    "CREATE INDEX IF NOT EXISTS assets_category_idx ON assets(category)"
-                )
-                connection.execute(
-                    "CREATE INDEX IF NOT EXISTS assets_dataset_idx ON assets(dataset)"
-                )
+            initialize_sqlite_wal(self._connect, _setup)
         except sqlite3.Error as exc:
             raise _asset_error(
                 "INTERNAL_ERROR",

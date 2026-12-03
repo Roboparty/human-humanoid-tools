@@ -144,10 +144,13 @@ the CLI or manufacture a v2 document inside this skill.
 
 The MCP stdio process assembles the same transport-neutral application services directly; it is
 not a REST client and does not need `hhtools web` running. H2R and R2R pair-calibration status,
-proposals, validation, visual preview, and validated silent save run inside this same owner. The
-model hint and visual-review declaration are audit metadata, not proof of client identity. A given `save_dir`
-still has exactly one local runtime owner; never request a WebUI session token or run MCP and Web
-concurrently against the same directory. There is no authenticated remote MCP
+proposals, validation, visual preview, and validated silent save run inside this local runtime. The
+model hint and visual-review declaration are audit metadata, not proof of client identity. Multiple
+compatible local runtimes (such as concurrent MCP sessions or MCP alongside the fallback WebUI) may
+share one `save_dir` concurrently: each runtime owns only the jobs it admits via per-runtime
+ownership locks and never interrupts live sibling runtimes' jobs, while incompatible older runtimes
+holding an exclusive lock still conflict with `RUNTIME_ALREADY_ACTIVE`. Never request a WebUI
+session token or treat MCP as a REST client. There is no authenticated remote MCP
 transport, multi-user authorization, cross-process native-worker resume, or guaranteed actual-GPU
 provenance in this phase. `lookup_job` can recover the persisted identity and truthful status of a
 known submission; it cannot resume interrupted native execution.

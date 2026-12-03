@@ -15,11 +15,20 @@ _log = logging.getLogger(__name__)
 class RuntimeLifecycle:
     """Drain jobs, release the Agent lease, and remove only temporary roots."""
 
-    def __init__(self, state: SessionState, scheduler, job_settings_lock, agent_lease) -> None:
+    def __init__(
+        self,
+        state: SessionState,
+        scheduler,
+        job_settings_lock,
+        agent_lease,
+        *,
+        job_manager=None,
+    ) -> None:
         self.state = state
         self.scheduler = scheduler
         self.job_settings_lock = job_settings_lock
         self.agent_lease = agent_lease
+        self.job_manager = job_manager
         self._cleanup_lock = threading.Lock()
         self._cleanup_complete = False
         atexit.register(self._cleanup_once)
@@ -32,16 +41,26 @@ class RuntimeLifecycle:
         _cleanup_session_state(self.state)
         atexit.unregister(self._cleanup_once)
 
+    def _stop_job_monitor(self, *, timeout: float | None = 2.0) -> bool:
+        if self.job_manager is None:
+            return True
+        return bool(self.job_manager.stop_background_monitor(timeout=timeout))
+
     def _deferred_cleanup(self) -> None:
         self.scheduler.shutdown(wait=True)
         try:
-            self._cleanup_once()
+            try:
+                self._stop_job_monitor(timeout=None)
+            finally:
+                self._cleanup_once()
         finally:
             self.agent_lease.release()
 
     @asynccontextmanager
     async def lifespan(self, _app):  # type: ignore[no-untyped-def]
         try:
+            if self.job_manager is not None:
+                self.job_manager.start_background_monitor()
             yield
         finally:
             # A saved admission setting and its live scheduler update form one
@@ -50,13 +69,37 @@ class RuntimeLifecycle:
                 drained = self.scheduler.shutdown(wait=True, timeout=5.0)
             if drained:
                 try:
-                    self._cleanup_once()
-                finally:
-                    self.agent_lease.release()
+                    monitor_stopped = self._stop_job_monitor(timeout=2.0)
+                except BaseException:
+                    try:
+                        self._cleanup_once()
+                    finally:
+                        self.agent_lease.release()
+                    raise
+                if monitor_stopped:
+                    try:
+                        self._cleanup_once()
+                    finally:
+                        self.agent_lease.release()
+                else:
+                    # Keep the runtime lease held until the monitor thread
+                    # actually exits so it can never mutate the store after
+                    # another incompatible runtime acquires ownership.
+                    _log.warning(
+                        "Job monitor shutdown timed out; deferring cleanup and lease release"
+                    )
+                    threading.Thread(
+                        target=self._deferred_cleanup,
+                        name="hhtools-web-deferred-cleanup",
+                        daemon=True,
+                    ).start()
             else:
-                # Python cannot force-cancel a running thread. Keep its
-                # temporary inputs alive until the worker drains, then release
-                # ownership.
+                # Signal the monitor to stop immediately, then keep temporary
+                # inputs and the lease alive until both worker and monitor exit.
+                try:
+                    self._stop_job_monitor(timeout=0.0)
+                except Exception:  # noqa: BLE001 - deferred cleanup will retry
+                    _log.exception("Failed signaling job monitor stop before deferred cleanup")
                 _log.warning("Web shutdown timed out with active jobs; deferring session cleanup")
                 threading.Thread(
                     target=self._deferred_cleanup,

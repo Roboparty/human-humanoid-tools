@@ -126,6 +126,7 @@ async def local_agent_runtime(
             agent_rest_available=False,
             agent_json_cli_available=False,
             agent_runtime_lease=lease,
+            enable_web_job_history=False,
         )
     except BaseException:
         lease.release()

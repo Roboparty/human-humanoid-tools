@@ -223,11 +223,11 @@ def create_app(
     agent_rest_available: bool = True,
     agent_json_cli_available: bool = True,
 ):
-    """Build one local runtime with exclusive ownership of its Agent jobs.
+    """Build one local runtime with per-runtime ownership of its Agent jobs.
 
-    Job recovery and GPU scheduling are process-local.  The operating-system
-    lease is therefore acquired before any Agent store or ``JobManager`` is
-    constructed, and is transferred to the application lifespan on success.
+    Each runtime acquires a shared compatibility lease and its own owner
+    liveness lock before any Agent store or ``JobManager`` is constructed, and
+    transfers the lease to the application lifespan on success.
     """
 
     runtime = build_application_runtime(

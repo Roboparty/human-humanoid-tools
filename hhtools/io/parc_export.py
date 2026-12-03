@@ -38,7 +38,10 @@ scripts that consume MS pkls.
 from __future__ import annotations
 
 import logging
+import os
 import pickle
+import stat
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -853,6 +856,53 @@ def load_parc_pkl_terrain(pkl_path: str | Path) -> TerrainHeightfield | None:
 # Top-level container writer (PARC ``save_ms_file`` clone)
 # ---------------------------------------------------------------------------
 
+def _stage_parc_pkl(
+    output_path: str | Path,
+    motion_data: Mapping[str, Any] | None,
+    terrain_data: Mapping[str, Any] | TerrainHeightfield | None,
+    misc_data: Mapping[str, Any] | None = None,
+) -> tuple[Path, Path]:
+    """Serialize a PARC pickle container into a sibling temp file without replacing."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    if isinstance(terrain_data, TerrainHeightfield):
+        td_dict = terrain_data.to_ms_terrain_data_dict()
+    elif terrain_data is None:
+        td_dict = None
+    else:
+        td_dict = dict(terrain_data)
+
+    md_dict = None if motion_data is None else dict(motion_data)
+    misc_dict = None if misc_data is None else dict(misc_data)
+
+    container = {
+        _MOTION_DATA_KEY: None if md_dict is None else pickle.dumps(md_dict),
+        _TERRAIN_DATA_KEY: None if td_dict is None else pickle.dumps(td_dict),
+        _MISC_DATA_KEY: None if misc_dict is None else pickle.dumps(misc_dict),
+    }
+    existing_mode: int | None = None
+    try:
+        existing_mode = stat.S_IMODE(out.stat().st_mode)
+    except OSError:
+        existing_mode = None
+
+    tmp = out.with_name(f".{out.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            pickle.dump(container, f)
+            f.flush()
+        if existing_mode is not None:
+            try:
+                os.chmod(tmp, existing_mode)
+            except OSError:
+                pass
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp, out
+
+
 def save_parc_pkl(
     output_path: str | Path,
     motion_data: Mapping[str, Any] | None,
@@ -879,26 +929,16 @@ def save_parc_pkl(
         observation tensors here; we leave it ``None`` by default and
         let downstream tools (``compute_hf_extra_vals``) populate it.
     """
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-
-    if isinstance(terrain_data, TerrainHeightfield):
-        td_dict = terrain_data.to_ms_terrain_data_dict()
-    elif terrain_data is None:
-        td_dict = None
-    else:
-        td_dict = dict(terrain_data)
-
-    md_dict = None if motion_data is None else dict(motion_data)
-    misc_dict = None if misc_data is None else dict(misc_data)
-
-    container = {
-        _MOTION_DATA_KEY: None if md_dict is None else pickle.dumps(md_dict),
-        _TERRAIN_DATA_KEY: None if td_dict is None else pickle.dumps(td_dict),
-        _MISC_DATA_KEY: None if misc_dict is None else pickle.dumps(misc_dict),
-    }
-    with open(out, "wb") as f:
-        pickle.dump(container, f)
+    tmp, out = _stage_parc_pkl(
+        output_path,
+        motion_data=motion_data,
+        terrain_data=terrain_data,
+        misc_data=misc_data,
+    )
+    try:
+        os.replace(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
 
     _log.info("PARC pkl written to %s", out)
 

@@ -120,6 +120,12 @@ def _cleanup_session_state(state: SessionState) -> None:
     except Exception:  # noqa: BLE001 - shutdown cleanup must remain best-effort
         _log.warning("failed to clean the web motion cache", exc_info=True)
 
+    try:
+        if state.job_history is not None and hasattr(state.job_history, "close"):
+            state.job_history.close()
+    except Exception:  # noqa: BLE001 - shutdown cleanup must remain best-effort
+        _log.warning("failed to release the web job history owner lock", exc_info=True)
+
     # Robot presets and save_dir are persistent user data. Only roots minted by
     # SessionState are safe to remove when this server instance shuts down.
     for root in (state.upload_root, state.export_root):

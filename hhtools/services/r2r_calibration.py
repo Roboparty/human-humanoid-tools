@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import math
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -49,6 +50,7 @@ from .calibration_candidates import (
     compute_calibration_candidate_id,
 )
 from .preflight import _parse_stable_file, _PreflightFailureError, _robot_bundle_and_preset
+from .runtime_lease import advisory_exclusive_lock
 
 RobotProvider = Callable[[], Iterable[RobotPreset]]
 RobotMaterializer = Callable[[str, str], Any]
@@ -452,6 +454,21 @@ class R2RCalibrationService:
             payload,
         )
 
+    @contextmanager
+    def _save_lock(self) -> Iterator[None]:
+        lock_root = (
+            Path(self._user_robot_root) if self._user_robot_root is not None else user_robot_dir()
+        )
+        try:
+            with advisory_exclusive_lock(lock_root / ".calibration-save.lock"):
+                yield
+        except (OSError, TimeoutError) as error:
+            raise _error(
+                "CALIBRATION_SAVE_FAILED",
+                "The R2R calibration save lock could not be acquired.",
+                retryable=True,
+            ) from error
+
     def save(self, request: R2RCalibrationSaveRequest) -> R2RCalibrationSaveReceipt:
         candidate = self._candidate(request.candidate_id)
         source_bundle, source, target_bundle, target = self._candidate_context(candidate)
@@ -466,116 +483,117 @@ class R2RCalibrationService:
             f"validated agent R2R calibration; candidate={candidate.candidate_id}; "
             f"save_mode={request.save_mode}{review_note}"
         )
-        stored = self._stored_calibration(source, target)
-        previous_path = stored[0] if stored is not None else None
-        previous_joint_q = stored[1] if stored is not None else None
-        previous_digest = stored[2] if stored is not None else None
-        previous_storage = stored[3] if stored is not None else None
-        previous_notes = stored[4] if stored is not None else None
-        previous_id = f"cal:sha256:{previous_digest}" if previous_digest is not None else None
-        idempotent_replay = (
-            previous_storage == "user_calibration"
-            and previous_joint_q == candidate.joint_q
-            and previous_notes == notes
-        )
-        if previous_id != candidate.baseline_calibration_id and not idempotent_replay:
-            raise _error(
-                "CALIBRATION_CANDIDATE_STALE",
-                "The saved R2R calibration changed after this candidate was proposed.",
-                details={
-                    "source_robot_id": source.name,
-                    "target_robot_id": target.name,
-                },
+        with self._save_lock():
+            stored = self._stored_calibration(source, target)
+            previous_path = stored[0] if stored is not None else None
+            previous_joint_q = stored[1] if stored is not None else None
+            previous_digest = stored[2] if stored is not None else None
+            previous_storage = stored[3] if stored is not None else None
+            previous_notes = stored[4] if stored is not None else None
+            previous_id = f"cal:sha256:{previous_digest}" if previous_digest is not None else None
+            idempotent_replay = (
+                previous_storage == "user_calibration"
+                and previous_joint_q == candidate.joint_q
+                and previous_notes == notes
             )
-
-        validation = self.validate(
-            R2RCalibrationValidationRequest(candidate_id=candidate.candidate_id)
-        )
-        if not validation.valid:
-            raise _error(
-                "CALIBRATION_VALIDATION_FAILED",
-                "The R2R candidate did not pass deterministic calibration validation.",
-                details={"candidate_id": candidate.candidate_id},
-            )
-
-        receipt_previous_id = (
-            candidate.baseline_calibration_id if idempotent_replay else previous_id
-        )
-        if not idempotent_replay and previous_path is not None and previous_id is not None:
-            try:
-                previous_payload = previous_path.read_bytes()
-                if hashlib.sha256(previous_payload).hexdigest() != previous_digest:
-                    raise CalibrationCandidateStoreError(
-                        "previous calibration changed before archival"
-                    )
-                self._candidate_store.archive_calibration(previous_id, previous_payload)
-            except (OSError, CalibrationCandidateStoreError) as error:
+            if previous_id != candidate.baseline_calibration_id and not idempotent_replay:
                 raise _error(
-                    "CALIBRATION_SAVE_FAILED",
-                    "The previous R2R calibration could not be archived before saving.",
-                    retryable=True,
-                ) from error
+                    "CALIBRATION_CANDIDATE_STALE",
+                    "The saved R2R calibration changed after this candidate was proposed.",
+                    details={
+                        "source_robot_id": source.name,
+                        "target_robot_id": target.name,
+                    },
+                )
 
-        if not idempotent_replay:
-            assert target.urdf_path is not None
+            validation = self.validate(
+                R2RCalibrationValidationRequest(candidate_id=candidate.candidate_id)
+            )
+            if not validation.valid:
+                raise _error(
+                    "CALIBRATION_VALIDATION_FAILED",
+                    "The R2R candidate did not pass deterministic calibration validation.",
+                    details={"candidate_id": candidate.candidate_id},
+                )
+
+            receipt_previous_id = (
+                candidate.baseline_calibration_id if idempotent_replay else previous_id
+            )
+            if not idempotent_replay and previous_path is not None and previous_id is not None:
+                try:
+                    previous_payload = previous_path.read_bytes()
+                    if hashlib.sha256(previous_payload).hexdigest() != previous_digest:
+                        raise CalibrationCandidateStoreError(
+                            "previous calibration changed before archival"
+                        )
+                    self._candidate_store.archive_calibration(previous_id, previous_payload)
+                except (OSError, CalibrationCandidateStoreError) as error:
+                    raise _error(
+                        "CALIBRATION_SAVE_FAILED",
+                        "The previous R2R calibration could not be archived before saving.",
+                        retryable=True,
+                    ) from error
+
+            if not idempotent_replay:
+                assert target.urdf_path is not None
+                try:
+                    path = save_r2r_calibration(
+                        target.urdf_path.parent,
+                        target_robot=target.name,
+                        source_robot=source.name,
+                        calibrated_joint_q=dict(candidate.joint_q),
+                        user_root=self._user_robot_root,
+                        prefer_user_overlay=True,
+                        notes=notes,
+                    )
+                except (OSError, TypeError, ValueError) as error:
+                    raise _error(
+                        "CALIBRATION_SAVE_FAILED",
+                        "The validated R2R calibration could not be saved.",
+                        retryable=isinstance(error, OSError),
+                    ) from error
+            else:
+                assert previous_path is not None
+                path = previous_path
+
             try:
-                path = save_r2r_calibration(
-                    target.urdf_path.parent,
-                    target_robot=target.name,
-                    source_robot=source.name,
-                    calibrated_joint_q=dict(candidate.joint_q),
-                    user_root=self._user_robot_root,
-                    prefer_user_overlay=True,
-                    notes=notes,
+                saved_record, digest = _parse_stable_file(
+                    path,
+                    lambda candidate_path: load_r2r_calibration_record_file(
+                        candidate_path,
+                        source_robot=source.name,
+                        target_robot=target.name,
+                    ),
                 )
             except (OSError, TypeError, ValueError) as error:
                 raise _error(
                     "CALIBRATION_SAVE_FAILED",
-                    "The validated R2R calibration could not be saved.",
+                    "The saved R2R calibration could not be verified.",
                     retryable=isinstance(error, OSError),
                 ) from error
-        else:
-            assert previous_path is not None
-            path = previous_path
+            saved_joint_q, saved_notes = saved_record
+            if saved_joint_q != candidate.joint_q or saved_notes != notes:
+                raise _error(
+                    "CALIBRATION_SAVE_FAILED",
+                    "The saved R2R calibration does not match the validated candidate.",
+                )
 
-        try:
-            saved_record, digest = _parse_stable_file(
-                path,
-                lambda candidate_path: load_r2r_calibration_record_file(
-                    candidate_path,
-                    source_robot=source.name,
-                    target_robot=target.name,
-                ),
+            previous_archived = bool(
+                receipt_previous_id is not None
+                and self._candidate_store.has_calibration_archive(receipt_previous_id)
             )
-        except (OSError, TypeError, ValueError) as error:
-            raise _error(
-                "CALIBRATION_SAVE_FAILED",
-                "The saved R2R calibration could not be verified.",
-                retryable=isinstance(error, OSError),
-            ) from error
-        saved_joint_q, saved_notes = saved_record
-        if saved_joint_q != candidate.joint_q or saved_notes != notes:
-            raise _error(
-                "CALIBRATION_SAVE_FAILED",
-                "The saved R2R calibration does not match the validated candidate.",
+            return R2RCalibrationSaveReceipt(
+                candidate_id=candidate.candidate_id,
+                calibration_id=f"cal:sha256:{digest}",
+                calibration_digest=digest,
+                previous_calibration_id=receipt_previous_id,
+                previous_calibration_archived=previous_archived,
+                source_robot_id=source.name,
+                target_robot_id=target.name,
+                save_mode=request.save_mode,
+                validation=validation,
+                visual_review=request.visual_review,
             )
-
-        previous_archived = bool(
-            receipt_previous_id is not None
-            and self._candidate_store.has_calibration_archive(receipt_previous_id)
-        )
-        return R2RCalibrationSaveReceipt(
-            candidate_id=candidate.candidate_id,
-            calibration_id=f"cal:sha256:{digest}",
-            calibration_digest=digest,
-            previous_calibration_id=receipt_previous_id,
-            previous_calibration_archived=previous_archived,
-            source_robot_id=source.name,
-            target_robot_id=target.name,
-            save_mode=request.save_mode,
-            validation=validation,
-            visual_review=request.visual_review,
-        )
 
 
 __all__ = ["R2RCalibrationService"]

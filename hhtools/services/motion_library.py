@@ -28,6 +28,7 @@ tokens appear out of order.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -113,8 +114,16 @@ class LibraryEntry:
 
     @property
     def cache_name(self) -> str:
-        """Name the ephemeral cache / processed-npz file should have on disk."""
-        return f"{self.dataset}__{self.stem}.npz"
+        """Name the ephemeral cache / processed-npz file should have on disk.
+
+        Includes a short digest of the resolved source path so two runtimes
+        sharing one cache directory never collide across different source trees
+        that happen to share ``dataset`` and ``stem``.
+        """
+        source_digest = hashlib.sha256(str(self.source_path.resolve()).encode("utf-8")).hexdigest()[
+            :12
+        ]
+        return f"{self.dataset}__{self.stem}__{source_digest}.npz"
 
     @property
     def display_label(self) -> str:

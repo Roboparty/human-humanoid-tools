@@ -429,9 +429,9 @@ def _server_instructions(web_ui_url: str) -> str:
         "only image-content exceptions. For user-requested files, export only by job_id and "
         "artifact_id and return the portable agent-exports receipt. Cancellation is "
         "cooperative while native code runs. "
-        "Only one local runtime may own a save directory. The WebUI fallback remains available "
-        f"at {web_ui_url}, but never run it concurrently with this stdio owner or request its "
-        "session token."
+        "Multiple compatible local runtimes may share a save directory concurrently with "
+        "per-runtime job ownership. The WebUI fallback remains available "
+        f"at {web_ui_url} for human-only actions; never request its session token."
     )
 
 
@@ -1078,12 +1078,12 @@ def _runtime_lease_message(error: RuntimeLeaseError) -> str:
 
     if error.code == "RUNTIME_ALREADY_ACTIVE":
         return (
-            "ERROR RUNTIME_ALREADY_ACTIVE: Another HHTools runtime owns this Agent "
-            "data directory. Close the existing WebUI or other HHTools runtime, then "
-            "reconnect hhtools-mcp with the same --save-dir."
+            "ERROR RUNTIME_ALREADY_ACTIVE: An older HHTools runtime holds exclusive "
+            "ownership of this Agent data directory. Close the existing WebUI or older "
+            "HHTools runtime, then reconnect hhtools-mcp with the same --save-dir."
         )
     return (
-        "ERROR RUNTIME_LEASE_UNAVAILABLE: HHTools could not establish exclusive runtime "
+        "ERROR RUNTIME_LEASE_UNAVAILABLE: HHTools could not establish runtime "
         "ownership. Check the configured --save-dir permissions and retry."
     )
 
