@@ -77,6 +77,7 @@ def build_application_runtime(
     agent_rest_available: bool = True,
     agent_json_cli_available: bool = True,
     agent_runtime_lease: AgentRuntimeLease | None = None,
+    enable_web_job_history: bool = True,
 ) -> ApplicationRuntime:
     from hhtools.application.agent_services import assemble_agent_services
     from hhtools.utils.paths import user_job_history_dir, user_motion_library_settings_path
@@ -109,10 +110,16 @@ def build_application_runtime(
             **robot_options,
         )
         state.cache = EphemeralCache.create(cache_dir=paths.cache_dir, save_dir=paths.save_dir)
-        state.job_history = JobHistoryStore(
-            paths.job_history_dir if paths.job_history_dir is not None else user_job_history_dir(),
-            max_records=max_retained_jobs,
-        )
+        if enable_web_job_history:
+            state.job_history = JobHistoryStore(
+                (
+                    paths.job_history_dir
+                    if paths.job_history_dir is not None
+                    else user_job_history_dir()
+                ),
+                max_records=max_retained_jobs,
+                track_owner=True,
+            )
         scheduler = JobScheduler(max_running_jobs=max_running_jobs, max_queued_jobs=max_queued_jobs)
         settings_lock = threading.Lock()
         library_lock = threading.Lock()
@@ -156,8 +163,15 @@ def build_application_runtime(
             agent_json_cli_available=agent_json_cli_available,
             max_batch_items=max_batch_items,
             max_batch_total_frames=max_batch_total_frames,
+            agent_runtime_lease=lease,
         )
-        lifecycle = RuntimeLifecycle(state, scheduler, settings_lock, lease)
+        lifecycle = RuntimeLifecycle(
+            state,
+            scheduler,
+            settings_lock,
+            lease,
+            job_manager=services.agent_job_manager,
+        )
         return ApplicationRuntime(
             paths,
             state,

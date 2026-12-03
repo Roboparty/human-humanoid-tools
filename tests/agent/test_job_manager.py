@@ -861,3 +861,591 @@ def test_canonical_artifact_access_detects_descriptor_drift(tmp_path: Path) -> N
 
     assert captured.value.code == "INTERNAL_ERROR"
     assert scheduler.shutdown(wait=True, timeout=2.0)
+
+
+def test_second_manager_startup_preserves_live_peer_running_and_queued_jobs(
+    tmp_path: Path,
+) -> None:
+    first_spec = _spec("1")
+    second_spec = _spec("2")
+    data_dir = tmp_path / "state"
+    retarget = _RetargetService(first_spec, second_spec)
+    scheduler_a = JobScheduler(max_running_jobs=1, max_queued_jobs=2)
+    scheduler_b = JobScheduler(max_running_jobs=1, max_queued_jobs=2)
+    started = threading.Event()
+    release = threading.Event()
+    alive_owners = {"runtime:owner_a", "runtime:owner_b"}
+
+    def execute_a(spec: JobSpecV2, _context: JobExecutionContext):
+        if spec.plan_id == first_spec.plan_id:
+            started.set()
+            release.wait(timeout=5.0)
+        return JobExecutionResult(outcome=JobOutcome.SUCCESS)
+
+    manager_a = JobManager(
+        JobStore(data_dir),
+        ArtifactStore(data_dir),
+        retarget,  # type: ignore[arg-type]
+        scheduler_a,
+        executor=execute_a,
+        recover_interrupted=True,
+        owner_id="runtime:owner_a",
+        owner_alive=lambda owner: owner in alive_owners,
+        can_recover_unowned=True,
+    )
+    try:
+        running_job = manager_a.start_job(first_spec.plan_id, idempotency_key="peer-running")
+        assert started.wait(timeout=2.0)
+        _wait_for(manager_a, running_job.job_id, lambda view: view.state is JobState.RUNNING)
+        queued_job = manager_a.start_job(second_spec.plan_id, idempotency_key="peer-queued")
+        _wait_for(manager_a, queued_job.job_id, lambda view: view.state is JobState.QUEUED)
+
+        # Manager B starts while A is alive and running/queuing jobs.
+        manager_b = JobManager(
+            JobStore(data_dir),
+            ArtifactStore(data_dir),
+            retarget,  # type: ignore[arg-type]
+            scheduler_b,
+            executor=lambda _spec_value, _context: JobExecutionResult(outcome=JobOutcome.SUCCESS),
+            recover_interrupted=True,
+            owner_id="runtime:owner_b",
+            owner_alive=lambda owner: owner in alive_owners,
+            can_recover_unowned=False,
+        )
+
+        # B must NOT interrupt A's jobs, and must report queue=None for foreign jobs.
+        view_running_from_b = manager_b.get_job(running_job.job_id)
+        view_queued_from_b = manager_b.get_job(queued_job.job_id)
+        assert view_running_from_b.state is JobState.RUNNING
+        assert view_running_from_b.queue is None
+        assert view_queued_from_b.state is JobState.QUEUED
+        assert view_queued_from_b.queue is None
+
+        # A still reports its own queue view for its queued job.
+        view_queued_from_a = manager_a.get_job(queued_job.job_id)
+        assert view_queued_from_a.queue is not None
+        assert view_queued_from_a.queue.position == 1
+
+        release.set()
+        assert _terminal(manager_a, running_job.job_id).state is JobState.COMPLETED
+        assert _terminal(manager_a, queued_job.job_id).state is JobState.COMPLETED
+    finally:
+        release.set()
+        assert scheduler_a.shutdown(wait=True, timeout=3.0)
+        assert scheduler_b.shutdown(wait=True, timeout=3.0)
+
+
+def test_dead_owner_recovery_on_startup_and_background_sweep_and_unowned_gating(
+    tmp_path: Path,
+) -> None:
+    spec = _spec()
+    data_dir = tmp_path / "state"
+    store = JobStore(data_dir)
+    dead_owned = store.create(spec, idempotency_key="dead-owned", owner_id="runtime:dead_1")
+    live_owned = store.create(spec, idempotency_key="live-owned", owner_id="runtime:live_1")
+    legacy_unowned = store.create(spec, idempotency_key="legacy-unowned", owner_id=None)
+
+    alive = {"runtime:live_1", "runtime:watcher"}
+    scheduler = JobScheduler()
+    manager = JobManager(
+        JobStore(data_dir),
+        ArtifactStore(data_dir),
+        _RetargetService(spec),  # type: ignore[arg-type]
+        scheduler,
+        executor=None,
+        recover_interrupted=True,
+        owner_id="runtime:watcher",
+        owner_alive=lambda owner: owner in alive,
+        can_recover_unowned=False,
+        cancel_poll_interval=0.03,
+        orphan_sweep_interval=0.05,
+    )
+    try:
+        # Startup recovers dead_owned, preserves live_owned, and leaves legacy_unowned
+        # untouched because can_recover_unowned=False.
+        assert manager.get_job(dead_owned.job_id).state is JobState.FAILED
+        assert manager.get_job(dead_owned.job_id).error is not None
+        assert manager.get_job(dead_owned.job_id).error.code == "JOB_INTERRUPTED"
+        assert manager.get_job(live_owned.job_id).state is JobState.QUEUED
+        assert manager.get_job(legacy_unowned.job_id).state is JobState.QUEUED
+
+        # When runtime:live_1 dies later, the Phase 2 background monitor marks it interrupted.
+        manager.start_background_monitor()
+        alive.remove("runtime:live_1")
+        recovered_live = _wait_for(
+            manager,
+            live_owned.job_id,
+            lambda view: view.state is JobState.FAILED,
+            timeout=2.0,
+        )
+        assert recovered_live.error is not None
+        assert recovered_live.error.code == "JOB_INTERRUPTED"
+        # Background sweep still never touches legacy unowned rows when can_recover_unowned=False.
+        assert manager.get_job(legacy_unowned.job_id).state is JobState.QUEUED
+    finally:
+        manager.stop_background_monitor()
+        assert scheduler.shutdown(wait=True, timeout=2.0)
+
+    # A subsequent manager with can_recover_unowned=True cleans up legacy_unowned on startup.
+    exclusive_scheduler = JobScheduler()
+    exclusive_manager = JobManager(
+        JobStore(data_dir),
+        ArtifactStore(data_dir),
+        _RetargetService(spec),  # type: ignore[arg-type]
+        exclusive_scheduler,
+        executor=None,
+        recover_interrupted=True,
+        owner_id="runtime:sole",
+        owner_alive=lambda _owner: False,
+        can_recover_unowned=True,
+    )
+    try:
+        recovered_legacy = exclusive_manager.get_job(legacy_unowned.job_id)
+        assert recovered_legacy.state is JobState.FAILED
+        assert recovered_legacy.error is not None
+        assert recovered_legacy.error.code == "JOB_INTERRUPTED"
+    finally:
+        assert exclusive_scheduler.shutdown(wait=True, timeout=2.0)
+
+
+def test_interrupted_recovery_cas_loses_cleanly_to_concurrent_owner_completion(
+    tmp_path: Path,
+) -> None:
+    spec = _spec()
+    data_dir = tmp_path / "state"
+    store = JobStore(data_dir)
+    job = store.create(spec, idempotency_key="race-job", owner_id="runtime:owner_a")
+    running = store.transition(job.job_id, expected_revision=0, state=JobState.RUNNING)
+
+    scheduler = JobScheduler()
+    manager = JobManager(
+        JobStore(data_dir),
+        ArtifactStore(data_dir),
+        _RetargetService(spec),  # type: ignore[arg-type]
+        scheduler,
+        executor=None,
+        recover_interrupted=False,
+        owner_id="runtime:owner_b",
+        owner_alive=lambda _owner: False,
+    )
+    try:
+        # Owner A completes the job AFTER recovery observed the ``running`` snapshot.
+        completed = store.transition(
+            running.job_id,
+            expected_revision=running.revision,
+            state=JobState.COMPLETED,
+            outcome=JobOutcome.SUCCESS,
+        )
+        assert manager._mark_interrupted(running) is False  # noqa: SLF001
+        final = store.get(running.job_id)
+        assert final.view.state is JobState.COMPLETED
+        assert final.view.outcome is JobOutcome.SUCCESS
+        assert final.revision == completed.revision
+    finally:
+        assert scheduler.shutdown(wait=True, timeout=2.0)
+
+
+def test_cross_process_cancel_wakes_running_executor_without_progress_reports_and_frees_queue(
+    tmp_path: Path,
+) -> None:
+    first_spec = _spec("1")
+    second_spec = _spec("2")
+    data_dir = tmp_path / "state"
+    retarget = _RetargetService(first_spec, second_spec)
+    scheduler_a = JobScheduler(max_running_jobs=1, max_queued_jobs=1)
+    scheduler_b = JobScheduler(max_running_jobs=1, max_queued_jobs=1)
+    started = threading.Event()
+    alive = {"runtime:owner_a", "runtime:owner_b"}
+
+    def silent_cancellable_executor(_spec_value: JobSpecV2, context: JobExecutionContext):
+        started.set()
+        # Deliberately never calls report_progress; relies on background cancel polling.
+        deadline = time.monotonic() + 5.0
+        while not context.cancellation_requested and time.monotonic() < deadline:
+            time.sleep(0.01)
+        context.raise_if_cancelled()
+        return JobExecutionResult(outcome=JobOutcome.SUCCESS)
+
+    manager_a = JobManager(
+        JobStore(data_dir),
+        ArtifactStore(data_dir),
+        retarget,  # type: ignore[arg-type]
+        scheduler_a,
+        executor=silent_cancellable_executor,
+        recover_interrupted=True,
+        owner_id="runtime:owner_a",
+        owner_alive=lambda owner: owner in alive,
+        can_recover_unowned=True,
+        cancel_poll_interval=0.05,
+        orphan_sweep_interval=10.0,
+    )
+    manager_b = JobManager(
+        JobStore(data_dir),
+        ArtifactStore(data_dir),
+        retarget,  # type: ignore[arg-type]
+        scheduler_b,
+        executor=None,
+        recover_interrupted=True,
+        owner_id="runtime:owner_b",
+        owner_alive=lambda owner: owner in alive,
+        can_recover_unowned=False,
+    )
+    manager_a.start_background_monitor()
+    try:
+        running = manager_a.start_job(first_spec.plan_id, idempotency_key="xproc-running")
+        assert started.wait(timeout=2.0)
+        _wait_for(manager_a, running.job_id, lambda view: view.state is JobState.RUNNING)
+        queued = manager_a.start_job(second_spec.plan_id, idempotency_key="xproc-queued")
+        _wait_for(manager_a, queued.job_id, lambda view: view.state is JobState.QUEUED)
+
+        # Peer B cancels A's queued job -> immediately CANCELLED in store and A's
+        # monitor removes it from A's scheduler queue.
+        cancelled_queued = manager_b.cancel_job(queued.job_id)
+        assert cancelled_queued.state is JobState.CANCELLED
+        deadline = time.monotonic() + 2.0
+        while scheduler_a.snapshot().queued_jobs != 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert scheduler_a.snapshot().queued_jobs == 0
+
+        # Peer B cancels A's running job -> stays RUNNING/cancel_requested until A's
+        # monitor propagates the cancellation event and the executor acknowledges it.
+        requested = manager_b.cancel_job(running.job_id)
+        assert requested.cancellation_requested is True
+        assert requested.state in {JobState.RUNNING, JobState.CANCELLED}
+        terminal = _terminal(manager_b, running.job_id)
+        assert terminal.state is JobState.CANCELLED
+    finally:
+        manager_a.stop_background_monitor()
+        assert scheduler_a.shutdown(wait=True, timeout=3.0)
+        assert scheduler_b.shutdown(wait=True, timeout=3.0)
+
+
+def test_cross_process_cancel_racing_with_start_job_releases_queue_slot_and_tracking(
+    tmp_path: Path,
+) -> None:
+    first_spec = _spec("1")
+    second_spec = _spec("2")
+    data_dir = tmp_path / "state"
+    retarget = _RetargetService(first_spec, second_spec)
+    scheduler_a = JobScheduler(max_running_jobs=1, max_queued_jobs=1)
+    scheduler_b = JobScheduler(max_running_jobs=1, max_queued_jobs=1)
+    started = threading.Event()
+    release = threading.Event()
+    alive = {"runtime:owner_a", "runtime:owner_b"}
+
+    def execute_a(spec: JobSpecV2, _context: JobExecutionContext):
+        if spec.plan_id == first_spec.plan_id:
+            started.set()
+            release.wait(timeout=5.0)
+        return JobExecutionResult(outcome=JobOutcome.SUCCESS)
+
+    store_a = JobStore(data_dir)
+    manager_a = JobManager(
+        store_a,
+        ArtifactStore(data_dir),
+        retarget,  # type: ignore[arg-type]
+        scheduler_a,
+        executor=execute_a,
+        recover_interrupted=True,
+        owner_id="runtime:owner_a",
+        owner_alive=lambda owner: owner in alive,
+        can_recover_unowned=True,
+    )
+    manager_b = JobManager(
+        JobStore(data_dir),
+        ArtifactStore(data_dir),
+        retarget,  # type: ignore[arg-type]
+        scheduler_b,
+        executor=None,
+        recover_interrupted=True,
+        owner_id="runtime:owner_b",
+        owner_alive=lambda owner: owner in alive,
+        can_recover_unowned=False,
+    )
+    try:
+        running = manager_a.start_job(first_spec.plan_id, idempotency_key="race-start-1")
+        assert started.wait(timeout=2.0)
+        _wait_for(manager_a, running.job_id, lambda view: view.state is JobState.RUNNING)
+
+        # Simulate peer B cancelling the newly queued second job immediately after
+        # reservation.submit() and right before start_job() reads latest state.
+        real_get = store_a.get
+        injected = False
+
+        def cancel_before_post_submit_read(job_id: str):
+            nonlocal injected
+            if not injected and job_id != running.job_id:
+                injected = True
+                manager_b.cancel_job(job_id)
+            return real_get(job_id)
+
+        store_a.get = cancel_before_post_submit_read  # type: ignore[method-assign]
+        try:
+            second = manager_a.start_job(second_spec.plan_id, idempotency_key="race-start-2")
+        finally:
+            store_a.get = real_get  # type: ignore[method-assign]
+
+        assert second.state is JobState.CANCELLED
+        assert scheduler_a.snapshot().queued_jobs == 0
+        assert second.job_id not in manager_a._handles  # noqa: SLF001
+        assert second.job_id not in manager_a._cancellation_events  # noqa: SLF001
+
+        release.set()
+        assert _terminal(manager_a, running.job_id).state is JobState.COMPLETED
+    finally:
+        release.set()
+        assert scheduler_a.shutdown(wait=True, timeout=3.0)
+        assert scheduler_b.shutdown(wait=True, timeout=3.0)
+
+
+def test_cross_process_cancel_immediately_after_create_preserves_spec_and_cancelled_state(
+    tmp_path: Path,
+) -> None:
+    spec = _spec("1")
+    data_dir = tmp_path / "state"
+    retarget = _RetargetService(spec)
+    scheduler_a = JobScheduler(max_running_jobs=1, max_queued_jobs=2)
+    scheduler_b = JobScheduler(max_running_jobs=1, max_queued_jobs=2)
+    alive = {"runtime:owner_a", "runtime:owner_b"}
+    store_a = JobStore(data_dir)
+    manager_a = JobManager(
+        store_a,
+        ArtifactStore(data_dir),
+        retarget,  # type: ignore[arg-type]
+        scheduler_a,
+        executor=lambda _spec, _ctx: JobExecutionResult(outcome=JobOutcome.SUCCESS),
+        recover_interrupted=True,
+        owner_id="runtime:owner_a",
+        owner_alive=lambda owner: owner in alive,
+        can_recover_unowned=True,
+    )
+    manager_b = JobManager(
+        JobStore(data_dir),
+        ArtifactStore(data_dir),
+        retarget,  # type: ignore[arg-type]
+        scheduler_b,
+        executor=None,
+        recover_interrupted=True,
+        owner_id="runtime:owner_b",
+        owner_alive=lambda owner: owner in alive,
+        can_recover_unowned=True,
+    )
+    try:
+        # Inject peer B cancelling immediately after JobStore.create() returns,
+        # BEFORE reservation.submit() ever runs.
+        real_create = store_a.create
+
+        def cancel_right_after_create(*args: Any, **kwargs: Any):
+            created = real_create(*args, **kwargs)
+            cancelled_by_b = manager_b.cancel_job(created.job_id)
+            assert cancelled_by_b.state is JobState.CANCELLED
+            return created
+
+        store_a.create = cancel_right_after_create  # type: ignore[method-assign]
+        try:
+            view = manager_a.start_job(spec.plan_id, idempotency_key="cancel-after-create")
+        finally:
+            store_a.create = real_create  # type: ignore[method-assign]
+
+        assert view.state is JobState.CANCELLED
+        assert {artifact.kind for artifact in manager_a.list_artifacts(view.job_id)} == {
+            "job_spec",
+            "manifest",
+        }
+        assert scheduler_a.snapshot().queued_jobs == 0
+    finally:
+        assert scheduler_a.shutdown(wait=True, timeout=3.0)
+        assert scheduler_b.shutdown(wait=True, timeout=3.0)
+
+
+def test_concurrent_interrupted_recovery_writes_zero_orphan_artifacts(tmp_path: Path) -> None:
+    import sqlite3
+
+    spec = _spec("1")
+    data_dir = tmp_path / "state"
+    retarget = _RetargetService(spec)
+    store = JobStore(data_dir)
+    artifacts = ArtifactStore(data_dir)
+    dead_job = store.create(spec, idempotency_key="dead-orphan-check", owner_id="runtime:dead")
+
+    scheduler_a = JobScheduler(max_running_jobs=1, max_queued_jobs=1)
+    scheduler_b = JobScheduler(max_running_jobs=1, max_queued_jobs=1)
+    try:
+        manager_a = JobManager(
+            store,
+            artifacts,
+            retarget,  # type: ignore[arg-type]
+            scheduler_a,
+            executor=None,
+            recover_interrupted=False,
+            owner_id="runtime:a",
+            owner_alive=lambda _owner: False,
+            can_recover_unowned=True,
+        )
+        manager_b = JobManager(
+            JobStore(data_dir),
+            ArtifactStore(data_dir),
+            retarget,  # type: ignore[arg-type]
+            scheduler_b,
+            executor=None,
+            recover_interrupted=False,
+            owner_id="runtime:b",
+            owner_alive=lambda _owner: False,
+            can_recover_unowned=True,
+        )
+        # Both managers inspect the same stale snapshot and attempt recovery.
+        first_won = manager_a._mark_interrupted(dead_job)  # noqa: SLF001
+        second_won = manager_b._mark_interrupted(dead_job)  # noqa: SLF001
+        assert first_won is True
+        assert second_won is False
+
+        with sqlite3.connect(data_dir / "artifacts.sqlite3") as conn:
+            artifact_count = conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
+        assert artifact_count == 2
+        assert len(manager_a.list_artifacts(dead_job.job_id)) == 2
+    finally:
+        assert scheduler_a.shutdown(wait=True, timeout=3.0)
+        assert scheduler_b.shutdown(wait=True, timeout=3.0)
+
+
+def test_default_unowned_job_manager_sweep_never_interrupts_its_own_live_jobs(
+    tmp_path: Path,
+) -> None:
+    spec = _spec("1")
+    retarget = _RetargetService(spec)
+    scheduler = JobScheduler(max_running_jobs=1, max_queued_jobs=1)
+    started = threading.Event()
+    release = threading.Event()
+
+    def execute(_spec: JobSpecV2, _ctx: JobExecutionContext) -> JobExecutionResult:
+        started.set()
+        release.wait(timeout=5.0)
+        return JobExecutionResult(outcome=JobOutcome.SUCCESS)
+
+    manager, _store, _artifacts = _manager(
+        tmp_path,
+        retarget=retarget,
+        scheduler=scheduler,
+        executor=execute,
+    )
+    try:
+        submitted = manager.start_job(spec.plan_id, idempotency_key="default-unowned-live")
+        assert started.wait(timeout=2.0)
+        _wait_for(manager, submitted.job_id, lambda view: view.state is JobState.RUNNING)
+        assert manager.sweep_dead_owners() == 0
+        assert manager.get_job(submitted.job_id).state is JobState.RUNNING
+        release.set()
+        assert _terminal(manager, submitted.job_id).state is JobState.COMPLETED
+    finally:
+        release.set()
+        assert scheduler.shutdown(wait=True, timeout=3.0)
+
+
+def test_runtime_lifecycle_keeps_lease_until_slow_monitor_exits_and_releases_on_start_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from hhtools.application.lifecycle import RuntimeLifecycle
+    from hhtools.application.state import SessionState
+    from hhtools.services.runtime_lease import AgentRuntimeLease
+
+    data_dir = tmp_path / "agent-data"
+    spec = _spec("1")
+    retarget = _RetargetService(spec)
+
+    # Case 1: if start_background_monitor() raises, lifespan still releases the lease.
+    lease1 = AgentRuntimeLease.acquire(data_dir)
+    scheduler1 = JobScheduler(max_running_jobs=1, max_queued_jobs=1)
+    manager1 = JobManager(
+        JobStore(data_dir),
+        ArtifactStore(data_dir),
+        retarget,  # type: ignore[arg-type]
+        scheduler1,
+        executor=None,
+        recover_interrupted=False,
+        owner_id=lease1.owner_id,
+        owner_alive=lease1.is_owner_alive,
+        can_recover_unowned=lambda: lease1.can_recover_unowned,
+    )
+
+    def fail_start() -> None:
+        raise RuntimeError("simulated thread start failure")
+
+    monkeypatch.setattr(manager1, "start_background_monitor", fail_start)
+    lifecycle1 = RuntimeLifecycle(
+        SessionState(source_root=tmp_path, save_dir=tmp_path),
+        scheduler1,
+        threading.Lock(),
+        lease1,
+        job_manager=manager1,
+    )
+
+    async def _run_failing_start() -> None:
+        async with lifecycle1.lifespan(None):
+            pass
+
+    with pytest.raises(RuntimeError, match="simulated thread start failure"):
+        asyncio.run(_run_failing_start())
+    assert lease1.held is False
+
+    # Case 2: if monitor is blocked during shutdown, lease stays held until exit.
+    lease2 = AgentRuntimeLease.acquire(data_dir)
+    scheduler2 = JobScheduler(max_running_jobs=1, max_queued_jobs=1)
+    manager2 = JobManager(
+        JobStore(data_dir),
+        ArtifactStore(data_dir),
+        retarget,  # type: ignore[arg-type]
+        scheduler2,
+        executor=None,
+        recover_interrupted=False,
+        owner_id=lease2.owner_id,
+        owner_alive=lease2.is_owner_alive,
+        can_recover_unowned=lambda: lease2.can_recover_unowned,
+        cancel_poll_interval=0.02,
+        orphan_sweep_interval=0.02,
+    )
+    sweep_entered = threading.Event()
+    release_sweep = threading.Event()
+    real_sweep = manager2.sweep_dead_owners
+
+    def slow_sweep(*, stop_event: threading.Event | None = None) -> int:
+        sweep_entered.set()
+        release_sweep.wait(timeout=5.0)
+        return real_sweep(stop_event=stop_event)
+
+    monkeypatch.setattr(manager2, "sweep_dead_owners", slow_sweep)
+    lifecycle2 = RuntimeLifecycle(
+        SessionState(source_root=tmp_path, save_dir=tmp_path),
+        scheduler2,
+        threading.Lock(),
+        lease2,
+        job_manager=manager2,
+    )
+    monkeypatch.setattr(
+        lifecycle2,
+        "_stop_job_monitor",
+        lambda *, timeout=2.0: manager2.stop_background_monitor(
+            timeout=0.05 if timeout is not None and timeout > 0 else timeout
+        ),
+    )
+
+    async def _run_slow_monitor() -> None:
+        async with lifecycle2.lifespan(None):
+            assert sweep_entered.wait(timeout=2.0)
+
+    try:
+        asyncio.run(_run_slow_monitor())
+        # Lifespan returned via deferred cleanup; lease MUST still be held while
+        # the monitor thread has not exited yet.
+        assert lease2.held is True
+        release_sweep.set()
+        deadline = time.monotonic() + 3.0
+        while lease2.held and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert lease2.held is False
+    finally:
+        release_sweep.set()
+        manager2.stop_background_monitor(timeout=2.0)
+        lease2.release()

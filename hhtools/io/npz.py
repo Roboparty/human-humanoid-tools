@@ -42,6 +42,9 @@ higher-level exporters; they are ignored by the loader unless explicitly request
 from __future__ import annotations
 
 import json
+import os
+import stat
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +91,11 @@ def save_npz(motion: Motion, path: str | Path, *, compressed: bool = True) -> No
     cache path.
     """
     path = Path(path)
+    # Match numpy.savez / numpy.savez_compressed filename semantics so callers
+    # passing a stem without ".npz" (or another extension) keep receiving
+    # "<path>.npz" even though we write through an open binary stream.
+    if not path.name.endswith(".npz"):
+        path = path.with_name(f"{path.name}.npz")
     path.parent.mkdir(parents=True, exist_ok=True)
 
     bone_names = np.array(motion.hierarchy.bone_names, dtype="U128")
@@ -143,30 +151,57 @@ def save_npz(motion: Motion, path: str | Path, *, compressed: bool = True) -> No
             [obj.scale for obj in motion.objects], dtype=np.float32
         )
 
-    if compressed:
-        np.savez_compressed(path, **payload)
-    else:
-        np.savez(path, **payload)
+    # Stage BOTH the NPZ archive and any terrain sidecar completely into
+    # sibling temporary files before replacing either destination.  This keeps
+    # any previously valid (NPZ, PKL) pair intact if NPZ serialization fails,
+    # preserves existing file mode bits on overwrite, and publishes the sidecar
+    # right before the NPZ so concurrent readers observing the new NPZ also
+    # observe its matching sidecar.
+    existing_mode: int | None = None
+    try:
+        existing_mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        existing_mode = None
 
-    # Persist terrain heightfield as a sidecar PARC pkl so cache-based
-    # round-trips (and viewer→retarget hand-off) don't lose it.  We
-    # consciously overwrite an existing sidecar — the in-memory motion is
-    # the new source of truth at this point.  Failures are non-fatal: a
-    # read-only filesystem would otherwise crash an otherwise-successful
-    # NPZ save.
-    if motion.terrain is not None:
-        from hhtools.io.parc_export import save_parc_pkl
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    tmp_sidecar: Path | None = None
+    sidecar = path.with_suffix(".pkl")
+    try:
+        with open(tmp, "wb") as stream:
+            if compressed:
+                np.savez_compressed(stream, **payload)
+            else:
+                np.savez(stream, **payload)
+            stream.flush()
+        if existing_mode is not None:
+            try:
+                os.chmod(tmp, existing_mode)
+            except OSError:
+                pass
 
-        sidecar = path.with_suffix(".pkl")
-        try:
-            save_parc_pkl(
-                sidecar,
-                motion_data=None,
-                terrain_data=motion.terrain,
-                misc_data=None,
-            )
-        except OSError:
-            pass
+        if motion.terrain is not None:
+            from hhtools.io.parc_export import _stage_parc_pkl
+
+            try:
+                tmp_sidecar, sidecar = _stage_parc_pkl(
+                    sidecar,
+                    motion_data=None,
+                    terrain_data=motion.terrain,
+                    misc_data=None,
+                )
+            except OSError:
+                tmp_sidecar = None
+
+        if tmp_sidecar is not None:
+            try:
+                os.replace(tmp_sidecar, sidecar)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+        if tmp_sidecar is not None:
+            tmp_sidecar.unlink(missing_ok=True)
 
 
 def load_npz(

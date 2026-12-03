@@ -184,34 +184,38 @@ class ArtifactStore:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._database_path, timeout=30.0)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=30000")
         return connection
 
     def _initialize_database(self) -> None:
+        from ._sqlite import initialize_sqlite_wal
+
+        def _setup(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    artifact_id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    format TEXT,
+                    media_type TEXT,
+                    size_bytes INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    object_path TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS artifacts_job_created
+                ON artifacts(job_id, created_at, artifact_id)
+                """
+            )
+
         try:
-            with self._connect() as connection:
-                connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS artifacts (
-                        artifact_id TEXT PRIMARY KEY,
-                        job_id TEXT NOT NULL,
-                        kind TEXT NOT NULL,
-                        format TEXT,
-                        media_type TEXT,
-                        size_bytes INTEGER NOT NULL,
-                        sha256 TEXT NOT NULL,
-                        created_at TEXT NOT NULL,
-                        metadata_json TEXT NOT NULL,
-                        object_path TEXT NOT NULL
-                    )
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE INDEX IF NOT EXISTS artifacts_job_created
-                    ON artifacts(job_id, created_at, artifact_id)
-                    """
-                )
+            initialize_sqlite_wal(self._connect, _setup)
         except sqlite3.Error as exc:
             raise _error(
                 "INTERNAL_ERROR",

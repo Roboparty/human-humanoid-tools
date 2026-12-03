@@ -58,7 +58,8 @@ def test_readmes_discover_the_public_agent_guide() -> None:
     assert "hhtools agent asset catalog" in guide
     assert "list_available_assets" in guide
     assert "uv run --frozen --no-sync" in guide
-    assert "Only one local runtime may own a `save-dir`" in guide
+    assert "Multiple compatible local runtimes" in guide
+    assert "per runtime process" in guide
     assert "run_mode: smoke" in guide
     assert "../.codex/config.toml" in guide
 

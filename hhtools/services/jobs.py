@@ -12,7 +12,8 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -48,12 +49,15 @@ from .admission import (
 from .artifacts import ArtifactStore, ArtifactStoreError, StoredArtifact
 from .job_store import JobStore, JobStoreError, StoredJob
 from .retarget import RetargetService, RetargetServiceError
+from .runtime_lease import try_advisory_exclusive_lock
 
 _log = logging.getLogger(__name__)
 _ACTIVE_STATES = frozenset({JobState.QUEUED, JobState.RUNNING})
 _TERMINAL_STATES = frozenset({JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED})
 _MAX_COMPACT_SUMMARY_BYTES = 32 * 1024
 _DEFAULT_POLL_AFTER_MS = 1_500
+_DEFAULT_CANCEL_POLL_INTERVAL_SECONDS = 1.0
+_DEFAULT_ORPHAN_SWEEP_INTERVAL_SECONDS = 15.0
 _MUTATION_LOCK_STRIPES = 64
 _MAX_ARTIFACT_PAGE_SIZE = 500
 
@@ -365,14 +369,30 @@ class JobManager:
         *,
         executor: JobExecutor | None = None,
         recover_interrupted: bool = True,
+        owner_id: str | None = None,
+        owner_alive: Callable[[str], bool] | None = None,
+        can_recover_unowned: bool | Callable[[], bool] = True,
+        cancel_poll_interval: float = _DEFAULT_CANCEL_POLL_INTERVAL_SECONDS,
+        orphan_sweep_interval: float = _DEFAULT_ORPHAN_SWEEP_INTERVAL_SECONDS,
     ) -> None:
+        if cancel_poll_interval <= 0 or orphan_sweep_interval <= 0:
+            raise ValueError("monitor intervals must be positive")
         self._job_store = job_store
         self._artifact_store = artifact_store
         self._retarget_service = retarget_service
         self._scheduler = scheduler
         self._executor = executor
+        self._owner_id = owner_id
+        self._owner_alive = owner_alive
+        self._can_recover_unowned = can_recover_unowned
+        self._cancel_poll_interval = float(cancel_poll_interval)
+        self._orphan_sweep_interval = float(orphan_sweep_interval)
         self._submission_lock = threading.RLock()
         self._runtime_lock = threading.Lock()
+        self._monitor_lock = threading.Lock()
+        self._monitor_stop: threading.Event | None = None
+        self._monitor_thread: threading.Thread | None = None
+        self._stopping_monitor_threads: list[threading.Thread] = []
         # Lifecycle writes for one job must not race between the worker,
         # progress callbacks, API cancellation, and scheduler cancellation.
         # Fixed stripes avoid an unbounded per-job lock registry; JobStore CAS
@@ -384,8 +404,98 @@ class JobManager:
             self._recover_interrupted()
 
     @property
+    def owner_id(self) -> str | None:
+        return self._owner_id
+
+    @property
     def execution_available(self) -> bool:
         return self._executor is not None
+
+    def _may_recover_unowned(self) -> bool:
+        if callable(self._can_recover_unowned):
+            return bool(self._can_recover_unowned())
+        return bool(self._can_recover_unowned)
+
+    def start_background_monitor(self) -> None:
+        """Start the daemon monitor that polls cross-process cancels and dead owners."""
+
+        with self._monitor_lock:
+            if self._monitor_thread is not None and self._monitor_thread.is_alive():
+                return
+            stop_event = threading.Event()
+            thread = threading.Thread(
+                target=self._monitor_loop,
+                args=(stop_event,),
+                name="hhtools-agent-job-monitor",
+                daemon=True,
+            )
+            self._monitor_stop = stop_event
+            self._monitor_thread = thread
+            try:
+                thread.start()
+            except BaseException:
+                self._monitor_stop = None
+                self._monitor_thread = None
+                raise
+
+    def stop_background_monitor(self, *, timeout: float | None = 2.0) -> bool:
+        """Signal the background monitor to stop and return whether it has exited.
+
+        When ``timeout`` is ``None``, waits until all stopping monitor threads
+        have actually terminated so callers can safely release runtime leases.
+        """
+
+        with self._monitor_lock:
+            stop_event = self._monitor_stop
+            self._monitor_stop = None
+            thread = self._monitor_thread
+            self._monitor_thread = None
+            if thread is not None:
+                self._stopping_monitor_threads.append(thread)
+            pending = [
+                candidate for candidate in self._stopping_monitor_threads if candidate.is_alive()
+            ]
+            self._stopping_monitor_threads = pending
+        if stop_event is not None:
+            stop_event.set()
+        current = threading.current_thread()
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        for candidate in pending:
+            if candidate is current:
+                continue
+            if deadline is None:
+                candidate.join()
+            else:
+                remaining = max(0.0, deadline - time.monotonic())
+                candidate.join(timeout=remaining)
+        with self._monitor_lock:
+            self._stopping_monitor_threads = [
+                candidate for candidate in self._stopping_monitor_threads if candidate.is_alive()
+            ]
+            return not self._stopping_monitor_threads
+
+    def _monitor_loop(self, stop_event: threading.Event) -> None:
+        now = time.monotonic()
+        next_cancel_poll = now + self._cancel_poll_interval
+        next_orphan_sweep = now + self._orphan_sweep_interval
+        while not stop_event.is_set():
+            now = time.monotonic()
+            wait_seconds = max(0.0, min(next_cancel_poll, next_orphan_sweep) - now)
+            if stop_event.wait(timeout=wait_seconds):
+                break
+            now = time.monotonic()
+            if now >= next_cancel_poll and not stop_event.is_set():
+                try:
+                    self.poll_local_cancellations(stop_event=stop_event)
+                except Exception:  # noqa: BLE001 - monitor must stay alive
+                    _log.exception("background cancel poll failed")
+                next_cancel_poll = time.monotonic() + self._cancel_poll_interval
+            if now >= next_orphan_sweep and not stop_event.is_set():
+                try:
+                    self.sweep_dead_owners(stop_event=stop_event)
+                except Exception:  # noqa: BLE001 - monitor must stay alive
+                    _log.exception("background dead-owner job sweep failed")
+                next_orphan_sweep = time.monotonic() + self._orphan_sweep_interval
 
     @contextmanager
     def _mutating(self, job_id: str) -> Iterator[None]:
@@ -469,11 +579,21 @@ class JobManager:
             submitted = False
             created: StoredJob | None = None
             try:
+                candidate_job_id = self._job_store.allocate_job_id()
+                spec_artifact = self._artifact_store.put_json(
+                    job_id=candidate_job_id,
+                    kind="job_spec",
+                    document=spec.model_dump(mode="json"),
+                    metadata={"schema_version": "2"},
+                )
                 try:
                     created = self._job_store.create(
                         spec,
                         idempotency_key=idempotency_key,
                         parent_job_id=parent_job_id,
+                        owner_id=self._owner_id,
+                        job_id=candidate_job_id,
+                        initial_artifacts=[spec_artifact],
                     )
                 except JobStoreError as exc:
                     raise _wrap_service_error(exc.api_error) from exc
@@ -492,17 +612,17 @@ class JobManager:
                         )
                     return self._project_view(created)
 
-                spec_artifact = self._artifact_store.put_json(
-                    job_id=created.job_id,
-                    kind="job_spec",
-                    document=spec.model_dump(mode="json"),
-                    metadata={"schema_version": "2"},
-                )
-                created = self._job_store.attach_artifacts(
-                    created.job_id,
-                    expected_revision=created.revision,
-                    artifacts=[spec_artifact],
-                )
+                latest = self._job_store.get(created.job_id)
+                if latest.view.state in _TERMINAL_STATES:
+                    reservation.cancel()
+                    submitted = True
+                    return self._project_view(latest)
+                if latest.cancel_requested and latest.view.state is JobState.QUEUED:
+                    reservation.cancel()
+                    submitted = True
+                    self._finalize_cancelled(created.job_id, context=None, only_if_queued=True)
+                    return self._project_view(self._job_store.get(created.job_id))
+
                 cancellation_event = threading.Event()
                 with self._runtime_lock:
                     self._cancellation_events[created.job_id] = cancellation_event
@@ -514,12 +634,30 @@ class JobManager:
                         reason,
                     ),
                 )
-                with self._runtime_lock:
-                    latest = self._job_store.get(created.job_id)
-                    if latest.view.state in _ACTIVE_STATES:
-                        self._handles[created.job_id] = handle
+                latest = self._job_store.get(created.job_id)
+                if latest.view.state in _ACTIVE_STATES:
+                    if latest.cancel_requested:
+                        cancellation_event.set()
+                        if latest.view.state is JobState.QUEUED and handle.cancel():
+                            self._finalize_cancelled(
+                                created.job_id,
+                                context=None,
+                                only_if_queued=True,
+                            )
+                            latest = self._job_store.get(created.job_id)
+                            submitted = True
+                            return self._project_view(latest)
+                    with self._runtime_lock:
+                        if created.job_id in self._cancellation_events:
+                            self._handles[created.job_id] = handle
+                else:
+                    # Another peer or fast local worker already transitioned the
+                    # job to a terminal state; drop any queued scheduler slot
+                    # and local tracking outside _runtime_lock.
+                    handle.cancel()
+                    self._forget_runtime(created.job_id)
                 submitted = True
-                return self._project_view(self._job_store.get(created.job_id))
+                return self._project_view(latest)
             except (ArtifactStoreError, JobStoreError) as exc:
                 error = exc.api_error
                 if created is not None and created.created:
@@ -726,7 +864,7 @@ class JobManager:
             if event is not None:
                 event.set()
             if requested.view.state is JobState.QUEUED and (handle is None or handle.cancel()):
-                self._finalize_cancelled(job_id, context=None)
+                self._finalize_cancelled(job_id, context=None, only_if_queued=True)
             return self._project_view(self._job_store.get(job_id))
 
     def retry_job(self, job_id: str, *, idempotency_key: str) -> AgentJobView:
@@ -753,8 +891,10 @@ class JobManager:
         try:
             with self._mutating(job_id):
                 current = self._job_store.get(job_id)
+                if current.view.state not in _ACTIVE_STATES:
+                    return
                 if current.cancel_requested:
-                    self._finalize_cancelled(job_id, context=None)
+                    self._finalize_cancelled(job_id, context=None, only_if_queued=True)
                     return
                 try:
                     running = self._job_store.transition(
@@ -766,8 +906,10 @@ class JobManager:
                     )
                 except JobStoreError as exc:
                     latest = self._job_store.get(job_id)
+                    if latest.view.state not in _ACTIVE_STATES:
+                        return
                     if latest.cancel_requested:
-                        self._finalize_cancelled(job_id, context=None)
+                        self._finalize_cancelled(job_id, context=None, only_if_queued=True)
                         return
                     raise exc
             with self._runtime_lock:
@@ -1065,25 +1207,38 @@ class JobManager:
         job_id: str,
         *,
         context: JobExecutionContext | None,
+        only_if_queued: bool = False,
     ) -> None:
         with self._mutating(job_id):
-            self._finalize_cancelled_locked(job_id, context=context)
+            self._finalize_cancelled_locked(
+                job_id,
+                context=context,
+                only_if_queued=only_if_queued,
+            )
 
     def _finalize_cancelled_locked(
         self,
         job_id: str,
         *,
         context: JobExecutionContext | None,
+        only_if_queued: bool = False,
     ) -> None:
+        forget = not only_if_queued
         try:
             current = self._job_store.get(job_id)
             if current.view.state not in _ACTIVE_STATES:
+                forget = True
+                return
+            if only_if_queued and current.view.state is not JobState.QUEUED:
                 return
             created_at = datetime.now(UTC)
             new_artifacts = list(context.published_artifacts()) if context else []
             for _ in range(3):
                 current = self._job_store.get(job_id)
                 if current.view.state not in _ACTIVE_STATES:
+                    forget = True
+                    return
+                if only_if_queued and current.view.state is not JobState.QUEUED:
                     return
                 manifest = self._manifest(
                     current,
@@ -1111,6 +1266,7 @@ class JobManager:
                     if exc.code == "JOB_CONFLICT":
                         continue
                     raise
+                forget = True
                 return
             raise _error(
                 "JOB_CONFLICT",
@@ -1119,9 +1275,15 @@ class JobManager:
             )
         except (ArtifactStoreError, JobStoreError, JobManagerError):
             _log.exception("failed to publish the complete cancellation record for %s", job_id)
-            self._fallback_terminal(job_id, state=JobState.CANCELLED, error=None)
+            self._fallback_terminal(
+                job_id,
+                state=JobState.CANCELLED,
+                error=None,
+                only_if_queued=only_if_queued,
+            )
         finally:
-            self._forget_runtime(job_id)
+            if forget:
+                self._forget_runtime(job_id)
 
     @staticmethod
     def _manifest(
@@ -1169,7 +1331,7 @@ class JobManager:
                     event = self._cancellation_events.get(job_id)
                 if event is not None:
                     event.set()
-                self._finalize_cancelled(job_id, context=None)
+                self._finalize_cancelled(job_id, context=None, only_if_queued=True)
             except JobStoreError:
                 _log.exception("failed to persist scheduler cancellation for %s", job_id)
 
@@ -1183,11 +1345,14 @@ class JobManager:
         *,
         state: JobState,
         error: ApiError | None,
+        only_if_queued: bool = False,
     ) -> None:
         with self._mutating(job_id):
             try:
                 current = self._job_store.get(job_id)
                 if current.view.state not in _ACTIVE_STATES:
+                    return
+                if only_if_queued and current.view.state is not JobState.QUEUED:
                     return
                 self._job_store.transition(
                     job_id,
@@ -1203,29 +1368,224 @@ class JobManager:
             self._handles.pop(job_id, None)
             self._cancellation_events.pop(job_id, None)
 
-    def _recover_interrupted(self) -> None:
+    def _should_recover(self, stored: StoredJob, *, include_unowned: bool) -> bool:
+        if stored.view.state not in _ACTIVE_STATES:
+            return False
+        if stored.owner_id is None:
+            return include_unowned and self._may_recover_unowned()
+        if stored.owner_id == self._owner_id:
+            return False
+        if self._owner_alive is None:
+            return False
+        return not self._owner_alive(stored.owner_id)
+
+    def _stage_interrupted_artifacts(
+        self,
+        current: StoredJob,
+        error: ApiError,
+    ) -> list[ArtifactDescriptor] | None:
+        created_at = datetime.now(UTC)
+        try:
+            failure = FailureReport(
+                job_id=current.job_id,
+                failures=[
+                    FailureItem(
+                        code=error.code,
+                        message=error.message,
+                        stage=error.stage,
+                        retryable=error.retryable,
+                        details=error.details,
+                    )
+                ],
+                created_at=created_at,
+            )
+            failure_artifact = self._artifact_store.put_json(
+                job_id=current.job_id,
+                kind="failure_report",
+                document=failure.model_dump(mode="json"),
+            )
+            manifest = self._manifest(
+                current,
+                state=JobState.FAILED,
+                outcome=None,
+                error=error,
+                summary=current.view.summary,
+                execution_provenance={},
+                artifacts=[*current.artifacts, failure_artifact],
+                completed_at=created_at,
+            )
+            manifest_artifact = self._artifact_store.put_json(
+                job_id=current.job_id,
+                kind="manifest",
+                document=manifest.model_dump(mode="json"),
+            )
+            return [failure_artifact, manifest_artifact]
+        except (ArtifactStoreError, JobManagerError):
+            _log.exception(
+                "failed to publish interrupted-job artifacts for %s; falling back to CAS",
+                current.job_id,
+            )
+            return None
+
+    def _mark_interrupted(
+        self,
+        stored: StoredJob,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        """Mark one dead-owner active job interrupted with single-shot owner+revision CAS."""
+
+        if stored.view.state not in _ACTIVE_STATES or (
+            stop_event is not None and stop_event.is_set()
+        ):
+            return False
+        error = ApiError(
+            code="JOB_INTERRUPTED",
+            message="The previous process ended before this job reached a terminal state.",
+            retryable=True,
+            stage=ErrorStage.EXECUTION,
+            next_action=NextAction(
+                actor="agent",
+                action="retry_job",
+                parameters={"job_id": stored.job_id},
+            ),
+        )
+        with self._mutating(stored.job_id):
+            current: StoredJob | None = None
+            if stop_event is None or not stop_event.is_set():
+                try:
+                    current = self._job_store.get(stored.job_id)
+                except JobStoreError:
+                    current = None
+            if (
+                current is None
+                or current.view.state not in _ACTIVE_STATES
+                or current.revision != stored.revision
+                or current.owner_id != stored.owner_id
+            ):
+                # Another runtime already advanced or recovered this job (or
+                # shutdown was signalled); skip writing unreferenced artifacts.
+                return False
+
+            artifacts = self._stage_interrupted_artifacts(current, error)
+            if stop_event is not None and stop_event.is_set():
+                return False
+            try:
+                self._job_store.transition(
+                    current.job_id,
+                    expected_revision=current.revision,
+                    expected_owner_id=current.owner_id,
+                    state=JobState.FAILED,
+                    error=error,
+                    next_action=error.next_action,
+                    artifacts=artifacts,
+                )
+            except JobStoreError as exc:
+                if exc.code not in {"JOB_CONFLICT", "INVALID_JOB_TRANSITION", "JOB_NOT_FOUND"}:
+                    _log.exception(
+                        "failed to persist interrupted state for %s",
+                        current.job_id,
+                    )
+                return False
+            return True
+
+    def _sweep_lock_path(self) -> Path | None:
+        db_path = getattr(self._job_store, "db_path", None)
+        if db_path is None:
+            return None
+        return Path(db_path).parent / ".agent-sweep.lock"
+
+    def _recover_interrupted(self) -> int:
         try:
             active = self._job_store.list_active()
         except JobStoreError as exc:
             raise _wrap_service_error(exc.api_error) from exc
+        recovered = 0
         for stored in active:
-            self._finalize_failed(
-                stored.job_id,
-                error=ApiError(
-                    code="JOB_INTERRUPTED",
-                    message=(
-                        "The previous process ended before this job reached a terminal state."
-                    ),
-                    retryable=True,
-                    stage=ErrorStage.EXECUTION,
-                    next_action=NextAction(
-                        actor="agent",
-                        action="retry_job",
-                        parameters={"job_id": stored.job_id},
-                    ),
-                ),
-                context=None,
-            )
+            if not self._should_recover(stored, include_unowned=True):
+                continue
+            if self._mark_interrupted(stored):
+                recovered += 1
+        return recovered
+
+    def _sweep_dead_owners_unlocked(
+        self,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> int:
+        if stop_event is not None and stop_event.is_set():
+            return 0
+        try:
+            active = self._job_store.list_active()
+        except JobStoreError:
+            _log.exception("dead-owner sweep could not list active jobs")
+            return 0
+        # When ``owner_id`` is None (legacy/default unowned manager), sweeping
+        # unowned rows would interrupt this manager's own live jobs.
+        include_unowned = self._owner_id is not None and self._may_recover_unowned()
+        recovered = 0
+        for stored in active:
+            if stop_event is not None and stop_event.is_set():
+                break
+            if not self._should_recover(stored, include_unowned=include_unowned):
+                continue
+            if self._mark_interrupted(stored, stop_event=stop_event):
+                recovered += 1
+        return recovered
+
+    def sweep_dead_owners(
+        self,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> int:
+        """Mark active jobs owned by exited peer runtimes as interrupted."""
+
+        if stop_event is not None and stop_event.is_set():
+            return 0
+        lock_path = self._sweep_lock_path()
+        if lock_path is None:
+            return self._sweep_dead_owners_unlocked(stop_event=stop_event)
+        with try_advisory_exclusive_lock(lock_path) as acquired:
+            if not acquired:
+                return 0
+            return self._sweep_dead_owners_unlocked(stop_event=stop_event)
+
+    def poll_local_cancellations(
+        self,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> int:
+        """Propagate cross-process cancellation requests to locally owned jobs."""
+
+        if stop_event is not None and stop_event.is_set():
+            return 0
+        with self._runtime_lock:
+            local_ids = tuple(set(self._cancellation_events) | set(self._handles))
+        if not local_ids:
+            return 0
+        try:
+            states = self._job_store.get_cancellation_states(local_ids)
+        except JobStoreError:
+            _log.exception("cancel poll could not inspect local active jobs")
+            return 0
+        if stop_event is not None and stop_event.is_set():
+            return 0
+        signalled = 0
+        for job_id, (state, cancel_requested) in states.items():
+            if not cancel_requested and state not in _TERMINAL_STATES:
+                continue
+            with self._runtime_lock:
+                event = self._cancellation_events.get(job_id)
+                handle = self._handles.get(job_id)
+            changed = False
+            if event is not None and not event.is_set():
+                event.set()
+                changed = True
+            if handle is not None and handle.cancel():
+                changed = True
+            if changed:
+                signalled += 1
+        return signalled
 
     def _project_view(
         self,
@@ -1234,7 +1594,8 @@ class JobManager:
         unchanged: bool = False,
     ) -> AgentJobView:
         queue: JobQueueView | None = None
-        if stored.view.state in _ACTIVE_STATES:
+        is_local_owner = stored.owner_id == self._owner_id
+        if stored.view.state in _ACTIVE_STATES and is_local_owner:
             snapshot = self._scheduler.snapshot()
 
             def value(name: str, default: int = 0) -> Any:

@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .runtime_lease import ScopedOwnerLock
+
 _log = logging.getLogger(__name__)
 
 JOB_HISTORY_SCHEMA_VERSION = 1
@@ -25,7 +27,13 @@ _ACTIVE_STATUSES = frozenset({"pending", "running"})
 class JobHistoryStore:
     """Persist compact job records with atomic, one-file-per-job updates."""
 
-    def __init__(self, root: Path, *, max_records: int) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        max_records: int,
+        track_owner: bool = False,
+    ) -> None:
         if max_records <= 0:
             raise ValueError("max_records must be positive")
         self.root = Path(root).expanduser().resolve()
@@ -36,10 +44,32 @@ class JobHistoryStore:
         self.max_records = int(max_records)
         self._lock = threading.RLock()
         self._records: dict[str, dict[str, Any]] = {}
-        self._load_records()
-        self._recover_interrupted_records()
+        self._owner_lock: ScopedOwnerLock | None = (
+            ScopedOwnerLock.acquire(self.root / ".owners", prefix="history")
+            if track_owner
+            else None
+        )
+        try:
+            self._load_records()
+            self._recover_interrupted_records()
+            with self._lock:
+                self._prune_locked()
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def owner_id(self) -> str | None:
+        return self._owner_lock.owner_id if self._owner_lock is not None else None
+
+    def close(self) -> None:
+        """Release any per-instance owner liveness lock; repeated calls are safe."""
+
         with self._lock:
-            self._prune_locked()
+            owner_lock = self._owner_lock
+            self._owner_lock = None
+        if owner_lock is not None:
+            owner_lock.release()
 
     def list_records(self, *, limit: int | None = None) -> list[dict[str, Any]]:
         """Return newest-first detached records safe for API serialization."""
@@ -64,6 +94,8 @@ class JobHistoryStore:
         payload = copy.deepcopy(record)
         payload["id"] = job_id
         payload["schema_version"] = JOB_HISTORY_SCHEMA_VERSION
+        if self._owner_lock is not None and not payload.get("owner_id"):
+            payload["owner_id"] = self._owner_lock.owner_id
         # Serializing before opening the temp file prevents partial writes when a
         # future caller accidentally supplies a non-JSON value.
         encoded = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
@@ -128,7 +160,7 @@ class JobHistoryStore:
                     _log.warning("ignoring malformed job-history record %s", path)
 
     def _recover_interrupted_records(self) -> None:
-        """Convert jobs left active by a prior process into actionable failures."""
+        """Convert jobs left active by exited processes into actionable failures."""
         now = time.time()
         with self._lock:
             interrupted = [
@@ -137,7 +169,23 @@ class JobHistoryStore:
                 if record.get("status") in _ACTIVE_STATUSES
             ]
         for record in interrupted:
-            recovered = copy.deepcopy(record)
+            owner_id = record.get("owner_id")
+            if (
+                self._owner_lock is not None
+                and isinstance(owner_id, str)
+                and owner_id
+                and self._owner_lock.is_owner_alive(owner_id)
+            ):
+                continue
+            job_id = str(record.get("id") or "")
+            path = self.records_dir / f"{job_id}.json"
+            try:
+                latest = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                latest = record
+            if latest.get("status") not in _ACTIVE_STATUSES or latest.get("owner_id") != owner_id:
+                continue
+            recovered = copy.deepcopy(latest)
             recovered["status"] = "error"
             recovered["message"] = "服务在任务完成前关闭"
             recovered["error"] = "任务因 Web 服务重启或意外退出而中断，请重新运行。"

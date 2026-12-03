@@ -501,21 +501,25 @@ class PlanStore:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._database_path, timeout=30.0)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=30000")
         return connection
 
     def _initialize_database(self) -> None:
-        try:
-            with self._connect() as connection:
-                connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS plans (
-                        plan_id TEXT PRIMARY KEY,
-                        plan_json TEXT NOT NULL,
-                        canonical_payload_json TEXT NOT NULL
-                    )
-                    """
+        from ._sqlite import initialize_sqlite_wal
+
+        def _setup(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS plans (
+                    plan_id TEXT PRIMARY KEY,
+                    plan_json TEXT NOT NULL,
+                    canonical_payload_json TEXT NOT NULL
                 )
+                """
+            )
+
+        try:
+            initialize_sqlite_wal(self._connect, _setup)
         except sqlite3.Error as exc:
             raise _error(
                 "INTERNAL_ERROR",

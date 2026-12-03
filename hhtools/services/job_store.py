@@ -42,10 +42,21 @@ from hhtools.contracts import (
     NextAction,
 )
 
+from ._sqlite import initialize_sqlite_wal
+from .runtime_lease import normalize_owner_id
+
 _IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~:-]{0,255}$")
 _JOB_ID_PATTERN = re.compile(r"^job:[A-Za-z0-9][A-Za-z0-9._~-]{0,251}$")
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _MAX_JOB_WAIT_SECONDS = 60.0
+_CROSS_PROCESS_POLL_INTERVAL_SECONDS = 0.25
+
+
+class _UnsetType:
+    """Sentinel distinguishing an omitted owner filter from ``owner_id IS NULL``."""
+
+
+_UNSET = _UnsetType()
 _TERMINAL_STATES = frozenset({JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED})
 _ALLOWED_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.QUEUED: frozenset({JobState.RUNNING, JobState.FAILED, JobState.CANCELLED}),
@@ -78,7 +89,8 @@ _SELECT_JOB = """
         started_at,
         completed_at,
         cancel_requested_at,
-        poll_after_ms
+        poll_after_ms,
+        owner_id
     FROM jobs
 """
 
@@ -121,6 +133,7 @@ class StoredJob:
     cancel_requested: bool
     cancel_requested_at: datetime | None
     created: bool = False
+    owner_id: str | None = None
 
     @property
     def job_id(self) -> str:
@@ -298,6 +311,17 @@ def _normalize_job_id(value: str) -> str:
             stage=ErrorStage.REQUEST,
         )
     return value
+
+
+def _normalize_owner_id(value: str) -> str:
+    try:
+        return normalize_owner_id(value)
+    except ValueError as exc:
+        raise _error(
+            "INVALID_PARAMETER",
+            "The runtime owner id is not a valid HHTools owner identifier.",
+            stage=ErrorStage.REQUEST,
+        ) from exc
 
 
 def _normalize_revision(value: int) -> int:
@@ -528,64 +552,68 @@ class JobStore:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA busy_timeout=30000")
+        connection.execute("PRAGMA synchronous=NORMAL")
         return connection
 
     def _initialize_database(self) -> None:
+        def _setup(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    job_id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    request_fingerprint TEXT NOT NULL,
+                    spec_sha256 TEXT NOT NULL,
+                    spec_json TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    outcome TEXT,
+                    progress_json TEXT NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    error_json TEXT,
+                    next_action_json TEXT,
+                    revision INTEGER NOT NULL CHECK (revision >= 0),
+                    cancel_requested INTEGER NOT NULL DEFAULT 0
+                        CHECK (cancel_requested IN (0, 1)),
+                    parent_job_id TEXT,
+                    root_job_id TEXT,
+                    attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+                    artifacts_json TEXT NOT NULL DEFAULT '[]',
+                    submitted_at TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    cancel_requested_at TEXT,
+                    poll_after_ms INTEGER
+                        CHECK (poll_after_ms IS NULL OR
+                               (poll_after_ms >= 0 AND poll_after_ms <= 300000)),
+                    owner_id TEXT,
+                    FOREIGN KEY (parent_job_id) REFERENCES jobs (job_id),
+                    FOREIGN KEY (root_job_id) REFERENCES jobs (job_id)
+                )
+                """
+            )
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(jobs)").fetchall()}
+            migrations = {
+                "parent_job_id": "ALTER TABLE jobs ADD COLUMN parent_job_id TEXT",
+                "root_job_id": "ALTER TABLE jobs ADD COLUMN root_job_id TEXT",
+                "attempt": "ALTER TABLE jobs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1",
+                "artifacts_json": (
+                    "ALTER TABLE jobs ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT '[]'"
+                ),
+                "owner_id": "ALTER TABLE jobs ADD COLUMN owner_id TEXT",
+            }
+            for column, statement in migrations.items():
+                if column not in columns:
+                    connection.execute(statement)
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS jobs_state_revision ON jobs (state, revision)"
+            )
+            connection.execute("CREATE INDEX IF NOT EXISTS jobs_parent ON jobs (parent_job_id)")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS jobs_state_owner ON jobs (state, owner_id)"
+            )
+
         try:
-            with self._connect() as connection:
-                connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute("PRAGMA synchronous=NORMAL")
-                connection.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS jobs (
-                        job_id TEXT PRIMARY KEY,
-                        idempotency_key TEXT NOT NULL UNIQUE,
-                        request_fingerprint TEXT NOT NULL,
-                        spec_sha256 TEXT NOT NULL,
-                        spec_json TEXT NOT NULL,
-                        state TEXT NOT NULL,
-                        outcome TEXT,
-                        progress_json TEXT NOT NULL,
-                        summary_json TEXT NOT NULL,
-                        error_json TEXT,
-                        next_action_json TEXT,
-                        revision INTEGER NOT NULL CHECK (revision >= 0),
-                        cancel_requested INTEGER NOT NULL DEFAULT 0
-                            CHECK (cancel_requested IN (0, 1)),
-                        parent_job_id TEXT,
-                        root_job_id TEXT,
-                        attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
-                        artifacts_json TEXT NOT NULL DEFAULT '[]',
-                        submitted_at TEXT NOT NULL,
-                        started_at TEXT,
-                        completed_at TEXT,
-                        cancel_requested_at TEXT,
-                        poll_after_ms INTEGER
-                            CHECK (poll_after_ms IS NULL OR
-                                   (poll_after_ms >= 0 AND poll_after_ms <= 300000)),
-                        FOREIGN KEY (parent_job_id) REFERENCES jobs (job_id),
-                        FOREIGN KEY (root_job_id) REFERENCES jobs (job_id)
-                    )
-                    """
-                )
-                columns = {
-                    row[1] for row in connection.execute("PRAGMA table_info(jobs)").fetchall()
-                }
-                migrations = {
-                    "parent_job_id": "ALTER TABLE jobs ADD COLUMN parent_job_id TEXT",
-                    "root_job_id": "ALTER TABLE jobs ADD COLUMN root_job_id TEXT",
-                    "attempt": ("ALTER TABLE jobs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1"),
-                    "artifacts_json": (
-                        "ALTER TABLE jobs ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT '[]'"
-                    ),
-                }
-                for column, statement in migrations.items():
-                    if column not in columns:
-                        connection.execute(statement)
-                connection.execute(
-                    "CREATE INDEX IF NOT EXISTS jobs_state_revision ON jobs (state, revision)"
-                )
-                connection.execute("CREATE INDEX IF NOT EXISTS jobs_parent ON jobs (parent_job_id)")
+            initialize_sqlite_wal(self._connect, _setup)
         except sqlite3.Error as exc:
             raise _error(
                 "INTERNAL_ERROR",
@@ -645,6 +673,12 @@ class JobStore:
             root_job_id = row["root_job_id"]
             attempt = row["attempt"]
             poll_after_ms = row["poll_after_ms"]
+            owner_id = row["owner_id"]
+            if owner_id is not None:
+                try:
+                    owner_id = normalize_owner_id(owner_id)
+                except ValueError as exc:
+                    raise _InvalidStoredJobError("persisted owner id is invalid") from exc
 
             if not isinstance(job_id, str) or _JOB_ID_PATTERN.fullmatch(job_id) is None:
                 raise _InvalidStoredJobError("persisted job id is invalid")
@@ -804,7 +838,19 @@ class JobStore:
             cancel_requested=cancel_requested,
             cancel_requested_at=cancel_requested_at,
             created=created,
+            owner_id=owner_id,
         )
+
+    @property
+    def db_path(self) -> Path:
+        """Return the underlying SQLite database path."""
+
+        return self._database_path
+
+    def allocate_job_id(self) -> str:
+        """Generate a new unique job identifier for pre-staged job artifacts."""
+
+        return self._new_job_id()
 
     def create(
         self,
@@ -813,6 +859,9 @@ class JobStore:
         idempotency_key: str,
         request_fingerprint: str | None = None,
         parent_job_id: str | None = None,
+        owner_id: str | None = None,
+        job_id: str | None = None,
+        initial_artifacts: Sequence[ArtifactDescriptor] | None = None,
     ) -> StoredJob:
         """Atomically create a queued job or replay an identical submission.
 
@@ -825,6 +874,20 @@ class JobStore:
         normalized_parent_id = (
             _normalize_job_id(parent_job_id) if parent_job_id is not None else None
         )
+        normalized_owner_id = _normalize_owner_id(owner_id) if owner_id is not None else None
+        normalized_job_id = _normalize_job_id(job_id) if job_id is not None else None
+        normalized_initial_artifacts: tuple[ArtifactDescriptor, ...] = ()
+        if initial_artifacts:
+            if normalized_job_id is None:
+                raise _error(
+                    "INVALID_PARAMETER",
+                    "Initial job artifacts require an explicit pre-allocated job id.",
+                    stage=ErrorStage.REQUEST,
+                )
+            normalized_initial_artifacts = _normalize_artifacts(
+                normalized_job_id,
+                initial_artifacts,
+            )
         spec_json, detached_spec = _encode_spec(spec)
         computed_fingerprint = hashlib.sha256(spec_json.encode("utf-8")).hexdigest()
         if request_fingerprint is not None:
@@ -838,14 +901,20 @@ class JobStore:
                 )
 
         submitted_at = self._now()
+        initial_revision = 1 if normalized_initial_artifacts else 0
         progress = JobProgress(
             phase="queued",
             fraction=0.0,
-            revision=0,
+            revision=initial_revision,
             updated_at=submitted_at,
         )
         progress_json = _canonical_json(progress.model_dump(mode="json"))
         summary_json = _canonical_json(_summary_for_spec(detached_spec))
+        artifacts_json = (
+            _encode_artifacts(normalized_initial_artifacts)
+            if normalized_initial_artifacts
+            else "[]"
+        )
 
         try:
             with self._connect() as connection:
@@ -917,8 +986,11 @@ class JobStore:
                     attempt = parent.view.attempt + 1
 
                 inserted_job_id: str | None = None
-                for _ in range(8):
-                    candidate = self._new_job_id()
+                max_attempts = 1 if normalized_job_id is not None else 8
+                for _ in range(max_attempts):
+                    candidate = (
+                        normalized_job_id if normalized_job_id is not None else self._new_job_id()
+                    )
                     try:
                         connection.execute(
                             """
@@ -944,9 +1016,10 @@ class JobStore:
                                 started_at,
                                 completed_at,
                                 cancel_requested_at,
-                                poll_after_ms
+                                poll_after_ms,
+                                owner_id
                             ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL,
-                                      0, 0, ?, ?, ?, '[]', ?, NULL, NULL, NULL, NULL)
+                                      ?, 0, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?)
                             """,
                             (
                                 candidate,
@@ -957,18 +1030,28 @@ class JobStore:
                                 JobState.QUEUED.value,
                                 progress_json,
                                 summary_json,
+                                initial_revision,
                                 normalized_parent_id,
                                 root_job_id,
                                 attempt,
+                                artifacts_json,
                                 submitted_at.isoformat(),
+                                normalized_owner_id,
                             ),
                         )
-                    except sqlite3.IntegrityError:
+                    except sqlite3.IntegrityError as exc:
                         collision = connection.execute(
                             "SELECT 1 FROM jobs WHERE job_id = ?",
                             (candidate,),
                         ).fetchone()
                         if collision is not None:
+                            if normalized_job_id is not None:
+                                raise _error(
+                                    "JOB_CONFLICT",
+                                    "The requested job id already exists.",
+                                    stage=ErrorStage.ADMISSION,
+                                    details={"job_id": candidate},
+                                ) from exc
                             continue
                         raise
                     inserted_job_id = candidate
@@ -1068,9 +1151,10 @@ class JobStore:
     ) -> StoredJob:
         """Wait until a job advances beyond a caller-observed revision.
 
-        Runtime ownership guarantees one process-local writer for this store.
-        Holding the condition across the durable read and wait prevents a
-        revision update from being missed between those two operations.
+        In-process mutations wake waiters immediately through ``_changes``.
+        Because compatible peer runtimes may also mutate the shared SQLite
+        store, each wait slice is bounded so cross-process updates are observed
+        without waiting for the full caller timeout.
         """
 
         normalized_id = _normalize_job_id(job_id)
@@ -1092,7 +1176,53 @@ class JobStore:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return current
-                self._changes.wait(timeout=remaining)
+                self._changes.wait(timeout=min(remaining, _CROSS_PROCESS_POLL_INTERVAL_SECONDS))
+
+    def get_cancellation_states(
+        self,
+        job_ids: Sequence[str],
+    ) -> dict[str, tuple[JobState, bool]]:
+        """Return ``(state, cancel_requested)`` for the given job ids."""
+
+        normalized = [_normalize_job_id(job_id) for job_id in job_ids]
+        if not normalized:
+            return {}
+        chunk_size = 500
+        rows: list[sqlite3.Row] = []
+        try:
+            with self._connect() as connection:
+                for start in range(0, len(normalized), chunk_size):
+                    chunk = normalized[start : start + chunk_size]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    rows.extend(
+                        connection.execute(
+                            f"SELECT job_id, state, cancel_requested FROM jobs "
+                            f"WHERE job_id IN ({placeholders})",
+                            tuple(chunk),
+                        ).fetchall()
+                    )
+        except sqlite3.Error as exc:
+            raise _error(
+                "INTERNAL_ERROR",
+                "Job cancellation flags could not be read.",
+                stage=ErrorStage.INTERNAL,
+                retryable=True,
+            ) from exc
+        result: dict[str, tuple[JobState, bool]] = {}
+        try:
+            for row in rows:
+                state = JobState(row["state"])
+                cancel_value = row["cancel_requested"]
+                if cancel_value not in {0, 1}:
+                    raise _InvalidStoredJobError("persisted cancellation flag is invalid")
+                result[str(row["job_id"])] = (state, bool(cancel_value))
+        except (_InvalidStoredJobError, KeyError, TypeError, ValueError) as exc:
+            raise _error(
+                "INTERNAL_ERROR",
+                "A persisted agent job is invalid.",
+                stage=ErrorStage.INTERNAL,
+            ) from exc
+        return result
 
     def list_active(self) -> list[StoredJob]:
         """Return queued and running jobs in deterministic submission order."""
@@ -1317,14 +1447,37 @@ class JobStore:
         artifacts: Sequence[ArtifactDescriptor] | None = None,
         cancel_requested: bool | None = None,
         cancel_requested_at: datetime | None = None,
+        expected_owner_id: str | None | _UnsetType = _UNSET,
     ) -> None:
         requested = current.cancel_requested if cancel_requested is None else cancel_requested
         requested_at = (
             current.cancel_requested_at if cancel_requested is None else cancel_requested_at
         )
         stored_artifacts = current.artifacts if artifacts is None else artifacts
+        params: list[Any] = [
+            state.value,
+            outcome.value if outcome is not None else None,
+            _canonical_json(progress.model_dump(mode="json")),
+            JobStore._encode_optional_model(error),
+            JobStore._encode_optional_model(next_action),
+            progress.revision,
+            int(requested),
+            _encode_artifacts(stored_artifacts),
+            started_at.isoformat() if started_at is not None else None,
+            completed_at.isoformat() if completed_at is not None else None,
+            requested_at.isoformat() if requested_at is not None else None,
+            poll_after_ms,
+            current.job_id,
+            current.revision,
+        ]
+        owner_clause = ""
+        if expected_owner_id is None:
+            owner_clause = " AND owner_id IS NULL"
+        elif not isinstance(expected_owner_id, _UnsetType):
+            owner_clause = " AND owner_id = ?"
+            params.append(expected_owner_id)
         cursor = connection.execute(
-            """
+            f"""
             UPDATE jobs
             SET state = ?,
                 outcome = ?,
@@ -1338,24 +1491,9 @@ class JobStore:
                 completed_at = ?,
                 cancel_requested_at = ?,
                 poll_after_ms = ?
-            WHERE job_id = ? AND revision = ?
+            WHERE job_id = ? AND revision = ?{owner_clause}
             """,
-            (
-                state.value,
-                outcome.value if outcome is not None else None,
-                _canonical_json(progress.model_dump(mode="json")),
-                JobStore._encode_optional_model(error),
-                JobStore._encode_optional_model(next_action),
-                progress.revision,
-                int(requested),
-                _encode_artifacts(stored_artifacts),
-                started_at.isoformat() if started_at is not None else None,
-                completed_at.isoformat() if completed_at is not None else None,
-                requested_at.isoformat() if requested_at is not None else None,
-                poll_after_ms,
-                current.job_id,
-                current.revision,
-            ),
+            tuple(params),
         )
         if cursor.rowcount != 1:
             raise _error(
@@ -1376,12 +1514,15 @@ class JobStore:
         next_action: NextAction | None = None,
         poll_after_ms: int | None = None,
         artifacts: Sequence[ArtifactDescriptor] | None = None,
+        expected_owner_id: str | None | _UnsetType = _UNSET,
     ) -> StoredJob:
         """Atomically apply one legal lifecycle transition.
 
         The caller supplies the revision it observed.  The store owns the next
         revision and progress timestamp, preventing workers from overwriting a
-        newer cancellation or terminal result.
+        newer cancellation or terminal result.  When ``expected_owner_id`` is
+        supplied (including ``None`` for legacy unowned rows), the update is
+        also conditioned on that owner identity.
         """
 
         normalized_id = _normalize_job_id(job_id)
@@ -1389,6 +1530,9 @@ class JobStore:
         normalized_outcome = self._outcome(outcome)
         normalized_next_action = _normalize_next_action(next_action)
         normalized_poll_after_ms = _normalize_poll_after_ms(poll_after_ms)
+        normalized_expected_owner: str | None | _UnsetType = expected_owner_id
+        if not isinstance(expected_owner_id, _UnsetType) and expected_owner_id is not None:
+            normalized_expected_owner = _normalize_owner_id(expected_owner_id)
         normalized_artifacts: tuple[ArtifactDescriptor, ...] = ()
         if artifacts is not None:
             if isinstance(artifacts, str | bytes) or not isinstance(artifacts, Sequence):
@@ -1412,6 +1556,15 @@ class JobStore:
                     )
                 current = self._decode_row(row)
                 self._assert_revision(current, expected_revision)
+                if (
+                    not isinstance(normalized_expected_owner, _UnsetType)
+                    and current.owner_id != normalized_expected_owner
+                ):
+                    raise _error(
+                        "JOB_CONFLICT",
+                        "The job owner did not match the expected owner.",
+                        details={"job_id": current.job_id},
+                    )
                 if target_state not in _ALLOWED_TRANSITIONS[current.view.state]:
                     raise _error(
                         "INVALID_JOB_TRANSITION",
@@ -1460,6 +1613,7 @@ class JobStore:
                     completed_at=completed_at,
                     poll_after_ms=normalized_poll_after_ms,
                     artifacts=merged_artifacts,
+                    expected_owner_id=normalized_expected_owner,
                 )
                 updated_row = connection.execute(
                     f"{_SELECT_JOB} WHERE job_id = ?",

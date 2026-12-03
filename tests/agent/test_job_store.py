@@ -1100,3 +1100,208 @@ def test_persisted_summary_with_a_host_path_is_detected_as_corruption(
     with pytest.raises(JobStoreError) as corrupt:
         store.get(created.job_id)
     _assert_code(corrupt, "INTERNAL_ERROR")
+
+
+def test_owner_id_persists_and_expected_owner_id_guards_transitions(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "state")
+    owned = store.create(_spec(), idempotency_key="owned-job", owner_id="runtime:owner_a")
+    unowned = store.create(_spec(), idempotency_key="unowned-job")
+
+    assert owned.owner_id == "runtime:owner_a"
+    assert unowned.owner_id is None
+    assert [job.owner_id for job in store.list_active()] == ["runtime:owner_a", None]
+
+    # Idempotent replay from another runtime returns the original owner's job.
+    replayed = store.create(_spec(), idempotency_key="owned-job", owner_id="runtime:owner_b")
+    assert replayed.created is False
+    assert replayed.job_id == owned.job_id
+    assert replayed.owner_id == "runtime:owner_a"
+
+    with pytest.raises(JobStoreError) as invalid_owner:
+        store.create(_spec(), idempotency_key="bad-owner", owner_id="../bad")
+    _assert_code(invalid_owner, "INVALID_PARAMETER")
+
+    with pytest.raises(JobStoreError) as wrong_owner:
+        store.transition(
+            owned.job_id,
+            expected_revision=owned.revision,
+            expected_owner_id="runtime:owner_b",
+            state=JobState.FAILED,
+            error=_failure(),
+        )
+    _assert_code(wrong_owner, "JOB_CONFLICT")
+
+    with pytest.raises(JobStoreError) as expected_none_on_owned:
+        store.transition(
+            owned.job_id,
+            expected_revision=owned.revision,
+            expected_owner_id=None,
+            state=JobState.FAILED,
+            error=_failure(),
+        )
+    _assert_code(expected_none_on_owned, "JOB_CONFLICT")
+
+    failed_unowned = store.transition(
+        unowned.job_id,
+        expected_revision=unowned.revision,
+        expected_owner_id=None,
+        state=JobState.FAILED,
+        error=_failure(),
+    )
+    assert failed_unowned.view.state is JobState.FAILED
+
+    failed_owned = store.transition(
+        owned.job_id,
+        expected_revision=owned.revision,
+        expected_owner_id="runtime:owner_a",
+        state=JobState.FAILED,
+        error=_failure(),
+    )
+    assert failed_owned.view.state is JobState.FAILED
+
+
+def test_concurrent_legacy_database_migration_never_fails_with_duplicate_column(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True)
+    db_path = state_dir / "jobs.sqlite3"
+    # Create a legacy pre-ownership schema missing parent_job_id, root_job_id,
+    # attempt, artifacts_json, and owner_id.
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            """
+            CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                request_fingerprint TEXT NOT NULL,
+                spec_sha256 TEXT NOT NULL,
+                spec_json TEXT NOT NULL,
+                state TEXT NOT NULL,
+                outcome TEXT,
+                progress_json TEXT NOT NULL,
+                summary_json TEXT NOT NULL,
+                error_json TEXT,
+                next_action_json TEXT,
+                revision INTEGER NOT NULL,
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                submitted_at TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                cancel_requested_at TEXT,
+                poll_after_ms INTEGER
+            )
+            """
+        )
+
+    barrier = threading.Barrier(8)
+
+    def open_store(_index: int) -> list[str]:
+        barrier.wait(timeout=5.0)
+        store = JobStore(state_dir)
+        with sqlite3.connect(store.database_path) as connection:
+            return [row[1] for row in connection.execute("PRAGMA table_info(jobs)").fetchall()]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(open_store, range(8)))
+
+    for columns in results:
+        assert {"parent_job_id", "root_job_id", "attempt", "artifacts_json", "owner_id"} <= set(
+            columns
+        )
+
+
+def test_cross_process_wait_for_revision_wakes_within_poll_interval(tmp_path: Path) -> None:
+    writer = JobStore(tmp_path / "state", job_id_provider=lambda: "job:xproc-wait")
+    reader = JobStore(tmp_path / "state")
+    queued = writer.create(_spec(), idempotency_key="xproc-wait", owner_id="runtime:writer")
+
+    def mutate_later() -> None:
+        time.sleep(0.08)
+        writer.transition(
+            queued.job_id,
+            expected_revision=queued.revision,
+            state=JobState.RUNNING,
+        )
+
+    worker = threading.Thread(target=mutate_later, daemon=True)
+    worker.start()
+    started = time.monotonic()
+    try:
+        # ``reader`` is a distinct JobStore instance, so ``writer._notify_change``
+        # never wakes ``reader._changes``; it must wake via bounded polling.
+        observed = reader.wait_for_revision(
+            queued.job_id,
+            after_revision=queued.revision,
+            timeout=5.0,
+        )
+    finally:
+        worker.join(timeout=2.0)
+
+    elapsed = time.monotonic() - started
+    assert observed.view.state is JobState.RUNNING
+    assert observed.revision == queued.revision + 1
+    assert elapsed < 1.0
+
+
+def test_get_cancellation_states_returns_requested_flags(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "state")
+    first = store.create(_spec(), idempotency_key="cancel-state-1", owner_id="runtime:a")
+    second = store.create(_spec(), idempotency_key="cancel-state-2", owner_id="runtime:a")
+    store.request_cancel(second.job_id)
+
+    assert store.get_cancellation_states([]) == {}
+    states = store.get_cancellation_states([first.job_id, second.job_id])
+    assert states == {
+        first.job_id: (JobState.QUEUED, False),
+        second.job_id: (JobState.QUEUED, True),
+    }
+
+
+def test_concurrent_cold_start_initializes_all_four_sqlite_stores_cleanly(
+    tmp_path: Path,
+) -> None:
+    from hhtools.services.artifacts import ArtifactStore
+    from hhtools.services.assets import AssetRegistry
+    from hhtools.services.plans import PlanStore
+
+    state_dir = tmp_path / "cold-state"
+    barrier = threading.Barrier(8)
+
+    def init_all(_index: int) -> bool:
+        barrier.wait(timeout=5.0)
+        AssetRegistry(state_dir, {})
+        PlanStore(state_dir)
+        ArtifactStore(state_dir)
+        JobStore(state_dir)
+        return True
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(init_all, range(8))) == [True] * 8
+
+    for db_name in ("assets.sqlite3", "plans.sqlite3", "artifacts.sqlite3", "jobs.sqlite3"):
+        with sqlite3.connect(state_dir / db_name) as conn:
+            mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            assert mode == "wal"
+
+
+def test_initialize_sqlite_wal_rejects_vfs_that_refuses_wal(tmp_path: Path) -> None:
+    import os
+
+    from hhtools.services._sqlite import initialize_sqlite_wal
+
+    if os.name == "nt":
+        pytest.skip("unix-dotfile SQLite VFS is POSIX-only")
+
+    db_path = tmp_path / "no-wal.db"
+    uri = f"{db_path.as_uri()}?vfs=unix-dotfile"
+
+    def connect() -> sqlite3.Connection:
+        return sqlite3.connect(uri, uri=True, timeout=1.0)
+
+    with pytest.raises(sqlite3.OperationalError, match="WAL"):
+        initialize_sqlite_wal(
+            connect,
+            lambda conn: conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)"),
+            max_attempts=2,
+        )
