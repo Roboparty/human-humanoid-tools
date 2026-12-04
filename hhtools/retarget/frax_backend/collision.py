@@ -296,6 +296,18 @@ def _sole_spheres_match(
     return True
 
 
+def _mujoco_model_for(robot: URDFRobotModel | None):
+    """Return ``robot.mujoco_model``, compiling it on demand if deferred."""
+    if robot is None:
+        return None
+    mj = getattr(robot, "mujoco_model", None)
+    if mj is not None:
+        return mj
+    from hhtools.robot.loader import ensure_mujoco_model
+
+    return ensure_mujoco_model(robot)
+
+
 def frax_g1_collision_spec(
     urdf_path: Path, robot: URDFRobotModel | None = None
 ) -> CollisionSpec | None:
@@ -315,6 +327,9 @@ def frax_g1_collision_spec(
         from frax.robots import unitree_g1
     except Exception:
         return None
+    # Compile/normalise MuJoCo before parsing the URDF so any persisted fix
+    # (e.g. stripping a redundant floating-base anchor) is visible immediately.
+    mj_model = _mujoco_model_for(robot)
     try:
         reference_root = ET.parse(G1_ASSETS_DIR / "g1_29dof_rev_1_0.urdf").getroot()
         our_root = ET.parse(urdf_path).getroot()
@@ -341,7 +356,6 @@ def frax_g1_collision_spec(
     spec.sole_links = tuple(
         link for link in ("left_ankle_roll_link", "right_ankle_roll_link") if link in spec.spheres
     )
-    mj_model = getattr(robot, "mujoco_model", None) if robot is not None else None
     if mj_model is not None:
         zero_pose = zero_pose_link_transforms(our_root)
         fixed_parent = _fixed_parents(our_root)
@@ -598,13 +612,15 @@ def auto_collision_spec(robot: URDFRobotModel) -> CollisionSpec:
     if preset.urdf_path is None:
         return CollisionSpec(source="auto")
     urdf_path = Path(preset.urdf_path)
+    # Compile/normalise MuJoCo before parsing the URDF so any persisted repair
+    # (e.g. stripping a redundant world/floating anchor) matches the topology.
+    mj_model = _mujoco_model_for(robot)
     urdf_root = ET.parse(urdf_path).getroot()
     ik_map = {str(k): str(v) for k, v in (preset.ik_map or {}).items()}
     segments = _slot_segments(ik_map, urdf_root)
     body_links = set().union(*segments.values()) if segments else set()
     feet = _foot_links(preset)
     zero_pose = zero_pose_link_transforms(urdf_root)
-    mj_model = getattr(robot, "mujoco_model", None)
 
     topology = _urdf_topology(urdf_root)
     child_links = {child for _parent, child in topology.values()}

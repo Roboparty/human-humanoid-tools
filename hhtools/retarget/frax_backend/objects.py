@@ -11,6 +11,7 @@ with the object's pose of that frame (:func:`object_distance_rows`) and
 from __future__ import annotations
 
 import logging
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,22 +82,31 @@ class ObjectSDF:
     dx: float
     lo: NDArray[np.float64] | None = None  # (3,) lower corner of the object's local bounding box
     hi: NDArray[np.float64] | None = None  # (3,) upper corner (both default to the grid's)
+    valid_shape: tuple[int, int, int] | None = None  # unpadded shape when shape-bucketed
 
     def __post_init__(self) -> None:
-        extent = self.origin + (np.asarray(self.values.shape) - 1) * self.dx
+        vshape = (
+            tuple(int(s) for s in self.values.shape)
+            if self.valid_shape is None
+            else tuple(int(s) for s in self.valid_shape)
+        )
+        if self.valid_shape is None:
+            object.__setattr__(self, "valid_shape", vshape)
+        extent = self.origin + (np.asarray(vshape) - 1) * self.dx
         if self.lo is None:
             object.__setattr__(self, "lo", np.asarray(self.origin, dtype=np.float64))
         if self.hi is None:
             object.__setattr__(self, "hi", np.asarray(extent, dtype=np.float64))
 
     def as_ref(self) -> dict[str, NDArray]:
-        """The pytree handed to the solver: ``values``, ``origin``, ``dx``, ``lo``, ``hi``."""
+        """Solver pytree: ``values``, ``origin``, ``dx``, ``lo``, ``hi``, and ``top``."""
         return {
             "values": np.asarray(self.values, dtype=np.float32),
             "origin": np.asarray(self.origin, dtype=np.float64),
             "dx": np.asarray(self.dx, dtype=np.float64),
             "lo": np.asarray(self.lo, dtype=np.float64),
             "hi": np.asarray(self.hi, dtype=np.float64),
+            "top": np.asarray([s - 1 for s in self.valid_shape], dtype=np.float64),
         }
 
     def signed_distance(self, points: NDArray) -> NDArray[np.float64]:
@@ -121,14 +131,23 @@ def _box_sdf(p: NDArray, half: NDArray) -> NDArray:
     return outside + inside
 
 
+def _bucketed_shape(shape: NDArray, shape_bucket: int) -> NDArray[np.int_]:
+    out = np.maximum(np.asarray(shape, dtype=int), 2)
+    if shape_bucket <= 1:
+        return out
+    return out + ((-out) % int(shape_bucket))
+
+
 def _grid_for(lo: NDArray, hi: NDArray, dx: float, pad: float):
     origin = np.floor((lo - pad) / dx) * dx
-    shape = np.ceil((hi + pad - origin) / dx).astype(int) + 1
+    shape = np.maximum(np.ceil((hi + pad - origin) / dx).astype(int) + 1, 2)
     axes = [origin[a] + dx * np.arange(shape[a]) for a in range(3)]
     return origin, shape, axes
 
 
+_CACHE_LOCK = threading.RLock()
 _CACHE: OrderedDict[tuple, ObjectSDF] = OrderedDict()
+_INFLIGHT: dict[tuple, threading.Event] = {}
 
 
 def _load_mesh(path: str):
@@ -167,6 +186,7 @@ def build_object_sdf(
     dx: float = 0.01,
     pad: float = _MIN_PAD,
     voxel: float = 0.004,
+    shape_bucket: int = 16,
 ) -> ObjectSDF:
     """Signed distance field of ``obj`` in its scaled local frame.
 
@@ -180,7 +200,9 @@ def build_object_sdf(
     cavities, overlapping closed parts (a union) and disjoint parts of any winding are right;
     otherwise (the bundled chairs and the like) from the filled voxelisation.  The grid covers
     the mesh bounds plus ``pad`` (see :func:`object_grid_pad`); outside it the lookup returns the
-    distance to the bounding box (see :class:`ObjectSDF`).
+    distance to the bounding box (see :class:`ObjectSDF`).  Grid dimensions are rounded up to
+    multiples of ``shape_bucket`` (``<= 1`` disables bucketing) so compiled solvers are reused
+    across similar objects and human scales.
     Without a mesh (empty ``mesh_path`` or a load failure) the field is the analytic box of half
     extents ``extents * smpl_scale / 2``: ``SceneObject.extents`` are metres, ``obj.scale``
     applies to raw mesh vertices only.  Results are cached in-process, keyed on the mesh file's
@@ -190,28 +212,62 @@ def build_object_sdf(
     path = str(obj.mesh_path or "")
     identity = _file_identity(path)
     ext = tuple(float(x) for x in np.ravel(obj.extents))
-    key = (path, identity, ext, round(scale, 9), round(float(smpl_scale), 9), dx, pad, voxel)
-    cached = _CACHE.get(key)
-    if cached is not None:
-        _CACHE.move_to_end(key)
-        return cached
+    bucket = int(shape_bucket)
+    key = (
+        path,
+        identity,
+        ext,
+        round(scale, 9),
+        round(float(smpl_scale), 9),
+        dx,
+        pad,
+        voxel,
+        bucket,
+    )
+    while True:
+        with _CACHE_LOCK:
+            cached = _CACHE.get(key)
+            if cached is not None:
+                _CACHE.move_to_end(key)
+                return cached
+            waiter = _INFLIGHT.get(key)
+            if waiter is None:
+                waiter = threading.Event()
+                _INFLIGHT[key] = waiter
+                break
+        waiter.wait()
 
-    mesh_data = _load_mesh(path) if identity != (-1,) else None
-    if mesh_data is None:
-        sdf = _build_box(np.asarray(ext) * float(smpl_scale) / 2.0, dx, pad)
-    else:
-        sdf = _build_mesh(mesh_data, scale, dx, pad, voxel)
-    _CACHE[key] = sdf
-    while len(_CACHE) > _MAX_CACHED_SDFS:
-        _CACHE.popitem(last=False)
-    return sdf
+    try:
+        mesh_data = _load_mesh(path) if identity != (-1,) else None
+        if mesh_data is None:
+            sdf = _build_box(np.asarray(ext) * float(smpl_scale) / 2.0, dx, pad, bucket)
+        else:
+            sdf = _build_mesh(mesh_data, scale, dx, pad, voxel, bucket)
+        with _CACHE_LOCK:
+            _CACHE[key] = sdf
+            while len(_CACHE) > _MAX_CACHED_SDFS:
+                _CACHE.popitem(last=False)
+        return sdf
+    finally:
+        with _CACHE_LOCK:
+            _INFLIGHT.pop(key, None)
+            waiter.set()
 
 
-def _build_box(half: NDArray, dx: float, pad: float) -> ObjectSDF:
-    origin, shape, axes = _grid_for(-half, half, dx, pad)
+def _build_box(half: NDArray, dx: float, pad: float, shape_bucket: int = 16) -> ObjectSDF:
+    origin, raw_shape, _ = _grid_for(-half, half, dx, pad)
+    shape = _bucketed_shape(raw_shape, shape_bucket)
+    axes = [origin[a] + dx * np.arange(shape[a]) for a in range(3)]
     pts = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
     values = _box_sdf(pts, half).reshape(tuple(shape)).astype(np.float32)
-    return ObjectSDF(values=values, origin=origin, dx=float(dx), lo=-half, hi=half)
+    return ObjectSDF(
+        values=values,
+        origin=origin,
+        dx=float(dx),
+        lo=-half,
+        hi=half,
+        valid_shape=tuple(int(x) for x in raw_shape),
+    )
 
 
 def _component_weights(parts) -> list[int]:
@@ -255,7 +311,9 @@ def _solid_mask(mesh, pts: NDArray, chunk: int = 20000) -> NDArray:
     return total > 0
 
 
-def _build_mesh(mesh_data, scale: float, dx: float, pad: float, voxel: float) -> ObjectSDF:
+def _build_mesh(
+    mesh_data, scale: float, dx: float, pad: float, voxel: float, shape_bucket: int = 16
+) -> ObjectSDF:
     import trimesh
     from scipy.ndimage import binary_fill_holes, distance_transform_edt, map_coordinates
 
@@ -263,7 +321,7 @@ def _build_mesh(mesh_data, scale: float, dx: float, pad: float, voxel: float) ->
     verts = (raw - raw.mean(axis=0)) * scale
     mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
     lo, hi = mesh.bounds
-    origin, shape, axes = _grid_for(lo, hi, dx, pad)
+    origin, raw_shape, axes = _grid_for(lo, hi, dx, pad)
 
     # Surface voxels on the voxel grid of the voxelisation, padded by ``pad``.
     surface = mesh.voxelized(voxel)
@@ -296,13 +354,18 @@ def _build_mesh(mesh_data, scale: float, dx: float, pad: float, voxel: float) ->
         # The voxel distance to the surface is within a voxel of the true one.
         exact = dist < _EXACT_BAND
         magnitude[near] = np.where(exact, dist, magnitude[near])
-    values = np.where(inside, -magnitude, magnitude)
+    values = np.where(inside, -magnitude, magnitude).reshape(tuple(raw_shape)).astype(np.float32)
+    shape = _bucketed_shape(raw_shape, shape_bucket)
+    if tuple(shape) != tuple(raw_shape):
+        pad_width = [(0, int(shape[a] - raw_shape[a])) for a in range(3)]
+        values = np.pad(values, pad_width, mode="edge")
     return ObjectSDF(
-        values=values.reshape(tuple(shape)).astype(np.float32),
+        values=np.ascontiguousarray(values),
         origin=origin,
         dx=float(dx),
         lo=np.asarray(lo, dtype=np.float64),
         hi=np.asarray(hi, dtype=np.float64),
+        valid_shape=tuple(int(x) for x in raw_shape),
     )
 
 
@@ -357,7 +420,11 @@ def _lookup(sdf: dict, local, xp):
     origin = xp.asarray(sdf["origin"], dtype=xp.float64)
     dx = xp.asarray(sdf["dx"], dtype=xp.float64)
     shape = values.shape
-    top = xp.asarray([s - 1 for s in shape], dtype=xp.float64)
+    top = (
+        xp.asarray(sdf["top"], dtype=xp.float64)
+        if "top" in sdf
+        else xp.asarray([s - 1 for s in shape], dtype=xp.float64)
+    )
     f = (local - origin) / dx
     fc = xp.clip(f, 0.0, top)
     outside = xp.any((f < 0.0) | (f > top), axis=-1)

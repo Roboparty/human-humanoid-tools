@@ -99,12 +99,22 @@ def test_frax_is_a_base_dependency_with_platform_markers() -> None:
     assert installs("3.13", "linux", "x86_64")
     assert installs("3.13", "linux", "aarch64")
     assert installs("3.12", "win32", "AMD64")
+    assert installs("3.12", "win32", "x86_64")
     assert not installs("3.12", "darwin", "x86_64")
+    assert not installs("3.12", "win32", "ARM64")
+    assert not installs("3.12", "win32", "x86")
     assert not installs("3.14", "linux", "x86_64")
+    assert not installs("3.14", "darwin", "arm64")
 
-    # The compatibility alias keeps old ``--extra retarget-frax`` commands valid.
-    alias = {_requirement_name(item) for item in project["optional-dependencies"]["retarget-frax"]}
-    assert alias == {"frax", "yourdfpy", "mujoco"}
+    # The compatibility alias keeps old ``--extra retarget-frax`` commands valid
+    # and carries the exact same platform markers as the base dependencies.
+    alias = {
+        Requirement(item).name: Requirement(item)
+        for item in project["optional-dependencies"]["retarget-frax"]
+    }
+    assert set(alias) == {"frax", "yourdfpy", "mujoco"}
+    for name, req in alias.items():
+        assert str(req.marker) == str(frax.marker), name
 
 
 def test_installers_require_the_frax_runtime() -> None:

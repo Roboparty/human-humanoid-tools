@@ -51,6 +51,10 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
 
             model = load_robot(_get_preset(name), compile_mjcf=compile_mjcf)
             state.robots[name] = model
+        elif compile_mjcf and getattr(model, "mujoco_model", None) is None:
+            from hhtools.robot.loader import ensure_mujoco_model
+
+            ensure_mujoco_model(model)
         return model
 
     @app.post("/api/r2r/source/upload")

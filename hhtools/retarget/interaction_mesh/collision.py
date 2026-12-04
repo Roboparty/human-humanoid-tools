@@ -363,8 +363,11 @@ def build_collision_model_with_hfield(
         scratch.append(tmp_out)
         os.close(fd2)
         try:
+            from hhtools.robot.loader import MJCF_COMPILE_LOCK
+
             tree.write(tmp_out, encoding="utf-8", xml_declaration=True)
-            new_model = mujoco.MjModel.from_xml_path(tmp_out)
+            with MJCF_COMPILE_LOCK:
+                new_model = mujoco.MjModel.from_xml_path(tmp_out)
         except Exception as exc:
             _log.error("Collision scene compilation failed: %s", exc)
             raise

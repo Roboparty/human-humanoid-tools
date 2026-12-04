@@ -62,6 +62,7 @@ from hhtools.retarget.frax_backend.pipeline import (  # noqa: E402
     _frax_version,
     _pad_frames,
     _regularization,
+    _release_evicted_executables,
     _rotation_matrices,
     _WeightedFrameTask,
 )
@@ -95,6 +96,8 @@ _IDENTITY_QUAT_TOL = 0.01
 _FREE_FOOT_SPEED = 1e3
 
 _MAX_CACHED_SCENE_SOLVERS = 16
+_MAX_COMPILED_PER_SCENE_SOLVER = 8
+_MAX_CACHED_OBJECT_GAP_KERNELS = 64
 
 _LOG = logging.getLogger(__name__)
 
@@ -210,6 +213,7 @@ class FraxSceneConfig:
     object_contact_min_frames: int = 3
     object_contact_ramp_s: float = 0.15
     object_snap_tolerance: float = 0.002
+    object_grid_bucket: int = 16
 
     def __post_init__(self) -> None:
         if self.substeps < 1:
@@ -409,8 +413,68 @@ def _flat_floor_gaps(centres: NDArray, radii: NDArray) -> NDArray:
     return np.asarray(centres, dtype=np.float64)[..., 2] - np.asarray(radii, dtype=np.float64)
 
 
+_OBJECT_GAP_CACHE: OrderedDict[tuple, Any] = OrderedDict()
+_OBJECT_GAP_INFLIGHT: dict[tuple, threading.Event] = {}
+
+
+def _pad_axis0(arr: NDArray, length: int) -> NDArray:
+    n = arr.shape[0]
+    if n >= length:
+        return arr
+    return np.concatenate([arr, np.repeat(arr[-1:], length - n, axis=0)], axis=0)
+
+
+def _compiled_object_dist_kernel(
+    ref: dict[str, NDArray],
+    sample: Any,
+    pos: Any,
+    rot: Any,
+) -> Any:
+    """Single-object distance kernel shared by spheres and hand points (single-flight LRU)."""
+    args = (ref, sample, pos, rot)
+    leaves, tree = jax.tree.flatten(args)
+    key = (tree, tuple((x.shape, x.dtype) for x in leaves))
+    while True:
+        with _CACHE_LOCK:
+            fn = _OBJECT_GAP_CACHE.get(key)
+            if fn is not None:
+                _OBJECT_GAP_CACHE.move_to_end(key)
+                return fn
+            waiter = _OBJECT_GAP_INFLIGHT.get(key)
+            if waiter is None:
+                waiter = threading.Event()
+                _OBJECT_GAP_INFLIGHT[key] = waiter
+                break
+        waiter.wait()
+    try:
+        jitted = jax.jit(
+            lambda r, pts, p, rot_m: jax.vmap(
+                lambda pt, pi, ri: object_distance_rows(r, pt, pi, ri)[0]
+            )(pts, p, rot_m)
+        )
+        compiled = jitted.lower(*args).compile()
+        with _CACHE_LOCK:
+            _OBJECT_GAP_CACHE[key] = compiled
+            evicted = False
+            while len(_OBJECT_GAP_CACHE) > _MAX_CACHED_OBJECT_GAP_KERNELS:
+                _OBJECT_GAP_CACHE.popitem(last=False)
+                evicted = True
+            if evicted:
+                _release_evicted_executables()
+        return compiled
+    finally:
+        with _CACHE_LOCK:
+            _OBJECT_GAP_INFLIGHT.pop(key, None)
+            waiter.set()
+
+
 def _object_gap_fn(
-    sdfs: list[ObjectSDF], pos: NDArray, rot: NDArray, radii: NDArray
+    sdfs: list[ObjectSDF],
+    pos: NDArray,
+    rot: NDArray,
+    radii: NDArray,
+    *,
+    frame_bucket: int = 64,
 ) -> Callable[..., NDArray]:
     """``gap(centres, points=None)``: ``d - r`` (m) of every sphere and ``d`` of every point.
 
@@ -421,24 +485,41 @@ def _object_gap_fn(
     minimum is for reporting.
     """
     refs = [s.as_ref() for s in sdfs]
-    pos_j, rot_j = jnp.asarray(pos), jnp.asarray(rot)
-    radii_j = jnp.asarray(radii)
-
-    @jax.jit
-    def gap(centres, points):
-        def frame(c, pt, p, r):
-            parts = []
-            for k, ref in enumerate(refs):
-                parts.append(object_distance_rows(ref, c, p[k], r[k])[0] - radii_j)
-                if pt is not None:
-                    parts.append(object_distance_rows(ref, pt, p[k], r[k])[0])
-            return jnp.concatenate(parts)
-
-        return jax.vmap(frame)(jnp.asarray(centres), points, pos_j, rot_j)
+    pos_arr = np.asarray(pos, dtype=np.float64)
+    rot_arr = np.asarray(rot, dtype=np.float64)
+    radii_arr = np.asarray(radii, dtype=np.float64)
+    T = int(pos_arr.shape[0])
+    bucket = max(1, int(frame_bucket))
+    padded_len = max(bucket, -(-T // bucket) * bucket) if T > 0 else 0
+    if T > 0:
+        padded_pos = _pad_axis0(pos_arr, padded_len)
+        padded_rot = _pad_axis0(rot_arr, padded_len)
+        pos_per_obj = [jnp.asarray(padded_pos[:, k], dtype=jnp.float64) for k in range(len(refs))]
+        rot_per_obj = [jnp.asarray(padded_rot[:, k], dtype=jnp.float64) for k in range(len(refs))]
+    else:
+        pos_per_obj, rot_per_obj = [], []
 
     def call(centres, points=None):
-        pts = None if points is None else jnp.asarray(points)
-        return np.asarray(gap(centres, pts))
+        c_arr = np.asarray(centres, dtype=np.float64)
+        p_arr = None if points is None else np.asarray(points, dtype=np.float64)
+        if c_arr.shape[0] != T:
+            raise ValueError(f"centres length {c_arr.shape[0]} != object track length {T}")
+        if p_arr is not None and p_arr.shape[0] != T:
+            raise ValueError(f"points length {p_arr.shape[0]} != object track length {T}")
+        n_s = int(c_arr.shape[1]) if c_arr.ndim >= 2 else 0
+        n_p = 0 if p_arr is None else int(p_arr.shape[1])
+        if T == 0 or not refs or (n_s + n_p) == 0:
+            return np.zeros((T, len(refs) * (n_s + n_p)), dtype=np.float64)
+        combined = c_arr if (p_arr is None or n_p == 0) else np.concatenate([c_arr, p_arr], axis=1)
+        pts_pad = jnp.asarray(_pad_axis0(combined, padded_len), dtype=jnp.float64)
+        parts = []
+        for k, ref in enumerate(refs):
+            fn = _compiled_object_dist_kernel(ref, pts_pad, pos_per_obj[k], rot_per_obj[k])
+            dist = np.asarray(fn(ref, pts_pad, pos_per_obj[k], rot_per_obj[k]))[:T].copy()
+            if n_s > 0:
+                dist[:, :n_s] -= radii_arr
+            parts.append(dist)
+        return np.concatenate(parts, axis=1)
 
     return call
 
@@ -541,7 +622,7 @@ class _SceneSolver:
     floor_fn: Callable[[Any], Any] | None
     sphere_fn: Callable[[Any], Any] | None = None  # all collision spheres, (T, S, 3)
     hand_points_fn: Callable[[Any], Any] | None = None  # hand surface points, (T, H, 3)
-    compiled: dict[tuple, Any] = field(default_factory=dict)
+    compiled: OrderedDict[tuple, Any] = field(default_factory=OrderedDict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def compiled_for(self, frames, static, q0) -> tuple[Any, float]:
@@ -551,11 +632,18 @@ class _SceneSolver:
         with self.lock:
             fn = self.compiled.get(key)
             if fn is not None:
+                self.compiled.move_to_end(key)
                 return fn, 0.0
             start = time.perf_counter()
             fn = self.solve.lower(frames, static, q0).compile()
             elapsed = time.perf_counter() - start
             self.compiled[key] = fn
+            evicted = False
+            while len(self.compiled) > _MAX_COMPILED_PER_SCENE_SOLVER:
+                self.compiled.popitem(last=False)
+                evicted = True
+            if evicted:
+                _release_evicted_executables()
             return fn, elapsed
 
 
@@ -1020,7 +1108,13 @@ class FraxScenePipeline:
             )
             for k, ob in enumerate(motion.objects):
                 tic = time.perf_counter()
-                sdf = build_object_sdf(ob, st.smpl_scale, dx=float(cfg.object_grid_dx), pad=pad)
+                sdf = build_object_sdf(
+                    ob,
+                    st.smpl_scale,
+                    dx=float(cfg.object_grid_dx),
+                    pad=pad,
+                    shape_bucket=int(cfg.object_grid_bucket),
+                )
                 object_build_s.append(round(time.perf_counter() - tic, 3))
                 object_sdfs.append(sdf)
                 static[f"object_sdf_{k}"] = sdf.as_ref()
@@ -1035,6 +1129,12 @@ class FraxScenePipeline:
             for k, ob in enumerate(motion.objects):
                 p = np.asarray(ob.positions, dtype=np.float64)
                 q = np.asarray(ob.quaternions, dtype=np.float64)
+                if len(p) == 0 or len(q) == 0 or len(q) < len(p):
+                    raise ValueError(
+                        f"object {k} ({getattr(ob, 'name', '')!r}) has empty or mismatched "
+                        f"trajectory (positions={len(p)}, quaternions={len(q)}); "
+                        "fix or drop the object track before retargeting"
+                    )
                 if not (np.isfinite(p).all() and np.isfinite(q).all()):
                     raise ValueError(
                         f"object {k} ({getattr(ob, 'name', '')!r}) has non-finite positions or "

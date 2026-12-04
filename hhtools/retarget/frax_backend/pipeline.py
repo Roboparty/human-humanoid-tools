@@ -206,6 +206,45 @@ _MODEL_CACHE: OrderedDict[tuple, FraxRobotModel] = OrderedDict()
 _SOLVER_CACHE: OrderedDict[tuple, _Solver] = OrderedDict()
 _MAX_CACHED_MODELS = 8
 _MAX_CACHED_SOLVERS = 16
+_MAX_COMPILED_PER_SOLVER = 8
+
+
+def _release_evicted_executables() -> None:
+    """Release JAX internal weakref/staging cache references to evicted executables.
+
+    Dropping a ``Compiled`` object from our LRU dict does not free the underlying
+    XLA ``LoadedExecutable`` while JAX's internal ``pxla`` cache still holds a
+    reference.  Clearing JAX's caches frees evicted executables immediately while
+    keeping every ``Compiled`` object still referenced by our dicts usable.
+    """
+    jax.clear_caches()
+
+
+class _BoundedExecutableDict(OrderedDict):
+    """LRU-bounded dict that enforces eviction immediately on every insert."""
+
+    def __init__(self, limit_fn: Callable[[], int]) -> None:
+        super().__init__()
+        self._limit_fn = limit_fn
+
+    def __getitem__(self, key):
+        val = super().__getitem__(key)
+        self.move_to_end(key)
+        return val
+
+    def __setitem__(self, key, value) -> None:
+        super().__setitem__(key, value)
+        self.move_to_end(key)
+        self.trim()
+
+    def trim(self) -> None:
+        limit = max(1, int(self._limit_fn()))
+        evicted = False
+        while len(self) > limit:
+            self.popitem(last=False)
+            evicted = True
+        if evicted:
+            _release_evicted_executables()
 
 
 def _file_digest(path: Path | None) -> str:
@@ -254,10 +293,11 @@ class _Solver:
     pelvis_index: int | None
     constraints: tuple[str, ...]
     single: Callable[..., Any]
-    compiled: dict[tuple, Any] = field(default_factory=dict)
+    compiled: OrderedDict[tuple, Any] = field(default_factory=OrderedDict)
     compile_seconds: float = 0.0
     offline: OfflineRetargeter | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+    offline_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def compiled_for(self, frames: dict[str, NDArray]) -> tuple[Any, float]:
         """Compiled single-clip solve for these array shapes, and its compile time (0 if cached)."""
@@ -266,21 +306,55 @@ class _Solver:
         with self.lock:
             fn = self.compiled.get(key)
             if fn is not None:
+                self.compiled.move_to_end(key)
                 return fn, 0.0
             start = time.perf_counter()
             fn = self.single.lower(frames).compile()
             elapsed = time.perf_counter() - start
             self.compiled[key] = fn
+            evicted = False
+            while len(self.compiled) > _MAX_COMPILED_PER_SOLVER:
+                self.compiled.popitem(last=False)
+                evicted = True
+            if evicted:
+                _release_evicted_executables()
             self.compile_seconds += elapsed
             return fn, elapsed
 
+    def _ensure_offline(self, bucket: int) -> OfflineRetargeter:
+        if self.offline is None:
+            offline = OfflineRetargeter(self.retargeter, self.dt, bucket=bucket, devices="all")
+            offline.compiled = _BoundedExecutableDict(lambda: _MAX_COMPILED_PER_SOLVER)
+            self.offline = offline
+        return self.offline
+
     def offline_retargeter(self, bucket: int) -> OfflineRetargeter:
-        with self.lock:
-            if self.offline is None:
-                self.offline = OfflineRetargeter(
-                    self.retargeter, self.dt, bucket=bucket, devices="all"
-                )
-            return self.offline
+        with self.offline_lock:
+            return self._ensure_offline(bucket)
+
+    def run_offline(
+        self, frames_list: list[dict[str, NDArray]], bucket: int
+    ) -> tuple[list[NDArray], float, float]:
+        """Run ``OfflineRetargeter`` under ``offline_lock`` with a bounded compile cache."""
+        with self.offline_lock:
+            offline = self._ensure_offline(bucket)
+            compile_before = float(offline.compile_time)
+            start = time.perf_counter()
+            try:
+                qs = offline(frames_list)
+            finally:
+                if isinstance(offline.compiled, _BoundedExecutableDict):
+                    offline.compiled.trim()
+                else:
+                    evicted = False
+                    while len(offline.compiled) > _MAX_COMPILED_PER_SOLVER:
+                        offline.compiled.pop(next(iter(offline.compiled)))
+                        evicted = True
+                    if evicted:
+                        _release_evicted_executables()
+            elapsed = time.perf_counter() - start
+            compile_s = max(0.0, float(offline.compile_time) - compile_before)
+            return qs, compile_s, elapsed
 
 
 def _frame_offsets(model: FraxRobotModel, links, offsets) -> tuple[list[int], NDArray]:
@@ -828,7 +902,11 @@ class FraxPipeline(IKPipelineBase):
         if not motions:
             return []
         if len(motions) == 1:
-            return [self.run(motions[0], progress_callback=progress_callback)]
+            saved_format = self._active_motion_source_format
+            try:
+                return [self.run(motions[0], progress_callback=progress_callback)]
+            finally:
+                self._active_motion_source_format = saved_format
 
         total = len(motions)
         results: list[RetargetedMotion | None] = [None] * total
@@ -840,12 +918,15 @@ class FraxPipeline(IKPipelineBase):
             if motion.num_frames == 0:
                 results[i] = self._empty_result(motion)
                 continue
-            self._active_motion_source_format = source_format
-            restore = self._push_motion_ik_policy(motion)
+            saved_format = self._active_motion_source_format
+            restore = None
             try:
+                self._active_motion_source_format = source_format
+                restore = self._push_motion_ik_policy(motion)
                 prepared = self._prepare_solver_targets(motion)
                 jobs.append((i, self._clip_job(motion, prepared, source_format)))
             finally:
+                self._active_motion_source_format = saved_format
                 if restore is not None:
                     self.ik_mapping = restore
 
@@ -861,17 +942,15 @@ class FraxPipeline(IKPipelineBase):
         for members in groups.values():
             first = members[0][1]
             solver = _solver_for(self, first.ik_mapping.entries, first.motion.framerate)
-            offline = solver.offline_retargeter(int(self.frax_config.frame_bucket))
-            compile_before = offline.compile_time
-            start = time.perf_counter()
-            qs = offline([job.frames for _, job in members])
-            solve_s = time.perf_counter() - start
-            compile_s = offline.compile_time - compile_before
+            qs, compile_s, solve_s = solver.run_offline(
+                [job.frames for _, job in members],
+                int(self.frax_config.frame_bucket),
+            )
             for (i, job), q in zip(members, qs, strict=True):
                 self._last_stats = {
                     "constraints": solver.constraints,
                     "compile_s": round(compile_s, 3),
-                    "batch_solve_s": round(solve_s - compile_s, 4),
+                    "batch_solve_s": round(max(0.0, solve_s - compile_s), 4),
                     "batch_clips": len(members),
                     "solver_frames": int(job.frames["pos"].shape[0]),
                 }
@@ -895,12 +974,10 @@ class FraxPipeline(IKPipelineBase):
 
 
 def _notify(callback: Callable[[int, int], None] | None, done: int, total: int) -> None:
-    if callback is None:
-        return
-    try:
+    # Exceptions propagate on purpose: callers cancel a run by raising from the
+    # callback (e.g. ``JobCancelledError``), matching ``FraxScenePipeline``.
+    if callback is not None:
         callback(done, total)
-    except Exception:  # pragma: no cover - UI hooks must not break the solve
-        pass
 
 
 def _execution_provenance(state: dict[str, Any]) -> dict[str, object]:

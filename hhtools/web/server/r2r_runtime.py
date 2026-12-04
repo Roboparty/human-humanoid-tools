@@ -482,6 +482,10 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
 
             tgt = load_robot(get_preset(target), compile_mjcf=True)
             state.robots[target] = tgt
+        elif getattr(tgt, "mujoco_model", None) is None:
+            from hhtools.robot.loader import ensure_mujoco_model
+
+            ensure_mujoco_model(tgt)
         src = state.robots.get(source)
         if src is None:
             from hhtools.robot.loader import load_robot
