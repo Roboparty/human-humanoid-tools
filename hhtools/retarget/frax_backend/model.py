@@ -14,6 +14,8 @@ Bridges three conventions:
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +24,6 @@ import numpy as np
 from numpy.typing import NDArray
 
 from hhtools.retarget.frax_backend._urdf import origin_transform, zero_pose_link_transforms
-from hhtools.retarget.ik_mapping import floating_base_safe_urdf
 from hhtools.robot.loader import URDFRobotModel
 
 _log = logging.getLogger(__name__)
@@ -134,6 +135,95 @@ def _link_frames(
     return frames, joint_link
 
 
+_DEFAULT_INERTIA_ATTRS = (
+    ("ixx", "1e-3"),
+    ("ixy", "0"),
+    ("ixz", "0"),
+    ("iyy", "1e-3"),
+    ("iyz", "0"),
+    ("izz", "1e-3"),
+)
+
+
+def _strip_redundant_floating_root(urdf_root: ET.Element) -> bool:
+    """Strip a redundant ``world``/floating-base anchor in place on ``urdf_root``."""
+    from hhtools.robot.urdf_normalize import detect_redundant_floating_base_root
+
+    detected = detect_redundant_floating_base_root(urdf_root)
+    if detected is None:
+        return False
+    root_name, joint_name, _base_child = detected
+    for joint in list(urdf_root.findall("joint")):
+        if (joint.get("name") or "") == joint_name:
+            urdf_root.remove(joint)
+    for link in list(urdf_root.findall("link")):
+        if link.get("name") == root_name:
+            urdf_root.remove(link)
+    return True
+
+
+def _patch_missing_link_inertials(urdf_root: ET.Element) -> bool:
+    """Fill missing ``<inertial>`` blocks so ``frax.Robot`` can parse custom URDFs.
+
+    ``frax==0.2.0`` dereferences ``inertial_i.tolist()`` on the base link and
+    every actuated link even though differential IK is purely kinematic.
+    yourdfpy, MuJoCo, and Newton accept URDF links without ``<inertial>``.
+    """
+    changed = False
+    for link in urdf_root.findall("link"):
+        inertial = link.find("inertial")
+        if inertial is None:
+            inertial = ET.SubElement(link, "inertial")
+            ET.SubElement(inertial, "origin", xyz="0 0 0", rpy="0 0 0")
+            ET.SubElement(inertial, "mass", value="1.0")
+            ET.SubElement(inertial, "inertia", dict(_DEFAULT_INERTIA_ATTRS))
+            changed = True
+            continue
+        mass = inertial.find("mass")
+        if mass is None:
+            ET.SubElement(inertial, "mass", value="1.0")
+            changed = True
+        elif not mass.get("value"):
+            mass.set("value", "1.0")
+            changed = True
+        inertia = inertial.find("inertia")
+        if inertia is None:
+            ET.SubElement(inertial, "inertia", dict(_DEFAULT_INERTIA_ATTRS))
+            changed = True
+        else:
+            for attr, default in _DEFAULT_INERTIA_ATTRS:
+                if not inertia.get(attr):
+                    inertia.set(attr, default)
+                    changed = True
+    return changed
+
+
+def _write_temp_urdf(tree: ET.ElementTree, urdf_path: Path) -> Path:
+    """Write a patched URDF copy next to ``urdf_path`` (falling back to tempdir)."""
+    try:
+        fd, tmp = tempfile.mkstemp(
+            prefix=f"hhtools_frax_{urdf_path.stem}_",
+            suffix=".urdf",
+            dir=str(urdf_path.parent),
+        )
+    except OSError:
+        fd, tmp = tempfile.mkstemp(
+            prefix=f"hhtools_frax_{urdf_path.stem}_",
+            suffix=".urdf",
+        )
+    os.close(fd)
+    tmp_path = Path(tmp)
+    try:
+        tree.write(tmp_path, encoding="utf-8", xml_declaration=True)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return tmp_path
+
+
 def build_frax_robot_model(
     robot: URDFRobotModel,
     *,
@@ -154,10 +244,17 @@ def build_frax_robot_model(
         raise FileNotFoundError(f"robot {preset.name!r} has no URDF on disk")
 
     urdf_path = Path(preset.urdf_path)
-    safe = floating_base_safe_urdf(urdf_path)
+    safe = urdf_path
     try:
+        tree = ET.parse(urdf_path)
+        urdf_root = tree.getroot()
+        # Apply both URDF fixes to the same XML tree so read-only preset dirs
+        # still get a floating-base-safe, inertial-complete tempdir copy.
+        changed = _strip_redundant_floating_root(urdf_root)
+        changed = _patch_missing_link_inertials(urdf_root) or changed
+        if changed:
+            safe = _write_temp_urdf(tree, urdf_path)
         kinematic = frax.Robot(str(safe), floating_base="quaternion")
-        urdf_root = ET.parse(safe).getroot()
         index = dict(kinematic.joint_name_to_index)
         floating_index = int(kinematic.nv_floating) - 1
         frames, joint_link = _link_frames(urdf_root, index, floating_index)

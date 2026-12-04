@@ -241,8 +241,10 @@ class WebJobRuntime:
 
         if backend == "interaction_mesh" or frax_scene:
             args = ["hhtools", "retarget", "interaction-mesh", "run", *source_paths]
-            if frax_scene:
-                args.extend(["--solver", "frax"])
+            # Always name the scene solver: the CLI default ('auto') picks FRAX
+            # whenever it is installed, so omitting '--solver osqp' would run
+            # FRAX instead of reproducing an interaction_mesh job.
+            args.extend(["--solver", "frax" if frax_scene else "osqp"])
             args.extend(
                 [
                     "--robot",

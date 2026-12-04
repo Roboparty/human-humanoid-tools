@@ -44,6 +44,8 @@ def require_mujoco_model(robot: URDFRobotModel):
             mj, mjcf_xml = _compile_mjcf(urdf_path, search_paths)
             robot.mujoco_model = mj
             robot.mjcf_xml = mjcf_xml
+            if hasattr(robot, "_mjcf_compile_failed_stat"):
+                robot._mjcf_compile_failed_stat = None
             _log.info(
                 "On-demand URDF→MJCF compilation succeeded for %s",
                 robot.preset.name,
@@ -186,9 +188,12 @@ def _ensure_freejoint(model, robot: URDFRobotModel):
 
     fd2, tmp_new = tempfile.mkstemp(suffix=".xml", prefix="hhtools_im_free_", dir=urdf_dir)
     try:
+        from hhtools.robot.loader import MJCF_COMPILE_LOCK
+
         os.close(fd2)
         tree.write(tmp_new, encoding="utf-8", xml_declaration=True)
-        new_model = mujoco.MjModel.from_xml_path(tmp_new)
+        with MJCF_COMPILE_LOCK:
+            new_model = mujoco.MjModel.from_xml_path(tmp_new)
         # Snapshot the XML *before* unlinking so callers (the collision
         # scene builder) have a clean self-contained MJCF they can
         # reuse without reaching for mj_saveLastXML.

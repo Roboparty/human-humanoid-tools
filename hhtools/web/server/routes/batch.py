@@ -114,6 +114,10 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     for e in (body.get("entries") or state.basket)
                 ]
             model = state.robots[robot]
+            if getattr(model, "mujoco_model", None) is None:
+                from hhtools.robot.loader import ensure_mujoco_model
+
+                ensure_mujoco_model(model)
             if backend == "newton":
                 from hhtools.retarget.newton_basic.batch_limits import clamp_gpu_batch_size
 

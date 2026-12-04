@@ -31,9 +31,10 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import mujoco
 import numpy as np
@@ -45,6 +46,19 @@ if TYPE_CHECKING:  # pragma: no cover — import only for type checkers
     import trimesh
 
 _log = logging.getLogger(__name__)
+# Serialises MuJoCo URDF→MJCF compilation because legacy ``mj_saveLastXML``
+# reads MuJoCo's process-global "last compiled model" slot and because
+# on-demand compilation may persist repaired URDFs next to the source file.
+_MJCF_COMPILE_LOCK = threading.RLock()
+MJCF_COMPILE_LOCK = _MJCF_COMPILE_LOCK
+
+
+def _urdf_stat_key(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
 # --------------------------------------------------------------------------- concrete model
@@ -72,6 +86,9 @@ class URDFRobotModel(RobotModel):
     # way to materialise it.
     mjcf_xml: str = field(default="", repr=False)
     mujoco_model: mujoco.MjModel | None = field(default=None, repr=False)
+    _mjcf_compile_failed_stat: tuple[int, int, int] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     # ---- ABC implementation ----------------------------------------------------
 
@@ -238,6 +255,7 @@ def load_robot(
 
     mjcf_xml = ""
     mujoco_model: mujoco.MjModel | None = None
+    mjcf_compile_failed_stat: tuple[int, int, int] | None = None
     if compile_mjcf:
         try:
             mujoco_model, mjcf_xml = _compile_mjcf(preset.urdf_path, search_paths)
@@ -252,6 +270,8 @@ def load_robot(
             )
             mujoco_model = None
             mjcf_xml = ""
+            if not isinstance(err, OSError):
+                mjcf_compile_failed_stat = _urdf_stat_key(preset.urdf_path)
 
     return URDFRobotModel(
         _preset=preset,
@@ -262,7 +282,52 @@ def load_robot(
         urdf=urdf,
         mjcf_xml=mjcf_xml,
         mujoco_model=mujoco_model,
+        _mjcf_compile_failed_stat=mjcf_compile_failed_stat,
     )
+
+
+def ensure_mujoco_model(robot: Any) -> mujoco.MjModel | None:
+    """Compile and attach ``robot.mujoco_model`` on demand when deferred.
+
+    Callers that only need URDF kinematics/UI metadata may load a preset with
+    ``compile_mjcf=False`` and cache the resulting :class:`URDFRobotModel`.
+    Downstream retargeters (FRAX collision sphere fitting, Newton MJCF export,
+    Web R2R/H2R jobs) call this helper so a deferred cache entry is transparently
+    upgraded instead of running with ``mujoco_model=None``.
+
+    Transient I/O failures (``OSError``) are never latched, and deterministic
+    MuJoCo XML failures are keyed on the URDF file's stat tuple so replacing or
+    fixing the URDF on disk automatically retries compilation.
+    """
+    mj = getattr(robot, "mujoco_model", None)
+    if mj is not None:
+        return mj
+    if not isinstance(robot, URDFRobotModel):
+        return None
+    urdf_path = robot.preset.urdf_path
+    if urdf_path is None or not urdf_path.is_file():
+        return None
+    stat_key = _urdf_stat_key(urdf_path)
+    if stat_key is not None and robot._mjcf_compile_failed_stat == stat_key:
+        return None
+    with _MJCF_COMPILE_LOCK:
+        stat_key = _urdf_stat_key(urdf_path)
+        if robot.mujoco_model is None and (
+            stat_key is None or robot._mjcf_compile_failed_stat != stat_key
+        ):
+            try:
+                search_paths = _resolve_mesh_search_paths(robot.preset)
+                robot.mujoco_model, robot.mjcf_xml = _compile_mjcf(urdf_path, search_paths)
+                robot._mjcf_compile_failed_stat = None
+            except Exception as err:
+                if not isinstance(err, OSError):
+                    robot._mjcf_compile_failed_stat = _urdf_stat_key(urdf_path)
+                _log.warning(
+                    "On-demand URDF→MJCF compilation failed for %s: %s",
+                    robot.preset.name,
+                    err,
+                )
+        return robot.mujoco_model
 
 
 # --------------------------------------------------------------------------- internals
@@ -502,6 +567,36 @@ def _detect_mesh_subdir(tree_root, urdf_dir: Path) -> str | None:
     return None
 
 
+def _absolutize_temp_urdf_meshdir(tmp_path: Path, source_dir: Path) -> None:
+    """Resolve relative ``<compiler meshdir>`` when compiling from a tempdir copy."""
+    import xml.etree.ElementTree as ET
+
+    tree = ET.parse(tmp_path)
+    root = tree.getroot()
+    mujoco_el = next((child for child in root if child.tag == "mujoco"), None)
+    if mujoco_el is None:
+        mujoco_el = ET.Element("mujoco")
+        root.insert(0, mujoco_el)
+    compiler = mujoco_el.find("compiler")
+    if compiler is None:
+        compiler = ET.SubElement(mujoco_el, "compiler")
+    meshdir = compiler.get("meshdir") or "."
+    meshdir_path = Path(meshdir)
+    if not meshdir_path.is_absolute():
+        compiler.set("meshdir", str((source_dir / meshdir_path).resolve()))
+        tree.write(str(tmp_path), encoding="utf-8", xml_declaration=True)
+
+
+def _compile_urdf_file(compile_path: Path) -> tuple[mujoco.MjModel, str]:
+    """Compile ``compile_path`` and serialize its own MJCF XML without global-state races."""
+    if hasattr(mujoco, "MjSpec"):
+        spec = mujoco.MjSpec.from_file(str(compile_path))
+        model = spec.compile()
+        return model, spec.to_xml()
+    model = mujoco.MjModel.from_xml_path(str(compile_path))
+    return model, _dump_mjcf(model)
+
+
 def _compile_mjcf(
     urdf_path: Path, search_paths: list[Path],
 ) -> tuple[mujoco.MjModel, str]:
@@ -510,7 +605,9 @@ def _compile_mjcf(
     Mesh paths are repaired via :func:`hhtools.robot.urdf_normalize.ensure_urdf_meshes_resolvable`
     (bare ``link.STL`` → ``meshes/link.STL``, ``meshdir`` doubling, etc.) before
     MuJoCo loads the file.  When the preset directory is writable the fixed URDF
-    is persisted so the next load does not repeat the repair.
+    is persisted so the next load does not repeat the repair; when read-only,
+    the repaired copy is staged in the system tempdir with an absolute
+    ``meshdir`` pointing back to ``urdf_path.parent``.
     """
     import os
     import tempfile
@@ -523,53 +620,55 @@ def _compile_mjcf(
 
     dirs = list(search_paths) if search_paths else default_mesh_search_dirs(urdf_path)
     urdf_dir = urdf_path.parent
-    needs_persist = urdf_needs_persisted_fixes(urdf_path)
 
-    # URDFs already normalised on disk (e.g. after web ingest) must compile in
-    # place — a temp copy under /tmp breaks relative mesh paths like meshes/Foo.STL.
-    if not needs_persist:
-        ensure_urdf_meshes_resolvable(urdf_path, search_dirs=dirs)
-        model = mujoco.MjModel.from_xml_path(str(urdf_path))
-        return model, _dump_mjcf(model)
+    with _MJCF_COMPILE_LOCK:
+        needs_persist = urdf_needs_persisted_fixes(urdf_path)
 
-    persist_target: Path | None = urdf_path
-    try:
-        probe = urdf_dir / ".hhtools_write_test"
-        probe.write_text("", encoding="utf-8")
-        probe.unlink()
-    except OSError:
-        persist_target = None
+        # URDFs already normalised on disk (e.g. after web ingest) must compile in
+        # place — a temp copy under /tmp breaks relative mesh paths like meshes/Foo.STL.
+        if not needs_persist:
+            ensure_urdf_meshes_resolvable(urdf_path, search_dirs=dirs)
+            return _compile_urdf_file(urdf_path)
 
-    fd, tmp = tempfile.mkstemp(
-        prefix=f"hhtools_urdf_{urdf_path.stem}_",
-        suffix=".urdf",
-        dir=str(urdf_dir),
-    )
-    os.close(fd)
-    tmp_path = Path(tmp)
-    try:
-        ensure_urdf_meshes_resolvable(
-            urdf_path,
-            search_dirs=dirs,
-            output_path=tmp_path,
+        persist_target: Path | None = urdf_path
+        try:
+            probe = urdf_dir / ".hhtools_write_test"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink()
+        except OSError:
+            persist_target = None
+
+        fd, tmp = tempfile.mkstemp(
+            prefix=f"hhtools_urdf_{urdf_path.stem}_",
+            suffix=".urdf",
+            dir=str(urdf_dir) if persist_target is not None else None,
         )
-        if persist_target is not None and persist_target != tmp_path:
-            try:
-                tmp_path.replace(persist_target)
-            except OSError:
-                compile_path = tmp_path
+        os.close(fd)
+        tmp_path = Path(tmp)
+        try:
+            ensure_urdf_meshes_resolvable(
+                urdf_path,
+                search_dirs=dirs,
+                output_path=tmp_path,
+            )
+            if persist_target is not None and persist_target != tmp_path:
+                try:
+                    tmp_path.replace(persist_target)
+                except OSError:
+                    compile_path = tmp_path
+                else:
+                    compile_path = persist_target
             else:
-                compile_path = persist_target
-        else:
-            compile_path = tmp_path
-        model = mujoco.MjModel.from_xml_path(str(compile_path))
-        return model, _dump_mjcf(model)
-    finally:
-        if tmp_path.is_file() and tmp_path != urdf_path:
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+                if tmp_path.parent.resolve() != urdf_dir.resolve():
+                    _absolutize_temp_urdf_meshdir(tmp_path, urdf_dir)
+                compile_path = tmp_path
+            return _compile_urdf_file(compile_path)
+        finally:
+            if tmp_path.is_file() and tmp_path != urdf_path:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
 
 def _dump_mjcf(model: mujoco.MjModel) -> str:

@@ -934,3 +934,192 @@ def test_shoulder_guard_includes_the_flat_floor(
     np.testing.assert_allclose(
         seen["gap_fn"](lowered)[:, : len(floor)], gaps[:, : len(floor)] - 0.05, atol=1e-5
     )
+
+
+def test_object_sdf_cache_is_thread_safe(monkeypatch) -> None:
+    import threading
+
+    from hhtools.retarget.frax_backend import objects as obj_mod
+
+    monkeypatch.setattr(obj_mod, "_CACHE", type(obj_mod._CACHE)())
+    monkeypatch.setattr(obj_mod, "_MAX_CACHED_SDFS", 4)
+
+    errors: list[Exception] = []
+    barrier = threading.Barrier(8)
+
+    def worker(tid: int) -> None:
+        try:
+            barrier.wait()
+            for k in range(12):
+                size = 0.20 + 0.02 * ((tid + k) % 6)
+                sdf = build_object_sdf(_object(extents=(size, 0.2, 0.2)), 1.0, dx=0.02)
+                assert sdf.values.ndim == 3
+        except Exception as err:  # noqa: BLE001
+            errors.append(err)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    assert len(obj_mod._CACHE) <= 4
+
+
+def test_object_sdf_shape_bucketing_reuses_shape_and_preserves_accuracy(tmp_path) -> None:
+    size = np.array([0.30, 0.24, 0.16])
+    mesh_path = _write_box_obj(tmp_path / "bucketed.obj", size)
+    obj = _object(mesh_path, scale=1.0)
+
+    sdf_a = build_object_sdf(obj, 0.96, dx=0.01, pad=0.08, shape_bucket=16)
+    sdf_b = build_object_sdf(obj, 1.00, dx=0.01, pad=0.08, shape_bucket=16)
+    sdf_raw = build_object_sdf(obj, 1.00, dx=0.01, pad=0.08, shape_bucket=1)
+
+    assert all(dim % 16 == 0 for dim in sdf_a.values.shape)
+    assert sdf_a.values.shape == sdf_b.values.shape
+    assert sdf_b.valid_shape == sdf_raw.values.shape
+
+    rng = np.random.default_rng(7)
+    # Sample across interior, near-surface, padded high-index tail, and far field.
+    pts = rng.uniform(-0.45, 0.55, (500, 3))
+    d_b, n_b = sdf_b.distance_and_normal(pts)
+    d_raw, n_raw = sdf_raw.distance_and_normal(pts)
+    np.testing.assert_allclose(d_b, d_raw, atol=1e-6)
+    np.testing.assert_allclose(n_b, n_raw, atol=1e-6)
+
+    d_j_b, n_j_b = object_distance_rows(sdf_b.as_ref(), jnp.asarray(pts), np.zeros(3), np.eye(3))
+    d_j_r, n_j_r = object_distance_rows(sdf_raw.as_ref(), jnp.asarray(pts), np.zeros(3), np.eye(3))
+    np.testing.assert_allclose(np.asarray(d_j_b), np.asarray(d_j_r), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(n_j_b), np.asarray(n_j_r), atol=1e-6)
+
+
+def test_object_gap_fn_reuses_compiled_kernel_and_bounds_cache(monkeypatch) -> None:
+    from hhtools.retarget.frax_backend import scene_pipeline as sp
+
+    monkeypatch.setattr(sp, "_OBJECT_GAP_CACHE", type(sp._OBJECT_GAP_CACHE)())
+    monkeypatch.setattr(sp, "_MAX_CACHED_OBJECT_GAP_KERNELS", 2)
+
+    sdf_small = build_object_sdf(_object(extents=(0.2, 0.2, 0.2)), 1.0, dx=0.02, shape_bucket=16)
+    radii = np.full(3, 0.02)
+
+    # Two independent _object_gap_fn closures with different frame counts in the same bucket (64)
+    # must reuse a single compiled kernel instead of recompiling per clip.
+    gap_5 = _object_gap_fn(
+        [sdf_small], np.zeros((5, 1, 3)), np.tile(np.eye(3), (5, 1, 1, 1)), radii
+    )
+    gap_12 = _object_gap_fn(
+        [sdf_small], np.zeros((12, 1, 3)), np.tile(np.eye(3), (12, 1, 1, 1)), radii
+    )
+    out_5 = gap_5(np.zeros((5, 3, 3)))
+    assert len(sp._OBJECT_GAP_CACHE) == 1
+    first_kernel = next(iter(sp._OBJECT_GAP_CACHE.values()))
+    out_12 = gap_12(np.zeros((12, 3, 3)))
+    assert out_5.shape == (5, 3)
+    assert out_12.shape == (12, 3)
+    assert len(sp._OBJECT_GAP_CACHE) == 1
+    assert next(iter(sp._OBJECT_GAP_CACHE.values())) is first_kernel
+
+    # Additional distinct sphere counts/shapes trigger LRU eviction at the cache cap.
+    for n_spheres in (4, 5):
+        r = np.full(n_spheres, 0.02)
+        g = _object_gap_fn([sdf_small], np.zeros((3, 1, 3)), np.tile(np.eye(3), (3, 1, 1, 1)), r)
+        assert g(np.zeros((3, n_spheres, 3))).shape == (3, n_spheres)
+    assert len(sp._OBJECT_GAP_CACHE) == 2
+
+
+def test_box_sdf_shape_bucketing_keeps_exact_conservative_far_field() -> None:
+    """Bucketed box SDFs preserve ``valid_shape == raw_shape`` for exact far-field distance."""
+    obj = _object(extents=(0.2, 0.2, 0.2))
+    raw = build_object_sdf(obj, 1.0, dx=0.02, pad=0.08, shape_bucket=1)
+    buk = build_object_sdf(obj, 1.0, dx=0.02, pad=0.08, shape_bucket=16)
+    assert buk.valid_shape == raw.values.shape
+    assert all(dim % 16 == 0 for dim in buk.values.shape)
+
+    # Include points inside the padded tail beyond the raw grid top.
+    pts = np.array(
+        [
+            [0.21, 0.13, 0.13],
+            [0.25, 0.22, 0.0],
+            [0.05, 0.08, 0.09],
+            [-0.12, 0.0, 0.18],
+        ],
+        dtype=np.float64,
+    )
+    d_r, n_r = raw.distance_and_normal(pts)
+    d_b, n_b = buk.distance_and_normal(pts)
+    np.testing.assert_allclose(d_b, d_r, atol=1e-12)
+    np.testing.assert_allclose(n_b, n_r, atol=1e-12)
+
+
+def test_object_sdf_and_gap_caches_deduplicate_concurrent_first_builds(monkeypatch) -> None:
+    """Concurrent misses on the same key build the SDF and gap kernel only once."""
+    import threading
+    import time
+
+    from hhtools.retarget.frax_backend import objects as obj_mod
+    from hhtools.retarget.frax_backend import scene_pipeline as sp
+
+    monkeypatch.setattr(obj_mod, "_CACHE", type(obj_mod._CACHE)())
+    monkeypatch.setattr(obj_mod, "_INFLIGHT", {})
+    monkeypatch.setattr(sp, "_OBJECT_GAP_CACHE", type(sp._OBJECT_GAP_CACHE)())
+    monkeypatch.setattr(sp, "_OBJECT_GAP_INFLIGHT", {})
+
+    real_build_box = obj_mod._build_box
+    build_calls = {"n": 0}
+    lock = threading.Lock()
+
+    def counted_box(*args, **kwargs):
+        time.sleep(0.03)
+        with lock:
+            build_calls["n"] += 1
+        return real_build_box(*args, **kwargs)
+
+    monkeypatch.setattr(obj_mod, "_build_box", counted_box)
+    obj = _object(extents=(0.24, 0.24, 0.24))
+    barrier = threading.Barrier(4)
+    results: list[object] = []
+
+    def worker() -> None:
+        barrier.wait()
+        sdf = build_object_sdf(obj, 1.0, dx=0.02, shape_bucket=16)
+        with lock:
+            results.append(sdf)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert build_calls["n"] == 1
+    assert len(results) == 4
+    assert all(r is results[0] for r in results)
+
+
+def test_scene_pipeline_rejects_empty_object_track_and_preserves_config_positions(
+    toy, calibration, synthetic_terrain_motion
+) -> None:
+    import dataclasses
+
+    from hhtools.core.scene import SceneObject
+
+    # object_grid_bucket must stay after existing fields so positional args keep their meaning.
+    field_names = [f.name for f in dataclasses.fields(FraxSceneConfig)]
+    assert field_names.index("object_grid_bucket") > field_names.index("object_snap_tolerance")
+    assert FraxSceneConfig().object_hand_points is True
+
+    empty_obj = SceneObject(
+        name="empty_box",
+        positions=np.zeros((0, 3), dtype=np.float64),
+        quaternions=np.zeros((0, 4), dtype=np.float64),
+        extents=np.full(3, 0.2),
+        mesh_path="",
+    )
+    motion = dataclasses.replace(
+        _carry_motion(synthetic_terrain_motion),
+        objects=[empty_obj],
+    )
+    pipe = _pipeline(toy, motion, calibration)
+    with pytest.raises(ValueError, match="empty or mismatched"):
+        pipe.run(motion)

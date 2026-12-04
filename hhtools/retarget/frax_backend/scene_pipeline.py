@@ -62,6 +62,7 @@ from hhtools.retarget.frax_backend.pipeline import (  # noqa: E402
     _frax_version,
     _pad_frames,
     _regularization,
+    _release_evicted_executables,
     _rotation_matrices,
     _WeightedFrameTask,
 )
@@ -93,8 +94,19 @@ _IDENTITY_QUAT_TOL = 0.01
 
 #: Horizontal speed cap (m/s) of a foot that is not planted: never binding.
 _FREE_FOOT_SPEED = 1e3
+#: Reference frame rate (Hz) for ``foot_sticking_velocity_threshold`` and
+#: ``foot_sticking_tolerance`` so physical speed limits stay identical across frame rates.
+_STICK_REF_FPS = 30.0
+#: Frame-0 convergence line-search floor (matching ``frax.ik.solver.MIN_STEP_RATIO``)
+#: and active-set plateau stopping tolerances (at ``step <= 1e-4`` rad on a constrained
+#: face, relative cost drop is ``O(step)`` ~ ``1e-5``–``1e-4``).
+_CONVERGE_MIN_STEP_RATIO = 1e-3
+_CONVERGE_PLATEAU_STEP = 1e-4
+_CONVERGE_PLATEAU_REL_COST = 1e-4
 
 _MAX_CACHED_SCENE_SOLVERS = 16
+_MAX_COMPILED_PER_SCENE_SOLVER = 8
+_MAX_CACHED_OBJECT_GAP_KERNELS = 64
 
 _LOG = logging.getLogger(__name__)
 
@@ -130,9 +142,12 @@ class FraxSceneConfig:
             cells and clipped to 2..12 cells each side; a sphere moving farther than that in one
             solver step could cross a wall unseen.
         foot_sticking: Hold planted feet in place horizontally.
-        foot_sticking_tolerance: Allowed XY drift per frame of a planted foot (m).
-        foot_sticking_velocity_threshold: Source foot XY move per frame below which the foot
-            counts as planted (m).
+        foot_sticking_tolerance: Allowed XY drift per 30 Hz frame of a planted foot (m);
+            scaled to physical speed (``tolerance * 30`` m/s) so higher-framerate clips
+            enforce the same drift rate.
+        foot_sticking_velocity_threshold: Source foot XY move per 30 Hz frame below which
+            the foot counts as planted (m); scaled to physical speed (``threshold * 30`` m/s)
+            so higher-framerate captures (e.g. 90/120 fps) do not falsely pin swing feet.
         substeps: QP steps per frame, each re-linearised.
         terrain_snap: If every terrain-constrained sphere (feet, hands, knees, ...) stays clear
             of the terrain in every frame, lower the clip by the smallest straight-down
@@ -181,6 +196,16 @@ class FraxSceneConfig:
             is left where it is (it presses the hand against the object) unless
             ``object_contact_push_out``.  The hand tip of rp1 lies about 2 cm beyond the hand
             mesh, so a tip on the surface leaves the mesh that far off.
+        terrain_hand_points: Also keep ``terrain_points_per_body`` sampled surface points of
+            every hand/wrist collision geometry out of the terrain (same farthest-point sampling
+            used for objects), eliminating hand-mesh penetration where wrist collision spheres
+            underfill the mesh (e.g. vaults and climbs).
+        terrain_point_margin: Extra clearance (m) added on top of ``terrain_margin`` for terrain
+            hand surface points (must be non-negative).
+        terrain_points_per_body: Surface points sampled per hand body for the terrain barrier.
+        terrain_point_rows: Dedicated lowest-barrier row budget for terrain hand surface points,
+            separate from ``terrain_rows`` so hand contacts on a block never evict foot or body
+            sphere rows.
     """
 
     position_weight: float = 0.5
@@ -210,10 +235,27 @@ class FraxSceneConfig:
     object_contact_min_frames: int = 3
     object_contact_ramp_s: float = 0.15
     object_snap_tolerance: float = 0.002
+    object_grid_bucket: int = 16
+    terrain_hand_points: bool = True
+    terrain_point_margin: float = 0.0
+    terrain_points_per_body: int = 16
+    terrain_point_rows: int = 16
 
     def __post_init__(self) -> None:
         if self.substeps < 1:
             raise ValueError(f"substeps must be >= 1, got {self.substeps}")
+        if self.terrain_margin < 0.0:
+            raise ValueError(f"terrain_margin must be >= 0, got {self.terrain_margin}")
+        if self.terrain_point_margin < 0.0:
+            raise ValueError(f"terrain_point_margin must be >= 0, got {self.terrain_point_margin}")
+        if self.terrain_rows < 1:
+            raise ValueError(f"terrain_rows must be >= 1, got {self.terrain_rows}")
+        if self.terrain_point_rows < 1:
+            raise ValueError(f"terrain_point_rows must be >= 1, got {self.terrain_point_rows}")
+        if self.terrain_points_per_body < 0:
+            raise ValueError(
+                f"terrain_points_per_body must be >= 0, got {self.terrain_points_per_body}"
+            )
 
     def with_overrides(self, **overrides: Any) -> FraxSceneConfig:
         """Return a copy with ``overrides`` applied (unknown keys rejected)."""
@@ -409,8 +451,68 @@ def _flat_floor_gaps(centres: NDArray, radii: NDArray) -> NDArray:
     return np.asarray(centres, dtype=np.float64)[..., 2] - np.asarray(radii, dtype=np.float64)
 
 
+_OBJECT_GAP_CACHE: OrderedDict[tuple, Any] = OrderedDict()
+_OBJECT_GAP_INFLIGHT: dict[tuple, threading.Event] = {}
+
+
+def _pad_axis0(arr: NDArray, length: int) -> NDArray:
+    n = arr.shape[0]
+    if n >= length:
+        return arr
+    return np.concatenate([arr, np.repeat(arr[-1:], length - n, axis=0)], axis=0)
+
+
+def _compiled_object_dist_kernel(
+    ref: dict[str, NDArray],
+    sample: Any,
+    pos: Any,
+    rot: Any,
+) -> Any:
+    """Single-object distance kernel shared by spheres and hand points (single-flight LRU)."""
+    args = (ref, sample, pos, rot)
+    leaves, tree = jax.tree.flatten(args)
+    key = (tree, tuple((x.shape, x.dtype) for x in leaves))
+    while True:
+        with _CACHE_LOCK:
+            fn = _OBJECT_GAP_CACHE.get(key)
+            if fn is not None:
+                _OBJECT_GAP_CACHE.move_to_end(key)
+                return fn
+            waiter = _OBJECT_GAP_INFLIGHT.get(key)
+            if waiter is None:
+                waiter = threading.Event()
+                _OBJECT_GAP_INFLIGHT[key] = waiter
+                break
+        waiter.wait()
+    try:
+        jitted = jax.jit(
+            lambda r, pts, p, rot_m: jax.vmap(
+                lambda pt, pi, ri: object_distance_rows(r, pt, pi, ri)[0]
+            )(pts, p, rot_m)
+        )
+        compiled = jitted.lower(*args).compile()
+        with _CACHE_LOCK:
+            _OBJECT_GAP_CACHE[key] = compiled
+            evicted = False
+            while len(_OBJECT_GAP_CACHE) > _MAX_CACHED_OBJECT_GAP_KERNELS:
+                _OBJECT_GAP_CACHE.popitem(last=False)
+                evicted = True
+            if evicted:
+                _release_evicted_executables()
+        return compiled
+    finally:
+        with _CACHE_LOCK:
+            _OBJECT_GAP_INFLIGHT.pop(key, None)
+            waiter.set()
+
+
 def _object_gap_fn(
-    sdfs: list[ObjectSDF], pos: NDArray, rot: NDArray, radii: NDArray
+    sdfs: list[ObjectSDF],
+    pos: NDArray,
+    rot: NDArray,
+    radii: NDArray,
+    *,
+    frame_bucket: int = 64,
 ) -> Callable[..., NDArray]:
     """``gap(centres, points=None)``: ``d - r`` (m) of every sphere and ``d`` of every point.
 
@@ -421,24 +523,41 @@ def _object_gap_fn(
     minimum is for reporting.
     """
     refs = [s.as_ref() for s in sdfs]
-    pos_j, rot_j = jnp.asarray(pos), jnp.asarray(rot)
-    radii_j = jnp.asarray(radii)
-
-    @jax.jit
-    def gap(centres, points):
-        def frame(c, pt, p, r):
-            parts = []
-            for k, ref in enumerate(refs):
-                parts.append(object_distance_rows(ref, c, p[k], r[k])[0] - radii_j)
-                if pt is not None:
-                    parts.append(object_distance_rows(ref, pt, p[k], r[k])[0])
-            return jnp.concatenate(parts)
-
-        return jax.vmap(frame)(jnp.asarray(centres), points, pos_j, rot_j)
+    pos_arr = np.asarray(pos, dtype=np.float64)
+    rot_arr = np.asarray(rot, dtype=np.float64)
+    radii_arr = np.asarray(radii, dtype=np.float64)
+    T = int(pos_arr.shape[0])
+    bucket = max(1, int(frame_bucket))
+    padded_len = max(bucket, -(-T // bucket) * bucket) if T > 0 else 0
+    if T > 0:
+        padded_pos = _pad_axis0(pos_arr, padded_len)
+        padded_rot = _pad_axis0(rot_arr, padded_len)
+        pos_per_obj = [jnp.asarray(padded_pos[:, k], dtype=jnp.float64) for k in range(len(refs))]
+        rot_per_obj = [jnp.asarray(padded_rot[:, k], dtype=jnp.float64) for k in range(len(refs))]
+    else:
+        pos_per_obj, rot_per_obj = [], []
 
     def call(centres, points=None):
-        pts = None if points is None else jnp.asarray(points)
-        return np.asarray(gap(centres, pts))
+        c_arr = np.asarray(centres, dtype=np.float64)
+        p_arr = None if points is None else np.asarray(points, dtype=np.float64)
+        if c_arr.shape[0] != T:
+            raise ValueError(f"centres length {c_arr.shape[0]} != object track length {T}")
+        if p_arr is not None and p_arr.shape[0] != T:
+            raise ValueError(f"points length {p_arr.shape[0]} != object track length {T}")
+        n_s = int(c_arr.shape[1]) if c_arr.ndim >= 2 else 0
+        n_p = 0 if p_arr is None else int(p_arr.shape[1])
+        if T == 0 or not refs or (n_s + n_p) == 0:
+            return np.zeros((T, len(refs) * (n_s + n_p)), dtype=np.float64)
+        combined = c_arr if (p_arr is None or n_p == 0) else np.concatenate([c_arr, p_arr], axis=1)
+        pts_pad = jnp.asarray(_pad_axis0(combined, padded_len), dtype=jnp.float64)
+        parts = []
+        for k, ref in enumerate(refs):
+            fn = _compiled_object_dist_kernel(ref, pts_pad, pos_per_obj[k], rot_per_obj[k])
+            dist = np.asarray(fn(ref, pts_pad, pos_per_obj[k], rot_per_obj[k]))[:T].copy()
+            if n_s > 0:
+                dist[:, :n_s] -= radii_arr
+            parts.append(dist)
+        return np.concatenate(parts, axis=1)
 
     return call
 
@@ -525,6 +644,99 @@ def _rigid_fit(a: NDArray, b: NDArray) -> tuple[NDArray, NDArray]:
     return R, cb - R @ ca
 
 
+def _foot_sticking_schedule(
+    target_xy: NDArray,
+    fps: float,
+    *,
+    velocity_threshold: float,
+    tolerance: float,
+    substeps: int,
+) -> tuple[NDArray[np.bool_], NDArray[np.float64]]:
+    """Per-frame planted-foot mask and XY speed cap (m/s per substep), scaled to physical speed.
+
+    ``velocity_threshold`` and ``tolerance`` are specified in metres per 30 Hz frame so a clip
+    recorded at 60/90/120 fps uses the same physical speed limits as a 30 fps clip.  Above
+    30 Hz, horizontal speed is evaluated over a ~1/30 s lookback window
+    (``span = round(fps / 30)`` frames) so single-frame mocap jitter is not amplified by ``fps``.
+    """
+    t_len, n_feet = int(target_xy.shape[0]), int(target_xy.shape[1])
+    planted = np.zeros((t_len, n_feet), dtype=bool)
+    safe_fps = max(float(fps), 1e-6)
+    if t_len > 1 and n_feet > 0:
+        span = max(1, int(round(safe_fps / _STICK_REF_FPS)))
+        thresh_mps = float(velocity_threshold) * _STICK_REF_FPS
+        idx = np.arange(1, t_len, dtype=np.int64)
+        prev = np.maximum(idx - span, 0)
+        dt_window = (idx - prev).astype(np.float64)[:, None] / safe_fps
+        speed_xy = np.linalg.norm(target_xy[idx] - target_xy[prev], axis=-1) / dt_window
+        planted[1:] = speed_xy <= thresh_mps
+    cap_mps = float(tolerance) * _STICK_REF_FPS / max(1, int(substeps))
+    speed_cap = np.where(planted, cap_mps, _FREE_FOOT_SPEED)
+    return planted, speed_cap
+
+
+def _converge_first_frame(solver: DiffIKSolver, q0, ref, max_iters: int, dt_max: float, tol: float):
+    """Converge differential IK on frame 0, stopping cleanly on active-set plateaus.
+
+    Mirrors ``DiffIKSolver.converge``'s backtracking line search and additionally stops once
+    an accepted step moves less than ``_CONVERGE_PLATEAU_STEP`` rad with relative cost drop
+    under ``_CONVERGE_PLATEAU_REL_COST``.  Returns ``(state, iters, converged)``, where
+    ``converged`` is ``True`` only when stationarity (``tol``) or the active-set plateau is
+    reached on a finite cost (never when line search stalls or cost is non-finite).
+    """
+    state0 = solver.init(q0)
+    state0, ref = jax.lax.stop_gradient((state0, ref))
+    robot = solver.robot
+    v0, ws0, info0 = solver.solve(state0.q, ref, state0.qp_warm_start)
+    dt0 = jnp.asarray(dt_max, dtype=state0.q.dtype)
+    dt_min = _CONVERGE_MIN_STEP_RATIO * dt0
+
+    def cond(carry):
+        *_, i, done, _conv = carry
+        return (~done) & (i < max_iters)
+
+    def body(carry):
+        q, v, ws, cost, dt, i, _, _ = carry
+        q_new = robot.integrate(q, v, dt)
+        v_new, ws_new, info = solver.solve(q_new, ref, ws)
+        finite = jnp.isfinite(info.cost) & jnp.isfinite(cost)
+        accept = finite & (info.cost < cost)
+        cost_drop = cost - info.cost
+        step_mag = jnp.max(jnp.abs(v)) * dt
+        hit_tol = accept & (jnp.max(jnp.abs(v_new)) <= tol)
+        hit_plateau = (
+            accept
+            & (step_mag <= _CONVERGE_PLATEAU_STEP)
+            & (cost_drop <= _CONVERGE_PLATEAU_REL_COST * jnp.maximum(jnp.abs(cost), 1.0))
+        )
+        q, v, ws, cost = jax.tree.map(
+            lambda new, old: jnp.where(accept, new, old),
+            (q_new, v_new, ws_new, info.cost),
+            (q, v, ws, cost),
+        )
+        dt = jnp.where(accept, jnp.minimum(2.0 * dt, dt0), 0.5 * dt)
+        converged = hit_tol | hit_plateau
+        stalled = (~jnp.isfinite(cost)) | (dt < dt_min)
+        done = converged | stalled
+        return q, v, ws, cost, dt, i + 1, done, converged
+
+    init_finite = jnp.isfinite(info0.cost)
+    init_conv = init_finite & (jnp.max(jnp.abs(v0)) <= tol)
+    init_done = init_conv | (~init_finite)
+    carry = (
+        state0.q,
+        v0,
+        ws0,
+        info0.cost,
+        dt0,
+        jnp.asarray(0, dtype=jnp.int32),
+        init_done,
+        init_conv,
+    )
+    q, _, ws, _, _, iters, _done, converged = jax.lax.while_loop(cond, body, carry)
+    return type(state0)(q=q, qp_warm_start=ws), iters, converged
+
+
 # ---------------------------------------------------------------------------
 # Compiled solver
 # ---------------------------------------------------------------------------
@@ -540,8 +752,9 @@ class _SceneSolver:
     points_fn: Callable[[Any], Any]
     floor_fn: Callable[[Any], Any] | None
     sphere_fn: Callable[[Any], Any] | None = None  # all collision spheres, (T, S, 3)
-    hand_points_fn: Callable[[Any], Any] | None = None  # hand surface points, (T, H, 3)
-    compiled: dict[tuple, Any] = field(default_factory=dict)
+    hand_points_fn: Callable[[Any], Any] | None = None  # object hand surface points, (T, H, 3)
+    terrain_hand_points_fn: Callable[[Any], Any] | None = None  # terrain hand points, (T, Ht, 3)
+    compiled: OrderedDict[tuple, Any] = field(default_factory=OrderedDict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def compiled_for(self, frames, static, q0) -> tuple[Any, float]:
@@ -551,11 +764,18 @@ class _SceneSolver:
         with self.lock:
             fn = self.compiled.get(key)
             if fn is not None:
+                self.compiled.move_to_end(key)
                 return fn, 0.0
             start = time.perf_counter()
             fn = self.solve.lower(frames, static, q0).compile()
             elapsed = time.perf_counter() - start
             self.compiled[key] = fn
+            evicted = False
+            while len(self.compiled) > _MAX_COMPILED_PER_SCENE_SOLVER:
+                self.compiled.popitem(last=False)
+                evicted = True
+            if evicted:
+                _release_evicted_executables()
             return fn, elapsed
 
 
@@ -579,6 +799,8 @@ def _build_scene_solver(
     hand_joints: list[int] | None = None,
     hand_offsets: NDArray | None = None,
     hand_sphere_joints: tuple[int, ...] = (),
+    terrain_hand_joints: list[int] | None = None,
+    terrain_hand_offsets: NDArray | None = None,
 ) -> _SceneSolver:
     robot = model.robot
     gain = float(fps)
@@ -621,7 +843,17 @@ def _build_scene_solver(
         )
     ]
     names = ["joint_limits" + ("" if v_max is None else "+velocity")]
+    terrain_hand_joints = list(terrain_hand_joints or [])
     if has_terrain and model.has_collision and model.floor_sphere_idxs:
+        terrain_hand_kwargs: dict[str, Any] = {}
+        if terrain_hand_joints:
+            terrain_hand_kwargs = {
+                "point_joints": terrain_hand_joints,
+                "point_offsets": terrain_hand_offsets,
+                "point_margin": float(scene_config.terrain_margin)
+                + float(scene_config.terrain_point_margin),
+                "point_max_rows": int(scene_config.terrain_point_rows),
+            }
         constraints.append(
             TerrainConstraint(
                 robot,
@@ -630,6 +862,7 @@ def _build_scene_solver(
                 gain=gain,
                 margin=float(scene_config.terrain_margin),
                 window=terrain_window,
+                **terrain_hand_kwargs,
             )
         )
         names.append("terrain")
@@ -704,8 +937,8 @@ def _build_scene_solver(
 
         first = jax.tree.map(lambda x: x[0], frames)
         rest = jax.tree.map(lambda x: x[1:], frames)
-        state, init_iters = solver.converge(
-            solver.init(q0), ref_of(first), max_iters, dt, 1e-3 * fps
+        state, init_iters, init_converged = _converge_first_frame(
+            solver, q0, ref_of(first), max_iters, dt, 1e-3 * fps
         )
 
         def body(state, frame):
@@ -715,7 +948,7 @@ def _build_scene_solver(
             return state, (state.q, info)
 
         _, (q, infos) = jax.lax.scan(body, state, rest)
-        return jnp.concatenate([state.q[None], q]), infos, init_iters
+        return jnp.concatenate([state.q[None], q]), infos, init_iters, init_converged
 
     pj = np.asarray(point_joints)
     po = np.asarray(point_offsets, dtype=float)[:, :3, 3]
@@ -752,6 +985,17 @@ def _build_scene_solver(
 
         hand_points_fn = jax.jit(jax.vmap(hand_points))
 
+    terrain_hand_points_fn = None
+    if terrain_hand_joints:
+        thj = np.asarray(terrain_hand_joints)
+        tho = np.asarray(terrain_hand_offsets, dtype=float)[:, :3, 3]
+
+        def terrain_hand_points(q):
+            tfs = robot.joint_to_world_transforms(q)[thj]
+            return jnp.einsum("pab,pb->pa", tfs[:, :3, :3], tho) + tfs[:, :3, 3]
+
+        terrain_hand_points_fn = jax.jit(jax.vmap(terrain_hand_points))
+
     return _SceneSolver(
         ik=solver,
         solve=jax.jit(solve),
@@ -760,6 +1004,7 @@ def _build_scene_solver(
         floor_fn=floor_fn,
         sphere_fn=sphere_fn,
         hand_points_fn=hand_points_fn,
+        terrain_hand_points_fn=terrain_hand_points_fn,
     )
 
 
@@ -859,6 +1104,8 @@ class FraxScenePipeline:
         hand_joints=(),
         hand_offsets=None,
         hand_sphere_joints=(),
+        terrain_hand_joints=(),
+        terrain_hand_offsets=None,
     ) -> _SceneSolver:
         model = self.frax_model
         key = (
@@ -877,6 +1124,8 @@ class FraxScenePipeline:
             tuple(hand_joints),
             () if not len(hand_joints) else _offset_key(hand_offsets),
             tuple(hand_sphere_joints),
+            tuple(terrain_hand_joints),
+            () if not len(terrain_hand_joints) else _offset_key(terrain_hand_offsets),
         )
         with _CACHE_LOCK:
             solver = _SCENE_SOLVER_CACHE.get(key)
@@ -899,6 +1148,8 @@ class FraxScenePipeline:
                 hand_joints=list(hand_joints),
                 hand_offsets=hand_offsets,
                 hand_sphere_joints=tuple(hand_sphere_joints),
+                terrain_hand_joints=list(terrain_hand_joints),
+                terrain_hand_offsets=terrain_hand_offsets,
             )
             _SCENE_SOLVER_CACHE[key] = solver
             while len(_SCENE_SOLVER_CACHE) > _MAX_CACHED_SCENE_SOLVERS:
@@ -1020,7 +1271,13 @@ class FraxScenePipeline:
             )
             for k, ob in enumerate(motion.objects):
                 tic = time.perf_counter()
-                sdf = build_object_sdf(ob, st.smpl_scale, dx=float(cfg.object_grid_dx), pad=pad)
+                sdf = build_object_sdf(
+                    ob,
+                    st.smpl_scale,
+                    dx=float(cfg.object_grid_dx),
+                    pad=pad,
+                    shape_bucket=int(cfg.object_grid_bucket),
+                )
                 object_build_s.append(round(time.perf_counter() - tic, 3))
                 object_sdfs.append(sdf)
                 static[f"object_sdf_{k}"] = sdf.as_ref()
@@ -1035,6 +1292,12 @@ class FraxScenePipeline:
             for k, ob in enumerate(motion.objects):
                 p = np.asarray(ob.positions, dtype=np.float64)
                 q = np.asarray(ob.quaternions, dtype=np.float64)
+                if len(p) == 0 or len(q) == 0 or len(q) < len(p):
+                    raise ValueError(
+                        f"object {k} ({getattr(ob, 'name', '')!r}) has empty or mismatched "
+                        f"trajectory (positions={len(p)}, quaternions={len(q)}); "
+                        "fix or drop the object track before retargeting"
+                    )
                 if not (np.isfinite(p).all() and np.isfinite(q).all()):
                     raise ValueError(
                         f"object {k} ({getattr(ob, 'name', '')!r}) has non-finite positions or "
@@ -1073,6 +1336,19 @@ class FraxScenePipeline:
                     fps=fps,
                 )
 
+        terrain_hand_joints: list[int] = []
+        terrain_hand_offsets = np.zeros((0, 4, 4))
+        if (
+            grid is not None
+            and cfg.terrain_hand_points
+            and int(cfg.terrain_points_per_body) > 0
+            and model.has_collision
+            and model.floor_sphere_idxs
+        ):
+            t_hand_pts = hand_surface_points(scene.model, int(cfg.terrain_points_per_body))
+            if t_hand_pts:
+                terrain_hand_joints, terrain_hand_offsets = self._frames_for(scene, t_hand_pts)
+
         # ---- per-frame reference data ----
         frames: dict[str, NDArray] = {
             "pos": targets,
@@ -1098,18 +1374,16 @@ class FraxScenePipeline:
         has_stick = bool(cfg.foot_sticking and foot_idx)
         stick_frames = 0
         if has_stick:
-            # Planted: the pinned point's own target barely moved in this frame.
-            target_xy = targets[:, foot_idx, :2]
-            planted = np.zeros((T, len(foot_idx)), dtype=bool)
-            planted[1:] = (
-                np.linalg.norm(np.diff(target_xy, axis=0), axis=-1)
-                <= cfg.foot_sticking_velocity_threshold
+            # Planted: the pinned point's own target barely moved (physical XY speed, scaled
+            # to 30 Hz reference so 60/90/120 fps captures behave identically to 30 fps).
+            planted, frames["foot_speed_cap"] = _foot_sticking_schedule(
+                targets[:, foot_idx, :2],
+                fps,
+                velocity_threshold=float(cfg.foot_sticking_velocity_threshold),
+                tolerance=float(cfg.foot_sticking_tolerance),
+                substeps=int(cfg.substeps),
             )
             stick_frames = int(planted.any(axis=1).sum())
-            # Metres per frame -> solver speed (m/s per substep); free feet are uncapped.
-            frames["foot_speed_cap"] = np.where(
-                planted, cfg.foot_sticking_tolerance * fps / cfg.substeps, _FREE_FOOT_SPEED
-            )
 
         bucket = max(1, int(self.frax_config.frame_bucket))
         padded_len = max(bucket, -(-T // bucket) * bucket)
@@ -1132,6 +1406,8 @@ class FraxScenePipeline:
             hand_joints,
             hand_offsets,
             hand_sphere_joints,
+            terrain_hand_joints,
+            terrain_hand_offsets,
         )
         q0 = self._initial_q(
             points,
@@ -1148,11 +1424,12 @@ class FraxScenePipeline:
         stage("mpc", 0, T)
         fn, compile_s = solver.compiled_for(padded, static, q0)
         start = time.perf_counter()
-        q_all, infos, init_iters = fn(padded, static, q0)
+        q_all, infos, init_iters, init_converged = fn(padded, static, q0)
         q_all = np.asarray(jax.block_until_ready(q_all))
         solve_s = time.perf_counter() - start
         q = q_all[:T]
         init_iters = int(init_iters)
+        init_converged = bool(init_converged)
         converged = np.asarray(infos.qp_converged)[: max(T - 1, 0)]
         qp_iters = np.asarray(infos.qp_iters)[: max(T - 1, 0)]
         stage("mpc", T, T)
@@ -1175,8 +1452,15 @@ class FraxScenePipeline:
             return np.asarray(solver.floor_fn(jnp.asarray(model.frax_q_from_joint_q(jq))))
 
         def terrain_gaps(jq: NDArray) -> NDArray:
-            """Signed gap of every (frame, sphere) to the terrain, ``(T, S)``."""
-            return _terrain_distance(grid, sphere_centres(jq), window) - radii
+            """Signed gap of every (frame, sphere/hand-point) to the terrain."""
+            q_frax = jnp.asarray(model.frax_q_from_joint_q(jq))
+            s_gap = _terrain_distance(grid, np.asarray(solver.floor_fn(q_frax)), window) - radii
+            if solver.terrain_hand_points_fn is None:
+                return s_gap
+            h_gap = _terrain_distance(
+                grid, np.asarray(solver.terrain_hand_points_fn(q_frax)), window
+            )
+            return np.concatenate([s_gap, h_gap], axis=1)
 
         object_gaps = None
         object_gap_per_frame = None
@@ -1228,6 +1512,13 @@ class FraxScenePipeline:
             margin = float(cfg.terrain_margin)
             spheres = np.asarray(solver.floor_fn(q_out))  # (T, S, 3)
             drop = float(grid.vertical_clearance(spheres, radii + margin).min())
+            if solver.terrain_hand_points_fn is not None:
+                th_pts = np.asarray(solver.terrain_hand_points_fn(q_out))
+                th_margin = margin + float(cfg.terrain_point_margin)
+                th_drop = float(
+                    grid.vertical_clearance(th_pts, np.full(th_pts.shape[:-1], th_margin)).min()
+                )
+                drop = min(drop, th_drop)
             floor_offset = _terrain_snap_offset(drop)
             if object_gap_per_frame is not None:
                 floor_offset, reduced = _limit_root_shift(
@@ -1245,6 +1536,15 @@ class FraxScenePipeline:
             signed_min_gap = _returned_min_gap(
                 grid, solver.floor_fn(q_out), radii, floor_offset, window
             )
+            if solver.terrain_hand_points_fn is not None:
+                th_gap = _returned_min_gap(
+                    grid,
+                    solver.terrain_hand_points_fn(q_out),
+                    np.zeros(len(terrain_hand_joints), dtype=np.float64),
+                    floor_offset,
+                    window,
+                )
+                signed_min_gap = min(signed_min_gap, th_gap)
         clip_floor_snap = 0.0
         if terrain is None and self.front.cfg.clip_floor_snap:
             unsnapped = joint_q
@@ -1329,7 +1629,7 @@ class FraxScenePipeline:
                 "solver_frames": T,
                 "padded_frames": padded_len,
                 "init_iterations": init_iters,
-                "init_converged": init_iters < int(self.frax_config.converge_max_iters),
+                "init_converged": init_converged,
                 "qp_converged_ratio": float(converged.mean()) if converged.size else 1.0,
                 "qp_max_iterations": int(qp_iters.max(initial=0)),
                 "stick_frames": stick_frames,
@@ -1337,6 +1637,8 @@ class FraxScenePipeline:
                 "foot_target_projection": st.foot_target_projection,
             },
         }
+        if grid is not None:
+            meta["frax"]["terrain_hand_points"] = len(terrain_hand_joints)
         if object_sdfs:
             meta["frax"]["object_hand_points"] = len(hand_joints)
             meta["frax"]["object_contact"] = object_contact or {}

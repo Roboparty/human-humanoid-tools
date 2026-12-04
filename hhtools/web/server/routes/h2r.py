@@ -266,6 +266,10 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
             motion_source_fps = float(motion_src.framerate)
             motion, motion_retarget_fps = _motion_for_retarget(motion_src, retarget_fps)
             model = state.robots[robot]
+            if getattr(model, "mujoco_model", None) is None:
+                from hhtools.robot.loader import ensure_mujoco_model
+
+                ensure_mujoco_model(model)
             ret = _retarget_single(
                 model,
                 robot,

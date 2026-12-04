@@ -738,3 +738,168 @@ def test_foot_stick_caps_horizontal_speed(model) -> None:
     qs, _ = _run(solver, np.asarray(q0), {"pos": pos, "foot_speed_cap": jnp.full(2, 1e3)}, 12)
     path = feet(jnp.asarray(qs))
     assert np.abs(path[-1] - target).max() < 0.01
+
+
+def test_vertical_clearance_zero_radius_point_inside_column_is_negative() -> None:
+    dx = 1 / 16
+    hf = np.zeros((7, 7))
+    hf[3:, :] = 0.25
+    grid = build_terrain_grid(hf, (0.0, 0.0), dx, shape_bucket=1)
+    inside = np.array([[4.0 * dx, 3.0 * dx, 0.20]])  # 5 cm below column top
+    above = np.array([[4.0 * dx, 3.0 * dx, 0.30]])  # 5 cm above column top
+    assert grid.vertical_clearance(inside, 0.0)[0] == pytest.approx(-0.05, abs=1e-12)
+    assert grid.vertical_clearance(above, 0.0)[0] == pytest.approx(0.05, abs=1e-12)
+
+
+def test_terrain_constraint_surface_points_keep_protruding_point_out_of_block(model) -> None:
+    robot = model.robot
+    q0 = _stand_q(model)
+    foot_joint, _ = model.link_frame("left_foot_link")
+    tfs0 = np.asarray(robot.joint_to_world_transforms(jnp.asarray(q0)))
+    # A surface point extending 6 cm ahead of the foot joint (past the sole spheres).
+    offset = np.eye(4)
+    offset[:3, 3] = [0.06, 0.0, -0.02]
+    pt0 = (tfs0[foot_joint] @ offset)[:3, 3]
+    # Place a tall block wall right in front of the protruding point.
+    wall_x = float(pt0[0] + 0.02)
+    grid = _step_grid(top=0.5, face=wall_x, dx=0.02)
+    base = robot.nv_floating - 1
+    tasks = [
+        FrameTask(robot, [foot_joint], gain_pos=1 / DT, pos_key="pos", rot_key=None),
+        FrameTask(robot, [foot_joint], gain_rot=1 / DT, pos_key=None, rot_key="foot_rmat"),
+        FrameTask(robot, [base], gain_rot=1 / DT, pos_key=None, rot_key="base_rmat"),
+    ]
+    # Points-only (n_s == 0) and spheres+points modes both work and keep the point clear.
+    for sphere_idxs in (np.asarray(model.floor_sphere_idxs), np.asarray([], dtype=int)):
+        tc = TerrainConstraint(
+            robot,
+            sphere_idxs=sphere_idxs,
+            max_rows=32,
+            gain=1 / DT,
+            window=4,
+            point_joints=[foot_joint],
+            point_offsets=offset[None],
+            point_margin=0.005,
+        )
+        solver = DiffIKSolver(
+            robot,
+            tasks,
+            [JointLimits(robot, v_max=None, v_min=None, gain=1 / DT), tc],
+            regularization=0.1,
+        )
+        ref = {
+            "terrain": grid.as_ref(),
+            "foot_rmat": tfs0[foot_joint][None, :3, :3],
+            "base_rmat": tfs0[base][None, :3, :3],
+        }
+        # Drive foot 12 cm straight into the wall.
+        ankle0 = tfs0[foot_joint, :3, 3]
+        targets = _path(ankle0, ankle0 + np.array([0.12, 0.0, 0.0]), 15)[:, None, :]
+        qs, conv = _run(solver, q0, ref, 15, pos=targets)
+        assert conv.all()
+        pts = np.stack(
+            [
+                (np.asarray(robot.joint_to_world_transforms(jnp.asarray(q)))[foot_joint] @ offset)[
+                    :3, 3
+                ]
+                for q in qs
+            ]
+        )
+        assert grid.signed_distance(pts).min() > 0.002
+
+
+def test_terrain_constraint_point_max_rows_prevents_hand_starvation_of_feet(model) -> None:
+    """Dense hand points pressing a terrain block must not evict foot sphere rows."""
+    robot = model.robot
+    q0 = _stand_q(model)
+    foot_joint, _ = model.link_frame("left_foot_link")
+    tfs0 = np.asarray(robot.joint_to_world_transforms(jnp.asarray(q0)))
+
+    # Validate explicit error when point_offsets is omitted for non-empty point_joints.
+    with pytest.raises(ValueError, match="point_offsets"):
+        TerrainConstraint(robot, point_joints=[foot_joint])
+    with pytest.raises(ValueError, match="point_max_rows"):
+        TerrainConstraint(
+            robot, point_joints=[foot_joint], point_offsets=np.eye(4)[None], point_max_rows=0
+        )
+
+    # Create 96 surface points (matching rp1's 6 wrist bodies x 16) attached to the torso
+    # sitting flush on the floor/block (h ≈ 0) so they flood a shared 32-row budget.
+    n_pts = 96
+    torso_joint, _ = model.link_frame("torso")
+    torso_z = float(tfs0[torso_joint, 2, 3])
+    offsets = np.tile(np.eye(4), (n_pts, 1, 1))
+    offsets[:, :3, 3] = np.c_[
+        np.linspace(-0.02, 0.02, n_pts),
+        np.zeros(n_pts),
+        np.full(n_pts, -torso_z),  # world z = 0.0 (flush with floor -> h = 0.0!)
+    ]
+    base = robot.nv_floating - 1
+    # Place the wall clearly ahead of the standing toe spheres so q0 starts strictly feasible.
+    sole_x_max = float(
+        _sphere_world(robot, q0[None])[0, _sole_spheres(model), 0].max()
+        + np.asarray(robot.flat_collision_radii)[_sole_spheres(model)].max()
+    )
+    wall_x = sole_x_max + 0.05
+    grid = _step_grid(top=0.5, face=wall_x, dx=0.02)
+    assert _sole_clearance(model, grid, q0[None]).min() >= -1e-6
+
+    tc_sep = TerrainConstraint(
+        robot,
+        sphere_idxs=np.asarray(model.floor_sphere_idxs),
+        max_rows=32,
+        gain=1 / DT,
+        window=4,
+        point_joints=[torso_joint] * n_pts,
+        point_offsets=offsets,
+        point_margin=0.0,
+        point_max_rows=16,
+    )
+    assert tc_sep.num_rows == 32 + 16
+    G, h = tc_sep.rows(jnp.asarray(q0), {"terrain": grid.as_ref()})
+    assert G.shape == (48, robot.nv) and h.shape == (48,)
+
+    # Drive the foot 15 cm straight into the wall; sole spheres still keep full clearance.
+    tasks = [
+        FrameTask(robot, [foot_joint], gain_pos=1 / DT, pos_key="pos", rot_key=None),
+        FrameTask(robot, [foot_joint], gain_rot=1 / DT, pos_key=None, rot_key="foot_rmat"),
+        FrameTask(robot, [base], gain_rot=1 / DT, pos_key=None, rot_key="base_rmat"),
+    ]
+    solver = DiffIKSolver(
+        robot,
+        tasks,
+        [JointLimits(robot, v_max=None, v_min=None, gain=1 / DT), tc_sep],
+        regularization=0.1,
+    )
+    ref = {
+        "terrain": grid.as_ref(),
+        "foot_rmat": tfs0[foot_joint][None, :3, :3],
+        "base_rmat": tfs0[base][None, :3, :3],
+    }
+    ankle0 = tfs0[foot_joint, :3, 3]
+    targets = _path(ankle0, ankle0 + np.array([0.15, 0.0, 0.0]), 15)[:, None, :]
+    qs, conv = _run(solver, q0, ref, 15, pos=targets)
+    assert conv.all()
+    assert _sole_clearance(model, grid, qs).min() > -0.002
+
+    # Contrast: with a shared 32-row budget (point_max_rows=None), the 96 zero-gap points
+    # starve the foot wall rows and let the foot penetrate deep into the wall.
+    tc_shared = TerrainConstraint(
+        robot,
+        sphere_idxs=np.asarray(model.floor_sphere_idxs),
+        max_rows=32,
+        gain=1 / DT,
+        window=4,
+        point_joints=[torso_joint] * n_pts,
+        point_offsets=offsets,
+        point_margin=0.0,
+        point_max_rows=None,
+    )
+    solver_shared = DiffIKSolver(
+        robot,
+        tasks,
+        [JointLimits(robot, v_max=None, v_min=None, gain=1 / DT), tc_shared],
+        regularization=0.1,
+    )
+    qs_shared, _ = _run(solver_shared, q0, ref, 15, pos=targets)
+    assert _sole_clearance(model, grid, qs_shared).min() < -0.02
