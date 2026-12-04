@@ -139,8 +139,9 @@ class TerrainGrid:
                 hit = valid & (rho2 <= r**2)  # tangent to a top edge counts as contact
                 lift = np.sqrt(np.maximum(r**2 - rho2, 0.0))
                 gap = pts[:, 2] - self.heights[ic, jc] - lift
-                # Exactly tangent to the side (lift 0) with the centre below the top: contact.
-                gap = np.where(rho2 == r**2, np.maximum(gap, 0.0), gap)
+                # Side-tangent (lift 0, r > 0) below the top is contact, not overlap;
+                # for r == 0, rho2 == 0 means inside the column footprint.
+                gap = np.where((r > 0.0) & (rho2 == r**2), np.maximum(gap, 0.0), gap)
                 out = np.where(hit, np.minimum(out, gap), out)
         return out.reshape(batch)
 
@@ -333,34 +334,43 @@ def column_distance_rows(terrain: dict, centers: Array, window: int) -> tuple[Ar
 
 @jax.tree_util.register_static
 class TerrainConstraint(_SphereConstraint):
-    """Keep collision spheres out of a column terrain (:class:`TerrainGrid`).
+    """Keep collision spheres and optional surface points out of a :class:`TerrainGrid`.
 
     Each sphere contributes nine barrier rows ``h = d - r - margin`` from
-    :func:`column_distance_rows`; rows are ``-(n . J_sphere) v <= gain * h`` and the ``max_rows``
-    lowest-barrier rows are kept.  The *support* row holds the sphere above the column
-    underneath; the *obstacle* rows hold it away from the nearest raised columns, distinct
-    directions first (their wall below the top, their edge above).  An obstacle row is exact
-    for its column: under a translation (exact Jacobian, ``0 <= gain * dt <= 1``) that
-    satisfies it, the sphere does not penetrate that column anywhere along the step, because
-    the distance to one column is convex (for a sphere that starts feasible, with the row
-    unrelaxed).  A column without a row can still be reached: more than eight raised columns
-    (angular prioritisation, capacity), beyond the ``window`` columns searched each side, a
-    seam at exactly zero distance (conservative rows), or dropped by the global ``max_rows``
-    pruning; so can any column through the linearisation error of a rotating limb.  A sphere
-    already inside a column leaves towards the nearest free space.  On flat ground the
-    obstacle rows are inactive and the rows reduce to frax's ``FloorConstraint``.
-    The terrain is read from ``ref[terrain_key]`` every step (:meth:`TerrainGrid.as_ref`), so
-    one compiled solver serves any terrain of the same grid shape.
+    :func:`column_distance_rows`, and each optional surface point (e.g. hand mesh samples)
+    contributes nine barrier rows ``h = d - point_margin``; rows are ``-(n . J) v <= gain * h``
+    and the ``max_rows`` lowest-barrier rows over spheres and points together are kept.  The
+    *support* row holds the sphere/point above the column underneath; the *obstacle* rows hold it
+    away from the nearest raised columns, distinct directions first (their wall below the top,
+    their edge above).  An obstacle row is exact for its column: under a translation (exact
+    Jacobian, ``0 <= gain * dt <= 1``) that satisfies it, the sphere does not penetrate that
+    column anywhere along the step, because the distance to one column is convex (for a sphere
+    that starts feasible, with the row unrelaxed).  A column without a row can still be reached:
+    more than eight raised columns (angular prioritisation, capacity), beyond the ``window``
+    columns searched each side, a seam at exactly zero distance (conservative rows), or dropped
+    by the global ``max_rows`` pruning; so can any column through the linearisation error of a
+    rotating limb.  A sphere already inside a column leaves towards the nearest free space.  On
+    flat ground the obstacle rows are inactive and the sphere rows reduce to frax's
+    ``FloorConstraint``.  The terrain is read from ``ref[terrain_key]`` every step
+    (:meth:`TerrainGrid.as_ref`), so one compiled solver serves any terrain of the same grid
+    shape.
 
     Args:
         robot: frax robot with collision data
         sphere_idxs: robot collision spheres to check (default all)
-        max_rows: keep only this many lowest-barrier rows per step (``ROWS_PER_SPHERE`` per sphere)
+        max_rows: keep only this many lowest-barrier rows per step for spheres (or combined
+            when ``point_max_rows`` is ``None``)
         gain: CBF gain (1/s)
         penalty: relaxation penalty
-        margin: clearance kept from the terrain
+        margin: clearance kept from the terrain for spheres
         terrain_key: key of the terrain pytree in ``ref``
         window: columns searched on each side of the nearest node
+        point_joints: frax joint index of every surface point (default none)
+        point_offsets: ``(n, 4, 4)`` frame of every surface point in its joint's frame
+        point_margin: clearance kept between a surface point and the terrain
+        point_max_rows: dedicated row budget for surface points so dense hand samples cannot
+            evict foot/body sphere rows from ``max_rows`` (when ``None``, spheres and points
+            share ``max_rows``)
     """
 
     def __init__(
@@ -373,33 +383,125 @@ class TerrainConstraint(_SphereConstraint):
         margin: float = 0.0,
         terrain_key: str = "terrain",
         window: int = 4,
+        point_joints=None,
+        point_offsets=None,
+        point_margin: float = 0.0,
+        point_max_rows: int | None = None,
     ):
         assert robot.has_collision_data
         super().__init__(robot, gain, penalty)
-        self.margin = margin
+        self.margin = float(margin)
         self.terrain_key = terrain_key
         self.window = int(window)
         assert self.window >= 1
         self.sphere_idxs = (
-            np.arange(len(self.radii)) if sphere_idxs is None else np.asarray(sphere_idxs)
+            np.arange(len(self.radii))
+            if sphere_idxs is None
+            else np.asarray(sphere_idxs, dtype=int)
         )
-        self._set_num_rows(ROWS_PER_SPHERE * len(self.sphere_idxs), max_rows)
+        n_s = len(self.sphere_idxs)
+        self.point_joints = np.asarray([] if point_joints is None else point_joints, dtype=int)
+        n_p = len(self.point_joints)
+        if n_p > 0 and point_offsets is None:
+            raise ValueError("point_offsets is required when point_joints is non-empty")
+        self.point_offsets = (
+            np.zeros((0, 4, 4))
+            if n_p == 0
+            else np.broadcast_to(np.asarray(point_offsets, dtype=float), (n_p, 4, 4)).copy()
+        )
+        self.point_margin = float(point_margin)
+        if point_max_rows is not None and int(point_max_rows) < 1:
+            raise ValueError(f"point_max_rows must be >= 1, got {point_max_rows}")
+        self.point_max_rows = None if point_max_rows is None else int(point_max_rows)
+
+        if n_p > 0 and self.point_max_rows is not None:
+            sphere_total = ROWS_PER_SPHERE * n_s
+            point_total = ROWS_PER_SPHERE * n_p
+            self._sphere_keep = (
+                None if (max_rows is None or max_rows >= sphere_total) else int(max_rows)
+            )
+            self._point_keep = None if self.point_max_rows >= point_total else self.point_max_rows
+            s_rows = sphere_total if self._sphere_keep is None else self._sphere_keep
+            p_rows = point_total if self._point_keep is None else self._point_keep
+            self.max_rows = None
+            self.num_rows = s_rows + p_rows
+        else:
+            self._sphere_keep = None
+            self._point_keep = None
+            self._set_num_rows(ROWS_PER_SPHERE * (n_s + n_p), max_rows)
+
+    @staticmethod
+    def _select_rows(h: Array, limit: int | None) -> Array:
+        if limit is None:
+            return jnp.arange(h.shape[0])
+        return jax.lax.top_k(-h, limit)[1]
 
     def rows(self, q, ref):
         robot = self.robot
         joint_tfs = robot.joint_to_world_transforms(q)
+        n_s, n_p = len(self.sphere_idxs), len(self.point_joints)
+        if n_p == 0:
+            pos = robot._link_collision_positions(joint_tfs)[self.sphere_idxs]
+            radii = self.radii[self.sphere_idxs]
+            d, normals = column_distance_rows(ref[self.terrain_key], pos, self.window)
+            # Sphere-major: row k belongs to sphere k // ROWS_PER_SPHERE.
+            h = (d - radii[:, None]).reshape(-1) - self.margin
+            normals = normals.reshape(-1, 3)
+            keep = self._select_rows(h, self.max_rows)
+            spheres = jnp.asarray(self.sphere_idxs)[keep // ROWS_PER_SPHERE]
+            Jv, Jw = robot._joint_jacobians(joint_tfs)
+            J = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)  # (k, 3, nv)
+            dh = jnp.einsum("ki,kij->kj", normals[keep], J)
+            return -dh, self.gain * h[keep]
+
+        Jv, Jw = robot._joint_jacobians(joint_tfs)
+        pj = self.point_joints
+        tfs_p, Jv_p, _ = offset_transforms_and_jacobians(
+            joint_tfs[pj], Jv[pj], Jw[pj], self.point_offsets
+        )  # (n_p, 4, 4), (n_p, 3, nv)
+        if n_s == 0:
+            d, normals = column_distance_rows(ref[self.terrain_key], tfs_p[:, :3, 3], self.window)
+            h = (d - self.point_margin).reshape(-1)
+            normals = normals.reshape(-1, 3)
+            limit = self._point_keep if self.point_max_rows is not None else self.max_rows
+            keep = self._select_rows(h, limit)
+            J = Jv_p[keep // ROWS_PER_SPHERE]
+            dh = jnp.einsum("ki,kij->kj", normals[keep], J)
+            return -dh, self.gain * h[keep]
+
         pos = robot._link_collision_positions(joint_tfs)[self.sphere_idxs]
         radii = self.radii[self.sphere_idxs]
-        d, normals = column_distance_rows(ref[self.terrain_key], pos, self.window)
-        # Sphere-major: row k belongs to sphere k // ROWS_PER_SPHERE.
-        h = (d - radii[:, None]).reshape(-1) - self.margin
-        normals = normals.reshape(-1, 3)
-        n_rows = ROWS_PER_SPHERE * len(self.sphere_idxs)
-        keep = jnp.arange(n_rows) if self.max_rows is None else self._keep(h)
-        spheres = jnp.asarray(self.sphere_idxs)[keep // ROWS_PER_SPHERE]
-        Jv, Jw = robot._joint_jacobians(joint_tfs)
-        J = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)  # (k, 3, nv)
-        dh = jnp.einsum("ki,kij->kj", normals[keep], J)
+        centres = jnp.concatenate([pos, tfs_p[:, :3, 3]], axis=0)
+        d, normals = column_distance_rows(ref[self.terrain_key], centres, self.window)
+        h_s = (d[:n_s] - radii[:, None]).reshape(-1) - self.margin
+        h_p = (d[n_s:] - self.point_margin).reshape(-1)
+        n_s_flat = normals[:n_s].reshape(-1, 3)
+        n_p_flat = normals[n_s:].reshape(-1, 3)
+
+        if self.point_max_rows is not None:
+            # Separate budgets: hand points never evict body/sole sphere rows, and
+            # each Jacobian is computed only for its own kept rows.
+            keep_s = self._select_rows(h_s, self._sphere_keep)
+            keep_p = self._select_rows(h_p, self._point_keep)
+            spheres = jnp.asarray(self.sphere_idxs)[keep_s // ROWS_PER_SPHERE]
+            J_s = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)
+            J_p = Jv_p[keep_p // ROWS_PER_SPHERE]
+            dh_s = jnp.einsum("ki,kij->kj", n_s_flat[keep_s], J_s)
+            dh_p = jnp.einsum("ki,kij->kj", n_p_flat[keep_p], J_p)
+            dh = jnp.concatenate([dh_s, dh_p], axis=0)
+            h_kept = jnp.concatenate([h_s[keep_s], h_p[keep_p]], axis=0)
+            return -dh, self.gain * h_kept
+
+        h = jnp.concatenate([h_s, h_p], axis=0)
+        normals_all = jnp.concatenate([n_s_flat, n_p_flat], axis=0)
+        keep = self._select_rows(h, self.max_rows)
+        item = keep // ROWS_PER_SPHERE
+        is_sphere = item < n_s
+        spheres = jnp.asarray(self.sphere_idxs)[jnp.minimum(item, n_s - 1)]
+        J_s = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)  # (k, 3, nv)
+        J_p = Jv_p[jnp.clip(item - n_s, 0, n_p - 1)]  # (k, 3, nv)
+        J = jnp.where(is_sphere[:, None, None], J_s, J_p)
+        dh = jnp.einsum("ki,kij->kj", normals_all[keep], J)
         return -dh, self.gain * h[keep]
 
 

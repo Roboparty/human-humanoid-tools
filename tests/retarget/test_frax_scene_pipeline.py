@@ -514,3 +514,131 @@ def test_alignment_is_reported_against_targets_and_source(toy, calibration, base
     assert result.meta["alignment_source_mean_m"] == pytest.approx(err_source.mean(), abs=1e-5)
     assert result.meta["alignment_source_max_m"] == pytest.approx(err_source.max(), abs=1e-5)
     assert result.meta["alignment_source_mean_m"] > result.meta["alignment_mean_m"]
+
+
+def test_foot_sticking_schedule_is_framerate_independent() -> None:
+    from hhtools.retarget.frax_backend.scene_pipeline import _foot_sticking_schedule
+
+    # One foot stationary (0.10 m/s), one foot swinging at 0.50 m/s (> 0.30 m/s threshold).
+    for fps in (30.0, 60.0, 90.0, 120.0):
+        t = np.arange(24, dtype=np.float64) / fps
+        xy = np.stack(
+            [
+                np.c_[0.10 * t, np.zeros_like(t)],
+                np.c_[0.50 * t, np.zeros_like(t)],
+            ],
+            axis=1,
+        )
+        for substeps in (1, 2):
+            planted, cap = _foot_sticking_schedule(
+                xy, fps, velocity_threshold=0.01, tolerance=1e-3, substeps=substeps
+            )
+            assert planted[1:, 0].all(), f"stance foot should be planted at {fps} fps"
+            assert not planted[1:, 1].any(), f"0.50 m/s swing foot must not be pinned at {fps} fps"
+            np.testing.assert_allclose(cap[1:, 0], 0.03 / substeps, rtol=1e-9)
+
+    # At 120 fps, +-2 mm alternating mocap jitter on a stationary foot (~0.48 m/s 1-frame diff)
+    # must still be detected as planted thanks to the ~1/30 s lookback window.
+    jitter = np.tile([0.002, -0.002], 12)[:, None] * np.array([[1.0, 0.0]])
+    planted_j, _ = _foot_sticking_schedule(
+        jitter[:, None, :], 120.0, velocity_threshold=0.01, tolerance=1e-3, substeps=1
+    )
+    assert planted_j[4:, 0].all()
+
+
+def test_foot_sticking_at_90fps_releases_swing_foot_in_pipeline(
+    toy, calibration, base_motion
+) -> None:
+    """Pipeline integration: a 0.54 m/s foot swing at 90 fps (6 mm/frame) is NOT pinned."""
+    fps = 90.0
+    frames = 24
+    step_per_frame = 0.006  # 0.54 m/s: > 0.30 m/s threshold, < old 0.90 m/s bug
+    pos = np.repeat(base_motion.positions[:1], frames, axis=0).copy()
+    pos[:, :, 0] += step_per_frame * np.arange(frames)[:, None]
+    motion = dataclasses.replace(
+        base_motion,
+        framerate=fps,
+        positions=pos,
+        quaternions=np.repeat(base_motion.quaternions[:1], frames, axis=0),
+        terrain=_terrain(),
+    )
+    pipe = _pipeline(toy, motion, calibration)
+    result = pipe.run(motion)
+    assert result.meta["frax"]["stick_frames"] == 0
+
+
+def test_converge_first_frame_plateau_nan_and_zero_iters() -> None:
+    from typing import Any, NamedTuple
+
+    from hhtools.retarget.frax_backend.scene_pipeline import _converge_first_frame
+
+    class _FakeState(NamedTuple):
+        q: Any
+        qp_warm_start: Any
+
+    class _FakeInfo(NamedTuple):
+        cost: Any
+
+    class _FakeRobot:
+        @staticmethod
+        def integrate(q, v, dt):
+            return q + v * dt
+
+    class _FakeSolver:
+        def __init__(self, mode: str) -> None:
+            self.robot = _FakeRobot()
+            self.mode = mode
+
+        def init(self, q0):
+            return _FakeState(q=jnp.asarray(q0, dtype=jnp.float64), qp_warm_start=jnp.zeros(1))
+
+        def solve(self, q, _ref, ws):
+            if self.mode == "nan":
+                return jnp.ones_like(q), ws, _FakeInfo(cost=jnp.asarray(jnp.nan))
+            if self.mode == "stall":
+                # Non-decreasing finite cost forces backtracking until dt < dt_min.
+                return jnp.full_like(q, 0.2), ws, _FakeInfo(cost=jnp.asarray(20.0))
+            # Plateau: cost decreases by ~1e-8 per step while |v| stays above tol (=0.03).
+            cost = jnp.asarray(20.0) - 1e-6 * q[0]
+            return jnp.full_like(q, 0.2), ws, _FakeInfo(cost=cost)
+
+    q0 = jnp.zeros(3, dtype=jnp.float64)
+    # Active-set plateau: step_mag = 0.2 * dt <= 1e-4 at dt = 5e-4, rel_drop <= 1e-4 -> early stop.
+    _, iters_p, conv_p = _converge_first_frame(_FakeSolver("plateau"), q0, {}, 300, 5e-4, 0.03)
+    assert bool(conv_p) is True
+    assert int(iters_p) == 1
+
+    # Backtracking stall (dt < dt_min) on finite cost must report converged=False, not True.
+    _, iters_s, conv_s = _converge_first_frame(_FakeSolver("stall"), q0, {}, 300, 1 / 30.0, 0.03)
+    assert bool(conv_s) is False
+    assert 0 < int(iters_s) < 300
+
+    # NaN cost: must terminate immediately at iter 0 and report converged=False.
+    _, iters_n, conv_n = _converge_first_frame(_FakeSolver("nan"), q0, {}, 300, 1 / 30.0, 0.03)
+    assert bool(conv_n) is False
+    assert int(iters_n) == 0
+
+    # max_iters == 0 with non-converged velocity -> converged=False, iters=0.
+    _, iters_z, conv_z = _converge_first_frame(_FakeSolver("plateau"), q0, {}, 0, 1 / 30.0, 0.03)
+    assert bool(conv_z) is False
+    assert int(iters_z) == 0
+
+
+def test_terrain_hand_points_flag_and_config_validation(toy, calibration, base_motion) -> None:
+    with pytest.raises(ValueError, match="terrain_margin"):
+        FraxSceneConfig(terrain_margin=-0.01)
+    with pytest.raises(ValueError, match="terrain_point_margin"):
+        FraxSceneConfig(terrain_point_margin=-0.01)
+    with pytest.raises(ValueError, match="terrain_point_rows"):
+        FraxSceneConfig(terrain_point_rows=0)
+    with pytest.raises(ValueError, match="terrain_points_per_body"):
+        FraxSceneConfig(terrain_points_per_body=-1)
+
+    motion = _walk(base_motion, frames=20, platform=(0.3, 0.9, 0.03))
+    res_on = _pipeline(toy, motion, calibration, terrain_hand_points=True).run(motion)
+    res_off = _pipeline(toy, motion, calibration, terrain_hand_points=False).run(motion)
+    assert res_on.meta["frax"]["init_converged"] is True
+    assert res_on.meta["frax"]["init_iterations"] < 150
+    assert res_off.meta["frax"]["terrain_hand_points"] == 0
+    assert "terrain_hand_points" in res_on.meta["frax"]
+    assert res_on.meta["frax"]["qp_converged_ratio"] == 1.0

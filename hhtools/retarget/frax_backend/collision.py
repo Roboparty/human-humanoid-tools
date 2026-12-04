@@ -99,6 +99,9 @@ _SELF_COLLISION_SLOT_PAIRS: tuple[tuple[str, str], ...] = (
     ("left_wrist", "left_knee"),
     ("left_wrist", "right_hip"),
     ("left_wrist", "right_knee"),
+    ("left_hip", "chest"),
+    ("left_knee", "chest"),
+    ("left_ankle", "chest"),
     ("left_hip", "right_hip"),
     ("left_hip", "right_knee"),
     ("left_knee", "right_knee"),
@@ -499,12 +502,15 @@ def _sole_spheres(
     root_link: str | None = None,
     points: NDArray[np.float64] | None = None,
 ) -> list[Sphere]:
-    """Spheres at the four corners of a foot's sole (link frame).
+    """Spheres at the corners (and wider midfoot edges, when oval) of a foot's sole.
 
     "Down" is world -Z with every joint at zero; corners are the sole points
-    furthest toward toe-left, toe-right, heel-left and heel-right.  ``points``
-    (link frame) overrides the MuJoCo body lookup, for links merged into a
-    parent body.
+    furthest along the sole's horizontal diagonal directions.  On rounded/oval
+    shoes where the midfoot protrudes sideways past the toe/heel corner spheres,
+    a flush lateral sphere is added on each protruding side (inset inward by
+    ``_SOLE_SPHERE_RADIUS`` so the sphere surface aligns with the mesh edge).
+    ``points`` (link frame) overrides the MuJoCo body lookup, for links merged
+    into a parent body.
     """
     pts = _body_points(mj_model, link, root_link=root_link) if points is None else points
     if pts.shape[0] < 2:
@@ -515,14 +521,44 @@ def _sole_spheres(
     if sole.shape[0] < 2:
         return []
     sw = sole @ R.T
+    # Principal horizontal axes of the sole footprint so corner and lateral picks
+    # are invariant to robot heading (world +X vs +Y or toed-out feet).
+    xy = sw[:, :2]
+    xy_c = xy - xy.mean(axis=0)
+    eigvals, eigvecs = np.linalg.eigh(xy_c.T @ xy_c)
+    if float(eigvals[1]) > 1e-12:
+        e_long = eigvecs[:, 1]
+        e_lat = np.array([-e_long[1], e_long[0]], dtype=np.float64)
+    else:
+        e_long = np.array([1.0, 0.0], dtype=np.float64)
+        e_lat = np.array([0.0, 1.0], dtype=np.float64)
+    proj_long = xy @ e_long
+    proj_lat = xy @ e_lat
     picks = sorted(
-        {int(np.argmax(sx * sw[:, 0] + sy * sw[:, 1])) for sx in (-1, 1) for sy in (-1, 1)}
+        {int(np.argmax(sx * proj_long + sy * proj_lat)) for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)}
     )
     up = R.T @ np.array([0.0, 0.0, 1.0])
     r = _SOLE_SPHERE_RADIUS
     # Sphere bottoms sit at the lowest sole height so all touch the floor together.
     base = sole[picks] - np.outer((sole[picks] @ up) - float(z.min()), up)
-    return [(tuple(float(x) for x in p + r * up), r) for p in base]  # type: ignore[misc]
+    centers = [p + r * up for p in base]
+
+    # Add flush lateral midfoot spheres only when the sole extends sideways beyond
+    # the 4 diagonal corner spheres (rectangular box soles are already covered).
+    lat_mid = 0.5 * (float(proj_lat.min()) + float(proj_lat.max()))
+    corner_lat = np.asarray([float(((R @ c)[:2]) @ e_lat) for c in centers])
+    for sy in (-1.0, 1.0):
+        idx = int(np.argmax(sy * proj_lat))
+        edge_lat = float(proj_lat[idx])
+        covered_lat = float((sy * corner_lat + r).max())
+        if sy * edge_lat <= covered_lat + 0.5 * r:
+            continue
+        inset = min(r, max(0.0, sy * (edge_lat - lat_mid)))
+        lat_world = np.array([-sy * inset * e_lat[0], -sy * inset * e_lat[1], 0.0])
+        p = sole[idx] - ((sole[idx] @ up) - float(z.min())) * up + (R.T @ lat_world)
+        centers.append(p + r * up)
+
+    return [(tuple(float(x) for x in c), r) for c in centers]  # type: ignore[misc]
 
 
 def _fit_link_spheres(

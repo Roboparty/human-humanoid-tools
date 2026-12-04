@@ -1008,3 +1008,77 @@ def test_run_batch_restores_source_format_on_singleton_cancel_and_policy_error(
     with pytest.raises(ValueError, match="policy failed"):
         pipeline.run_batch([m, m])
     assert pipeline._active_motion_source_format == "sentinel"
+
+
+def test_auto_collision_pairs_include_legs_against_chest(toy) -> None:
+    from hhtools.retarget.frax_backend.collision import auto_collision_spec
+    from hhtools.retarget.frax_backend.model import build_frax_robot_model
+
+    spec = auto_collision_spec(toy)
+    ik_map = toy.preset.ik_map
+    chest_link = ik_map["chest"]
+    assert chest_link in spec.spheres
+    pairs = {tuple(sorted(p)) for p in spec.self_collision_pairs}
+
+    # Unconditionally verify both left and right thigh/knee/ankle links pair against chest.
+    checked = 0
+    for side in ("left", "right"):
+        for slot in ("hip", "knee", "ankle"):
+            leg_link = ik_map[f"{side}_{slot}"]
+            assert leg_link in spec.spheres, f"{leg_link} missing from auto spheres"
+            assert tuple(sorted((leg_link, chest_link))) in pairs
+            checked += 1
+    assert checked == 6
+
+    # Verify the leg-chest pairs also survive zero-pose rest-clearance filtering in the FRAX model.
+    model = build_frax_robot_model(toy, collision=spec)
+    jnames = list(model.robot.joint_names)
+    s_jnt = np.asarray(model.robot.flat_collision_parent_idxs)
+    chest_jnt, _ = model.link_frame(chest_link)
+    chest_jname = jnames[chest_jnt]
+    active_joint_pairs = {
+        tuple(sorted((jnames[int(s_jnt[int(a)])], jnames[int(s_jnt[int(b)])])))
+        for a, b in np.asarray(model.robot.sc_pairs)
+    }
+    for side in ("left", "right"):
+        knee_jnt, _ = model.link_frame(ik_map[f"{side}_knee"])
+        assert tuple(sorted((jnames[knee_jnt], chest_jname))) in active_joint_pairs
+
+
+def test_sole_spheres_cover_oval_midfoot_edges_at_any_heading() -> None:
+    from hhtools.retarget.frax_backend.collision import _SOLE_SPHERE_RADIUS, _sole_spheres
+
+    # Rectangular sole: diagonal corners already span the full width -> 4 spheres unchanged.
+    rect = np.array(
+        [
+            [x, y, z]
+            for x in np.linspace(-0.08, 0.12, 7)
+            for y in (-0.04, 0.0, 0.04)
+            for z in (-0.045, -0.025)
+        ]
+    )
+    rect_spheres = _sole_spheres(None, "foot", np.eye(4), points=rect)
+    assert len(rect_spheres) == 4
+
+    # Oval shoe sole (wide at midfoot y=+-0.045, narrow at toe/heel y=+-0.015):
+    # adds 2 flush lateral midfoot spheres at any yaw orientation (0 deg and 90 deg).
+    angles = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)
+    oval_bottom = np.c_[0.02 + 0.10 * np.cos(angles), 0.045 * np.sin(angles), np.full(64, -0.045)]
+    oval_top = oval_bottom + np.array([0.0, 0.0, 0.02])
+    oval = np.vstack([oval_bottom, oval_top])
+
+    for yaw in (0.0, 0.5 * np.pi, 0.3):
+        c, s = np.cos(yaw), np.sin(yaw)
+        T = np.eye(4)
+        T[:2, :2] = [[c, -s], [s, c]]
+        spheres = _sole_spheres(None, "foot", T, points=oval)
+        assert len(spheres) == 6
+        R = T[:3, :3]
+        world_centers = np.asarray([R @ np.asarray(ctr) for ctr, _ in spheres])
+        radii = np.asarray([rad for _, rad in spheres])
+        np.testing.assert_allclose(radii, _SOLE_SPHERE_RADIUS, atol=1e-12)
+        np.testing.assert_allclose(world_centers[:, 2] - radii, -0.045, atol=1e-9)
+        # In the foot's own lateral axis, sphere outer surfaces sit flush with +-0.045 m.
+        local_y = np.asarray([ctr[1] for ctr, _ in spheres])
+        assert (local_y + radii).max() == pytest.approx(0.045, abs=1e-3)
+        assert (local_y - radii).min() == pytest.approx(-0.045, abs=1e-3)

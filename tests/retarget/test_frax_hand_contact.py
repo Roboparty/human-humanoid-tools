@@ -622,3 +622,75 @@ def test_clip_without_objects_is_unchanged_by_the_hand_options(
     np.testing.assert_array_equal(a.joint_q, c.joint_q)
     assert "object_contact" not in a.meta["frax"] and "object_hand_points" not in a.meta["frax"]
     assert a.meta["frax"]["constraints"] == c.meta["frax"]["constraints"]
+
+
+def test_terrain_hand_points_keep_hand_mesh_out_of_terrain_block(
+    toy_hand, calibration, scene, synthetic_terrain_motion
+) -> None:
+    """Terrain barrier also protects hand surface points (not just underfilled hand spheres)."""
+    from hhtools.core.scene import TerrainHeightfield
+    from hhtools.retarget.frax_backend.terrain import build_terrain_grid
+
+    base = _carry_motion(synthetic_terrain_motion)
+    frames = len(base.positions)
+    # Put a 0.9 m high terrain wall/table right where the left hand extends.
+    dx = 0.05
+    hf = np.full((60, 60), 0.2, dtype=np.float32)
+    hf[:, 32:] = 1.1
+    terrain = TerrainHeightfield(
+        hf=hf,
+        hf_maxmin=np.stack([hf, hf], axis=-1),
+        min_point=np.array([-1.5, -1.5], dtype=np.float32),
+        dx=dx,
+    )
+    motion = dataclasses.replace(base, objects=[], terrain=terrain)
+    pipe_on = _pipeline(toy_hand, motion, calibration, terrain_hand_points=True)
+    res_on = pipe_on.run(motion)
+    assert res_on.meta["frax"]["terrain_hand_points"] > 0
+    assert res_on.meta["frax"]["qp_converged_ratio"] == 1.0
+    assert res_on.meta["frax"]["init_converged"] is True
+    assert res_on.meta["terrain_signed_min_gap"] > -0.005
+
+    # Verify the actual hand surface points stay clear of the scaled terrain columns.
+    scaled_t = pipe_on.front.scaled_terrain(
+        motion, res_on.meta["source_z_min"], res_on.meta["smpl_scale"]
+    )
+    grid = build_terrain_grid(scaled_t.hf, scaled_t.min_point, scaled_t.dx, shape_bucket=1)
+    pts = hand_surface_points(scene.model, pipe_on.scene_config.terrain_points_per_body)
+    joints, offsets = _frax_point_frames(pipe_on.frax_model, scene.model, pts)
+    q = pipe_on.frax_model.frax_q_from_joint_q(res_on.joint_q)
+    world = np.stack([_fk_points(pipe_on.frax_model, qq, joints, offsets) for qq in q])
+    assert grid.signed_distance(world).min() > -0.005
+    assert res_on.meta["terrain_signed_min_gap"] <= grid.signed_distance(world).min() + 1e-3
+
+    # Disabling terrain_hand_points drops the count to 0.
+    res_off = _pipeline(toy_hand, motion, calibration, terrain_hand_points=False).run(motion)
+    assert res_off.meta["frax"]["terrain_hand_points"] == 0
+    assert frames == len(res_on.joint_q)
+
+
+def test_terrain_and_objects_together_keep_both_guards_and_meta_consistent(
+    toy_hand, calibration, synthetic_terrain_motion
+) -> None:
+    """When both terrain and objects are present, both barriers, snaps and metas coexist cleanly."""
+    from hhtools.core.scene import TerrainHeightfield
+
+    base = _carry_motion(synthetic_terrain_motion)
+    hf = np.full((60, 60), 0.2, dtype=np.float32)
+    terrain = TerrainHeightfield(
+        hf=hf,
+        hf_maxmin=np.stack([hf, hf], axis=-1),
+        min_point=np.array([-1.5, -1.5], dtype=np.float32),
+        dx=0.05,
+    )
+    motion = dataclasses.replace(base, terrain=terrain)
+    result = _pipeline(toy_hand, motion, calibration).run(motion)
+    frax_meta = result.meta["frax"]
+    assert "terrain" in frax_meta["constraints"]
+    assert "objects" in frax_meta["constraints"]
+    assert frax_meta["terrain_hand_points"] > 0
+    assert frax_meta["object_hand_points"] > 0
+    assert result.meta["terrain_signed_min_gap"] > -0.005
+    assert result.meta["object_signed_min_gap"] > -0.005
+    assert frax_meta["qp_converged_ratio"] == 1.0
+    assert np.isfinite(result.joint_q).all()
