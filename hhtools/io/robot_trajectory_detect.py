@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pickle
 from pathlib import Path
 
 import numpy as np
@@ -74,11 +73,12 @@ def sniff_robot_csv(path: Path) -> bool:  # noqa: PLR0911 - each format exit is 
 def joint_q_width_from_pkl(path: Path) -> int:  # noqa: PLR0911 - defensive format sniffer
     """Return joint-q column count for an hhtools robot-export pickle, else zero."""
 
+    from hhtools.io.safe_pickle import safe_pickle_load
+
     if path.name.lower() == "terrain.pkl":
         return 0
     try:
-        with path.open("rb") as stream:
-            blob = pickle.load(stream)
+        blob = safe_pickle_load(path)
     except Exception:  # noqa: BLE001 - format sniffer treats malformed inputs as non-matches
         return 0
     if not isinstance(blob, dict):

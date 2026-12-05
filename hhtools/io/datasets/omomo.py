@@ -78,7 +78,6 @@ placeholder (see :data:`_OBJECT_EXTENTS_METRES`).
 
 from __future__ import annotations
 
-import pickle
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -165,14 +164,10 @@ def _lookup_extents(object_name: str) -> NDArray:
 
 
 def _load_window_pickle(path: Path) -> dict[str, Any]:
-    """Open a demo ``.pkl`` produced by ``scripts/extract_omomo_demos.py``.
+    """Open a demo ``.pkl`` produced by ``scripts/extract_omomo_demos.py`` safely."""
+    from hhtools.io.safe_pickle import safe_pickle_load
 
-    We use plain ``pickle`` rather than ``joblib`` so the adapter works without an
-    extra dep at load time (the extractor script pickles with the highest
-    protocol, which stock ``pickle`` on Python ≥3.8 reads fine).
-    """
-    with open(path, "rb") as fh:
-        window = pickle.load(fh)
+    window = safe_pickle_load(path)
     if not isinstance(window, dict):
         raise ValueError(
             f"Expected a dict in {path}; got {type(window).__name__}. Re-run "

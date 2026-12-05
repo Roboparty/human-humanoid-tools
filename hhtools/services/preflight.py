@@ -583,10 +583,25 @@ def _inspect_motion(
                 "CONTENT_REQUIRES_ISOLATED_VALIDATION",
             )
         )
+        source_format = inspection.source_format or "unknown"
         _fail(
             validation_code,
-            "The motion format requires an isolated content validator before execution.",
-            details={"source_format": inspection.source_format or "unknown"},
+            (
+                "The motion file could not be validated safely in-process "
+                "(only pure-data OMOMO/PARC pickles and PyTorch weights_only=True "
+                "GVHMR checkpoints are accepted without isolated validation)."
+            ),
+            details={"source_format": source_format},
+            next_action=NextAction(
+                actor="human",
+                action="convert_motion_asset",
+                message=(
+                    "Re-export this motion as a portable pure-data format (.npz, .bvh, "
+                    ".npy, or a weights_only-compatible .pt checkpoint) and register the "
+                    "converted bundle."
+                ),
+                parameters={"source_format": source_format},
+            ),
         )
     if inspection.frame_count is None or inspection.frame_count <= 0:
         _fail(

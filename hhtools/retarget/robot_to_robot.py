@@ -33,7 +33,6 @@ import errno
 import hashlib
 import math
 import os
-import pickle
 import re
 import tempfile
 from collections.abc import Mapping
@@ -51,6 +50,7 @@ from hhtools.core.hierarchy import Hierarchy
 from hhtools.core.math import quaternion as Q
 from hhtools.core.motion import Motion
 from hhtools.io.isaaclab_trajectory import ISAACLAB_TRAINING_KEYS, decode_isaaclab_trajectory
+from hhtools.io.safe_pickle import safe_pickle_load
 from hhtools.retarget.calibration.calibration import (
     _collect_link_transforms_at_q,
     _ik_map_pairs,
@@ -663,8 +663,7 @@ def _load_pkl_trajectory(
     fallback_dof_names: tuple[str, ...] | None,
     source_fps: float | None = None,
 ) -> SourceTrajectory:
-    with path.open("rb") as fp:
-        blob = pickle.load(fp)
+    blob = safe_pickle_load(path)
     if isinstance(blob, dict):
         custom = _load_custom_robot_pkl_trajectory(
             blob,

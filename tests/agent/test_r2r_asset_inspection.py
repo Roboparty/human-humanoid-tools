@@ -107,7 +107,7 @@ def test_npz_trajectory_is_inspected_without_pickle_loading(tmp_path: Path) -> N
     assert inspection.source_robot_id == "source_bot"
 
 
-def test_pickle_can_be_registered_explicitly_but_cannot_pass_semantic_inspection(
+def test_pure_data_r2r_pickle_passes_safe_inspection_and_unsafe_pickle_is_blocked(
     tmp_path: Path,
 ) -> None:
     service, root = _service(tmp_path)
@@ -117,6 +117,7 @@ def test_pickle_can_be_registered_explicitly_but_cannot_pass_semantic_inspection
             {
                 "joint_q": [[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.1]],
                 "dof_names": ["left_knee"],
+                "fps": 30.0,
             }
         )
     )
@@ -131,9 +132,35 @@ def test_pickle_can_be_registered_explicitly_but_cannot_pass_semantic_inspection
     )
     inspection = service.inspect(AssetInspectionRequest(asset_id=bundle.asset_id))
 
-    assert inspection.status is InspectionStatus.VALID_WITH_WARNINGS
-    assert inspection.metadata["content_parsed"] is False
-    assert inspection.metadata["content_validation_code"] == "CONTENT_REQUIRES_ISOLATED_VALIDATION"
+    assert inspection.status is InspectionStatus.VALID
+    assert inspection.metadata["content_parsed"] is True
+    assert inspection.frame_count == 1
+    assert inspection.frame_rate_hz == 30.0
+    assert inspection.joint_count == 1
+
+    # An unsafe pickle carrying arbitrary callables must never execute and must
+    # stay gated behind CONTENT_REQUIRES_ISOLATED_VALIDATION.
+    class _Exploit:
+        def __reduce__(self):
+            return (eval, ("1 + 1",))
+
+    unsafe = root / "unsafe.pkl"
+    unsafe.write_bytes(pickle.dumps(_Exploit()))
+    unsafe_bundle = service.register(
+        AssetRegistrationRequest(
+            root_id="source",
+            relative_path=unsafe.name,
+            kind="robot_trajectory_bundle",
+            category="robot_trajectory",
+        )
+    )
+    unsafe_inspection = service.inspect(AssetInspectionRequest(asset_id=unsafe_bundle.asset_id))
+    assert unsafe_inspection.status is InspectionStatus.VALID_WITH_WARNINGS
+    assert unsafe_inspection.metadata["content_parsed"] is False
+    assert (
+        unsafe_inspection.metadata["content_validation_code"]
+        == "CONTENT_REQUIRES_ISOLATED_VALIDATION"
+    )
 
 
 def test_ambiguous_r2r_directory_requires_an_exact_clip(tmp_path: Path) -> None:
