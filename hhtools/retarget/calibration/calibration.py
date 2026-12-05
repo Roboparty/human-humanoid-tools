@@ -817,8 +817,10 @@ def _ik_map_pairs(model: URDFRobotModel) -> list[tuple[str, str]]:
     and for unit tests).
     """
 
+    from hhtools.robot.kinematics import effective_ik_map
+
     pairs: list[tuple[str, str]] = []
-    for canonical, spec in (model.preset.ik_map or {}).items():
+    for canonical, spec in effective_ik_map(model.preset).items():
         if isinstance(spec, dict):
             link = str(spec.get("t_body") or spec.get("link") or canonical)
         else:

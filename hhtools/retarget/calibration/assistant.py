@@ -82,8 +82,10 @@ class _GeometrySnapshot:
 
 
 def _mapped_links(model: URDFRobotModel) -> dict[str, str]:
+    from hhtools.robot.kinematics import effective_ik_map
+
     links: dict[str, str] = {}
-    for canonical, raw in (model.preset.ik_map or {}).items():
+    for canonical, raw in effective_ik_map(model.preset).items():
         if isinstance(raw, Mapping):
             target = raw.get("t_body") or raw.get("link") or raw.get("body")
         else:
