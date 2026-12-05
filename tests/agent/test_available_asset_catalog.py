@@ -69,9 +69,7 @@ def test_catalog_returns_portable_registration_metadata_and_exact_page(tmp_path:
     ]
     assets, catalog = _catalog(tmp_path, candidates)
 
-    page = catalog.list_available(
-        AvailableAssetCatalogRequest(query="lafan", limit=1, offset=1)
-    )
+    page = catalog.list_available(AvailableAssetCatalogRequest(query="lafan", limit=1, offset=1))
 
     assert page.total == 2
     assert page.limit == 1
@@ -106,6 +104,59 @@ def test_catalog_returns_portable_registration_metadata_and_exact_page(tmp_path:
     )
     assert inspection.asset_id == bundle.asset_id
     assert inspection.kind.value == "motion_bundle"
+
+
+def test_catalog_handles_non_ascii_and_data_subdirectories_without_portability_error(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "motions"
+    zh_clip = root / "用户数据集" / "dance1_subject2.bvh"
+    nested_data_clip = root / "用户数据集" / "data" / "walk_01.bvh"
+    zh_clip.parent.mkdir(parents=True)
+    nested_data_clip.parent.mkdir(parents=True)
+    zh_clip.write_text("HIERARCHY\n", encoding="utf-8")
+    nested_data_clip.write_text("HIERARCHY\n", encoding="utf-8")
+
+    assets, catalog = _catalog(
+        tmp_path,
+        [
+            AvailableAssetCandidate(
+                path=zh_clip,
+                display_name="用户数据集 · dance1_subject2",
+                kind="motion_bundle",
+                category="plain_motion",
+                dataset="lafan",
+                reference="lafan_bvh",
+            ),
+            AvailableAssetCandidate(
+                path=nested_data_clip,
+                display_name="data · walk_01",
+                kind="motion_bundle",
+                category="plain_motion",
+                dataset="lafan",
+                reference="lafan_bvh",
+            ),
+        ],
+    )
+
+    page = catalog.list_available(AvailableAssetCatalogRequest(root_id="source"))
+    assert {entry.relative_path for entry in page.assets} == {
+        "用户数据集/dance1_subject2.bvh",
+        "用户数据集/data/walk_01.bvh",
+    }
+    document = page.model_dump(mode="json", exclude_none=True)
+    validate_portable_json(document)
+
+    # Registration of the Unicode path succeeds and its manifest is portable JSON too.
+    bundle = assets.register(
+        AssetRegistrationRequest(
+            root_id="source",
+            relative_path="用户数据集/dance1_subject2.bvh",
+            kind="motion_bundle",
+            category="plain_motion",
+        )
+    )
+    validate_portable_json(bundle.model_dump(mode="json", exclude_none=True))
 
 
 def test_catalog_rejects_unknown_root_and_contract_bounds(tmp_path: Path) -> None:
@@ -148,7 +199,7 @@ def test_catalog_skips_symlink_escape_without_hiding_valid_sibling(tmp_path: Pat
                 display_name="Escaped",
                 kind="motion_bundle",
                 category="plain_motion",
-            )
+            ),
         ],
     )
 
@@ -369,9 +420,7 @@ def test_bounded_iterator_counts_but_never_descends_into_hidden_trees(tmp_path: 
 
     with pytest.raises(AvailableAssetCatalogLimitError):
         list(iter_bounded_catalog_files(root, extensions=frozenset({".bvh"}), max_entries=0))
-    visible = list(
-        iter_bounded_catalog_files(root, extensions=frozenset({".bvh"}), max_entries=1)
-    )
+    visible = list(iter_bounded_catalog_files(root, extensions=frozenset({".bvh"}), max_entries=1))
 
     assert visible == []
 
@@ -447,30 +496,48 @@ def test_robot_trajectory_detection_uses_relative_names_and_safe_npz_keys(
 
     monkeypatch.setattr(Path, "open", reject_pickle_open)
 
-    assert classify_catalog_robot_trajectory(
-        human,
-        relative_path=PurePosixPath("AMASS/walk.npz"),
-    ) is False
-    assert classify_catalog_robot_trajectory(
-        robot,
-        relative_path=PurePosixPath("exports/trajectory.npz"),
-    ) is True
-    assert classify_catalog_robot_trajectory(
-        keyed_robot,
-        relative_path=PurePosixPath("misc/unknown.npz"),
-    ) is True
-    assert classify_catalog_robot_trajectory(
-        opaque_pickle,
-        relative_path=PurePosixPath("OMOMO/clip/clip.pkl"),
-    ) is False
-    assert classify_catalog_robot_trajectory(
-        ambiguous_pickle,
-        relative_path=PurePosixPath("misc/trajectory.pkl"),
-    ) is True
-    assert classify_catalog_robot_trajectory(
-        opaque_pickle,
-        relative_path=PurePosixPath("r2r/human.pkl"),
-    ) is True
+    assert (
+        classify_catalog_robot_trajectory(
+            human,
+            relative_path=PurePosixPath("AMASS/walk.npz"),
+        )
+        is False
+    )
+    assert (
+        classify_catalog_robot_trajectory(
+            robot,
+            relative_path=PurePosixPath("exports/trajectory.npz"),
+        )
+        is True
+    )
+    assert (
+        classify_catalog_robot_trajectory(
+            keyed_robot,
+            relative_path=PurePosixPath("misc/unknown.npz"),
+        )
+        is True
+    )
+    assert (
+        classify_catalog_robot_trajectory(
+            opaque_pickle,
+            relative_path=PurePosixPath("OMOMO/clip/clip.pkl"),
+        )
+        is False
+    )
+    assert (
+        classify_catalog_robot_trajectory(
+            ambiguous_pickle,
+            relative_path=PurePosixPath("misc/trajectory.pkl"),
+        )
+        is True
+    )
+    assert (
+        classify_catalog_robot_trajectory(
+            opaque_pickle,
+            relative_path=PurePosixPath("r2r/human.pkl"),
+        )
+        is True
+    )
 
 
 def test_npz_trajectory_detection_is_inconclusive_for_malformed_or_over_budget_files(
