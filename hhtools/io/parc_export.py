@@ -48,6 +48,7 @@ from numpy.typing import NDArray
 
 from hhtools.core.math import quaternion as Q
 from hhtools.core.scene import TerrainHeightfield
+from hhtools.io.safe_pickle import UnsafePickleError, safe_pickle_load, safe_pickle_loads
 from hhtools.retarget.interaction_mesh.heightfield import obj_to_heightfield
 
 if TYPE_CHECKING:
@@ -828,25 +829,26 @@ def load_parc_pkl_terrain(pkl_path: str | Path) -> TerrainHeightfield | None:
     elsewhere (e.g. an hhtools npz sitting next to the pkl sidecar).
     """
     try:
-        with open(pkl_path, "rb") as f:
-            container = pickle.load(f)
+        container = safe_pickle_load(pkl_path)
     except (FileNotFoundError, OSError):
+        return None
+    except (UnsafePickleError, ValueError, pickle.UnpicklingError) as exc:
+        _log.warning("could not safely unpickle %s: %s", pkl_path, exc)
         return None
     blob = container.get(_TERRAIN_DATA_KEY) if isinstance(container, Mapping) else None
     if blob is None:
         return None
     try:
-        td = pickle.loads(blob)
+        td = safe_pickle_loads(blob) if isinstance(blob, bytes | bytearray) else blob
     except Exception:
         _log.warning("could not unpickle terrain_data in %s", pkl_path)
         return None
-    if td is None:
-        return None
-    try:
-        return TerrainHeightfield.from_ms_terrain_data_dict(td)
-    except Exception as exc:
-        _log.warning("malformed terrain_data in %s: %s", pkl_path, exc)
-        return None
+    if td is not None:
+        try:
+            return TerrainHeightfield.from_ms_terrain_data_dict(td)
+        except Exception as exc:
+            _log.warning("malformed terrain_data in %s: %s", pkl_path, exc)
+    return None
 
 
 # ---------------------------------------------------------------------------

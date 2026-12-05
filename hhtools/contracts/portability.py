@@ -52,14 +52,28 @@ _EMBEDDED_FILE_URI = re.compile(r"(?<![A-Za-z0-9])file:", re.IGNORECASE)
 _EMBEDDED_DATA_URI = re.compile(r"(?<![A-Za-z0-9])data:", re.IGNORECASE)
 _EMBEDDED_WINDOWS_PATH = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]:[\\/]|\\\\)[^\s\"']*")
 _WINDOWS_DRIVE_ANYWHERE = re.compile(r"[A-Za-z]:[\\/][^\s\"']*")
-_EMBEDDED_POSIX_PATH = re.compile(r"(?<![A-Za-z0-9/])/(?![/\s])[^\s\"']*")
-_EMBEDDED_PROTOCOL_RELATIVE = re.compile(r"(?<![A-Za-z0-9/])//[^\s\"']+")
+# Allow Unicode word characters (e.g. CJK directory names) and common segment
+# tail characters (., _, -) before a slash so relative paths such as
+# ``用户数据集/dance1_subject2.bvh`` or ``dir_/clip.bvh`` are not misclassified
+# as embedded absolute POSIX paths, while delimiter-preceded host paths
+# (space, |, ], `, (, :, =) remain rejected.
+_EMBEDDED_POSIX_PATH = re.compile(r"(?<![\w./-])/(?![/\s])[^\s\"']*")
+_EMBEDDED_PROTOCOL_RELATIVE = re.compile(r"(?<![\w/])//[^\s\"']+")
 _EMBEDDED_SENSITIVE_POSIX_PATH = re.compile(
     r"/(?:Applications|Library|System|Users|Volumes|app|bin|boot|code|data|datasets|"
     r"dev|etc|gpfs|home|lib|lib64|lustre|media|mnt|models|nfs|opt|private|proc|"
     r"project|projects|raid|root|run|sbin|scratch|srv|storage|sys|tmp|usr|var|"
     r"workspace|workspaces)(?:/|$)[^\s\"']*"
 )
+# System-only host roots that must never appear even inside structured relative
+# path fields (unlike ordinary dataset folder names such as ``data`` or ``models``).
+_SYSTEM_HOST_POSIX_SEGMENT = re.compile(
+    r"(?:^|/)(?:Applications|Library|System|Users|Volumes|bin|boot|dev|etc|gpfs|"
+    r"home|lib|lib64|lustre|mnt|nfs|opt|private|proc|raid|root|run|sbin|srv|sys|"
+    r"usr|var)(?:/|$)"
+)
+_STRUCTURED_RELATIVE_PATH_KEYS = frozenset({"relative_path", "primary_file", "logical_path"})
+_STRUCTURED_PATH_CONTEXT_KEYS = frozenset({"root_id", "role", "files", "scheme", "artifact_id"})
 _URI_WITH_USERINFO = re.compile(
     r"(?:hhtools|https?)://[^\s/?#]*@",
     re.IGNORECASE,
@@ -365,6 +379,42 @@ def is_portable_next_action_url(value: str) -> bool:
     return _safe_next_action_url(value) or _safe_documentation_url(value)
 
 
+def _relative_path_layer_is_portable(layer: str) -> bool:
+    if (
+        layer in {"/encoded-path-depth-exceeded", "/invalid-percent-encoding"}
+        or _EMBEDDED_FILE_URI.search(layer)
+        or _EMBEDDED_DATA_URI.search(layer)
+        or _EMBEDDED_URI_SCHEME.search(layer)
+        or _EMBEDDED_WINDOWS_PATH.search(layer)
+        or _WINDOWS_DRIVE_ANYWHERE.search(layer)
+        or _EMBEDDED_PROTOCOL_RELATIVE.search(layer)
+        or _SYSTEM_HOST_POSIX_SEGMENT.search(layer)
+    ):
+        return False
+    posix = PurePosixPath(layer)
+    windows = PureWindowsPath(layer)
+    return not (
+        posix.is_absolute()
+        or windows.is_absolute()
+        or windows.drive
+        or windows.root
+        or not posix.parts
+        or any(part in {"", ".", ".."} for part in posix.parts)
+    )
+
+
+def is_portable_relative_path(value: str) -> bool:
+    """Whether a structured bundle/catalog relative path is normalized and host-free."""
+
+    if not value or len(value) > 1024 or any(ord(ch) < 32 for ch in value) or "\\" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        return False
+    return all(_relative_path_layer_is_portable(layer) for layer in _decoded_layers(value))
+
+
 def is_portable_resource_uri(value: str) -> bool:
     """Whether a public resource URI is canonical and host independent."""
 
@@ -464,6 +514,7 @@ def _validate_portable_json(
             and actor in {"agent", "human", "system"}
             and isinstance(value.get("action"), str)
         )
+        has_path_context = bool(_STRUCTURED_PATH_CONTEXT_KEYS.intersection(value))
         for key, item in value.items():
             if not isinstance(key, str):
                 raise PortableJsonError("invalid object key")
@@ -474,6 +525,13 @@ def _validate_portable_json(
                 if item is None:
                     continue
                 if not isinstance(item, str) or not is_portable_next_action_url(item):
+                    raise PortableJsonError("host path")
+                budget.consume(item)
+                continue
+            if has_path_context and key in _STRUCTURED_RELATIVE_PATH_KEYS:
+                if item is None:
+                    continue
+                if not isinstance(item, str) or not is_portable_relative_path(item):
                     raise PortableJsonError("host path")
                 budget.consume(item)
                 continue
@@ -512,6 +570,7 @@ __all__ = [
     "PORTABLE_URI_TAIL_PATTERN",
     "PortableJsonError",
     "is_portable_next_action_url",
+    "is_portable_relative_path",
     "is_portable_resource_uri",
     "looks_like_host_path",
     "validate_portable_json",

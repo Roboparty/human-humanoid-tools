@@ -17,8 +17,8 @@ import hashlib
 import json
 import math
 import pickle
-import pickletools
 import zipfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -822,24 +822,210 @@ def _inspect_npy(path: Path, dataset: str) -> _ContentFacts:
     )
 
 
-def _inspect_pickle(path: Path) -> _ContentFacts:
-    # Pickle is code-capable.  Structural validation with pickletools confirms
-    # the stream is complete without executing constructors from an untrusted
-    # dataset.  Full decoding remains the execution service's responsibility.
-    saw_stop = False
-    with path.open("rb") as handle:
-        for opcode, _argument, _position in pickletools.genops(handle):
-            if opcode.name == "STOP":
-                saw_stop = True
-    if not saw_stop:
-        raise _ContentValidationError("pickle stream has no STOP opcode")
+def _inspect_omomo_pickle(obj: Mapping[str, Any]) -> _ContentFacts:
+    if "motion" not in obj:
+        raise _ContentValidationError("OMOMO pickle is missing 'motion'")
+    motion = np.asarray(obj["motion"])
+    if motion.ndim != 2 or motion.shape[0] <= 0 or motion.shape[1] != 276:
+        raise _ContentValidationError(
+            f"OMOMO 'motion' must have shape (T, 276) with T > 0, got {motion.shape}"
+        )
+    if not np.issubdtype(motion.dtype, np.number):
+        raise _ContentValidationError("OMOMO 'motion' must be numeric")
+    _finite_or_raise(motion)
+    frames = int(motion.shape[0])
+    if "obj_trans" in obj and obj["obj_trans"] is not None:
+        obj_trans = np.asarray(obj["obj_trans"])
+        if obj_trans.ndim != 2 or obj_trans.shape != (frames, 3):
+            raise _ContentValidationError(
+                f"OMOMO 'obj_trans' must have shape ({frames}, 3), got {obj_trans.shape}"
+            )
+        _finite_or_raise(obj_trans)
+    if "obj_rot_mat" in obj and obj["obj_rot_mat"] is not None:
+        obj_rot = np.asarray(obj["obj_rot_mat"])
+        if obj_rot.ndim != 3 or obj_rot.shape != (frames, 3, 3):
+            raise _ContentValidationError(
+                f"OMOMO 'obj_rot_mat' must have shape ({frames}, 3, 3), got {obj_rot.shape}"
+            )
+        _finite_or_raise(obj_rot)
     return _ContentFacts(
-        warning=("Pickle structure is valid, but semantic content requires isolated validation."),
+        frame_count=frames,
+        frame_rate_hz=30.0,
+        joint_count=24,
+        metadata={"pickle_safe_validated": True},
+    )
+
+
+def _inspect_parc_pickle(obj: Mapping[str, Any]) -> _ContentFacts:
+    from hhtools.io.safe_pickle import safe_pickle_loads
+
+    raw_motion = obj.get("motion_data")
+    if raw_motion is None:
+        raise _ContentValidationError("PARC pickle contains no motion_data")
+    motion_data = (
+        safe_pickle_loads(raw_motion) if isinstance(raw_motion, bytes | bytearray) else raw_motion
+    )
+    if not isinstance(motion_data, Mapping):
+        raise _ContentValidationError("PARC motion_data must be a mapping")
+    if "root_pos" not in motion_data or "joint_rot" not in motion_data:
+        raise _ContentValidationError("PARC motion_data is missing root_pos or joint_rot")
+    root_pos = np.asarray(motion_data["root_pos"])
+    joint_rot = np.asarray(motion_data["joint_rot"])
+    if root_pos.ndim != 2 or root_pos.shape[0] <= 0 or root_pos.shape[1] != 3:
+        raise _ContentValidationError(f"PARC root_pos must have shape (T, 3), got {root_pos.shape}")
+    if (
+        joint_rot.ndim != 3
+        or joint_rot.shape[0] != root_pos.shape[0]
+        or joint_rot.shape[1] <= 0
+        or joint_rot.shape[2] not in (3, 4)
+    ):
+        raise _ContentValidationError(f"PARC joint_rot has invalid shape {joint_rot.shape}")
+    arrays: list[np.ndarray] = [root_pos, joint_rot]
+    if "root_rot" in motion_data and motion_data["root_rot"] is not None:
+        root_rot = np.asarray(motion_data["root_rot"])
+        if (
+            root_rot.ndim != 2
+            or root_rot.shape[0] != root_pos.shape[0]
+            or root_rot.shape[1] not in (3, 4)
+        ):
+            raise _ContentValidationError(f"PARC root_rot has invalid shape {root_rot.shape}")
+        arrays.append(root_rot)
+    raw_terrain = obj.get("terrain_data")
+    if raw_terrain is not None:
+        terrain_data = (
+            safe_pickle_loads(raw_terrain)
+            if isinstance(raw_terrain, bytes | bytearray)
+            else raw_terrain
+        )
+        if not isinstance(terrain_data, Mapping):
+            raise _ContentValidationError("PARC terrain_data must be a mapping")
+        if "hf" in terrain_data and terrain_data["hf"] is not None:
+            hf = np.asarray(terrain_data["hf"])
+            if hf.ndim != 2 or hf.size == 0:
+                raise _ContentValidationError(f"PARC terrain hf has invalid shape {hf.shape}")
+            arrays.append(hf)
+    _finite_or_raise(*arrays)
+    raw_fps = motion_data.get("fps")
+    fps = _positive_fps(raw_fps) if raw_fps is not None else 30.0
+    return _ContentFacts(
+        frame_count=int(root_pos.shape[0]),
+        frame_rate_hz=fps,
+        joint_count=1 + int(joint_rot.shape[1]),
+        metadata={"pickle_safe_validated": True},
+    )
+
+
+def _inspect_pickle(path: Path, dataset: str) -> _ContentFacts:
+    from hhtools.io.safe_pickle import UnsafePickleError, safe_pickle_load
+
+    try:
+        obj = safe_pickle_load(path)
+        if isinstance(obj, Mapping):
+            if dataset == "omomo" or "motion" in obj:
+                return _inspect_omomo_pickle(obj)
+            if dataset == "parc_ms" or "motion_data" in obj:
+                return _inspect_parc_pickle(obj)
+    except UnsafePickleError:
+        return _ContentFacts(
+            warning=(
+                "Pickle uses non-data globals outside the safe allowlist and requires "
+                "isolated validation."
+            ),
+            metadata={
+                "pickle_executed": False,
+                "content_validation_code": "CONTENT_REQUIRES_ISOLATED_VALIDATION",
+            },
+            semantically_parsed=False,
+        )
+    except _ContentValidationError:
+        raise
+    except (TypeError, ValueError) as error:
+        raise _ContentValidationError(str(error)) from error
+
+    return _ContentFacts(
+        warning=(
+            "Pickle passed pure-data validation, but its schema is not a recognized "
+            "OMOMO or PARC motion bundle."
+        ),
         metadata={
             "pickle_executed": False,
             "content_validation_code": "CONTENT_REQUIRES_ISOLATED_VALIDATION",
         },
         semantically_parsed=False,
+    )
+
+
+def _inspect_torch_checkpoint(path: Path) -> _ContentFacts:
+    from hhtools.io.safe_pickle import DEFAULT_MAX_PICKLE_BYTES
+
+    if path.stat().st_size > DEFAULT_MAX_PICKLE_BYTES:
+        raise _ContentValidationError("Torch checkpoint exceeds safe byte budget")
+    try:
+        import torch
+    except (ImportError, OSError, RuntimeError):
+        return _ContentFacts(
+            warning="PyTorch is not available to validate this checkpoint with weights_only=True.",
+            metadata={
+                "checkpoint_executed": False,
+                "content_validation_code": "CONTENT_REQUIRES_ISOLATED_VALIDATION",
+            },
+            semantically_parsed=False,
+        )
+    try:
+        data = torch.load(str(path), map_location="cpu", weights_only=True)
+    except (pickle.UnpicklingError, RuntimeError) as error:
+        message = str(error)
+        if (
+            isinstance(error, pickle.UnpicklingError)
+            or "weights_only" in message.lower()
+            or "WeightsUnpickler" in message
+        ):
+            return _ContentFacts(
+                warning=(
+                    "Torch checkpoint uses globals outside PyTorch weights_only=True and "
+                    "requires isolated validation."
+                ),
+                metadata={
+                    "checkpoint_executed": False,
+                    "content_validation_code": "CONTENT_REQUIRES_ISOLATED_VALIDATION",
+                },
+                semantically_parsed=False,
+            )
+        raise _ContentValidationError(f"malformed Torch checkpoint: {error}") from error
+    except (EOFError, OSError, TypeError, ValueError) as error:
+        raise _ContentValidationError(f"malformed Torch checkpoint: {error}") from error
+
+    if not isinstance(data, Mapping) or not isinstance(data.get("smpl_params_global"), Mapping):
+        raise _ContentValidationError("Torch checkpoint is missing 'smpl_params_global' mapping")
+    block = data["smpl_params_global"]
+    for key in ("body_pose", "global_orient", "transl", "betas"):
+        if key not in block:
+            raise _ContentValidationError(f"GVHMR smpl_params_global is missing {key!r}")
+
+    def _arr(val: Any) -> np.ndarray:
+        return val.detach().cpu().numpy() if hasattr(val, "detach") else np.asarray(val)
+
+    body_pose = _arr(block["body_pose"])
+    global_orient = _arr(block["global_orient"])
+    transl = _arr(block["transl"])
+    betas = _arr(block["betas"])
+    if body_pose.ndim != 2 or body_pose.shape[0] <= 0 or body_pose.shape[1] != 63:
+        raise _ContentValidationError(
+            f"GVHMR body_pose must have shape (T, 63), got {body_pose.shape}"
+        )
+    frames = int(body_pose.shape[0])
+    if global_orient.shape != (frames, 3) or transl.shape != (frames, 3):
+        raise _ContentValidationError(
+            "GVHMR global_orient and transl must have shape (T, 3) matching body_pose"
+        )
+    if betas.size == 0:
+        raise _ContentValidationError("GVHMR betas must be non-empty")
+    _finite_or_raise(body_pose, global_orient, transl, betas)
+    return _ContentFacts(
+        frame_count=frames,
+        frame_rate_hz=30.0,
+        joint_count=22,
+        metadata={"checkpoint_weights_only": True},
     )
 
 
@@ -889,21 +1075,14 @@ def _inspect_content(path: Path, dataset: str) -> _ContentFacts:
     if suffix == ".npz":
         return _inspect_npz(path, dataset)
     if suffix in {".pt", ".pth"}:
-        return _ContentFacts(
-            warning=("Torch checkpoint content requires isolated validation before execution."),
-            metadata={
-                "checkpoint_executed": False,
-                "content_validation_code": "CONTENT_REQUIRES_ISOLATED_VALIDATION",
-            },
-            semantically_parsed=False,
-        )
+        return _inspect_torch_checkpoint(path)
+    if suffix in {".pickle", ".pkl"}:
+        return _inspect_pickle(path, dataset)
     inspectors = {
         ".bvh": _inspect_bvh,
         ".csv": _inspect_csv,
         ".glb": _inspect_glb,
         ".gltf": _inspect_glb,
-        ".pickle": _inspect_pickle,
-        ".pkl": _inspect_pickle,
     }
     inspector = inspectors.get(suffix)
     if inspector is None:

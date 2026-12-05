@@ -9,15 +9,26 @@ that a preset's ``ik_map`` is anatomically consistent before retarget runs.
 
 from __future__ import annotations
 
+import logging
+import math
 import re
+import threading
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
+from typing import Any
+
+_log = logging.getLogger(__name__)
+_WARN_LOCK = threading.Lock()
+_WARNED_INVALID_SLOTS: set[tuple[str, str, str]] = set()
 
 __all__ = [
     "CRITICAL_IK_SLOTS",
     "IkMapIssue",
     "KinematicModel",
+    "effective_ik_map",
     "infer_ik_map_from_kinematics",
     "infer_smooth_joint_filter_masks",
     "mujoco_body_names",
@@ -138,55 +149,259 @@ def is_trunk_link(link_name: str) -> bool:
     return bool(tokens & _TRUNK_TOKENS) and not is_limb_link(link_name)
 
 
+_Vec3 = tuple[float, float, float]
+_Mat3 = tuple[_Vec3, _Vec3, _Vec3]
+_IDENTITY_MAT3: _Mat3 = (
+    (1.0, 0.0, 0.0),
+    (0.0, 1.0, 0.0),
+    (0.0, 0.0, 1.0),
+)
+_ACTUATED_JOINT_TYPES: frozenset[str] = frozenset({"revolute", "continuous", "prismatic"})
+
+
+def _parse_vec3(raw: str | None) -> _Vec3:
+    if not raw:
+        return (0.0, 0.0, 0.0)
+    parts = raw.split()
+    if len(parts) != 3:
+        return (0.0, 0.0, 0.0)
+    try:
+        vals = (float(parts[0]), float(parts[1]), float(parts[2]))
+    except ValueError:
+        return (0.0, 0.0, 0.0)
+    return vals if all(math.isfinite(v) for v in vals) else (0.0, 0.0, 0.0)
+
+
+def _rpy_to_mat3(rpy: _Vec3) -> _Mat3:
+    roll, pitch, yaw = rpy
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return (
+        (cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr),
+        (sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr),
+        (-sp, cp * sr, cp * cr),
+    )
+
+
+def _mat3_vec(m: _Mat3, v: _Vec3) -> _Vec3:
+    return (
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    )
+
+
+def _mat3_mul(a: _Mat3, b: _Mat3) -> _Mat3:
+    return tuple(
+        tuple(
+            a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j]
+            for j in range(3)
+        )
+        for i in range(3)
+    )  # type: ignore[return-value]
+
+
+def _slot_target_link(spec: Any) -> str:
+    if isinstance(spec, Mapping):
+        raw = spec.get("t_body") or spec.get("link") or spec.get("body") or ""
+        return str(raw)
+    return str(spec or "")
+
+
+def _slot_target_offset(spec: Any) -> _Vec3:
+    if isinstance(spec, Mapping):
+        raw = spec.get("t_offset")
+        if isinstance(raw, (list, tuple)) and len(raw) == 3:
+            try:
+                vals = (float(raw[0]), float(raw[1]), float(raw[2]))
+            except (TypeError, ValueError):
+                return (0.0, 0.0, 0.0)
+            if all(math.isfinite(v) for v in vals):
+                return vals
+    return (0.0, 0.0, 0.0)
+
+
+def _parse_kinematic_model(urdf_path: Path) -> KinematicModel:
+    tree = ET.parse(urdf_path)
+    root = tree.getroot()
+    all_links = tuple(
+        link.get("name")
+        for link in root.findall("link")
+        if link.get("name")
+    )
+    parent_of: dict[str, str | None] = {name: None for name in all_links}
+    joint_for_child: dict[str, str] = {}
+    joint_type_for_child: dict[str, str] = {}
+    origin_for_child: dict[str, tuple[_Vec3, _Mat3]] = {}
+    child_lists: dict[str, list[str]] = {name: [] for name in all_links}
+    for joint in root.findall("joint"):
+        parent_el = joint.find("parent")
+        child_el = joint.find("child")
+        jname = joint.get("name") or ""
+        jtype = (joint.get("type") or "fixed").strip().lower()
+        origin_el = joint.find("origin")
+        xyz = _parse_vec3(origin_el.get("xyz") if origin_el is not None else None)
+        rpy = _parse_vec3(origin_el.get("rpy") if origin_el is not None else None)
+        if parent_el is not None and child_el is not None:
+            parent = parent_el.get("link")
+            child = child_el.get("link")
+            parent_of[child] = parent
+            joint_for_child[child] = jname
+            joint_type_for_child[child] = jtype
+            origin_for_child[child] = (xyz, _rpy_to_mat3(rpy))
+            if parent in child_lists:
+                child_lists[parent].append(child)
+
+    child_links = {c for c in parent_of if parent_of[c] is not None}
+    roots = [n for n in all_links if n not in child_links]
+    base = roots[0] if roots else (all_links[0] if all_links else "")
+    for candidate in roots:
+        if candidate != "world":
+            base = candidate
+            break
+    children_of = {k: tuple(v) for k, v in child_lists.items()}
+
+    # Compute zero-pose world transforms from the tree roots (pure XML/math).
+    rest_positions: dict[str, _Vec3] = {}
+    rest_rotations: dict[str, _Mat3] = {}
+    stack: list[tuple[str, _Vec3, _Mat3]] = []
+    for r in roots:
+        rest_positions[r] = (0.0, 0.0, 0.0)
+        rest_rotations[r] = _IDENTITY_MAT3
+        stack.append((r, (0.0, 0.0, 0.0), _IDENTITY_MAT3))
+    while stack:
+        link_name, p_pos, p_rot = stack.pop()
+        for child in children_of.get(link_name, ()):
+            if child in rest_positions:
+                continue
+            j_xyz, j_rot = origin_for_child.get(child, ((0.0, 0.0, 0.0), _IDENTITY_MAT3))
+            d = _mat3_vec(p_rot, j_xyz)
+            c_pos = (p_pos[0] + d[0], p_pos[1] + d[1], p_pos[2] + d[2])
+            c_rot = _mat3_mul(p_rot, j_rot)
+            rest_positions[child] = c_pos
+            rest_rotations[child] = c_rot
+            stack.append((child, c_pos, c_rot))
+
+    return KinematicModel(
+        base_link=base,
+        parent_of=parent_of,
+        all_links=all_links,
+        joint_for_child=joint_for_child,
+        children_of=children_of,
+        joint_type_for_child=joint_type_for_child,
+        rest_positions=rest_positions,
+        rest_rotations=rest_rotations,
+    )
+
+
+@lru_cache(maxsize=64)
+def _cached_kinematic_model(resolved_path: str, mtime_ns: int, size: int) -> KinematicModel:
+    _ = (mtime_ns, size)
+    return _parse_kinematic_model(Path(resolved_path))
+
+
 @dataclass(frozen=True)
 class KinematicModel:
-    """Minimal URDF kinematic tree (link parent map + depths)."""
+    """Minimal URDF kinematic tree (link parent map, depths, and rest-pose FK)."""
 
     base_link: str
     parent_of: dict[str, str | None]
     all_links: tuple[str, ...]
     joint_for_child: dict[str, str]
     children_of: dict[str, tuple[str, ...]]
+    joint_type_for_child: dict[str, str] = field(default_factory=dict)
+    rest_positions: dict[str, _Vec3] = field(default_factory=dict)
+    rest_rotations: dict[str, _Mat3] = field(default_factory=dict)
 
     @classmethod
     def from_urdf(cls, urdf_path: Path) -> KinematicModel:
-        tree = ET.parse(urdf_path)
-        root = tree.getroot()
-        all_links = tuple(
-            link.get("name")
-            for link in root.findall("link")
-            if link.get("name")
-        )
-        parent_of: dict[str, str | None] = {name: None for name in all_links}
-        joint_for_child: dict[str, str] = {}
-        child_lists: dict[str, list[str]] = {name: [] for name in all_links}
-        for joint in root.findall("joint"):
-            parent_el = joint.find("parent")
-            child_el = joint.find("child")
-            jname = joint.get("name") or ""
-            if parent_el is not None and child_el is not None:
-                parent = parent_el.get("link")
-                child = child_el.get("link")
-                parent_of[child] = parent
-                joint_for_child[child] = jname
-                if parent in child_lists:
-                    child_lists[parent].append(child)
+        resolved = Path(urdf_path).resolve()
+        try:
+            st = resolved.stat()
+            return _cached_kinematic_model(str(resolved), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return _parse_kinematic_model(resolved)
 
-        child_links = {c for c in parent_of if parent_of[c] is not None}
-        roots = [n for n in all_links if n not in child_links]
-        base = roots[0] if roots else (all_links[0] if all_links else "")
-        for candidate in roots:
-            if candidate != "world":
-                base = candidate
-                break
-        children_of = {k: tuple(v) for k, v in child_lists.items()}
-        return cls(
-            base_link=base,
-            parent_of=parent_of,
-            all_links=all_links,
-            joint_for_child=joint_for_child,
-            children_of=children_of,
+    def has_non_degenerate_geometry(self) -> bool:
+        """True when the URDF defines non-trivial link origin offsets (> 5 cm)."""
+        if not self.rest_positions:
+            return False
+        base = self.rest_positions.get(self.base_link, (0.0, 0.0, 0.0))
+        return any(
+            math.hypot(p[0] - base[0], p[1] - base[1], p[2] - base[2]) > 0.05
+            for p in self.rest_positions.values()
         )
+
+    def has_actuated_joint_between(self, ancestor: str, descendant: str) -> bool:
+        """True when at least one actuated joint lies on ``(ancestor -> descendant]``."""
+        cur: str | None = descendant
+        seen: set[str] = set()
+        while cur and cur != ancestor and cur not in seen:
+            seen.add(cur)
+            if self.joint_type_for_child.get(cur, "fixed") in _ACTUATED_JOINT_TYPES:
+                return True
+            cur = self.parent_of.get(cur)
+        return False
+
+    def rest_point(self, link: str, offset: _Vec3 = (0.0, 0.0, 0.0)) -> _Vec3 | None:
+        pos = self.rest_positions.get(link)
+        if pos is None:
+            return None
+        if offset == (0.0, 0.0, 0.0):
+            return pos
+        rot = self.rest_rotations.get(link, _IDENTITY_MAT3)
+        d = _mat3_vec(rot, offset)
+        return (pos[0] + d[0], pos[1] + d[1], pos[2] + d[2])
+
+    def vertical_up(self, ik_map: Mapping[str, Any] | None = None) -> _Vec3:
+        """Infer the robot's vertical up axis from rest-pose anatomy (default +Z)."""
+        if not self.rest_positions:
+            return (0.0, 0.0, 1.0)
+        high_pts: list[_Vec3] = []
+        low_pts: list[_Vec3] = []
+        if ik_map:
+            for slot in ("left_shoulder", "right_shoulder"):
+                pt = self.rest_point(_slot_target_link(ik_map.get(slot)))
+                if pt is not None:
+                    high_pts.append(pt)
+            for slot in ("left_ankle", "right_ankle"):
+                pt = self.rest_point(_slot_target_link(ik_map.get(slot)))
+                if pt is not None:
+                    low_pts.append(pt)
+            if not low_pts:
+                pt = self.rest_point(_slot_target_link(ik_map.get("hips")))
+                if pt is not None:
+                    low_pts.append(pt)
+        if not high_pts or not low_pts:
+            # Fallback to token search so infer_ik_map_from_kinematics works before ik_map exists.
+            for link in self.all_links:
+                pt = self.rest_positions.get(link)
+                if pt is None:
+                    continue
+                lower = link.lower()
+                if "shoulder" in lower:
+                    high_pts.append(pt)
+                elif "ankle" in lower or "foot" in lower:
+                    low_pts.append(pt)
+        if high_pts and low_pts:
+            hx = sum(p[0] for p in high_pts) / len(high_pts)
+            hy = sum(p[1] for p in high_pts) / len(high_pts)
+            hz = sum(p[2] for p in high_pts) / len(high_pts)
+            lx = sum(p[0] for p in low_pts) / len(low_pts)
+            ly = sum(p[1] for p in low_pts) / len(low_pts)
+            lz = sum(p[2] for p in low_pts) / len(low_pts)
+            dx, dy, dz = hx - lx, hy - ly, hz - lz
+            norm = math.hypot(dx, dy, dz)
+            if norm > 0.1:
+                ux, uy, uz = dx / norm, dy / norm, dz / norm
+                axes = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+                best = max(axes, key=lambda a: abs(ux * a[0] + uy * a[1] + uz * a[2]))
+                dot = ux * best[0] + uy * best[1] + uz * best[2]
+                if abs(dot) > 0.7:
+                    sign = 1.0 if dot >= 0.0 else -1.0
+                    return (sign * best[0], sign * best[1], sign * best[2])
+        return (0.0, 0.0, 1.0)
 
     def depth(self, link: str) -> int:
         d = 0
@@ -664,26 +879,84 @@ def infer_smooth_joint_filter_masks(
     return masks
 
 
-def _pick_head_neck(km: KinematicModel, trunk: str | None) -> tuple[str | None, str | None]:
-    """Infer head/neck from a short non-limb branch off the trunk."""
+def _height_above(
+    km: KinematicModel,
+    ref_link: str | None,
+    link: str,
+    up: _Vec3,
+    *,
+    offset: _Vec3 = (0.0, 0.0, 0.0),
+    ref_offset: _Vec3 = (0.0, 0.0, 0.0),
+) -> float | None:
+    if not ref_link:
+        return None
+    p_ref = km.rest_point(ref_link, ref_offset)
+    p_link = km.rest_point(link, offset)
+    if p_ref is None or p_link is None:
+        return None
+    return (
+        (p_link[0] - p_ref[0]) * up[0]
+        + (p_link[1] - p_ref[1]) * up[1]
+        + (p_link[2] - p_ref[2]) * up[2]
+    )
+
+
+def _is_plausible_head_position(
+    km: KinematicModel,
+    link: str,
+    trunk: str | None,
+    hips: str | None,
+    up: _Vec3,
+) -> bool:
+    if not km.has_non_degenerate_geometry():
+        return True
+    for ref in (trunk, hips):
+        if not ref or ref == link:
+            continue
+        dz = _height_above(km, ref, link, up)
+        if dz is not None and dz <= 0.02:
+            return False
+    return True
+
+
+def _pick_head_neck(
+    km: KinematicModel,
+    trunk: str | None,
+    hips: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Infer head/neck from a short non-limb branch above the trunk."""
     if not trunk:
         return None, None
 
+    up = km.vertical_up()
     explicit_neck = [
-        l for l in km.all_links
-        if "neck" in l.lower() and not is_limb_link(l)
+        link
+        for link in km.all_links
+        if "neck" in link.lower()
+        and not is_limb_link(link)
+        and _is_plausible_head_position(km, link, trunk, hips, up)
     ]
     explicit_head = [
-        l for l in km.all_links
-        if any(kw in l.lower() for kw in ("head", "skull"))
-        and not is_limb_link(l)
-        and not _is_end_effector_link(l)
-        and not _is_sensor_link(l)
+        link
+        for link in km.all_links
+        if any(kw in link.lower() for kw in ("head", "skull"))
+        and not is_limb_link(link)
+        and not _is_end_effector_link(link)
+        and not _is_sensor_link(link)
+        and _is_plausible_head_position(km, link, trunk, hips, up)
     ]
     if explicit_head:
-        head = min(explicit_head, key=lambda name: (km.depth(name), name))
-        neck_hits = [l for l in explicit_neck if km.is_ancestor(l, head) or l == head]
-        neck = neck_hits[0] if neck_hits else None
+        # Prefer the most distal actuated head link (e.g. head_pitch_link over
+        # head_yaw_link) so neck DOFs remain controlled and distal checks pass.
+        actuated_head = [
+            link
+            for link in explicit_head
+            if km.joint_type_for_child.get(link, "fixed") in _ACTUATED_JOINT_TYPES
+        ]
+        pool = actuated_head or explicit_head
+        head = max(pool, key=lambda name: (km.depth(name), name))
+        neck_hits = [link for link in explicit_neck if km.is_ancestor(link, head) and link != head]
+        neck = max(neck_hits, key=lambda name: (km.depth(name), name)) if neck_hits else None
         return neck, head
 
     branches: list[list[str]] = []
@@ -702,7 +975,7 @@ def _pick_head_neck(km: KinematicModel, trunk: str | None) -> tuple[str | None, 
             if len(kids) != 1:
                 break
             cur = kids[0]
-        if 1 <= len(chain) <= 4:
+        if 1 <= len(chain) <= 4 and _is_plausible_head_position(km, chain[-1], trunk, hips, up):
             branches.append(chain)
 
     if not branches:
@@ -741,7 +1014,7 @@ def infer_ik_map_from_kinematics(urdf_path: Path) -> dict[str, str]:
         # upstream soma-retargeter (Hips + Chest, no Spine1).
         out["chest"] = trunk
 
-    neck, head = _pick_head_neck(km, trunk or hips)
+    neck, head = _pick_head_neck(km, trunk or hips, hips)
     if neck:
         out["neck"] = neck
     if head:
@@ -773,10 +1046,11 @@ def infer_ik_map_from_kinematics(urdf_path: Path) -> dict[str, str]:
     return out
 
 
-def _validate_duplicate_trunk_slots(ik_map: dict[str, str]) -> list[IkMapIssue]:
+def _validate_duplicate_trunk_slots(ik_map: Mapping[str, Any]) -> list[IkMapIssue]:
     """Flag when multiple trunk slots share one URDF link."""
     by_link: dict[str, list[str]] = {}
-    for slot, link in ik_map.items():
+    for slot, raw in ik_map.items():
+        link = _slot_target_link(raw)
         if not link or slot not in ("hips", "chest", "spine"):
             continue
         by_link.setdefault(link, []).append(slot)
@@ -851,7 +1125,7 @@ def _validate_slot_link(
 
 def validate_ik_map(
     urdf_path: Path,
-    ik_map: dict[str, str],
+    ik_map: Mapping[str, Any],
 ) -> list[IkMapIssue]:
     """Return anatomically inconsistent ``ik_map`` entries."""
     if not ik_map:
@@ -859,14 +1133,63 @@ def validate_ik_map(
     km = KinematicModel.from_urdf(urdf_path)
     issues: list[IkMapIssue] = _validate_duplicate_trunk_slots(ik_map)
 
-    for slot, link in ik_map.items():
+    flat = {slot: _slot_target_link(raw) for slot, raw in ik_map.items()}
+    offsets = {slot: _slot_target_offset(raw) for slot, raw in ik_map.items()}
+
+    for slot, link in flat.items():
         if not link:
             continue
         issues.extend(_validate_slot_link(km, slot, link))
 
+    if km.has_non_degenerate_geometry():
+        up = km.vertical_up(ik_map)
+        head = flat.get("head")
+        if head and head in km.all_links:
+            for ref_slot in ("chest", "hips"):
+                ref_link = flat.get(ref_slot)
+                if not ref_link or ref_link not in km.all_links or ref_link == head:
+                    continue
+                dz = _height_above(
+                    km,
+                    ref_link,
+                    head,
+                    up,
+                    offset=offsets.get("head", (0.0, 0.0, 0.0)),
+                    ref_offset=offsets.get(ref_slot, (0.0, 0.0, 0.0)),
+                )
+                if dz is not None and dz <= 0.01:
+                    issues.append(
+                        IkMapIssue(
+                            "head",
+                            f"→ {head!r} origin is at or below {ref_slot} ({ref_link!r}) "
+                            f"in rest pose (dz={dz:+.3f} m)",
+                        )
+                    )
+                    break
+
+        spine = flat.get("spine")
+        hips = flat.get("hips")
+        if spine and hips and spine in km.all_links and hips in km.all_links and spine != hips:
+            dz_spine = _height_above(
+                km,
+                hips,
+                spine,
+                up,
+                offset=offsets.get("spine", (0.0, 0.0, 0.0)),
+                ref_offset=offsets.get("hips", (0.0, 0.0, 0.0)),
+            )
+            if dz_spine is not None and dz_spine < -0.005:
+                issues.append(
+                    IkMapIssue(
+                        "spine",
+                        f"→ {spine!r} origin is below hips ({hips!r}) "
+                        f"in rest pose (dz={dz_spine:+.3f} m)",
+                    )
+                )
+
     for side in ("left", "right"):
-        wrist = ik_map.get(f"{side}_wrist")
-        elbow = ik_map.get(f"{side}_elbow")
+        wrist = flat.get(f"{side}_wrist")
+        elbow = flat.get(f"{side}_elbow")
         if wrist and elbow:
             if km.depth(wrist) < km.depth(elbow):
                 issues.append(
@@ -884,8 +1207,8 @@ def validate_ik_map(
                     )
                 )
 
-        ankle = ik_map.get(f"{side}_ankle")
-        knee = ik_map.get(f"{side}_knee")
+        ankle = flat.get(f"{side}_ankle")
+        knee = flat.get(f"{side}_knee")
         if ankle and knee:
             if km.depth(ankle) < km.depth(knee):
                 issues.append(
@@ -903,6 +1226,48 @@ def validate_ik_map(
                 )
 
     return issues
+
+
+def effective_ik_map(preset: Any) -> dict[str, Any]:
+    """Return a copy of ``preset.ik_map`` with geometrically invalid optional slots dropped.
+
+    Protects solvers, scalers, and result diagnostics against pre-existing
+    ``robot.yaml`` files whose optional slots point at misplaced URDF origins
+    (for example Unitree G1's fixed ``head_link`` at the pelvis origin) while
+    preserving valid custom specs including explicit ``t_offset`` entries.
+    """
+    raw = dict(getattr(preset, "ik_map", None) or {})
+    urdf_path = getattr(preset, "urdf_path", None)
+    if not raw or urdf_path is None:
+        return raw
+    urdf = Path(urdf_path)
+    if not urdf.is_file():
+        return raw
+    try:
+        issues = validate_ik_map(urdf, raw)
+    except Exception:  # noqa: BLE001 - malformed URDF surfaces through normal load errors
+        return raw
+    for issue in issues:
+        if issue.slot in CRITICAL_IK_SLOTS:
+            continue
+        if issue.slot in raw:
+            robot_label = str(getattr(preset, "name", urdf.stem))
+            warn_key = (robot_label, issue.slot, issue.message)
+            should_warn = False
+            with _WARN_LOCK:
+                if warn_key not in _WARNED_INVALID_SLOTS:
+                    if len(_WARNED_INVALID_SLOTS) >= 256:
+                        _WARNED_INVALID_SLOTS.clear()
+                    _WARNED_INVALID_SLOTS.add(warn_key)
+                    should_warn = True
+            if should_warn:
+                _log.warning(
+                    "robot %r: ignoring invalid optional %s",
+                    robot_label,
+                    issue.format(),
+                )
+            raw.pop(issue.slot, None)
+    return raw
 
 
 def repair_ik_map(

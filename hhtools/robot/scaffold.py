@@ -101,7 +101,10 @@ _SLOT_KEYWORDS: dict[str, tuple[str, ...]] = {
 _DEFAULT_WEIGHTS = {
     "t_weight": {
         "hips": 10.0,
+        "spine": 0.3,
         "chest": 0.5,
+        "neck": 0.2,
+        "head": 0.3,
         "left_shoulder": 0.5,
         "left_elbow": 1.0,
         "left_wrist": 1.0,
@@ -117,7 +120,10 @@ _DEFAULT_WEIGHTS = {
     },
     "r_weight": {
         "hips": 2.0,
+        "spine": 0.3,
         "chest": 0.5,
+        "neck": 0.2,
+        "head": 0.3,
         "left_shoulder": 0.1,
         "left_elbow": 0.5,
         "left_wrist": 0.5,
@@ -494,6 +500,11 @@ def _auto_ik_map(urdf_path: Path) -> dict[str, str]:
     for slot in limb_trunk_slots:
         if slot in kinematic:
             merged[slot] = kinematic[slot]
+    # Topology inference intentionally omits ``spine`` when ``chest`` already
+    # drives the torso (avoids over-constraining waist chains); drop any
+    # keyword-guessed ``spine`` left behind.
+    if "chest" in kinematic and "spine" not in kinematic:
+        merged.pop("spine", None)
     prepared, _changes = prepare_ik_map(urdf_path, merged)
     return prepared
 

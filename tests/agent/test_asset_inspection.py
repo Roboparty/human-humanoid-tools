@@ -162,8 +162,7 @@ def test_npz_metadata_is_bounded_before_decompression(tmp_path: Path) -> None:
     assert discovery.dataset == "unified_npz"
     assert inspection.status is InspectionStatus.INVALID
     assert any(
-        "meta_json exceeds" in str(error.details.get("reason", ""))
-        for error in inspection.errors
+        "meta_json exceeds" in str(error.details.get("reason", "")) for error in inspection.errors
     )
 
 
@@ -332,7 +331,15 @@ def test_object_interaction_requires_and_discovers_object_mesh(tmp_path: Path) -
     primary = tmp_path / "OMOMO" / "sub10_largebox_000" / "sub10_largebox_000.pkl"
     primary.parent.mkdir(parents=True)
     with primary.open("wb") as handle:
-        pickle.dump({"motion": [[0.0]], "seq_name": primary.stem}, handle)
+        pickle.dump(
+            {
+                "motion": np.zeros((4, 276), dtype=np.float32),
+                "obj_trans": np.zeros((4, 3), dtype=np.float32),
+                "obj_rot_mat": np.broadcast_to(np.eye(3, dtype=np.float32), (4, 3, 3)).copy(),
+                "seq_name": primary.stem,
+            },
+            handle,
+        )
     mesh = primary.parent / "largebox_cleaned_simplified.obj"
     mesh.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
     primary_relative = primary.relative_to(tmp_path).as_posix()
@@ -354,15 +361,17 @@ def test_object_interaction_requires_and_discovers_object_mesh(tmp_path: Path) -
     assert discovery.primary_path == primary.resolve()
     assert discovery.category is AssetCategory.OBJECT_INTERACTION
     assert discovery.sidecars[AssetFileRole.OBJECT_MESH] == (mesh.resolve(),)
-    assert inspection.status is InspectionStatus.VALID_WITH_WARNINGS
+    assert inspection.status is InspectionStatus.VALID
     assert inspection.dataset == "omomo"
     assert inspection.reference_model == "smplx"
     assert inspection.has_object is True
+    assert inspection.frame_count == 4
+    assert inspection.frame_rate_hz == 30.0
+    assert inspection.joint_count == 24
     assert inspection.metadata["recommended_backend"] in ("frax", "interaction_mesh")
     assert inspection.metadata["recommended_backend"] == backend_for_category(inspection.category)
-    assert inspection.metadata["pickle_executed"] is False
-    assert inspection.metadata["content_parsed"] is False
-    assert inspection.metadata["content_validation_code"] == "CONTENT_REQUIRES_ISOLATED_VALIDATION"
+    assert inspection.metadata["pickle_safe_validated"] is True
+    assert inspection.metadata["content_parsed"] is True
 
 
 def test_terrain_scene_inspection_keeps_terrain_sidecar_bound_to_bundle(
@@ -370,8 +379,17 @@ def test_terrain_scene_inspection_keeps_terrain_sidecar_bound_to_bundle(
 ) -> None:
     primary = tmp_path / "parc_ms" / "parkour_1" / "parkour_1.pkl"
     primary.parent.mkdir(parents=True)
+    motion_blob = pickle.dumps(
+        {
+            "root_pos": np.zeros((5, 3), dtype=np.float32),
+            "root_rot": np.tile([0.0, 0.0, 0.0, 1.0], (5, 1)).astype(np.float32),
+            "joint_rot": np.zeros((5, 14, 4), dtype=np.float32),
+            "fps": 30,
+        }
+    )
+    terrain_blob = pickle.dumps({"hf": np.zeros((4, 4), dtype=np.float32)})
     with primary.open("wb") as handle:
-        pickle.dump({"motion_data": {}, "terrain_data": {}}, handle)
+        pickle.dump({"motion_data": motion_blob, "terrain_data": terrain_blob}, handle)
     terrain = primary.parent / "parkour_1_terrain.obj"
     terrain.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
     primary_relative = primary.relative_to(tmp_path).as_posix()
@@ -393,9 +411,13 @@ def test_terrain_scene_inspection_keeps_terrain_sidecar_bound_to_bundle(
     assert discovery.dataset == "parc_ms"
     assert discovery.reference == "smpl"
     assert discovery.sidecars[AssetFileRole.TERRAIN_MESH] == (terrain.resolve(),)
-    assert inspection.status is InspectionStatus.VALID_WITH_WARNINGS
+    assert inspection.status is InspectionStatus.VALID
     assert inspection.category is AssetCategory.TERRAIN_SCENE
     assert inspection.has_terrain is True
+    assert inspection.frame_count == 5
+    assert inspection.frame_rate_hz == 30.0
+    assert inspection.joint_count == 15
+    assert inspection.metadata["content_parsed"] is True
     assert inspection.metadata["recommended_backend"] in ("frax", "interaction_mesh")
     assert inspection.metadata["recommended_backend"] == backend_for_category(inspection.category)
 
@@ -411,8 +433,15 @@ def test_scene_clip_accepts_either_persisted_scene_backend(
     monkeypatch.setattr(frax_backend, "missing_frax_dependencies", lambda: [])
     primary = tmp_path / "parc_ms" / "parkour_1" / "parkour_1.pkl"
     primary.parent.mkdir(parents=True)
+    motion_blob = pickle.dumps(
+        {
+            "root_pos": np.zeros((3, 3), dtype=np.float32),
+            "joint_rot": np.zeros((3, 14, 4), dtype=np.float32),
+            "fps": 30,
+        }
+    )
     with primary.open("wb") as handle:
-        pickle.dump({"motion_data": {}, "terrain_data": {}}, handle)
+        pickle.dump({"motion_data": motion_blob, "terrain_data": None}, handle)
     terrain = primary.parent / "parkour_1_terrain.obj"
     terrain.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
     primary_relative = primary.relative_to(tmp_path).as_posix()
@@ -436,7 +465,7 @@ def test_scene_clip_accepts_either_persisted_scene_backend(
 
     inspection = MotionAssetInspector().inspect(bundle, tmp_path)
 
-    assert inspection.status is InspectionStatus.VALID_WITH_WARNINGS
+    assert inspection.status is InspectionStatus.VALID
     assert inspection.metadata["recommended_backend"] == "frax"
 
 
@@ -738,22 +767,14 @@ def test_inspection_follows_the_internal_name_sidecar(tmp_path: Path, synthetic_
     import dataclasses
 
     motion = dataclasses.replace(synthetic_terrain_motion, name="hill")
-    primary, _ = _scene_bundle(
-        tmp_path, "renamed", motion, declared=AssetCategory.TERRAIN_SCENE
-    )
+    primary, _ = _scene_bundle(tmp_path, "renamed", motion, declared=AssetCategory.TERRAIN_SCENE)
     (tmp_path / "unified_npz" / "renamed.pkl").rename(tmp_path / "unified_npz" / "hill.pkl")
-    _, bundle = _scene_bundle(
-        tmp_path, "renamed", motion, declared=AssetCategory.TERRAIN_SCENE
-    )
+    _, bundle = _scene_bundle(tmp_path, "renamed", motion, declared=AssetCategory.TERRAIN_SCENE)
     # save_npz rewrote renamed.pkl; keep only the internal-name sidecar.
     (tmp_path / "unified_npz" / "renamed.pkl").unlink()
     bundle = bundle.model_copy(
         update={
-            "files": [
-                f
-                for f in bundle.files
-                if f.relative_path != "unified_npz/renamed.pkl"
-            ]
+            "files": [f for f in bundle.files if f.relative_path != "unified_npz/renamed.pkl"]
             + [
                 _manifest_file(tmp_path, "unified_npz/hill.pkl", AssetFileRole.OTHER),
             ]
@@ -803,9 +824,7 @@ def test_inspection_agrees_with_loader_for_objects_and_plain(
     assert _assert_inspection_matches_loader(tmp_path, primary, bundle).has_object
 
     plain = dataclasses.replace(synthetic_terrain_motion, terrain=None)
-    primary, bundle = _scene_bundle(
-        tmp_path, "flat", plain, declared=AssetCategory.PLAIN_MOTION
-    )
+    primary, bundle = _scene_bundle(tmp_path, "flat", plain, declared=AssetCategory.PLAIN_MOTION)
     inspection = _assert_inspection_matches_loader(tmp_path, primary, bundle)
     assert not inspection.has_object and not inspection.has_terrain
 

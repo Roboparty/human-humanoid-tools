@@ -6,7 +6,6 @@ import csv
 import hashlib
 import json
 import math
-import pickletools
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -472,17 +471,80 @@ def _inspect_npz(path: Path) -> _TrajectoryFacts:
 
 
 def _inspect_pickle(path: Path) -> _TrajectoryFacts:
-    saw_stop = False
-    with path.open("rb") as stream:
-        for opcode, _argument, _position in pickletools.genops(stream):
-            if opcode.name == "STOP":
-                saw_stop = True
-    if not saw_stop:
-        raise _TrajectoryValidationError("pickle stream has no STOP opcode")
+    from hhtools.io.safe_pickle import UnsafePickleError, safe_pickle_load
+
+    try:
+        blob = safe_pickle_load(path, max_bytes=_MAX_TRAJECTORY_ARRAY_BYTES)
+    except UnsafePickleError:
+        return _TrajectoryFacts(
+            warning=(
+                "Pickle uses non-data globals outside the safe allowlist and requires "
+                "isolated validation before R2R execution."
+            ),
+            validation_code="CONTENT_REQUIRES_ISOLATED_VALIDATION",
+            semantically_parsed=False,
+        )
+    except (OSError, ValueError) as error:
+        raise _TrajectoryValidationError(str(error)) from error
+
+    if not isinstance(blob, dict):
+        raise _TrajectoryValidationError("robot trajectory pickle must contain a mapping")
+    container = blob.get("robot") if isinstance(blob.get("robot"), dict) else blob
+    raw_q = next(
+        (container[key] for key in ("joint_q", "qpos", "q") if key in container),
+        None,
+    )
+    if raw_q is None:
+        return _TrajectoryFacts(
+            warning="Pickle does not contain a recognized robot trajectory key (joint_q/qpos/q).",
+            validation_code="CONTENT_REQUIRES_ISOLATED_VALIDATION",
+            semantically_parsed=False,
+        )
+    joint_q = np.asarray(raw_q, dtype=np.float64)
+    if joint_q.ndim != 2 or joint_q.shape[0] <= 0 or joint_q.shape[1] < 8:
+        raise _TrajectoryValidationError("robot pickle joint_q must have shape (frames, >=8)")
+    if not np.isfinite(joint_q).all():
+        raise _TrajectoryValidationError("robot pickle joint_q contains non-finite values")
+    dof_count = int(joint_q.shape[1] - 7)
+
+    dof_names: tuple[str, ...] = ()
+    if "dof_names" in container and container["dof_names"] is not None:
+        raw_names = np.asarray(container["dof_names"]).reshape(-1).tolist()
+        dof_names = tuple(str(value) for value in raw_names)
+        if len(dof_names) != dof_count or len(set(dof_names)) != len(dof_names):
+            raise _TrajectoryValidationError("robot pickle DOF names do not match joint_q")
+
+    frame_rate: float | None = None
+    for key in ("sample_rate", "fps", "framerate"):
+        if key in container and container[key] is not None:
+            frame_rate = _positive_float(container[key], field=key)
+            break
+    if frame_rate is None and container is not blob:
+        for key in ("sample_rate", "fps", "framerate"):
+            if key in blob and blob[key] is not None:
+                frame_rate = _positive_float(blob[key], field=key)
+                break
+
+    source_robot_id: str | None = None
+    for src in (container, blob):
+        for key in ("source_robot_id", "robot_id", "robot_name", "robot"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                source_robot_id = val.strip()
+                break
+        if source_robot_id:
+            break
+
+    warning = None
+    if frame_rate is None:
+        warning = "Frame rate is absent; R2R preflight must provide source_fps."
     return _TrajectoryFacts(
-        warning="Pickle content requires isolated validation before R2R execution.",
-        validation_code="CONTENT_REQUIRES_ISOLATED_VALIDATION",
-        semantically_parsed=False,
+        frame_count=int(joint_q.shape[0]),
+        frame_rate_hz=frame_rate,
+        joint_count=dof_count,
+        dof_names=dof_names,
+        source_robot_id=source_robot_id,
+        warning=warning,
     )
 
 

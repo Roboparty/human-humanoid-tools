@@ -125,12 +125,33 @@ def _trajectory(
             details={"category": inspection.category.value},
         )
     if not inspection.metadata.get("content_parsed"):
+        validation_code = str(
+            inspection.metadata.get("content_validation_code") or "CONTENT_REQUIRES_WORKFLOW_SCHEMA"
+        )
+        next_action = (
+            NextAction(
+                actor="human",
+                action="convert_motion_asset",
+                message=(
+                    "Re-export this robot trajectory as a portable pure-data format "
+                    "(.csv, .npz, or a pure-data .pkl without custom Python objects) "
+                    "and register the converted file."
+                ),
+            )
+            if validation_code == "CONTENT_REQUIRES_ISOLATED_VALIDATION"
+            else None
+        )
         _fail(
-            str(
-                inspection.metadata.get("content_validation_code")
-                or "CONTENT_REQUIRES_WORKFLOW_SCHEMA"
+            validation_code,
+            (
+                "The robot trajectory could not be validated safely in-process "
+                "(only pure-data trajectories without custom Python objects are "
+                "accepted without isolated validation)."
+                if validation_code == "CONTENT_REQUIRES_ISOLATED_VALIDATION"
+                else "The robot trajectory requires safe semantic validation before execution."
             ),
-            "The robot trajectory requires safe semantic validation before execution.",
+            details={"source_format": inspection.source_format or "unknown"},
+            next_action=next_action,
         )
     return bundle, inspection
 

@@ -193,9 +193,7 @@ def test_large_unpadded_urlsafe_base64_is_rejected() -> None:
     ["base64:", "application/octet-stream;base64,"],
 )
 def test_explicit_base64_with_mime_whitespace_is_bounded(prefix: str) -> None:
-    encoded = base64.b64encode(
-        b"x" * (MAX_INLINE_BASE64_DECODED_BYTES + 1)
-    ).decode("ascii")
+    encoded = base64.b64encode(b"x" * (MAX_INLINE_BASE64_DECODED_BYTES + 1)).decode("ascii")
     wrapped = " \n\t".join(encoded[index : index + 76] for index in range(0, len(encoded), 76))
 
     with pytest.raises(PortableJsonError, match="base64"):
@@ -244,3 +242,65 @@ def test_deep_empty_containers_are_bounded() -> None:
 
     with pytest.raises(PortableJsonError, match="nesting too deep"):
         validate_portable_json(document)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "用户数据集/dance1_subject2.bvh",
+        "用户数据集/子目录/walk.bvh",
+        "ユーザー/clip_01.bvh",
+        "données/clip_01.bvh",
+        "dir_/walk.bvh",
+        "dir-/walk.bvh",
+        "dir./walk.bvh",
+    ],
+)
+def test_unicode_and_punctuation_relative_paths_are_not_flagged_as_host_paths(value: str) -> None:
+    assert not looks_like_host_path(value)
+    validate_portable_json({"value": value})
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "用户数据集/dance1_subject2.bvh",
+        "用户数据集/data/dance1_subject2.bvh",
+        "My Clips (2026)/models/walk.bvh",
+        "custom/projects/clip.bvh",
+    ],
+)
+def test_structured_asset_relative_paths_allow_unicode_and_normal_subdirs(
+    relative_path: str,
+) -> None:
+    validate_portable_json(
+        {
+            "root_id": "motions",
+            "relative_path": relative_path,
+            "display_name": "dance1_subject2",
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "/etc/passwd",
+        "../secret.bvh",
+        "C:/Users/nora/walk.bvh",
+        "prefix/etc/passwd",
+        "Users/nora/walk.bvh",
+        "home/nora/walk.bvh",
+        "%2Fetc%2Fpasswd",
+        "file:///tmp/walk.bvh",
+    ],
+)
+def test_structured_asset_relative_paths_still_reject_host_leaks(bad_path: str) -> None:
+    with pytest.raises(PortableJsonError, match="host path"):
+        validate_portable_json(
+            {
+                "root_id": "motions",
+                "relative_path": bad_path,
+                "display_name": "walk",
+            }
+        )

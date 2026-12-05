@@ -486,10 +486,12 @@ class InteractionMeshPipeline:
         the Laplacian optimization requires.
         """
         from hhtools.robot.ik_map_policy import filter_ik_map_for_motion
+        from hhtools.robot.kinematics import effective_ik_map
 
-        # OmniContact + G1: drop head so waist_pitch does not track head bob.
+        # Drop geometrically invalid optional slots (e.g. G1's pelvis-origin
+        # fixed head_link) and apply motion-specific policy.
         ik_map = filter_ik_map_for_motion(
-            self.robot.preset.ik_map,
+            effective_ik_map(self.robot.preset),
             self.robot.preset.name,
             motion,
         )

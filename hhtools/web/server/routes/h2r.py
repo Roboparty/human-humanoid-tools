@@ -308,11 +308,12 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 traj,
             )
             from hhtools.analysis.result_diagnostics import build_result_diagnostics
+            from hhtools.robot.kinematics import effective_ik_map
 
             diagnostics = build_result_diagnostics(
                 traj,
                 scaled,
-                ik_map=model.preset.ik_map,
+                ik_map=effective_ik_map(model.preset),
                 feet=model.preset.feet,
                 ik_targets=getattr(ret, "ik_targets", None),
             )

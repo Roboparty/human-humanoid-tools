@@ -39,16 +39,17 @@ _MISC_DATA_KEY = "misc_data"
 
 
 def load_ms_pickle_container(path: str | Path) -> tuple[dict[str, Any] | None, Any, Any]:
-    """Load a top-level MS container and unpickle inner blobs.
+    """Load a top-level MS container and unpickle inner blobs safely.
 
     Returns
     -------
     motion_dict, terrain_dict, misc_dict
         Inner dicts (or ``None`` / raw ``None`` when a blob is missing / empty).
     """
+    from hhtools.io.safe_pickle import safe_pickle_load, safe_pickle_loads
+
     p = Path(path)
-    with open(p, "rb") as f:
-        container = pickle.load(f)
+    container = safe_pickle_load(p)
     if not isinstance(container, dict):
         raise ValueError(f"{p}: expected dict MS container, got {type(container)}")
 
@@ -56,7 +57,7 @@ def load_ms_pickle_container(path: str | Path) -> tuple[dict[str, Any] | None, A
         raw = container.get(key)
         if raw is None:
             return None
-        return pickle.loads(raw)
+        return safe_pickle_loads(raw) if isinstance(raw, bytes | bytearray) else raw
 
     motion = _maybe_blob(_MOTION_DATA_KEY)
     terrain = _maybe_blob(_TERRAIN_DATA_KEY)

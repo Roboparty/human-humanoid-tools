@@ -126,7 +126,9 @@ def resolve_ik_map(
     t_weights_global = dict(preset.weights.get("t_weight", {}))
     r_weights_global = dict(preset.weights.get("r_weight", {}))
 
-    for canonical, spec in preset.ik_map.items():
+    from hhtools.robot.kinematics import effective_ik_map
+
+    for canonical, spec in effective_ik_map(preset).items():
         if isinstance(spec, dict):
             t_body = str(spec.get("t_body") or spec.get("link") or canonical)
             r_body = str(spec.get("r_body") or t_body)
