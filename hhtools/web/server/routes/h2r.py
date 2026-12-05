@@ -32,6 +32,61 @@ class H2RRouteOperations:
     run_retarget_job: Callable
 
 
+def _assess_calibration_for_web(
+    model,
+    reference: str,
+    joint_q: dict[str, float],
+    *,
+    motion=None,
+) -> dict | None:
+    """Run MCP-equivalent geometric calibration validation for Web routes."""
+    if not (
+        hasattr(model, "actuated_joints")
+        and hasattr(model, "urdf")
+        and getattr(model, "preset", None) is not None
+    ):
+        return None
+    if not getattr(model, "actuated_joints", None):
+        return None
+    if reference == "glb" and motion is None:
+        return None
+    from hhtools.retarget.calibration.assistant import (
+        assess_calibration_pose,
+        serialize_calibration_assessment,
+    )
+
+    try:
+        assessment = assess_calibration_pose(
+            model,
+            reference,
+            joint_q,
+            reference_motion=motion,
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return serialize_calibration_assessment(assessment)
+
+
+def _format_alignment_rejection(validation: dict) -> str:
+    score = float(validation.get("score", 0.0))
+    errors = list(validation.get("alignment_errors") or ())
+    edge_errors = validation.get("edge_errors_deg") or {}
+    parts: list[str] = []
+    for key in errors[:4]:
+        angle = edge_errors.get(key)
+        parts.append(f"{key} ({float(angle):.0f}°)" if isinstance(angle, int | float) else str(key))
+    if parts:
+        return (
+            f"Calibration pose is not aligned with the reference pose "
+            f"(score {score:.2f}; {', '.join(parts)}). "
+            "Use Auto-propose pose before saving, or pass allow_invalid=true to override."
+        )
+    return (
+        f"Calibration pose failed geometric validation (score {score:.2f}). "
+        "Use Auto-propose pose before saving, or pass allow_invalid=true to override."
+    )
+
+
 def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
     _schedule_job = jobs.schedule
 
@@ -56,19 +111,35 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
         path = resolve_preset_calibration_file(preset, reference)
         bundled = bundled_scaler_path(preset, reference)
         joint_q: dict[str, float] | None = None
+        validation: dict | None = None
         if path is not None:
             from hhtools.retarget.calibration import load_calibration
 
             cal = load_calibration(path)
             joint_q = {str(k): float(v) for k, v in cal.calibrated_joint_q.items()}
+            if (
+                reference != "glb"
+                and preset.urdf_path.is_file()
+                and getattr(preset, "ik_map", None)
+            ):
+                try:
+                    from hhtools.robot.loader import load_robot
+
+                    fresh_model = load_robot(preset, compile_mjcf=False)
+                    validation = _assess_calibration_for_web(fresh_model, reference, joint_q)
+                except Exception:  # noqa: BLE001 - status route degrades cleanly on minimal URDFs
+                    validation = None
         # Optional per-robot bundled scaler (``robot.yaml`` → ``scaler_config``)
         # also counts as ready; otherwise calibration is required.
-        return {
+        payload: dict = {
             "calibrated": path is not None or bundled is not None,
             "bundled": bundled is not None,
             "path": str(path) if path else None,
             "joint_q": joint_q,
         }
+        if validation is not None:
+            payload["validation"] = validation
+        return payload
 
     @app.post("/api/robot/fk_preview")
     async def robot_fk_preview(body: dict) -> dict:
@@ -97,12 +168,29 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 link_T[link] = np.asarray(T, dtype=np.float32).flatten().tolist()
             except Exception:
                 link_T[link] = np.eye(4, dtype=np.float32).flatten().tolist()
-        return {
+        payload: dict = {
             "links": links,
             "link_transforms": link_T,
             "joint_world": joint_world_payload(model),
             "ground_offset_z": round(ground_z, 5),
         }
+        reference = body.get("reference")
+        if reference:
+            motion = None
+            token = body.get("motion_token")
+            if token:
+                rec = state.motions.get(token)
+                if rec is not None:
+                    motion = rec["motion"]
+            validation = _assess_calibration_for_web(
+                model,
+                str(reference),
+                joint_q,
+                motion=motion,
+            )
+            if validation is not None:
+                payload["validation"] = validation
+        return payload
 
     @app.post("/api/calibration/save")
     async def calibration_save(body: dict) -> dict:
@@ -116,6 +204,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
         robot = body["robot"]
         reference = body["reference"]
         joint_q = {str(k): float(v) for k, v in body.get("joint_q", {}).items()}
+        allow_invalid = bool(body.get("allow_invalid", False))
         token = body.get("motion_token")
         model = state.robots.get(robot)
         motion = None
@@ -130,6 +219,23 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
 
                 model = load_robot(preset, compile_mjcf=False)
                 state.robots[robot] = model
+            validation = _assess_calibration_for_web(
+                model,
+                str(reference),
+                joint_q,
+                motion=motion,
+            )
+            if validation is not None and not validation["valid"] and not allow_invalid:
+                message = _format_alignment_rejection(validation)
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "code": "CALIBRATION_VALIDATION_FAILED",
+                        "msg": message,
+                        "message": message,
+                        "validation": validation,
+                    },
+                )
             cal = RobotRetargetCalibration(
                 robot=robot,
                 reference=reference,
@@ -145,9 +251,14 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
             # Do not sync derived.scales into robot.yaml joint_scale_multipliers:
             # that global table is shared across references and would pollute
             # the next dataset's retarget (see active_joint_scale_overrides).
+        except HTTPException:
+            raise
         except Exception as err:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=f"calibration save failed: {err}") from err
-        return {"ok": True, "path": str(path)}
+        response: dict = {"ok": True, "path": str(path)}
+        if validation is not None:
+            response["validation"] = validation
+        return response
 
     @app.post("/api/calibration/session")
     async def calibration_session(body: dict) -> dict:
@@ -181,7 +292,10 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
     def calibration_proposal(body: dict) -> dict:
         """Generate a constrained editable pose without saving it."""
 
-        from hhtools.retarget.calibration.assistant import propose_calibration_pose
+        from hhtools.retarget.calibration.assistant import (
+            propose_calibration_pose,
+            serialize_calibration_assessment,
+        )
 
         robot = body.get("robot")
         reference = str(body.get("reference") or "")
@@ -211,16 +325,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
             raise HTTPException(status_code=400, detail=str(err)) from err
         return {
             "joint_q": joint_q,
-            "validation": {
-                "valid": assessment.valid,
-                "score": round(assessment.score, 6),
-                "changed_joint_count": assessment.changed_joint_count,
-                "edge_errors_deg": assessment.edge_errors_deg,
-                "near_limit_joints": list(assessment.near_limit_joints),
-                "alignment_errors": list(assessment.alignment_errors),
-                "alignment_warnings": list(assessment.alignment_warnings),
-                "foot_height_delta_m": assessment.foot_height_delta_m,
-            },
+            "validation": serialize_calibration_assessment(assessment),
         }
 
     # ----------------------------------------------------------------- retarget

@@ -10,8 +10,13 @@ registerHooks({
   },
 });
 
-const { loadScaledPreview, retarget: runH2rRetarget, retargetExportUrl } =
-  await import("../src/features/h2r/api.ts");
+const {
+  loadScaledPreview,
+  previewCalibrationPose,
+  retarget: runH2rRetarget,
+  retargetExportUrl,
+  saveCalibration,
+} = await import("../src/features/h2r/api.ts");
 const {
   getR2rLibrary,
   r2rEntriesForSourceRobot,
@@ -502,4 +507,61 @@ test("robot import preserves bundle paths and deletion encodes its name", async 
   assert.equal(((calls[0].init?.body as FormData).get("files") as File).name, "meshes/arm.stl");
   assert.equal(calls[1].url, "/api/robot/my%20robot");
   assert.equal(calls[1].init?.method, "DELETE");
+});
+
+test("H2R calibration preview and save forward reference and allow_invalid options", async () => {
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const fetcher = async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+    if (String(input) === "/api/robot/fk_preview") {
+      return Response.json({
+        links: ["pelvis"],
+        link_transforms: {},
+        joint_world: {},
+        ground_offset_z: 0,
+        validation: {
+          valid: false,
+          score: 0.54,
+          changed_joint_count: 0,
+          edge_errors_deg: { left_upper_arm: 76.0 },
+          near_limit_joints: [],
+          alignment_errors: ["left_upper_arm"],
+          alignment_warnings: [],
+        },
+      });
+    }
+    return Response.json({ ok: true, path: "/robots/g1/retarget_calibration_smpl.yaml" });
+  };
+
+  const preview = await previewCalibrationPose(
+    "g1_29dof",
+    { left_shoulder_roll_joint: 0 },
+    { reference: "smpl", motion_token: "tok-1", fetcher },
+  );
+  assert.equal(calls[0].url, "/api/robot/fk_preview");
+  assert.deepEqual(calls[0].body, {
+    robot: "g1_29dof",
+    joint_q: { left_shoulder_roll_joint: 0 },
+    reference: "smpl",
+    motion_token: "tok-1",
+  });
+  assert.equal(preview.validation?.valid, false);
+  assert.equal(preview.validation?.score, 0.54);
+
+  await saveCalibration(
+    {
+      robot: "g1_29dof",
+      reference: "smpl",
+      joint_q: { left_shoulder_roll_joint: 0 },
+      allow_invalid: true,
+    },
+    { fetcher },
+  );
+  assert.equal(calls[1].url, "/api/calibration/save");
+  assert.deepEqual(calls[1].body, {
+    robot: "g1_29dof",
+    reference: "smpl",
+    joint_q: { left_shoulder_roll_joint: 0 },
+    allow_invalid: true,
+  });
 });

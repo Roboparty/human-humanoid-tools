@@ -123,3 +123,31 @@ def test_install_rp1_does_not_replace_user_changes_without_explicit_replace(
         installer._install(source, library, replace=False)
 
     assert preset.read_bytes() == modified
+
+
+def test_install_records_generated_default_calibrations_in_source_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rp1_archive: tuple[installer.RobotSource, Path, bytes, bytes],
+) -> None:
+    source, archive, _, _ = rp1_archive
+    _use_archive(monkeypatch, archive)
+
+    def _stub_generate(staged: Path) -> int:
+        (staged / "retarget_calibration_smpl.yaml").write_text(
+            "robot: rp1\nreference: smpl\ncalibrated_joint_q: {}\n",
+            encoding="utf-8",
+        )
+        return 1
+
+    monkeypatch.setattr(installer, "_generate_builtin_calibrations", _stub_generate)
+    library = tmp_path / "robots"
+    library.mkdir()
+
+    message = installer._install(source, library, replace=False)
+    assert "1 default calibrations" in message
+    installed = library / "rp1"
+    manifest = json.loads((installed / "SOURCE.json").read_text(encoding="utf-8"))
+    paths = {record["path"] for record in manifest["installed_files"]}
+    assert "retarget_calibration_smpl.yaml" in paths
+    assert installer._is_up_to_date(source, installed)
