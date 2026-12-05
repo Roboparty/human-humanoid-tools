@@ -136,11 +136,14 @@ artifacts. The MCP report resource is intended for model-sized reports; if it ex
 context budget, export the verified artifact instead. A retry always creates a new whole-batch
 attempt rather than silently selecting failed items.
 
-Only one local runtime may own a `save-dir`. MCP normally owns its directory
-for its entire stdio connection. H2R and R2R automatic calibration run inside that owner and
-therefore do not require a WebUI handoff. If a proposal cannot pass after bounded revisions, or a workflow
-still requires human-only calibration, disconnect MCP before opening the WebUI against the same
-directory; close WebUI before reconnecting. Never run both concurrently.
+Multiple compatible local runtimes—for example, several Codex MCP sessions or an MCP session
+alongside the fallback WebUI—may share one `save-dir` concurrently. Each runtime owns the jobs it
+admits, and interrupted-job recovery only marks jobs whose owning runtime has exited. Configured
+`max_running_jobs` and `max_queued_jobs` limits (default `0`, unlimited) apply per runtime process
+rather than globally across processes. H2R and R2R automatic calibration run inside the MCP server
+and do not require a WebUI handoff. If an older HHTools runtime that still holds an exclusive lock
+is active on the same directory, startup stops with `RUNTIME_ALREADY_ACTIVE` until that older
+process exits.
 
 ## Codex
 
@@ -156,7 +159,7 @@ changes the repository environment. Run the explicit `uv sync --extra mcp`
 installation command again after dependency updates.
 
 Codex should normally use the in-process H2R or R2R calibration tools. For a human-only fallback,
-first disconnect the MCP server and run:
+you can open the WebUI against the same directory (even while MCP sessions remain connected):
 
 ```bash
 HHTOOLS_WEB_SETTINGS_PATH=.hhtools/agent/job-settings.json \
@@ -166,6 +169,6 @@ uv run --frozen --no-sync hhtools web \
   --port 8010
 ```
 
-Close that WebUI before reconnecting MCP. Project-level MCP configuration and
+Project-level MCP configuration and
 the supported stdio fields are documented in the
 [official Codex MCP guide](https://developers.openai.com/codex/mcp).

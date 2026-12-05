@@ -322,3 +322,70 @@ def test_r2r_save_rejects_a_pair_baseline_created_after_proposal(
 
     assert raised.value.code == "CALIBRATION_CANDIDATE_STALE"
     assert external.read_bytes() == external_payload
+
+
+def test_concurrent_r2r_saves_from_same_baseline_serialize_and_reject_second(
+    tmp_path: Path,
+    grounding_robot_pair,
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    service_a, identity, source_path, _target_path, user_root = _service(
+        tmp_path,
+        grounding_robot_pair,
+    )
+    robot_root = source_path.parent
+    state_root = tmp_path / "agent-state"
+    service_b = R2RCalibrationService(
+        AgentAssetService(AssetRegistry(state_root, {"robots": robot_root})),
+        CalibrationCandidateStore(state_root),
+        robot_provider=lambda: list_presets_in_root_readonly(robot_root),
+        materialize_robot=lambda robot_id, _asset_id: load_robot(
+            preset_from_dir(robot_root / robot_id), compile_mjcf=False
+        ),
+        release_robot=lambda _model: None,
+        user_robot_root=user_root,
+        request_id_provider=lambda: "req_r2r_calibration_test_b",
+    )
+    first = service_a.propose(
+        R2RCalibrationProposalRequest(
+            source_robot_id=identity.source_robot_id,
+            source_robot_asset_id=identity.source_robot_asset_id,
+            target_robot_id=identity.target_robot_id,
+            target_robot_asset_id=identity.target_robot_asset_id,
+        )
+    )
+    first_joint = next(iter(first.candidate.joint_q))
+    second = service_b.propose(
+        R2RCalibrationProposalRequest(
+            source_robot_id=identity.source_robot_id,
+            source_robot_asset_id=identity.source_robot_asset_id,
+            target_robot_id=identity.target_robot_id,
+            target_robot_asset_id=identity.target_robot_asset_id,
+            base_candidate_id=first.candidate.candidate_id,
+            joint_q_overrides={first_joint: first.candidate.joint_q[first_joint] + 0.05},
+            locked_joints=[first_joint],
+        )
+    )
+    barrier = threading.Barrier(2)
+
+    def run_save(svc: R2RCalibrationService, candidate_id: str) -> str:
+        barrier.wait(timeout=5.0)
+        try:
+            svc.save(
+                R2RCalibrationSaveRequest(
+                    candidate_id=candidate_id,
+                    save_mode="validated_silent",
+                )
+            )
+            return "saved"
+        except CalibrationServiceError as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(run_save, service_a, first.candidate.candidate_id)
+        f2 = pool.submit(run_save, service_b, second.candidate.candidate_id)
+        outcomes = sorted([f1.result(timeout=10.0), f2.result(timeout=10.0)])
+
+    assert outcomes == ["CALIBRATION_CANDIDATE_STALE", "saved"]

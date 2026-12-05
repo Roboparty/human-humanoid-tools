@@ -29,9 +29,10 @@ claims.
 If the HHTools MCP tools are unavailable, stop and explain that the local MCP integration must
 be configured. Never substitute shell commands, the JSON CLI, REST calls, or direct filesystem
 reads. The stdio server owns its service runtime and does not require `hhtools web` to be
-running. Only one local runtime may own a given `save_dir`. Calibration tools run inside that
-same owner; do not start a second WebUI merely to calibrate. The WebUI remains a fallback for a
-human-only action and must never run concurrently or expose its session token.
+running. Multiple compatible local runtimes may share a `save_dir` concurrently with per-runtime
+job ownership. Calibration tools run inside the MCP server; do not start a WebUI merely to
+calibrate. The WebUI remains a fallback for human-only actions and must never expose its session
+token.
 
 ## Run a new H2R job
 
@@ -219,7 +220,7 @@ not validate against the live tool schema, stop and present the contract error.
 | `SILENT_SAVE_SCOPE` | An automatic-calibration request permits validated calibration save without another prompt, but does not approve a full job, motion quality, or real-robot deployment. |
 | `COOPERATIVE_CANCEL` | Running cancellation is a request checked at safe points; do not claim cancellation until the returned job state is terminal. |
 | `HONEST_PROVENANCE` | Report only device and execution provenance present in capabilities or the manifest; never infer actual GPU use. |
-| `SINGLE_RUNTIME_OWNER` | One local runtime may own a `save_dir`; use in-process calibration tools while MCP owns it, and never start a same-directory WebUI concurrently. |
+| `RUNTIME_OWNERSHIP` | Multiple compatible local runtimes may share a `save_dir` with per-runtime job ownership; use in-process calibration tools inside MCP rather than starting a WebUI merely to calibrate, and stop if an older exclusive owner reports `RUNTIME_ALREADY_ACTIVE`. |
 | `LOCAL_BOUNDARY` | This skill covers local stdio only, with a loopback calibration UI. It provides no remote auth, multi-user isolation, worker resume, or real-robot deployment. |
 
 ## Load references progressively

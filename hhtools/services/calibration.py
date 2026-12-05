@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import math
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -56,6 +57,7 @@ from .preflight import (
     _PreflightFailureError,
     _robot_bundle_and_preset,
 )
+from .runtime_lease import advisory_exclusive_lock
 
 RobotProvider = Callable[[], Iterable[RobotPreset]]
 RobotMaterializer = Callable[[str, str], Any]
@@ -676,6 +678,23 @@ class CalibrationService:
             payload,
         )
 
+    @contextmanager
+    def _save_lock(self) -> Iterator[None]:
+        from hhtools.utils.paths import user_robot_dir
+
+        lock_root = (
+            Path(self._user_robot_root) if self._user_robot_root is not None else user_robot_dir()
+        )
+        try:
+            with advisory_exclusive_lock(lock_root / ".calibration-save.lock"):
+                yield
+        except (OSError, TimeoutError) as error:
+            raise _error(
+                "CALIBRATION_SAVE_FAILED",
+                "The calibration save lock could not be acquired.",
+                retryable=True,
+            ) from error
+
     def save(self, request: CalibrationSaveRequest) -> CalibrationSaveReceipt:
         candidate = self._candidate(request.candidate_id)
         bundle, preset, motion = self._candidate_context(candidate)
@@ -698,140 +717,144 @@ class CalibrationService:
             f"validated agent calibration; candidate={candidate.candidate_id}; "
             f"save_mode={request.save_mode}{review_note}"
         )
-        try:
-            previous = resolve_preset_calibration_file(
-                preset,
-                candidate.reference.value,
-                user_root=self._user_robot_root,
-            )
-            previous_payload = previous.read_bytes() if previous is not None else None
-            previous_id = (
-                f"cal:sha256:{hashlib.sha256(previous_payload).hexdigest()}"
-                if previous_payload is not None
-                else None
-            )
-            existing = load_calibration(previous) if previous is not None else None
-        except (OSError, TypeError, ValueError) as error:
-            raise _error(
-                "CALIBRATION_SAVE_FAILED",
-                "The previous calibration could not be verified before saving.",
-                retryable=isinstance(error, OSError),
-            ) from error
-        idempotent_replay = bool(
-            existing is not None
-            and existing.robot == candidate.robot_id
-            and existing.reference == candidate.reference.value
-            and existing.calibrated_joint_q == candidate.joint_q
-            and existing.notes == notes
-        )
-        if previous_id != candidate.baseline_calibration_id and not idempotent_replay:
-            raise _error(
-                "CALIBRATION_CANDIDATE_STALE",
-                "The saved calibration changed after this candidate was proposed.",
-                details={"robot_id": candidate.robot_id, "reference": candidate.reference.value},
-            )
-        receipt_previous_id = (
-            candidate.baseline_calibration_id if idempotent_replay else previous_id
-        )
-        if not idempotent_replay and previous_id is not None and previous_payload is not None:
+        with self._save_lock():
             try:
-                self._candidate_store.archive_calibration(previous_id, previous_payload)
-            except CalibrationCandidateStoreError as error:
+                previous = resolve_preset_calibration_file(
+                    preset,
+                    candidate.reference.value,
+                    user_root=self._user_robot_root,
+                )
+                previous_payload = previous.read_bytes() if previous is not None else None
+                previous_id = (
+                    f"cal:sha256:{hashlib.sha256(previous_payload).hexdigest()}"
+                    if previous_payload is not None
+                    else None
+                )
+                existing = load_calibration(previous) if previous is not None else None
+            except (OSError, TypeError, ValueError) as error:
                 raise _error(
                     "CALIBRATION_SAVE_FAILED",
-                    "The previous calibration could not be archived before saving.",
-                    retryable=True,
+                    "The previous calibration could not be verified before saving.",
+                    retryable=isinstance(error, OSError),
                 ) from error
-        previous_archived = bool(
-            receipt_previous_id is not None
-            and self._candidate_store.has_calibration_archive(receipt_previous_id)
-        )
-        model = self._materialize_robot(preset.name, bundle.asset_id)
-        try:
-            assessment = assess_calibration_pose(
-                model,
-                candidate.reference.value,
-                candidate.joint_q,
-                reference_motion=motion,
+            idempotent_replay = bool(
+                existing is not None
+                and existing.robot == candidate.robot_id
+                and existing.reference == candidate.reference.value
+                and existing.calibrated_joint_q == candidate.joint_q
+                and existing.notes == notes
             )
-            validation = self._report(
-                assessment,
-                candidate_id=candidate.candidate_id,
-            )
-            if not validation.valid:
+            if previous_id != candidate.baseline_calibration_id and not idempotent_replay:
                 raise _error(
-                    "CALIBRATION_VALIDATION_FAILED",
-                    "The candidate did not pass deterministic calibration validation.",
-                    details={"candidate_id": candidate.candidate_id},
+                    "CALIBRATION_CANDIDATE_STALE",
+                    "The saved calibration changed after this candidate was proposed.",
+                    details={
+                        "robot_id": candidate.robot_id,
+                        "reference": candidate.reference.value,
+                    },
                 )
-            calibration = RobotRetargetCalibration(
-                robot=preset.name,
-                reference=candidate.reference.value,
-                calibrated_joint_q=dict(candidate.joint_q),
-                notes=notes,
+            receipt_previous_id = (
+                candidate.baseline_calibration_id if idempotent_replay else previous_id
             )
-            if idempotent_replay:
-                assert previous is not None
-                path = previous
-            else:
-                derived = derive_calibration_params(
-                    calibration,
+            if not idempotent_replay and previous_id is not None and previous_payload is not None:
+                try:
+                    self._candidate_store.archive_calibration(previous_id, previous_payload)
+                except CalibrationCandidateStoreError as error:
+                    raise _error(
+                        "CALIBRATION_SAVE_FAILED",
+                        "The previous calibration could not be archived before saving.",
+                        retryable=True,
+                    ) from error
+            previous_archived = bool(
+                receipt_previous_id is not None
+                and self._candidate_store.has_calibration_archive(receipt_previous_id)
+            )
+            model = self._materialize_robot(preset.name, bundle.asset_id)
+            try:
+                assessment = assess_calibration_pose(
                     model,
+                    candidate.reference.value,
+                    candidate.joint_q,
                     reference_motion=motion,
                 )
-                path = save_calibration_for_preset(
-                    calibration,
-                    preset,
-                    derived=derived,
-                    user_robot_root=self._user_robot_root,
-                    prefer_user_overlay=True,
+                validation = self._report(
+                    assessment,
+                    candidate_id=candidate.candidate_id,
                 )
-        except CalibrationServiceError:
-            raise
-        except (OSError, TypeError, ValueError) as error:
-            raise _error(
-                "CALIBRATION_SAVE_FAILED",
-                "The validated calibration could not be saved.",
-                retryable=isinstance(error, OSError),
-            ) from error
-        finally:
-            self._release_robot(model)
-        try:
-            saved_calibration, digest = _parse_stable_file(path, load_calibration)
-            if (
-                saved_calibration.robot != candidate.robot_id
-                or saved_calibration.reference != candidate.reference.value
-                or saved_calibration.calibrated_joint_q != candidate.joint_q
-                or saved_calibration.notes != notes
-            ):
-                raise ValueError("saved calibration differs from validated candidate")
-        except (OSError, TypeError, ValueError) as error:
-            raise _error(
-                "CALIBRATION_SAVE_FAILED",
-                "The saved calibration could not be verified.",
-                retryable=True,
-            ) from error
-        self._record_validation(
-            path=path,
-            digest=digest,
-            robot_id=preset.name,
-            robot_asset_id=bundle.asset_id,
-            reference=candidate.reference.value,
-            motion_asset_id=candidate.motion_asset_id,
-            validation=validation,
-        )
-        return CalibrationSaveReceipt(
-            candidate_id=candidate.candidate_id,
-            calibration_id=f"cal:sha256:{digest}",
-            calibration_digest=digest,
-            previous_calibration_id=receipt_previous_id,
-            previous_calibration_archived=previous_archived,
-            robot_id=preset.name,
-            reference=candidate.reference,
-            save_mode=request.save_mode,
-            validation=validation,
-            visual_review=request.visual_review,
-        )
+                if not validation.valid:
+                    raise _error(
+                        "CALIBRATION_VALIDATION_FAILED",
+                        "The candidate did not pass deterministic calibration validation.",
+                        details={"candidate_id": candidate.candidate_id},
+                    )
+                calibration = RobotRetargetCalibration(
+                    robot=preset.name,
+                    reference=candidate.reference.value,
+                    calibrated_joint_q=dict(candidate.joint_q),
+                    notes=notes,
+                )
+                if idempotent_replay:
+                    assert previous is not None
+                    path = previous
+                else:
+                    derived = derive_calibration_params(
+                        calibration,
+                        model,
+                        reference_motion=motion,
+                    )
+                    path = save_calibration_for_preset(
+                        calibration,
+                        preset,
+                        derived=derived,
+                        user_robot_root=self._user_robot_root,
+                        prefer_user_overlay=True,
+                    )
+            except CalibrationServiceError:
+                raise
+            except (OSError, TypeError, ValueError) as error:
+                raise _error(
+                    "CALIBRATION_SAVE_FAILED",
+                    "The validated calibration could not be saved.",
+                    retryable=isinstance(error, OSError),
+                ) from error
+            finally:
+                self._release_robot(model)
+            try:
+                saved_calibration, digest = _parse_stable_file(path, load_calibration)
+                if (
+                    saved_calibration.robot != candidate.robot_id
+                    or saved_calibration.reference != candidate.reference.value
+                    or saved_calibration.calibrated_joint_q != candidate.joint_q
+                    or saved_calibration.notes != notes
+                ):
+                    raise ValueError("saved calibration differs from validated candidate")
+            except (OSError, TypeError, ValueError) as error:
+                raise _error(
+                    "CALIBRATION_SAVE_FAILED",
+                    "The saved calibration could not be verified.",
+                    retryable=True,
+                ) from error
+            self._record_validation(
+                path=path,
+                digest=digest,
+                robot_id=preset.name,
+                robot_asset_id=bundle.asset_id,
+                reference=candidate.reference.value,
+                motion_asset_id=candidate.motion_asset_id,
+                validation=validation,
+            )
+            return CalibrationSaveReceipt(
+                candidate_id=candidate.candidate_id,
+                calibration_id=f"cal:sha256:{digest}",
+                calibration_digest=digest,
+                previous_calibration_id=receipt_previous_id,
+                previous_calibration_archived=previous_archived,
+                robot_id=preset.name,
+                reference=candidate.reference,
+                save_mode=request.save_mode,
+                validation=validation,
+                visual_review=request.visual_review,
+            )
 
 
 __all__ = ["CalibrationService", "CalibrationServiceError"]

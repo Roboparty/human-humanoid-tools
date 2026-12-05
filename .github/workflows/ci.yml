@@ -111,6 +111,7 @@ jobs:
           tests/test_python_package_boundaries.py
           tests/test_agent_distribution.py
           tests/agent/test_contracts.py
+          tests/agent/test_runtime_lease.py
 
       - name: Check lightweight CLI startup
         run: uv run --no-sync hhtools --version

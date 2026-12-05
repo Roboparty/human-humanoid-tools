@@ -490,3 +490,66 @@ def test_silent_save_rejects_a_candidate_when_the_baseline_changed(tmp_path: Pat
         )
 
     assert raised.value.code == "CALIBRATION_CANDIDATE_STALE"
+
+
+def test_concurrent_silent_saves_from_same_baseline_serialize_and_reject_second(
+    tmp_path: Path,
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    service_a, robot_asset_id, user_root = _service(tmp_path)
+    # Build a second independent CalibrationService pointing at the same
+    # agent-state & user_robot_root (simulating two sibling MCP sessions).
+    robot = tmp_path / "robots" / "test_robot"
+    preset = preset_from_dir(robot)
+    service_b = CalibrationService(
+        AgentAssetService(AssetRegistry(tmp_path / "agent-state", {"robots": tmp_path / "robots"})),
+        CalibrationCandidateStore(tmp_path / "agent-state"),
+        robot_provider=lambda: [preset],
+        materialize_robot=lambda _robot_id, _asset_id: load_robot(
+            preset_from_dir(robot), compile_mjcf=False
+        ),
+        release_robot=lambda _model: None,
+        user_robot_root=user_root,
+    )
+    first = service_a.propose(
+        CalibrationProposalRequest(
+            robot_id="test_robot",
+            robot_asset_id=robot_asset_id,
+            reference="smpl",
+        )
+    )
+    second = service_b.propose(
+        CalibrationProposalRequest(
+            robot_id="test_robot",
+            robot_asset_id=robot_asset_id,
+            reference="smpl",
+            base_candidate_id=first.candidate.candidate_id,
+            joint_q_overrides={"waist_joint": 0.05},
+            locked_joints=["waist_joint"],
+        )
+    )
+    assert first.candidate.baseline_calibration_id is None
+    assert second.candidate.baseline_calibration_id is None
+    barrier = threading.Barrier(2)
+
+    def run_save(svc: CalibrationService, candidate_id: str) -> str:
+        barrier.wait(timeout=5.0)
+        try:
+            svc.save(
+                CalibrationSaveRequest(
+                    candidate_id=candidate_id,
+                    save_mode="validated_silent",
+                )
+            )
+            return "saved"
+        except CalibrationServiceError as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(run_save, service_a, first.candidate.candidate_id)
+        f2 = pool.submit(run_save, service_b, second.candidate.candidate_id)
+        outcomes = sorted([f1.result(timeout=10.0), f2.result(timeout=10.0)])
+
+    assert outcomes == ["CALIBRATION_CANDIDATE_STALE", "saved"]

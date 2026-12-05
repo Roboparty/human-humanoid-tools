@@ -209,7 +209,7 @@ def test_workflow_invariants_preserve_transport_and_execution_boundaries() -> No
         "SILENT_SAVE_SCOPE",
         "COOPERATIVE_CANCEL",
         "HONEST_PROVENANCE",
-        "SINGLE_RUNTIME_OWNER",
+        "RUNTIME_OWNERSHIP",
         "LOCAL_BOUNDARY",
     }
     normalized = {key: " ".join(value).casefold() for key, value in rules.items()}
@@ -274,13 +274,13 @@ def test_workflow_invariants_preserve_transport_and_execution_boundaries() -> No
         for term in ("automatic-calibration request", "without another prompt", "full job")
     )
     assert all(
-        term in normalized["SINGLE_RUNTIME_OWNER"]
+        term in normalized["RUNTIME_OWNERSHIP"]
         for term in (
-            "one local runtime",
+            "multiple compatible local runtimes",
             "save_dir",
+            "per-runtime job ownership",
             "in-process calibration tools",
-            "never start",
-            "webui concurrently",
+            "runtime_already_active",
         )
     )
     assert all(
@@ -304,7 +304,7 @@ def test_stop_matrix_blocks_unsafe_continuation_and_duplicate_work() -> None:
         )
     )
     assert "do not call `start_job`" in human_required
-    assert "run mcp and web against the same directory" in human_required
+    assert "bypass calibration checks" in human_required
     assert "request a webui session token" in human_required
 
     calibration_required = " ".join(rows["CALIBRATION_REQUIRED"]).casefold()
@@ -327,8 +327,17 @@ def test_stop_matrix_blocks_unsafe_continuation_and_duplicate_work() -> None:
     assert all(term in candidate_stale for term in ("discard", "propose again", "stale id"))
 
     active_runtime = " ".join(rows["RUNTIME_ALREADY_ACTIVE"]).casefold()
-    assert all(term in active_runtime for term in ("stop", "same `save_dir`", "close"))
-    assert all(term in active_runtime for term in ("do not bypass", "mcp and web together"))
+    assert all(
+        term in active_runtime
+        for term in ("stop", "older incompatible local runtime", "same `save_dir`", "close")
+    )
+    assert all(term in active_runtime for term in ("do not bypass", "delete lock files"))
+
+    contracts_text = " ".join(CONTRACTS_FILE.read_text(encoding="utf-8").casefold().split())
+    assert "exactly one local runtime owner" not in contracts_text
+    assert "never request a webui session token or run mcp and web" not in contracts_text
+    assert "multiple compatible local runtimes" in contracts_text
+    assert "runtime_already_active" in contracts_text
 
     rejected = " ".join(rows["rejected"]).casefold()
     assert "stop" in rejected and "do not start a job" in rejected

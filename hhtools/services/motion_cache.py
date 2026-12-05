@@ -23,8 +23,10 @@ Cache directory rules:
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,6 +35,18 @@ from hhtools.core.scene import SceneObject
 from hhtools.io import npz as _npz
 from hhtools.io.datasets import registered_datasets
 from hhtools.services.motion_library import LibraryEntry
+from hhtools.services.runtime_lease import advisory_exclusive_lock
+
+_CACHE_EXPECTS_TERRAIN_KEY = "_hhtools_cache_expects_terrain_sidecar"
+_SHARED_CACHE_LOCK_NAME = ".hhtools-cache.lock"
+
+
+def _file_fingerprint(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def _attach_library_folder_label(motion: Motion, entry: LibraryEntry) -> None:
@@ -61,6 +75,21 @@ class EphemeralCache:
     save_dir: Path
     owns_cache_dir: bool = False
     written: set[str] = field(default_factory=set)
+    _written_fingerprints: dict[str, tuple[int, int, int, int]] = field(
+        default_factory=dict,
+        repr=False,
+        compare=False,
+    )
+    _written_lock: threading.Lock = field(
+        default_factory=threading.Lock,
+        repr=False,
+        compare=False,
+    )
+
+    def _shared_cache_lock(self):
+        if self.owns_cache_dir:
+            return contextlib.nullcontext()
+        return advisory_exclusive_lock(self.cache_dir / _SHARED_CACHE_LOCK_NAME)
 
     @classmethod
     def create(
@@ -92,6 +121,8 @@ class EphemeralCache:
         self,
         entry: LibraryEntry,
         progress_callback=None,
+        *,
+        force_rebuild: bool = False,
     ) -> Path:
         """Return the NPZ path for ``entry``, converting the raw file on demand.
 
@@ -108,21 +139,62 @@ class EphemeralCache:
         """
         dst = self.cache_dir / entry.cache_name
 
-        if dst.exists() and dst.stat().st_mtime >= entry.source_path.stat().st_mtime:
-            if progress_callback is not None:
-                progress_callback(0.92, f"使用缓存 {entry.stem}")
-            return dst
+        if not force_rebuild:
+            try:
+                dst_mtime: float | None = dst.stat().st_mtime
+            except FileNotFoundError:
+                dst_mtime = None
+            if dst_mtime is not None and dst_mtime >= entry.source_path.stat().st_mtime:
+                if progress_callback is not None:
+                    progress_callback(0.92, f"使用缓存 {entry.stem}")
+                return dst
 
         if progress_callback is not None:
             progress_callback(0.05, f"解析 {entry.stem}…")
         motion = self._convert(entry, progress_callback=progress_callback)
+        motion_to_save = motion
+        if motion.terrain is not None:
+            cache_meta = dict(motion.meta or {})
+            cache_meta[_CACHE_EXPECTS_TERRAIN_KEY] = True
+            motion_to_save = Motion(
+                name=motion.name,
+                hierarchy=motion.hierarchy,
+                positions=motion.positions,
+                quaternions=motion.quaternions,
+                framerate=motion.framerate,
+                up_axis=motion.up_axis,
+                source_format=motion.source_format,
+                meta=cache_meta,
+                objects=motion.objects,
+                terrain=motion.terrain,
+            )
         if progress_callback is not None:
             progress_callback(0.88, "写入缓存…")
-        _npz.save_npz(motion, dst)
-        self.written.add(dst.name)
         sidecar = dst.with_suffix(".pkl")
-        if sidecar.is_file():
-            self.written.add(sidecar.name)
+        with self._shared_cache_lock():
+            try:
+                _npz.save_npz(motion_to_save, dst)
+            except PermissionError:
+                # On Windows, a peer process sharing the cache dir may already
+                # have published and opened a fresh ``dst`` concurrently.  Only
+                # reuse it when ``dst`` is actually up to date relative to the
+                # source file.
+                try:
+                    existing_mtime = dst.stat().st_mtime
+                except OSError:
+                    existing_mtime = None
+                if existing_mtime is None or existing_mtime < entry.source_path.stat().st_mtime:
+                    raise
+                return dst
+            dst_fp = _file_fingerprint(dst)
+            sidecar_fp = _file_fingerprint(sidecar)
+            with self._written_lock:
+                self.written.add(dst.name)
+                if dst_fp is not None:
+                    self._written_fingerprints[dst.name] = dst_fp
+                if sidecar_fp is not None:
+                    self.written.add(sidecar.name)
+                    self._written_fingerprints[sidecar.name] = sidecar_fp
         return dst
 
     def load_motion(
@@ -133,7 +205,28 @@ class EphemeralCache:
         """Shortcut: convert if needed, then return the loaded :class:`Motion`."""
         if progress_callback is not None:
             progress_callback(0.0, f"读取 {entry.stem}…")
-        m = _npz.load_npz(self.get(entry, progress_callback=progress_callback))
+        for attempt in range(2):
+            dst = self.get(
+                entry,
+                progress_callback=progress_callback,
+                force_rebuild=(attempt > 0),
+            )
+            sidecar = dst.with_suffix(".pkl")
+            expected_sidecar = sidecar.is_file()
+            try:
+                m = _npz.load_npz(dst)
+            except FileNotFoundError:
+                # A sibling runtime sharing ``cache_dir`` may have unlinked a
+                # cached entry on shutdown between ``get`` and ``load_npz``.
+                if attempt == 1:
+                    raise
+                continue
+            expects_terrain = bool(m.meta.pop(_CACHE_EXPECTS_TERRAIN_KEY, False))
+            if (expects_terrain or expected_sidecar) and m.terrain is None and attempt == 0:
+                # Either a peer unlinked the terrain sidecar while the NPZ was
+                # being read or the cache lost its sidecar; rebuild cleanly.
+                continue
+            break
         if progress_callback is not None:
             progress_callback(1.0, f"已加载 {entry.stem}")
         _attach_library_folder_label(m, entry)
@@ -187,9 +280,7 @@ class EphemeralCache:
           string in the saved NPZ — the viewer falls back to ``extents`` just
           as it does today for OMOMO clips without captured meshes.
         """
-        src_npz = self.get(entry)
-        motion = _npz.load_npz(src_npz)
-        _attach_library_folder_label(motion, entry)
+        motion = self.load_motion(entry)
 
         dst_dir = self.save_dir / entry.folder_label / entry.stem
         dst_dir.mkdir(parents=True, exist_ok=True)
@@ -265,16 +356,53 @@ class EphemeralCache:
         """
         if self.owns_cache_dir and self.cache_dir.exists():
             shutil.rmtree(self.cache_dir, ignore_errors=True)
-            self.written.clear()
+            with self._written_lock:
+                self.written.clear()
+                self._written_fingerprints.clear()
             return
-        for name in list(self.written):
-            p = self.cache_dir / name
-            try:
-                if p.exists():
-                    p.unlink()
-            except OSError:
-                pass
-            self.written.discard(name)
+        with self._written_lock:
+            names = sorted(self.written, key=lambda name: (name.endswith(".pkl"), name))
+            fingerprints = dict(self._written_fingerprints)
+            self.written.clear()
+            self._written_fingerprints.clear()
+        if not names or not self.cache_dir.exists():
+            return
+        preserve_sidecar_stems: set[str] = set()
+        with self._shared_cache_lock():
+            for name in names:
+                p = self.cache_dir / name
+                if name.endswith(".pkl"):
+                    if p.stem in preserve_sidecar_stems or p.with_suffix(".npz").exists():
+                        continue
+                    current_fp = _file_fingerprint(p)
+                    expected_fp = fingerprints.get(name)
+                    if current_fp is None or (
+                        expected_fp is not None and current_fp != expected_fp
+                    ):
+                        continue
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+
+                current_fp = _file_fingerprint(p)
+                expected_fp = fingerprints.get(name)
+                if current_fp is None:
+                    continue
+                if expected_fp is not None and current_fp != expected_fp:
+                    # Another runtime replaced this cached NPZ; leave both the
+                    # newer NPZ and its matching terrain sidecar intact.
+                    preserve_sidecar_stems.add(p.stem)
+                    continue
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    if name.endswith(".npz"):
+                        # Keep the matching terrain sidecar intact when a peer
+                        # still holds the NPZ open (e.g. Windows sharing lock)
+                        # so future cache hits do not observe a terrain-less NPZ.
+                        preserve_sidecar_stems.add(p.stem)
 
     # ------------------------------------------------------------ introspection
 
