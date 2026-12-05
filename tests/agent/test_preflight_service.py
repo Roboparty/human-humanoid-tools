@@ -87,11 +87,55 @@ def _write_motion(
     )
 
 
+_DEFAULT_ROBOT_URDF = """<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base"/>
+  <link name="torso"/>
+  <joint name="hip" type="revolute">
+    <parent link="base"/>
+    <child link="torso"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1.0" upper="1.0" effort="10" velocity="2"/>
+  </joint>
+</robot>
+"""
+
+# Like Unitree G1: the fixed ``head_link`` origin sits below the pelvis, so a
+# legacy ``head: head_link`` slot is geometrically invalid but optional.
+_LEGACY_HEAD_ROBOT_URDF = """<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base"/>
+  <link name="torso"/>
+  <joint name="hip" type="revolute">
+    <parent link="base"/>
+    <child link="torso"/>
+    <origin xyz="0 0 0.3"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1.0" upper="1.0" effort="10" velocity="2"/>
+  </joint>
+  <link name="head_link"/>
+  <joint name="head_joint" type="fixed">
+    <parent link="torso"/>
+    <child link="head_link"/>
+    <origin xyz="0 0 -0.35"/>
+  </joint>
+  <link name="right_knee_link"/>
+  <joint name="right_knee_mount" type="fixed">
+    <parent link="base"/>
+    <child link="right_knee_link"/>
+    <origin xyz="0 -0.1 -0.3"/>
+  </joint>
+</robot>
+"""
+
+
 def _write_robot(
     root: Path,
     *,
     scaler: bool = False,
     scaler_text: str | None = None,
+    urdf_text: str = _DEFAULT_ROBOT_URDF,
+    ik_map_text: str = "  hips: base\n",
 ) -> None:
     urdf = root / "urdf" / "robot.urdf"
     urdf.parent.mkdir(parents=True)
@@ -119,25 +163,11 @@ def _write_robot(
         "urdf: urdf/robot.urdf\n"
         "dof_order: [hip]\n"
         "ik_map:\n"
-        "  hips: base\n"
+        f"{ik_map_text}"
         f"{scaler_block}",
         encoding="utf-8",
     )
-    urdf.write_text(
-        """<?xml version="1.0"?>
-<robot name="test_robot">
-  <link name="base"/>
-  <link name="torso"/>
-  <joint name="hip" type="revolute">
-    <parent link="base"/>
-    <child link="torso"/>
-    <axis xyz="0 0 1"/>
-    <limit lower="-1.0" upper="1.0" effort="10" velocity="2"/>
-  </joint>
-</robot>
-""",
-        encoding="utf-8",
-    )
+    urdf.write_text(urdf_text, encoding="utf-8")
 
 
 def _write_calibration(
@@ -224,6 +254,8 @@ def _setup(
     validation_recorded: bool = True,
     motion_extra: dict[str, np.ndarray] | None = None,
     sidecar_terrain: object | None = None,
+    robot_urdf: str = _DEFAULT_ROBOT_URDF,
+    robot_ik_map: str = "  hips: base\n",
 ) -> tuple[PreflightService, str, str, str | None]:
     motion_root = tmp_path / "motions"
     robot_root = tmp_path / "robots"
@@ -251,7 +283,13 @@ def _setup(
             terrain_data=sidecar_terrain,
             misc_data=None,
         )
-    _write_robot(robot, scaler=scaler, scaler_text=scaler_text)
+    _write_robot(
+        robot,
+        scaler=scaler,
+        scaler_text=scaler_text,
+        urdf_text=robot_urdf,
+        ik_map_text=robot_ik_map,
+    )
     calibration_id = (
         _write_calibration(
             robot,
@@ -624,6 +662,65 @@ def test_empty_or_semantically_invalid_scaler_cannot_make_preflight_ready(
     assert response.status is PreflightStatus.REJECTED
     assert response.error is not None
     assert response.error.code == "CALIBRATION_MISMATCH"
+
+
+_LEGACY_HEAD_IK_MAP = "  hips: base\n  chest: torso\n  head: head_link\n"
+
+
+def test_legacy_invalid_optional_ik_slot_does_not_block_preflight(tmp_path: Path) -> None:
+    from hhtools.robot.kinematics import validate_ik_map
+
+    service, motion_id, robot_id, _ = _setup(
+        tmp_path,
+        robot_urdf=_LEGACY_HEAD_ROBOT_URDF,
+        robot_ik_map=_LEGACY_HEAD_IK_MAP,
+    )
+    preset = preset_from_dir(tmp_path / "robots" / "test_robot")
+    assert {issue.slot for issue in validate_ik_map(preset.urdf_path, preset.ik_map)} == {"head"}
+
+    response = service.preflight_retarget(_request(motion_id, robot_id))
+
+    assert response.status is PreflightStatus.READY, response.error
+    assert not any(check.code == "ROBOT_CONFIGURATION_INVALID" for check in response.checks)
+
+
+def test_scaler_need_not_cover_a_dropped_optional_ik_slot(tmp_path: Path) -> None:
+    service, motion_id, robot_id, _ = _setup(
+        tmp_path,
+        calibration=False,
+        scaler=True,
+        scaler_text=(
+            "human_height_assumption: 1.7\n"
+            "model_height: 1.0\n"
+            "joint_scales:\n"
+            "  hips: 1.0\n"
+            "  chest: 1.0\n"
+            "joint_offsets: {}\n"
+        ),
+        robot_urdf=_LEGACY_HEAD_ROBOT_URDF,
+        robot_ik_map=_LEGACY_HEAD_IK_MAP,
+    )
+
+    response = service.preflight_retarget(_request(motion_id, robot_id))
+
+    assert response.status is PreflightStatus.READY, response.error
+    assert response.plan is not None
+    assert response.plan.parameters["retarget_profile"] == "bundled_scaler"
+
+
+def test_invalid_critical_ik_slot_still_rejects_preflight(tmp_path: Path) -> None:
+    service, motion_id, robot_id, _ = _setup(
+        tmp_path,
+        robot_urdf=_LEGACY_HEAD_ROBOT_URDF,
+        robot_ik_map="  hips: base\n  chest: torso\n  left_knee: right_knee_link\n",
+    )
+
+    response = service.preflight_retarget(_request(motion_id, robot_id))
+
+    assert response.status is PreflightStatus.REJECTED
+    assert response.error is not None
+    assert response.error.code == "ROBOT_CONFIGURATION_INVALID"
+    assert response.error.details["slots"] == ["left_knee"]
 
 
 def test_robot_asset_is_required_and_backend_cannot_override_routing(

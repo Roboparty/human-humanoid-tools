@@ -365,9 +365,30 @@ def _is_up_to_date(source: RobotSource, target: Path) -> bool:
     if not source_matches or not isinstance(installed, list) or not installed:
         return False
     seen: set[str] = set()
-    return all(_installed_file_matches(record, target, seen) for record in installed) and (
-        "robot.yaml" in seen
+    return (
+        all(_installed_file_matches(record, target, seen) for record in installed)
+        and "robot.yaml" in seen
+        and _installed_ik_map_is_valid(target)
     )
+
+
+def _installed_ik_map_is_valid(target: Path) -> bool:
+    """Treat presets scaffolded before current IK-map validation as stale.
+
+    Older installers wrote ``robot.yaml`` slots that today's scaffold no longer
+    emits (e.g. G1 ``head: head_link`` at the pelvis origin). Such a preset still
+    matches its own manifest, so the hash check alone would keep it forever.
+    """
+    try:
+        from hhtools.robot.kinematics import validate_ik_map
+        from hhtools.robot.registry import preset_from_yaml
+
+        preset = preset_from_yaml(target / "robot.yaml")
+        if preset.urdf_path is None or not preset.ik_map:
+            return False
+        return not validate_ik_map(Path(preset.urdf_path), dict(preset.ik_map))
+    except Exception:  # noqa: BLE001 - any unreadable preset is simply not up to date
+        return False
 
 
 def _publish(staged: Path, target: Path, *, replace: bool) -> None:
