@@ -36,14 +36,37 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import mujoco
 import numpy as np
-import yourdfpy
 
 from hhtools.robot.base import JointInfo, LinkInfo, RobotModel, RobotPreset
 
 if TYPE_CHECKING:  # pragma: no cover — import only for type checkers
+    import mujoco
     import trimesh
+    import yourdfpy
+
+
+def _import_mujoco() -> Any:
+    try:
+        import mujoco
+    except ImportError as err:
+        raise ImportError(
+            "mujoco is required to compile URDF models into MuJoCo MJCF. "
+            "Install the full retargeting extras on a supported Python (< 3.14)."
+        ) from err
+    return mujoco
+
+
+def _import_yourdfpy() -> Any:
+    try:
+        import yourdfpy
+    except ImportError as err:
+        raise ImportError(
+            "yourdfpy is required to load URDF robot models. "
+            "Install the robot/retargeting extras on a supported Python (< 3.14)."
+        ) from err
+    return yourdfpy
+
 
 _log = logging.getLogger(__name__)
 # Serialises MuJoCo URDF→MJCF compilation because legacy ``mj_saveLastXML``
@@ -230,6 +253,8 @@ def load_robot(
             pass
 
     search_paths = _resolve_mesh_search_paths(preset)
+
+    yourdfpy = _import_yourdfpy()
 
     try:
         urdf = yourdfpy.URDF.load(
@@ -589,6 +614,7 @@ def _absolutize_temp_urdf_meshdir(tmp_path: Path, source_dir: Path) -> None:
 
 def _compile_urdf_file(compile_path: Path) -> tuple[mujoco.MjModel, str]:
     """Compile ``compile_path`` and serialize its own MJCF XML without global-state races."""
+    mujoco = _import_mujoco()
     if hasattr(mujoco, "MjSpec"):
         spec = mujoco.MjSpec.from_file(str(compile_path))
         model = spec.compile()
@@ -684,6 +710,7 @@ def _dump_mjcf(model: mujoco.MjModel) -> str:
     fd, tmp = tempfile.mkstemp(suffix=".mjcf.xml", prefix="hhtools_mjcf_")
     os.close(fd)
     try:
+        mujoco = _import_mujoco()
         mujoco.mj_saveLastXML(tmp, model)
         return Path(tmp).read_text(encoding="utf-8")
     finally:

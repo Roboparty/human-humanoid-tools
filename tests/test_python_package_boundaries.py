@@ -927,3 +927,25 @@ def test_python_package_dependencies_do_not_regress() -> None:
 
     assert not regressions, _format_regressions(regressions, occurrences)
     assert not removed, _format_removed_debt(removed)
+
+
+def test_portable_services_and_loader_import_without_mujoco_or_yourdfpy() -> None:
+    """Python 3.14 portable contracts omit mujoco/yourdfpy; importing services must succeed."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys\n"
+        "for mod in ('mujoco', 'yourdfpy'):\n"
+        "    sys.modules[mod] = None\n"
+        "import hhtools.robot.loader\n"
+        "from hhtools.services import runtime_lease\n"
+        "assert hasattr(runtime_lease, 'AgentRuntimeLease')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

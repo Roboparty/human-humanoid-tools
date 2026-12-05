@@ -526,6 +526,33 @@ def _hand_point_gaps(pipe, scene, motion, result) -> np.ndarray:
     return np.stack([_box_sd(world[t] - pos[t], half) for t in range(len(q))])
 
 
+def _hand_point_sdf_gaps(pipe, scene, motion, result) -> np.ndarray:
+    """(T, P) solver-grid ObjectSDF distance of every hand surface point to the box."""
+    from hhtools.retarget.frax_backend.objects import object_grid_pad
+
+    meta = result.meta
+    scale, z_min = meta["smpl_scale"], meta["source_z_min"]
+    obj = motion.objects[0]
+    pos = (obj.positions - np.array([0.0, 0.0, z_min])) * scale
+    cfg = pipe.scene_config
+    pad = object_grid_pad(
+        float(np.max(np.asarray(pipe.frax_model.robot.flat_collision_radii))),
+        float(cfg.object_margin),
+    )
+    sdf = build_object_sdf(
+        obj,
+        scale,
+        dx=float(cfg.object_grid_dx),
+        pad=pad,
+        shape_bucket=int(cfg.object_grid_bucket),
+    )
+    points = hand_surface_points(scene.model, cfg.object_points_per_body)
+    joints, offsets = _frax_point_frames(pipe.frax_model, scene.model, points)
+    q = pipe.frax_model.frax_q_from_joint_q(result.joint_q)
+    world = np.stack([_fk_points(pipe.frax_model, qq, joints, offsets) for qq in q])
+    return np.stack([sdf.signed_distance(world[t] - pos[t]) for t in range(len(q))])
+
+
 def test_pipeline_keeps_hand_points_out_of_the_carried_box(
     toy_hand, calibration, scene, synthetic_terrain_motion
 ):
@@ -541,9 +568,14 @@ def test_pipeline_keeps_hand_points_out_of_the_carried_box(
     assert contact["left_wrist"]["max_correction_m"] == 0.0  # the target is inside: it presses on
     assert contact["right_wrist"]["contact_frames"] == 0
     gaps = _hand_point_gaps(pipe, scene, motion, result)
+    sdf_gaps = _hand_point_sdf_gaps(pipe, scene, motion, result)
     assert gaps.min() > -0.002  # no hand point inside the object
-    assert result.meta["object_signed_min_gap"] <= gaps.min() + 1e-4  # the guards see the points
+    # Exact grid comparison proves the guards evaluate the hand surface points, while the
+    # analytic box comparison allows the 1 cm trilinear box-edge discretization bound (~3 mm).
+    assert result.meta["object_signed_min_gap"] <= sdf_gaps.min() + 1e-4
+    assert result.meta["object_signed_min_gap"] <= gaps.min() + 0.003
     assert frax_meta["qp_converged_ratio"] == 1.0
+    assert frax_meta["init_converged"] is True
 
     # Without the points the hand surface itself is not kept out of the box.
     off = _pipeline(
