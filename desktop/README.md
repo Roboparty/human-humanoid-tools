@@ -95,6 +95,8 @@ and model assets. GPU inference was not validated for this installer.
 The 0.1.6 installer was installed and launched on Windows x64 before release; it is self-signed
 with an RFC 3161 timestamp.
 
+To build the 0.1.7 Linux amd64 package locally in Ubuntu 22.04 Docker and check the same artifact on Ubuntu 22.04/24.04/26.04, see the [Debian build and verification guide](../docker/deb/README.md).
+
 For Linux, [download the Debian package](https://github.com/Eleanor1018/human-humanoid-tools/releases/download/0.1.6/hhtools-0.1.6-linux-amd64.deb) and its [SHA-256 checksum](https://github.com/Eleanor1018/human-humanoid-tools/releases/download/0.1.6/hhtools-0.1.6-linux-amd64.deb.sha256).
 The 0.1.6 package was installed and launched on Linux before release.
 For macOS 12+ on Apple Silicon, [download the DMG](https://github.com/Eleanor1018/human-humanoid-tools/releases/download/0.1.6/hhtools-0.1.6-mac-arm64.dmg),

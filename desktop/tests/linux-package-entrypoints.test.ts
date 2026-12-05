@@ -141,7 +141,8 @@ describe('Linux package entry points', () => {
     expect(packageMetadata.build.deb.depends).toEqual(
       expect.arrayContaining([
         'libgbm1',
-        'libasound2',
+        // Unversioned libasound2 can resolve to OSS on Noble; it lacks Electron's ALSA ABI.
+        'libasound2t64 (>= 1.0.17) | libasound2 (>= 1.0.17)',
         'ca-certificates',
         'pkexec'
       ])

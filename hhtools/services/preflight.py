@@ -904,7 +904,14 @@ def _robot_bundle_and_preset(
             "The robot DOF order contains joints that are not actuated by the URDF.",
             details={"joint_names": invalid_dofs},
         )
-    if not preset.ik_map:
+    from hhtools.robot.kinematics import effective_ik_map, validate_ik_map
+
+    # Validate the same mapping the solvers and scalers use at runtime: invalid
+    # optional slots (e.g. a legacy G1 ``head: head_link`` at the pelvis origin)
+    # are dropped there, so they must not block preflight either. Critical
+    # slots are never dropped and still fail below.
+    ik_map = effective_ik_map(preset)
+    if not ik_map:
         _fail(
             "ROBOT_CONFIGURATION_INVALID",
             "The robot preset must declare a non-empty IK mapping.",
@@ -913,7 +920,7 @@ def _robot_bundle_and_preset(
     missing_links = sorted(
         {
             str(link)
-            for link in preset.ik_map.values()
+            for link in ik_map.values()
             if not isinstance(link, str) or not link or link not in links
         }
     )
@@ -924,9 +931,7 @@ def _robot_bundle_and_preset(
             details={"link_names": missing_links},
         )
     try:
-        from hhtools.robot.kinematics import validate_ik_map
-
-        issues = validate_ik_map(preset_urdf, dict(preset.ik_map))
+        issues = validate_ik_map(preset_urdf, ik_map)
     except (ElementTree.ParseError, OSError, RuntimeError, ValueError):
         _fail(
             "ROBOT_CONFIGURATION_INVALID",
@@ -983,7 +988,9 @@ def _validate_scaler_semantics(scaler: Any, preset: RobotPreset) -> None:
         raise ValueError("scaler scale mode is unsupported")
     if getattr(scaler, "scale_anchor", None) not in {"origin", "root"}:
         raise ValueError("scaler scale anchor is unsupported")
-    missing_ik_slots = set(preset.ik_map).difference(joint_scales)
+    from hhtools.robot.kinematics import effective_ik_map
+
+    missing_ik_slots = set(effective_ik_map(preset)).difference(joint_scales)
     if missing_ik_slots:
         raise ValueError("scaler does not cover the robot IK mapping")
     offsets = getattr(scaler, "joint_offsets", {})

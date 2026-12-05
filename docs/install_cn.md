@@ -36,6 +36,8 @@ Get-FileHash .\hhtools-0.1.6-x64-setup.exe -Algorithm SHA256
 
 ### Linux
 
+如需自行构建 **0.1.7** 的 amd64 包，见 [Ubuntu 22.04 Docker 打包与三版本验证](../docker/deb/README.md)。下方下载命令仍对应已发布的 0.1.6。
+
 ```bash
 sha256sum -c hhtools-0.1.6-linux-amd64.deb.sha256
 sudo apt install ./hhtools-0.1.6-linux-amd64.deb

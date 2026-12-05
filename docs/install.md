@@ -36,6 +36,8 @@ The bundled Torch build is CPU-only. Optional GVHMR video-to-motion uses Docker 
 
 ### Linux
 
+For a local **0.1.7** amd64 package, see [build in Ubuntu 22.04 Docker and verify on three Ubuntu releases](../docker/deb/README.md). The public download commands below still refer to the 0.1.6 release.
+
 ```bash
 sha256sum -c hhtools-0.1.6-linux-amd64.deb.sha256
 sudo apt install ./hhtools-0.1.6-linux-amd64.deb
