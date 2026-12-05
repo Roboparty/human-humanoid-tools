@@ -98,10 +98,15 @@ _FREE_FOOT_SPEED = 1e3
 #: ``foot_sticking_tolerance`` so physical speed limits stay identical across frame rates.
 _STICK_REF_FPS = 30.0
 #: Frame-0 convergence line-search floor (matching ``frax.ik.solver.MIN_STEP_RATIO``)
-#: and active-set plateau stopping tolerances (at ``step <= 1e-4`` rad on a constrained
-#: face, relative cost drop is ``O(step)`` ~ ``1e-5``–``1e-4``).
+#: and active-set plateau stopping tolerances:
+#: - Single accepted step with ``step <= 1e-4`` rad and relative cost drop ``<= 1e-4``; or
+#: - ``_CONVERGE_PLATEAU_STREAK`` consecutive accepted steps (preserved across rejected
+#:   backtracking trials) with ``step <= 2e-3`` rad and relative cost drop ``<= 1e-4``
+#:   (handles line-search ``dt`` oscillation along steep obstacle/terrain barriers).
 _CONVERGE_MIN_STEP_RATIO = 1e-3
 _CONVERGE_PLATEAU_STEP = 1e-4
+_CONVERGE_PLATEAU_STREAK_STEP = 2e-3
+_CONVERGE_PLATEAU_STREAK = 3
 _CONVERGE_PLATEAU_REL_COST = 1e-4
 
 _MAX_CACHED_SCENE_SOLVERS = 16
@@ -680,9 +685,12 @@ def _converge_first_frame(solver: DiffIKSolver, q0, ref, max_iters: int, dt_max:
 
     Mirrors ``DiffIKSolver.converge``'s backtracking line search and additionally stops once
     an accepted step moves less than ``_CONVERGE_PLATEAU_STEP`` rad with relative cost drop
-    under ``_CONVERGE_PLATEAU_REL_COST``.  Returns ``(state, iters, converged)``, where
-    ``converged`` is ``True`` only when stationarity (``tol``) or the active-set plateau is
-    reached on a finite cost (never when line search stalls or cost is non-finite).
+    under ``_CONVERGE_PLATEAU_REL_COST``, or once ``_CONVERGE_PLATEAU_STREAK`` accepted steps
+    in a row stay within ``_CONVERGE_PLATEAU_STREAK_STEP`` rad and relative cost drop
+    ``_CONVERGE_PLATEAU_REL_COST`` (or reach a boundary minimum after entering that plateau).
+    Returns ``(state, iters, converged)``, where ``converged`` is ``True`` only when
+    stationarity (``tol``) or an active-set plateau is reached on a finite cost (never when
+    line search stalls without entering a plateau or when cost is non-finite).
     """
     state0 = solver.init(q0)
     state0, ref = jax.lax.stop_gradient((state0, ref))
@@ -692,33 +700,38 @@ def _converge_first_frame(solver: DiffIKSolver, q0, ref, max_iters: int, dt_max:
     dt_min = _CONVERGE_MIN_STEP_RATIO * dt0
 
     def cond(carry):
-        *_, i, done, _conv = carry
+        *_, i, _streak, done, _conv = carry
         return (~done) & (i < max_iters)
 
     def body(carry):
-        q, v, ws, cost, dt, i, _, _ = carry
+        q, v, ws, cost, dt, i, streak, _, _ = carry
         q_new = robot.integrate(q, v, dt)
         v_new, ws_new, info = solver.solve(q_new, ref, ws)
         finite = jnp.isfinite(info.cost) & jnp.isfinite(cost)
         accept = finite & (info.cost < cost)
         cost_drop = cost - info.cost
         step_mag = jnp.max(jnp.abs(v)) * dt
+        small_drop = cost_drop <= _CONVERGE_PLATEAU_REL_COST * jnp.maximum(jnp.abs(cost), 1.0)
         hit_tol = accept & (jnp.max(jnp.abs(v_new)) <= tol)
-        hit_plateau = (
-            accept
-            & (step_mag <= _CONVERGE_PLATEAU_STEP)
-            & (cost_drop <= _CONVERGE_PLATEAU_REL_COST * jnp.maximum(jnp.abs(cost), 1.0))
+        hit_single_plateau = accept & (step_mag <= _CONVERGE_PLATEAU_STEP) & small_drop
+        streak_step = accept & (step_mag <= _CONVERGE_PLATEAU_STREAK_STEP) & small_drop
+        next_streak = jnp.where(
+            accept,
+            jnp.where(streak_step, streak + 1, jnp.asarray(0, dtype=jnp.int32)),
+            streak,
         )
+        hit_streak_plateau = streak_step & (next_streak >= _CONVERGE_PLATEAU_STREAK)
         q, v, ws, cost = jax.tree.map(
             lambda new, old: jnp.where(accept, new, old),
             (q_new, v_new, ws_new, info.cost),
             (q, v, ws, cost),
         )
         dt = jnp.where(accept, jnp.minimum(2.0 * dt, dt0), 0.5 * dt)
-        converged = hit_tol | hit_plateau
+        hit_boundary_min = (~accept) & finite & (streak >= 1) & (dt < dt_min)
+        converged = hit_tol | hit_single_plateau | hit_streak_plateau | hit_boundary_min
         stalled = (~jnp.isfinite(cost)) | (dt < dt_min)
         done = converged | stalled
-        return q, v, ws, cost, dt, i + 1, done, converged
+        return q, v, ws, cost, dt, i + 1, next_streak, done, converged
 
     init_finite = jnp.isfinite(info0.cost)
     init_conv = init_finite & (jnp.max(jnp.abs(v0)) <= tol)
@@ -730,10 +743,11 @@ def _converge_first_frame(solver: DiffIKSolver, q0, ref, max_iters: int, dt_max:
         info0.cost,
         dt0,
         jnp.asarray(0, dtype=jnp.int32),
+        jnp.asarray(0, dtype=jnp.int32),
         init_done,
         init_conv,
     )
-    q, _, ws, _, _, iters, _done, converged = jax.lax.while_loop(cond, body, carry)
+    q, _, ws, _, _, iters, _streak, _done, converged = jax.lax.while_loop(cond, body, carry)
     return type(state0)(q=q, qp_warm_start=ws), iters, converged
 
 

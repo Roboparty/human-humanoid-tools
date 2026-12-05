@@ -608,6 +608,14 @@ def test_converge_first_frame_plateau_nan_and_zero_iters() -> None:
     assert bool(conv_p) is True
     assert int(iters_p) == 1
 
+    # Sustained active-set plateau: step_mag = 0.2 * 5e-3 = 1e-3 rad (<= 2e-3) with tiny
+    # relative cost drop over 3 consecutive accepted steps -> converged without waiting 300 iters.
+    _, iters_streak, conv_streak = _converge_first_frame(
+        _FakeSolver("plateau"), q0, {}, 300, 5e-3, 0.03
+    )
+    assert bool(conv_streak) is True
+    assert int(iters_streak) == 3
+
     # Backtracking stall (dt < dt_min) on finite cost must report converged=False, not True.
     _, iters_s, conv_s = _converge_first_frame(_FakeSolver("stall"), q0, {}, 300, 1 / 30.0, 0.03)
     assert bool(conv_s) is False
