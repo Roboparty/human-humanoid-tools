@@ -602,10 +602,12 @@ def assemble_agent_services(
             scaled,
             trajectory,
         )
+        from hhtools.robot.kinematics import effective_ik_map
+
         diagnostics = build_result_diagnostics(
             trajectory,
             scaled,
-            ik_map=model.preset.ik_map,
+            ik_map=effective_ik_map(model.preset),
             feet=model.preset.feet,
             ik_targets=getattr(retargeted, "ik_targets", None),
         )

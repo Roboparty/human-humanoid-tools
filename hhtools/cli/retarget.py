@@ -107,6 +107,21 @@ def _load_motion_any(path: Path):  # noqa: PLR0911 - format routing is branch-he
     )
 
 
+def _scene_progress_echo(label: str):
+    """Progress callback printing scene-solver stage boundaries to stderr."""
+    last: list[tuple[str, int]] = []
+
+    def _cb(stage: str, done: int, total: int) -> None:
+        key = (stage, 1 if done >= total else 0)
+        if last and last[-1] == key:
+            return
+        last.append(key)
+        state = "done" if done >= total else "start"
+        typer.echo(f"[{label}] {stage} {state} ({done}/{total})", file=sys.stderr)
+
+    return _cb
+
+
 def _bvh_dialect_reference(motion) -> str:
     """Map a Mixamo/SOMA/… BVH dialect to a calibration reference name."""
     from hhtools.io.bvh_detect import infer_bvh_dataset_from_joints
@@ -189,7 +204,7 @@ def retarget(
     ik_iterations: int = typer.Option(
         24,
         "--ik-iterations",
-        help="Newton IK LM iterations per frame.",
+        help="Newton IK LM iterations per frame (ignored by --backend frax).",
     ),
     human_height: float = typer.Option(
         1.7,
@@ -226,6 +241,27 @@ def retarget(
             "legacy retarget_calibration.yaml if its embedded reference matches."
         ),
     ),
+    backend: str | None = typer.Option(
+        None,
+        "--backend",
+        help=(
+            "IK solver: frax (default when installed; JAX on the CPU, joint limits "
+            "and floor as constraints; terrain/object clips use its scene solver) "
+            "or newton (Warp, CUDA when available; the default when the "
+            "retarget-frax extra is missing; ignores terrain and objects)."
+        ),
+        show_default=False,
+    ),
+    frax_floor: bool | None = typer.Option(
+        None,
+        "--frax-floor/--no-frax-floor",
+        help="FRAX only: keep collision spheres above the floor (default: robot.yaml, on).",
+    ),
+    frax_self_collision: bool | None = typer.Option(
+        None,
+        "--frax-self-collision/--no-frax-self-collision",
+        help="FRAX only: avoid self-collision between limb spheres (default: robot.yaml).",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Retarget one or more NPZ motion clips to ``robot`` and save CSVs."""
@@ -233,12 +269,33 @@ def retarget(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    backend_explicit = backend is not None
+    if backend is None:
+        # Without FRAX this resolves to flat Newton; a scene clip is refused
+        # when it is about to be solved (below), not by a pre-scan load.
+        from hhtools.retarget.frax_backend import default_ik_backend
 
-    # Configure Warp's kernel cache *before* anything that imports warp, so
-    # the pipeline's first kernel compile lands in a writable directory.
-    from hhtools.retarget.newton_basic._warp_config import configure as configure_warp_cache
+        backend = default_ik_backend()
+    backend = backend.strip().lower()
+    if backend not in ("newton", "frax"):
+        raise typer.BadParameter("--backend must be 'newton' or 'frax'")
+    if backend == "frax":
+        from hhtools.retarget.frax_backend import missing_frax_dependencies
 
-    configure_warp_cache()
+        missing = missing_frax_dependencies()
+        if missing:
+            raise typer.BadParameter(
+                f"--backend frax needs {', '.join(missing)}; install the "
+                "retarget-frax extra (uv sync --extra retarget-frax)."
+            )
+    else:
+        # Configure Warp's kernel cache *before* anything that imports warp, so
+        # the pipeline's first kernel compile lands in a writable directory.
+        from hhtools.retarget.newton_basic._warp_config import (
+            configure as configure_warp_cache,
+        )
+
+        configure_warp_cache()
 
     from hhtools.core.motion import Motion
     from hhtools.io.robot_csv import save_robot_csv
@@ -246,7 +303,7 @@ def retarget(
         load_calibration,
         resolve_preset_calibration_file,
     )
-    from hhtools.retarget.newton_basic import NewtonBasicPipeline
+    from hhtools.retarget.frax_backend import motion_has_scene
     from hhtools.robot.loader import load_robot
     from hhtools.robot.registry import get as get_preset
     from hhtools.robot.retarget_profile import (
@@ -329,7 +386,21 @@ def retarget(
             model=robot_model,
         )
 
-    pipeline: NewtonBasicPipeline | None = None
+    frax_config = None
+    if backend == "frax":
+        from hhtools.retarget.frax_backend import frax_config_for_preset
+
+        overrides = {}
+        if frax_floor is not None:
+            overrides["floor"] = frax_floor
+        if frax_self_collision is not None:
+            overrides["self_collision"] = frax_self_collision
+        try:
+            frax_config = frax_config_for_preset(preset, **overrides)
+        except ValueError as err:
+            raise typer.BadParameter(str(err)) from err
+
+    pipeline = None
     errors: list[tuple[Path, str]] = []
     written: list[Path] = []
 
@@ -344,39 +415,93 @@ def retarget(
             motion.positions = motion.positions[:limit_frames]
             motion.quaternions = motion.quaternions[:limit_frames]
 
-        # Build the scaler config from the robot's saved calibration +
-        # this motion's frame-0 pose (the latter drives the yaw-
-        # preserving root offset).  All per-limb scales are derived
-        # from the URDF's FK at the calibrated joint configuration;
-        # see :mod:`hhtools.retarget.calibration`.
-        try:
-            scaler_cfg = build_scaler_config_for_robot(
-                calibration, robot_model, motion, human_height=human_height,
+        retargeted = None
+        if backend == "newton" and motion_has_scene(motion) and not backend_explicit:
+            # FRAX is not installed and no backend was named.  Flat Newton
+            # would silently drop the scene, so stop at this clip.
+            kept = (
+                f"  Outputs already written for earlier inputs are kept ({len(written)}).\n"
+                if written
+                else ""
             )
-        except Exception as err:  # noqa: BLE001
-            errors.append((src, f"calibration: {err}"))
-            continue
-
-        # One pipeline per run; we don't reset between clips because the
-        # Newton model / IK solver only cares about the robot, not the
-        # source hierarchy.  The scaler is re-created per motion internally.
-        if pipeline is None:
-            pipeline = NewtonBasicPipeline(
-                robot_model,
-                scaler_config=scaler_cfg,
-                feet_stabilizer_config=feet_stabilizer_config,
-                pipeline_config=pipeline_cfg,
-                human_height=human_height,
-                configure_warp=False,
+            typer.echo(
+                f"Terrain/object clip {src.name} needs a scene solver, but FRAX is not "
+                "installed.  Run it with `hhtools retarget interaction-mesh run`, or "
+                "install FRAX (uv sync --extra retarget-frax), or pass "
+                "`--backend newton` to ignore the scene.\n" + kept,
+                err=True,
             )
-        else:
-            pipeline.scaler_config = scaler_cfg
+            raise typer.Exit(code=2)
+        if backend == "newton" and motion_has_scene(motion):
+            typer.echo(
+                f"warning: {src.name} has terrain/objects, which --backend newton "
+                "ignores; use the FRAX scene solver or `retarget interaction-mesh run`.",
+                err=True,
+            )
+        if backend == "frax" and motion_has_scene(motion):
+            # Terrain / object clips go to the FRAX scene solver (it grounds the
+            # robot on the scene itself), one pipeline per clip.
+            from hhtools.retarget.frax_backend import FraxScenePipeline
 
-        try:
-            retargeted = pipeline.run(motion)
-        except Exception as err:  # noqa: BLE001
-            errors.append((src, f"solve: {err}"))
-            continue
+            try:
+                retargeted = FraxScenePipeline.from_calibration(
+                    robot_model,
+                    motion,
+                    str(cal_path),
+                    human_height=human_height,
+                    frax_config=frax_config,
+                ).run(motion, progress_callback=_scene_progress_echo("frax-scene"))
+            except Exception as err:  # noqa: BLE001
+                errors.append((src, f"solve: {err}"))
+                continue
+        if retargeted is None:
+            # Build the scaler config from the robot's saved calibration +
+            # this motion's frame-0 pose (the latter drives the yaw-
+            # preserving root offset).  All per-limb scales are derived
+            # from the URDF's FK at the calibrated joint configuration;
+            # see :mod:`hhtools.retarget.calibration`.
+            try:
+                scaler_cfg = build_scaler_config_for_robot(
+                    calibration, robot_model, motion, human_height=human_height,
+                )
+            except Exception as err:  # noqa: BLE001
+                errors.append((src, f"calibration: {err}"))
+                continue
+
+            # One pipeline per run; we don't reset between clips because the
+            # Newton model / IK solver only cares about the robot, not the
+            # source hierarchy.  The scaler is re-created per motion internally.
+            if pipeline is None:
+                if backend == "frax":
+                    from hhtools.retarget.frax_backend import FraxPipeline
+
+                    pipeline = FraxPipeline(
+                        robot_model,
+                        scaler_config=scaler_cfg,
+                        feet_stabilizer_config=feet_stabilizer_config,
+                        pipeline_config=pipeline_cfg,
+                        human_height=human_height,
+                        frax_config=frax_config,
+                    )
+                else:
+                    from hhtools.retarget.newton_basic import NewtonBasicPipeline
+
+                    pipeline = NewtonBasicPipeline(
+                        robot_model,
+                        scaler_config=scaler_cfg,
+                        feet_stabilizer_config=feet_stabilizer_config,
+                        pipeline_config=pipeline_cfg,
+                        human_height=human_height,
+                        configure_warp=False,
+                    )
+            else:
+                pipeline.scaler_config = scaler_cfg
+
+            try:
+                retargeted = pipeline.run(motion)
+            except Exception as err:  # noqa: BLE001
+                errors.append((src, f"solve: {err}"))
+                continue
 
         if output_is_file:
             out_path = output
@@ -389,7 +514,8 @@ def retarget(
         meta_out = {
             "source": str(src.resolve()),
             "source_format": motion.meta.get("source_format", ""),
-            "ik_iterations": str(ik_iterations),
+            "retarget_backend": backend,
+            **({"ik_iterations": str(ik_iterations)} if backend == "newton" else {}),
             **{k: str(v) for k, v in retargeted.meta.items()},
         }
         if abs(lift) > 1e-12:
@@ -527,6 +653,16 @@ def interaction_mesh_run(
         ),
     ),
     limit_frames: int | None = typer.Option(None, "--limit-frames"),
+    solver: str = typer.Option(
+        "auto",
+        "--solver",
+        help=(
+            "Scene solver: 'auto' (default: 'frax' when the retarget-frax extra is "
+            "installed, otherwise 'osqp'), 'frax' (FRAX scene solver: differential "
+            "IK with terrain and object non-penetration) or 'osqp' (MuJoCo "
+            "interaction-mesh SQP)."
+        ),
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Retarget with interaction-mesh (Laplacian SQP / RTI MPC) and write robot CSV."""
@@ -534,6 +670,23 @@ def interaction_mesh_run(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # Before the imports below, which already need some of FRAX's dependencies.
+    solver = (solver or "auto").strip().lower()
+    if solver not in ("auto", "osqp", "frax"):
+        raise typer.BadParameter(f"--solver must be 'auto', 'osqp' or 'frax', got {solver!r}")
+    if solver == "auto":
+        from hhtools.retarget.frax_backend import frax_available
+
+        solver = "frax" if frax_available() else "osqp"
+    if solver == "frax":
+        from hhtools.retarget.frax_backend import missing_frax_dependencies
+
+        missing = missing_frax_dependencies()
+        if missing:
+            raise typer.BadParameter(
+                f"--solver frax needs {', '.join(missing)}; install the retarget-frax extra"
+            )
+
     from hhtools.io.robot_csv import save_robot_csv
     from hhtools.retarget.calibration import resolve_preset_calibration_file
     from hhtools.retarget.interaction_mesh.pipeline import InteractionMeshPipeline
@@ -567,17 +720,25 @@ def interaction_mesh_run(
                 for o in motion.objects:
                     o.positions = o.positions[:limit_frames]
                     o.quaternions = o.quaternions[:limit_frames]
-        pipe = InteractionMeshPipeline.from_calibration(
-            robot_model, motion, str(cal_path), human_height=human_height,
-        )
-        ret = pipe.run(motion)
+        if solver == "frax":
+            from hhtools.retarget.frax_backend import FraxScenePipeline
+
+            pipe = FraxScenePipeline.from_calibration(
+                robot_model, motion, str(cal_path), human_height=human_height,
+            )
+        else:
+            pipe = InteractionMeshPipeline.from_calibration(
+                robot_model, motion, str(cal_path), human_height=human_height,
+            )
+        ret = pipe.run(motion, progress_callback=_scene_progress_echo(f"interaction-mesh/{solver}"))
         out_path = output if output_is_file else output / f"{motion.name or src.stem}.csv"
         from hhtools.io.export_bundle import bake_export_root_z
 
         joint_q, lift = bake_export_root_z(robot_model, ret, source_motion=motion)
         meta_out = {
             "source": str(src),
-            "retarget_backend": "interaction_mesh",
+            # The solver that ran: "frax" for the FRAX scene solver.
+            "retarget_backend": "frax" if solver == "frax" else "interaction_mesh",
             **{k: str(v) for k, v in ret.meta.items()},
         }
         if abs(lift) > 1e-12:

@@ -143,9 +143,16 @@ def process_sequence(seq_id: str, cfg: BatchClipConfig) -> Path:
             robot_model, motion, str(cal_path), human_height=cfg.human_height,
         )
         retargeted = pipe.run(motion)
-    elif backend == "newton":
+    elif backend == "frax" and motion_has_scene(motion):
+        # Terrain / object clips: the FRAX scene solver (interaction-mesh front half).
+        from hhtools.retarget.frax_backend import FraxScenePipeline
+
+        pipe = FraxScenePipeline.from_calibration(
+            robot_model, motion, str(cal_path), human_height=cfg.human_height,
+        )
+        retargeted = pipe.run(motion)
+    elif backend in ("newton", "frax"):
         from hhtools.retarget.calibration import load_calibration
-        from hhtools.retarget.newton_basic import NewtonBasicPipeline
         from hhtools.robot.retarget_profile import (
             build_feet_stabilizer_config,
             build_pipeline_config_for_preset,
@@ -164,14 +171,28 @@ def process_sequence(seq_id: str, cfg: BatchClipConfig) -> Path:
             feet_cfg = build_feet_stabilizer_config(
                 preset, cfg.reference, model=robot_model,
             )
-        pipe = NewtonBasicPipeline(
-            robot_model,
-            scaler_config=scaler_cfg,
-            feet_stabilizer_config=feet_cfg,
-            pipeline_config=pipeline_cfg,
-            human_height=cfg.human_height,
-            configure_warp=False,
-        )
+        if backend == "frax":
+            # Solvers are cached per process, so later clips skip compilation.
+            from hhtools.retarget.frax_backend import FraxPipeline
+
+            pipe = FraxPipeline(
+                robot_model,
+                scaler_config=scaler_cfg,
+                feet_stabilizer_config=feet_cfg,
+                pipeline_config=pipeline_cfg,
+                human_height=cfg.human_height,
+            )
+        else:
+            from hhtools.retarget.newton_basic import NewtonBasicPipeline
+
+            pipe = NewtonBasicPipeline(
+                robot_model,
+                scaler_config=scaler_cfg,
+                feet_stabilizer_config=feet_cfg,
+                pipeline_config=pipeline_cfg,
+                human_height=cfg.human_height,
+                configure_warp=False,
+            )
         retargeted = pipe.run(motion)
     else:
         raise ValueError(f"unknown backend {cfg.backend!r}")
@@ -207,7 +228,7 @@ def add_common_args(
     p: argparse.ArgumentParser,
     *,
     default_reference: str | None = None,
-    default_backend: str = "interaction_mesh",
+    default_backend: str = "scene",
     datasets: Sequence[str] | None = None,
 ) -> None:
     p.add_argument("--robot", required=True, help="Registered robot preset name (e.g. rp1).")
@@ -227,11 +248,26 @@ def add_common_args(
         default=default_reference,
         help="Calibration reference (default: dataset-specific).",
     )
+    if default_backend == "scene":
+        # Terrain / object clips: FRAX scene solver when installed, else interaction-mesh.
+        from hhtools.services.routing import default_scene_backend
+
+        default_backend = default_scene_backend()
+    elif default_backend == "ik":
+        # Plain motion: FRAX when its optional extra is installed, else Newton.
+        from hhtools.retarget.frax_backend import default_ik_backend
+
+        default_backend = default_ik_backend()
     p.add_argument(
         "--backend",
-        choices=("newton", "interaction_mesh"),
+        choices=("frax", "newton", "interaction_mesh"),
         default=default_backend,
-        help=f"Retarget backend (default: {default_backend}).",
+        help=(
+            f"Retarget backend (default here: {default_backend}). frax is the "
+            "default solver (plain IK, and the scene solver for terrain / object "
+            "clips) when the retarget-frax extra is installed; newton (plain "
+            "motion) and interaction_mesh (scene clips) are the fallbacks."
+        ),
     )
     p.add_argument("--human-height", type=float, default=1.7, help="Subject height in metres.")
     p.add_argument("--limit", type=int, default=None, help="Process only the first N clips.")

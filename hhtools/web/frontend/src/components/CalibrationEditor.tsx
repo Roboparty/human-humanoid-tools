@@ -43,6 +43,7 @@ interface CalibrationEditorProps {
   readonly assistantValidation?: {
     readonly valid: boolean;
     readonly score: number;
+    readonly edge_errors_deg?: Readonly<Record<string, number>>;
     readonly alignment_errors: readonly string[];
     readonly alignment_warnings: readonly string[];
   } | null;
@@ -52,7 +53,7 @@ interface CalibrationEditorProps {
   readonly onJointSelected?: (name: string) => void;
   readonly onCancel: () => void;
   readonly onSuggest?: () => void;
-  readonly onSave: () => void;
+  readonly onSave: (options?: { readonly allowInvalid?: boolean }) => void;
 }
 
 const numberClass =
@@ -217,7 +218,32 @@ export function CalibrationEditor({
   const unit = controlledAngleUnit ?? localAngleUnit;
   const publishAngleUnit = onAngleUnitChange ?? setLocalAngleUnit;
   const [comparison, setComparison] = useState<ComparisonMode>("current");
+  const [confirmInvalidSave, setConfirmInvalidSave] = useState(false);
   const currentDraft = useRef(normalizeCalibrationValues(limits, value));
+  useEffect(() => {
+    setConfirmInvalidSave(false);
+  }, [value, assistantValidation?.valid]);
+  const alignmentErrorSummary = useMemo(() => {
+    if (!assistantValidation?.alignment_errors.length) return "";
+    const edges = assistantValidation.edge_errors_deg ?? {};
+    return assistantValidation.alignment_errors
+      .slice(0, 4)
+      .map((key) => {
+        const angle = edges[key];
+        return typeof angle === "number" && Number.isFinite(angle)
+          ? `${key} ${Math.round(angle)}°`
+          : key;
+      })
+      .join(", ");
+  }, [assistantValidation]);
+  const handleSaveClick = () => {
+    if (assistantValidation && !assistantValidation.valid) {
+      setConfirmInvalidSave(true);
+      return;
+    }
+    setConfirmInvalidSave(false);
+    onSave();
+  };
   const resolved = useMemo(
     () => resolveCalibrationJointLimits(limits, value),
     [limits, value],
@@ -455,30 +481,35 @@ export function CalibrationEditor({
         </Button>
       ) : null}
       {assistantValidation ? (
-        <p
-          className={`rounded-md border px-2.5 py-2 text-[11px] ${
+        <div
+          className={`grid gap-1 rounded-md border px-2.5 py-2 text-[11px] ${
             assistantValidation.valid
               ? "border-success/35 bg-success-muted text-success"
               : "border-warning/40 bg-warning-muted text-warning"
           }`}
           role="status"
         >
-          {assistantValidation.valid
-            ? text(
-                `Automatic checks passed · score ${assistantValidation.score.toFixed(2)}.`,
-                `自动检查已通过 · 评分 ${assistantValidation.score.toFixed(2)}。`,
-              )
-            : text(
-                `Needs adjustment · ${assistantValidation.alignment_errors.length} alignment errors.`,
-                `仍需调整 · ${assistantValidation.alignment_errors.length} 个对齐错误。`,
-              )}
-          {assistantValidation.alignment_warnings.length
-            ? text(
-                ` ${assistantValidation.alignment_warnings.length} warnings remain.`,
-                ` 仍有 ${assistantValidation.alignment_warnings.length} 项警告。`,
-              )
-            : ""}
-        </p>
+          <p className="font-medium">
+            {assistantValidation.valid
+              ? text(
+                  `Alignment checks passed · score ${assistantValidation.score.toFixed(2)}.`,
+                  `姿态对齐检查通过 · 评分 ${assistantValidation.score.toFixed(2)}。`,
+                )
+              : text(
+                  `Misaligned with reference · score ${assistantValidation.score.toFixed(2)} (${assistantValidation.alignment_errors.length} error${assistantValidation.alignment_errors.length === 1 ? "" : "s"}).`,
+                  `未对齐参考姿态 · 评分 ${assistantValidation.score.toFixed(2)}（${assistantValidation.alignment_errors.length} 项偏差超限）。`,
+                )}
+            {assistantValidation.alignment_warnings.length
+              ? text(
+                  ` ${assistantValidation.alignment_warnings.length} warning${assistantValidation.alignment_warnings.length === 1 ? "" : "s"}.`,
+                  ` ${assistantValidation.alignment_warnings.length} 项警告。`,
+                )
+              : ""}
+          </p>
+          {alignmentErrorSummary ? (
+            <p className="text-[10px] opacity-90">{alignmentErrorSummary}</p>
+          ) : null}
+        </div>
       ) : null}
 
       <div className="grid max-h-64 gap-1.5 overflow-y-auto pr-1">
@@ -505,6 +536,45 @@ export function CalibrationEditor({
         )}
       </div>
 
+      {confirmInvalidSave && assistantValidation && !assistantValidation.valid ? (
+        <div
+          className="grid gap-2 rounded-md border border-warning/50 bg-warning-muted p-2.5 text-[11px] text-warning"
+          role="alert"
+        >
+          <p className="leading-[1.45]">
+            {text(
+              `This pose is misaligned with the reference skeleton (score ${assistantValidation.score.toFixed(2)}). Saving it can distort arm and limb retargeting. Auto-propose pose first, or confirm to save anyway.`,
+              `当前姿态未对齐参考骨架（评分 ${assistantValidation.score.toFixed(2)}），直接保存会导致重定向肢体比例与姿态严重失真。建议先执行「自动建议姿态」，或确认仍要保存。`,
+            )}
+          </p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onSuggest ? (
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={disabled}
+                onClick={() => {
+                  setConfirmInvalidSave(false);
+                  onSuggest();
+                }}
+              >
+                {text("Auto-propose pose", "自动建议姿态")}
+              </Button>
+            ) : null}
+            <Button
+              size="sm"
+              disabled={disabled}
+              onClick={() => {
+                setConfirmInvalidSave(false);
+                onSave({ allowInvalid: true });
+              }}
+            >
+              {text("Save anyway", "仍要保存")}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-4 gap-1.5 border-t border-border-subtle pt-2.5 max-[420px]:grid-cols-2">
         <Button
           size="sm"
@@ -528,7 +598,12 @@ export function CalibrationEditor({
         <Button size="sm" disabled={disabled} onClick={onCancel}>
           {text("Cancel", "取消")}
         </Button>
-        <Button variant="primary" size="sm" disabled={disabled} onClick={onSave}>
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={disabled}
+          onClick={handleSaveClick}
+        >
           {saving ? text("Saving…", "保存中…") : text("Save", "保存")}
         </Button>
       </div>

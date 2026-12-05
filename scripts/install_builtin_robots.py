@@ -365,9 +365,30 @@ def _is_up_to_date(source: RobotSource, target: Path) -> bool:
     if not source_matches or not isinstance(installed, list) or not installed:
         return False
     seen: set[str] = set()
-    return all(_installed_file_matches(record, target, seen) for record in installed) and (
-        "robot.yaml" in seen
+    return (
+        all(_installed_file_matches(record, target, seen) for record in installed)
+        and "robot.yaml" in seen
+        and _installed_ik_map_is_valid(target)
     )
+
+
+def _installed_ik_map_is_valid(target: Path) -> bool:
+    """Treat presets scaffolded before current IK-map validation as stale.
+
+    Older installers wrote ``robot.yaml`` slots that today's scaffold no longer
+    emits (e.g. G1 ``head: head_link`` at the pelvis origin). Such a preset still
+    matches its own manifest, so the hash check alone would keep it forever.
+    """
+    try:
+        from hhtools.robot.kinematics import validate_ik_map
+        from hhtools.robot.registry import preset_from_yaml
+
+        preset = preset_from_yaml(target / "robot.yaml")
+        if preset.urdf_path is None or not preset.ik_map:
+            return False
+        return not validate_ik_map(Path(preset.urdf_path), dict(preset.ik_map))
+    except Exception:  # noqa: BLE001 - any unreadable preset is simply not up to date
+        return False
 
 
 def _publish(staged: Path, target: Path, *, replace: bool) -> None:
@@ -396,7 +417,38 @@ def _publish(staged: Path, target: Path, *, replace: bool) -> None:
             )
 
 
-def _install(source: RobotSource, library: Path, *, replace: bool) -> str:
+def _generate_builtin_calibrations(staged: Path) -> int:
+    """Generate validated default calibration files inside a staged robot preset."""
+    from hhtools.retarget.calibration.assistant import generate_default_calibrations
+    from hhtools.robot.loader import load_robot
+    from hhtools.robot.registry import preset_from_dir
+
+    try:
+        preset = preset_from_dir(staged)
+        model = load_robot(preset, compile_mjcf=False)
+        results = generate_default_calibrations(
+            model,
+            target_dir=staged,
+            existing_policy="missing",
+            archive_existing=False,
+            notes="auto-generated validated default calibration (builtin robot)",
+        )
+    except Exception as error:  # noqa: BLE001 - never break synthetic/non-humanoid installs
+        print(
+            f"  warning: skipped default calibrations for {staged.name}: {error}",
+            file=sys.stderr,
+        )
+        return 0
+    return sum(1 for item in results if item.action in {"saved", "repaired"})
+
+
+def _install(
+    source: RobotSource,
+    library: Path,
+    *,
+    replace: bool,
+    with_calibrations: bool = True,
+) -> str:
     target = library / source.name
     if target.is_symlink():
         raise ValueError(f"refusing to use symlinked preset: {target}")
@@ -435,10 +487,12 @@ def _install(source: RobotSource, library: Path, *, replace: bool) -> str:
                     f"{source.name}: scaffold generated {scaffold.preset.name!r}"
                 )
             _set_display_name(scaffold.yaml_path, source.display_name)
+            cal_count = _generate_builtin_calibrations(staged) if with_calibrations else 0
             _write_manifest(source, staged, source_files)
             mesh_count = len(list((staged / "meshes").iterdir()))
             _publish(staged, target, replace=replace)
-    return f"installed: {source.name} ({mesh_count} referenced meshes)"
+    suffix = f", {cal_count} default calibrations" if cal_count else ""
+    return f"installed: {source.name} ({mesh_count} referenced meshes{suffix})"
 
 
 def _arguments() -> argparse.Namespace:
@@ -459,6 +513,11 @@ def _arguments() -> argparse.Namespace:
         action="store_true",
         help="Atomically replace an existing preset from a different source",
     )
+    parser.add_argument(
+        "--skip-calibrations",
+        action="store_true",
+        help="Skip generating default validated retarget_calibration_<ref>.yaml files",
+    )
     return parser.parse_args()
 
 
@@ -477,7 +536,15 @@ def main() -> int:
     selected = set(args.only or (source.name for source in SOURCES))
     for source in SOURCES:
         if source.name in selected:
-            print(_install(source, library, replace=args.replace), flush=True)
+            print(
+                _install(
+                    source,
+                    library,
+                    replace=args.replace,
+                    with_calibrations=not args.skip_calibrations,
+                ),
+                flush=True,
+            )
     print(f"Robot Library: {library}")
     return 0
 

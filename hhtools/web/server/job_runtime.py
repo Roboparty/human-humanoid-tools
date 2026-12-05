@@ -197,13 +197,22 @@ class WebJobRuntime:
             }
 
         backend = str(request.get("backend") or "newton").strip().lower()
-        if backend == "newton" and any(
-            Path(path).suffix.lower() != ".npz" for path in source_paths
+        # A terrain / object clip on FRAX runs the FRAX scene solver, which the CLI
+        # exposes as ``interaction-mesh run --solver frax``.
+        has_scene = bool(request.get("has_scene")) or (
+            isinstance(entries, list)
+            and any(isinstance(e, dict) and e.get("has_scene") for e in entries)
+        )
+        frax_scene = backend == "frax" and has_scene
+        if (
+            backend in ("newton", "frax")
+            and not frax_scene
+            and any(Path(path).suffix.lower() != ".npz" for path in source_paths)
         ):
             return {
                 "available": False,
                 "command": None,
-                "reason": "Newton CLI 当前只直接接受 NPZ 输入。",
+                "reason": "Newton / FRAX CLI 当前只直接接受 NPZ 输入。",
             }
         if kind == "batch" and isinstance(entries, list):
             references = {
@@ -230,8 +239,12 @@ class WebJobRuntime:
         human_height = float(request.get("human_height") or 1.7)
         ik_iterations = int(request.get("ik_iterations") or 24)
 
-        if backend == "interaction_mesh":
+        if backend == "interaction_mesh" or frax_scene:
             args = ["hhtools", "retarget", "interaction-mesh", "run", *source_paths]
+            # Always name the scene solver: the CLI default ('auto') picks FRAX
+            # whenever it is installed, so omitting '--solver osqp' would run
+            # FRAX instead of reproducing an interaction_mesh job.
+            args.extend(["--solver", "frax" if frax_scene else "osqp"])
             args.extend(
                 [
                     "--robot",
@@ -246,16 +259,15 @@ class WebJobRuntime:
             )
             if request.get("limit_frames") is not None:
                 args.extend(["--limit-frames", str(int(request["limit_frames"]))])
-        elif backend == "newton":
+        elif backend in ("newton", "frax"):
             args = ["hhtools", "retarget", "run", *source_paths]
+            # Always name the backend: the CLI default depends on what is
+            # installed, so the command must not rely on it to reproduce the job.
+            args.extend(["--robot", robot, "--output", output, "--backend", backend])
+            if backend == "newton":
+                args.extend(["--ik-iterations", str(ik_iterations)])
             args.extend(
                 [
-                    "--robot",
-                    robot,
-                    "--output",
-                    output,
-                    "--ik-iterations",
-                    str(ik_iterations),
                     "--human-height",
                     f"{human_height:g}",
                     "--calibration-reference",

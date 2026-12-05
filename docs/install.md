@@ -36,6 +36,8 @@ The bundled Torch build is CPU-only. Optional GVHMR video-to-motion uses Docker 
 
 ### Linux
 
+For a local **0.1.7** amd64 package, see [build in Ubuntu 22.04 Docker and verify on three Ubuntu releases](../docker/deb/README.md). The public download commands below still refer to the 0.1.6 release.
+
 ```bash
 sha256sum -c hhtools-0.1.6-linux-amd64.deb.sha256
 sudo apt install ./hhtools-0.1.6-linux-amd64.deb
@@ -110,14 +112,27 @@ uv sync --locked
 uv run hhtools --help
 ```
 
-For WebUI preview and Newton retargeting:
+For WebUI preview (FRAX retargeting included):
+
+```bash
+uv sync --locked --extra web
+uv run hhtools web
+```
+
+For Newton retargeting as well (optional, needs the Newton and Warp stack):
 
 ```bash
 uv sync --locked --extra web --extra retarget
 uv run hhtools web
 ```
 
-For a preview-only WebUI, omit `--extra retarget`. If a required package is absent, startup exits with the missing package names and the exact recovery command instead of an import traceback.
+FRAX is the default IK solver and is installed with HHTools, so no extra is needed (CPU only, no Newton needed). It is available on macOS arm64, Linux and Windows with Python 3.12 or 3.13. It is not installed on macOS x86_64 (JAX ships no wheels) or on Python 3.14 and newer (ElastiQP has no wheels); there HHTools falls back to Newton. The `retarget-frax` extra remains as an alias for existing install commands. Check it with:
+
+```bash
+uv run hhtools doctor --require retarget-frax
+```
+
+For a UI without Newton, omit `--extra retarget`. If a required package is absent, startup exits with the missing package names and the exact recovery command instead of an import traceback.
 
 ### Troubleshooting
 

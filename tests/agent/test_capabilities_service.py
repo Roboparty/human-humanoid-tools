@@ -98,6 +98,16 @@ def test_capabilities_report_unlimited_defaults_and_backend_specific_dependencie
     assert "newton, warp" in (backends["newton"].unavailable_reason or "")
     assert backends["newton"].features["cpu_fallback"] is True
     assert backends["newton"].features["cuda_graph"] is False
+    assert backends["frax"].available is False
+    assert backends["frax"].unavailable_reason == "missing dependencies: frax, jax, elastiqp"
+    assert backends["frax"].features["experimental"] is False
+    assert backends["frax"].features["cuda_graph"] is False
+    assert [category.value for category in backends["frax"].supported_categories] == [
+        "plain_motion",
+        "robot_trajectory",
+        "object_interaction",
+        "terrain_scene",
+    ]
 
 
 def test_capabilities_normalize_live_scheduler_and_available_gpu_backends(
@@ -135,9 +145,18 @@ def test_capabilities_normalize_live_scheduler_and_available_gpu_backends(
     assert response.features["asset_registry"] is True
     assert response.features["asset_inspection"] is True
     assert {backend.backend_id for backend in response.backends if backend.available} == {
+        "frax",
         "interaction_mesh",
         "newton",
     }
+    frax = next(backend for backend in response.backends if backend.backend_id == "frax")
+    assert [category.value for category in frax.supported_categories] == [
+        "plain_motion",
+        "robot_trajectory",
+        "object_interaction",
+        "terrain_scene",
+    ]
+    assert frax.features["scene_geometry"] is True
     newton = next(backend for backend in response.backends if backend.backend_id == "newton")
     assert [category.value for category in newton.supported_categories] == [
         "plain_motion",

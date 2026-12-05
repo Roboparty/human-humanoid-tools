@@ -259,7 +259,26 @@ def build_calibration_session(
     if exclude:
         ref_payload["exclude_joint_indices"] = exclude
 
-    return {
+    validation: dict[str, Any] | None = None
+    try:
+        from hhtools.retarget.calibration.assistant import (
+            assess_calibration_pose,
+            serialize_calibration_assessment,
+        )
+
+        assessment = assess_calibration_pose(
+            model,
+            reference,
+            joint_q,
+            reference_motion=motion,
+            reference_pose=ref,
+        )
+        validation = serialize_calibration_assessment(assessment)
+        model.apply_configuration(joint_q)
+    except Exception:  # noqa: BLE001 - keep session usable on minimal synthetic URDFs
+        validation = None
+
+    payload: dict[str, Any] = {
         "joint_q": joint_q,
         "joint_limits": _joint_limits_payload(model),
         "joint_world": joint_world_payload(model),
@@ -268,3 +287,6 @@ def build_calibration_session(
         "ground_offset_z": ground_z,
         "has_saved_calibration": cal_path is not None,
     }
+    if validation is not None:
+        payload["validation"] = validation
+    return payload

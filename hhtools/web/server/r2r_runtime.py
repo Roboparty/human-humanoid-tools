@@ -24,9 +24,11 @@ from hhtools.application.progress import (
 )
 from hhtools.application.robots import (
     _join_robot_prewarm,
+    _require_frax_package,
     _require_newton_package,
 )
 from hhtools.application.state import _snapshot_job_request
+from hhtools.services.routing import default_backend_for_motion, default_ik_backend
 
 if TYPE_CHECKING:
     from hhtools.application.state import Job, SessionState
@@ -311,8 +313,8 @@ def _r2r_prepare_retarget_motion(
     profile: str,
     has_scene: bool,
 ):
-    """Attach terrain/objects when the Interaction-Mesh backend is selected."""
-    if (backend or "newton").strip().lower() != "interaction_mesh":
+    """Attach terrain/objects when a scene-capable backend (FRAX, interaction-mesh) is selected."""
+    if (backend or "newton").strip().lower() not in ("interaction_mesh", "frax"):
         return motion
     if not has_scene or clip_dir is None or robot_path is None:
         return motion
@@ -352,6 +354,19 @@ def _r2r_retarget_progress_cb(
                 f"MPC 求解 {done}/{total}",
             )
         return
+    if backend == "frax":
+        if done <= 0:
+            _set_retarget_job_clip_progress(job, 0.1, f"FRAX 整段求解 {total} 帧…")
+        elif done >= total:
+            _set_retarget_job_clip_progress(job, 0.95, "FRAX 求解完成，正在后处理…")
+        else:
+            # FRAX scene solver: staged progress (precompute, build, solve).
+            _set_retarget_job_clip_progress(
+                job,
+                min(0.94, 0.05 + 0.9 * (done / max(1, total))),
+                f"FRAX 场景求解 {done}/{total}",
+            )
+        return
     if done <= 0:
         _set_retarget_job_clip_progress(job, 0.08, "正在准备逐帧 IK…")
     else:
@@ -370,7 +385,7 @@ def _r2r_retarget_from_path(
     calibrated_joint_q: dict[str, float],
     retarget_fps: float | None,
     ik_iters: int,
-    backend: str = "newton",
+    backend: str | None = None,
     profile: str = "mimic",
     has_scene: bool = False,
     source_fps: float | None = None,
@@ -378,6 +393,7 @@ def _r2r_retarget_from_path(
 ):
     from hhtools.retarget import robot_to_robot as r2r
 
+    backend = (backend or default_ik_backend()).strip().lower()
     traj = r2r.load_source_trajectory(
         traj_path,
         source_model=source_model,
@@ -431,7 +447,14 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
         fmt = (body.get("format") or "csv").lower()
         csv_header = _parse_csv_header(body.get("csv_header", True))
         out_name = body.get("out_dir") or "r2r_batch_export"
-        backend = (body.get("backend") or "newton").strip().lower()
+        backend = (
+            (
+                body.get("backend")
+                or default_backend_for_motion(any(bool(e.get("has_scene")) for e in entries))
+            )
+            .strip()
+            .lower()
+        )
 
         job.request = _snapshot_job_request(
             {
@@ -459,6 +482,10 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
 
             tgt = load_robot(get_preset(target), compile_mjcf=True)
             state.robots[target] = tgt
+        elif getattr(tgt, "mujoco_model", None) is None:
+            from hhtools.robot.loader import ensure_mujoco_model
+
+            ensure_mujoco_model(tgt)
         src = state.robots.get(source)
         if src is None:
             from hhtools.robot.loader import load_robot
@@ -474,7 +501,9 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
         if not calib:
             raise ValueError(f"target {target!r} is not calibrated against source {source!r}")
 
-        if backend != "interaction_mesh":
+        if backend == "frax":
+            _require_frax_package()
+        elif backend != "interaction_mesh":
             _require_newton_package()
             _join_robot_prewarm(state, target, job)
 

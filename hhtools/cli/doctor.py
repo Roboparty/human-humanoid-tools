@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import platform
 import shutil
 import sys
 from dataclasses import asdict, dataclass
@@ -21,6 +22,7 @@ class Requirement(StrEnum):
     WEB = "web"
     ROBOT = "robot"
     RETARGET = "retarget"
+    RETARGET_FRAX = "retarget-frax"
     MCP = "mcp"
     BODYMODELS = "bodymodels"
     GVHMR = "gvhmr"
@@ -150,6 +152,41 @@ def _check_retarget() -> DoctorCheck:
     )
 
 
+def _frax_platform_exclusion() -> str | None:
+    """Return why FRAX is not installable here, mirroring the pyproject markers."""
+
+    if sys.version_info >= (3, 14):
+        return "Python 3.14 or newer (elastiqp has no wheels; use Python 3.12 or 3.13)"
+    if sys.platform == "darwin" and platform.machine() == "x86_64":
+        return "macOS x86_64 (jaxlib ships no wheels for this platform)"
+    return None
+
+
+def _check_retarget_frax() -> DoctorCheck:
+    modules = _availability(("frax", "jax", "elastiqp", "mujoco", "yourdfpy"))
+    # Readiness means "the imports are available": the doctor reports what is
+    # installed; the platform exclusion stays in the details and summary.
+    ready = all(modules.values())
+    exclusion = _frax_platform_exclusion()
+    details: dict[str, Any] = {
+        "modules": modules,
+        "platform_supported": exclusion is None,
+        "missing": [module for module, available in modules.items() if not available],
+    }
+    if ready:
+        summary = "FRAX, JAX and ElastiQP imports are available (default CPU IK solver)"
+    elif exclusion is not None:
+        details["reason"] = exclusion
+        summary = f"FRAX is not available on this platform: {exclusion}"
+    else:
+        summary = (
+            "FRAX solver imports are missing: "
+            + ", ".join(details["missing"])
+            + " (reinstall hhtools; FRAX is a default dependency)"
+        )
+    return DoctorCheck("retarget-frax", ready, summary, details)
+
+
 def _check_mcp() -> DoctorCheck:
     modules = _availability(_MCP_RUNTIME_MODULES)
     entries = _availability(("hhtools.mcp.runtime", "hhtools.mcp.server"))
@@ -246,6 +283,7 @@ def build_report(required: list[Requirement]) -> DoctorReport:
         _check_web(),
         _check_robot(),
         _check_retarget(),
+        _check_retarget_frax(),
         _check_mcp(),
         _check_bodymodels(),
         _check_gvhmr(),

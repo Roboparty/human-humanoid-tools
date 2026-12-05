@@ -66,6 +66,7 @@ def _write_motion(
     *,
     frame_count: int = 48,
     frame_rate_hz: float = 30.0,
+    extra: dict[str, np.ndarray] | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     positions = np.zeros((frame_count, 2, 3), dtype=np.float32)
@@ -82,7 +83,50 @@ def _write_motion(
         parent_indices=np.array([-1, 0], dtype=np.int32),
         positions=positions,
         quaternions=quaternions,
+        **(extra or {}),
     )
+
+
+_DEFAULT_ROBOT_URDF = """<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base"/>
+  <link name="torso"/>
+  <joint name="hip" type="revolute">
+    <parent link="base"/>
+    <child link="torso"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1.0" upper="1.0" effort="10" velocity="2"/>
+  </joint>
+</robot>
+"""
+
+# Like Unitree G1: the fixed ``head_link`` origin sits below the pelvis, so a
+# legacy ``head: head_link`` slot is geometrically invalid but optional.
+_LEGACY_HEAD_ROBOT_URDF = """<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base"/>
+  <link name="torso"/>
+  <joint name="hip" type="revolute">
+    <parent link="base"/>
+    <child link="torso"/>
+    <origin xyz="0 0 0.3"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1.0" upper="1.0" effort="10" velocity="2"/>
+  </joint>
+  <link name="head_link"/>
+  <joint name="head_joint" type="fixed">
+    <parent link="torso"/>
+    <child link="head_link"/>
+    <origin xyz="0 0 -0.35"/>
+  </joint>
+  <link name="right_knee_link"/>
+  <joint name="right_knee_mount" type="fixed">
+    <parent link="base"/>
+    <child link="right_knee_link"/>
+    <origin xyz="0 -0.1 -0.3"/>
+  </joint>
+</robot>
+"""
 
 
 def _write_robot(
@@ -90,6 +134,8 @@ def _write_robot(
     *,
     scaler: bool = False,
     scaler_text: str | None = None,
+    urdf_text: str = _DEFAULT_ROBOT_URDF,
+    ik_map_text: str = "  hips: base\n",
 ) -> None:
     urdf = root / "urdf" / "robot.urdf"
     urdf.parent.mkdir(parents=True)
@@ -117,25 +163,11 @@ def _write_robot(
         "urdf: urdf/robot.urdf\n"
         "dof_order: [hip]\n"
         "ik_map:\n"
-        "  hips: base\n"
+        f"{ik_map_text}"
         f"{scaler_block}",
         encoding="utf-8",
     )
-    urdf.write_text(
-        """<?xml version="1.0"?>
-<robot name="test_robot">
-  <link name="base"/>
-  <link name="torso"/>
-  <joint name="hip" type="revolute">
-    <parent link="base"/>
-    <child link="torso"/>
-    <axis xyz="0 0 1"/>
-    <limit lower="-1.0" upper="1.0" effort="10" velocity="2"/>
-  </joint>
-</robot>
-""",
-        encoding="utf-8",
-    )
+    urdf.write_text(urdf_text, encoding="utf-8")
 
 
 def _write_calibration(
@@ -165,6 +197,18 @@ def _capabilities(*, closed: bool = False) -> CapabilityResponse:
                 display_name="Newton IK",
                 available=True,
                 supported_categories=["plain_motion"],
+                output_formats=["csv", "pkl"],
+            ),
+            BackendCapability(
+                backend_id="frax",
+                display_name="FRAX differential IK",
+                available=True,
+                supported_categories=[
+                    "plain_motion",
+                    "robot_trajectory",
+                    "object_interaction",
+                    "terrain_scene",
+                ],
                 output_formats=["csv", "pkl"],
             ),
             BackendCapability(
@@ -208,6 +252,10 @@ def _setup(
     motion_frame_count: int = 48,
     motion_frame_rate_hz: float = 30.0,
     validation_recorded: bool = True,
+    motion_extra: dict[str, np.ndarray] | None = None,
+    sidecar_terrain: object | None = None,
+    robot_urdf: str = _DEFAULT_ROBOT_URDF,
+    robot_ik_map: str = "  hips: base\n",
 ) -> tuple[PreflightService, str, str, str | None]:
     motion_root = tmp_path / "motions"
     robot_root = tmp_path / "robots"
@@ -224,8 +272,24 @@ def _setup(
             motion_root / motion_name,
             frame_count=motion_frame_count,
             frame_rate_hz=motion_frame_rate_hz,
+            extra=motion_extra,
         )
-    _write_robot(robot, scaler=scaler, scaler_text=scaler_text)
+    if sidecar_terrain is not None:
+        from hhtools.io.parc_export import save_parc_pkl
+
+        save_parc_pkl(
+            (motion_root / motion_name).with_suffix(".pkl"),
+            motion_data=None,
+            terrain_data=sidecar_terrain,
+            misc_data=None,
+        )
+    _write_robot(
+        robot,
+        scaler=scaler,
+        scaler_text=scaler_text,
+        urdf_text=robot_urdf,
+        ik_map_text=robot_ik_map,
+    )
     calibration_id = (
         _write_calibration(
             robot,
@@ -304,8 +368,8 @@ def test_ready_preflight_is_stable_portable_and_does_not_reserve_admission(
 ) -> None:
     service, motion_id, robot_id, calibration_id = _setup(tmp_path)
 
-    first = service.preflight_retarget(_request(motion_id, robot_id))
-    second = service.preflight_retarget(_request(motion_id, robot_id))
+    first = service.preflight_retarget(_request(motion_id, robot_id, backend="newton"))
+    second = service.preflight_retarget(_request(motion_id, robot_id, backend="newton"))
 
     assert first.status is PreflightStatus.READY
     assert first.plan is not None
@@ -325,6 +389,41 @@ def test_ready_preflight_is_stable_portable_and_does_not_reserve_admission(
     assert first.checks[-1].code == "JOB_ADMISSION"
     assert first.checks[-1].level.value == "warning"
     assert str(tmp_path) not in first.model_dump_json()
+
+
+def test_preflight_defaults_plain_motion_to_frax(tmp_path: Path) -> None:
+    service, motion_id, robot_id, _ = _setup(tmp_path)
+
+    response = service.preflight_retarget(_request(motion_id, robot_id))
+
+    assert response.status is PreflightStatus.READY
+    assert response.plan is not None
+    assert response.plan.backend == "frax"
+    assert response.recommended_backend == "frax"
+    assert "ik_iterations" not in response.plan.parameters
+
+
+def test_preflight_falls_back_to_newton_when_frax_is_unavailable(tmp_path: Path) -> None:
+    service, motion_id, robot_id, _ = _setup(tmp_path)
+    capabilities = _capabilities()
+    capabilities = capabilities.model_copy(
+        update={
+            "backends": [
+                backend.model_copy(update={"available": False})
+                if backend.backend_id == "frax"
+                else backend
+                for backend in capabilities.backends
+            ]
+        }
+    )
+    service._capabilities_provider = lambda: capabilities  # noqa: SLF001
+
+    response = service.preflight_retarget(_request(motion_id, robot_id))
+
+    assert response.status is PreflightStatus.READY
+    assert response.plan is not None
+    assert response.plan.backend == "newton"
+    assert response.recommended_backend == "newton"
 
 
 def test_preflight_rejects_output_policy_without_a_managed_alias(tmp_path: Path) -> None:
@@ -361,11 +460,12 @@ def test_preflight_reloads_manifest_bound_yaml_instead_of_mutable_cache(
 def test_effective_parameter_change_changes_plan_identity(tmp_path: Path) -> None:
     service, motion_id, robot_id, _ = _setup(tmp_path)
 
-    baseline = service.preflight_retarget(_request(motion_id, robot_id))
+    baseline = service.preflight_retarget(_request(motion_id, robot_id, backend="newton"))
     changed = service.preflight_retarget(
         _request(
             motion_id,
             robot_id,
+            backend="newton",
             parameters={"run_mode": "smoke", "ik_iterations": 32},
         )
     )
@@ -564,6 +664,65 @@ def test_empty_or_semantically_invalid_scaler_cannot_make_preflight_ready(
     assert response.error.code == "CALIBRATION_MISMATCH"
 
 
+_LEGACY_HEAD_IK_MAP = "  hips: base\n  chest: torso\n  head: head_link\n"
+
+
+def test_legacy_invalid_optional_ik_slot_does_not_block_preflight(tmp_path: Path) -> None:
+    from hhtools.robot.kinematics import validate_ik_map
+
+    service, motion_id, robot_id, _ = _setup(
+        tmp_path,
+        robot_urdf=_LEGACY_HEAD_ROBOT_URDF,
+        robot_ik_map=_LEGACY_HEAD_IK_MAP,
+    )
+    preset = preset_from_dir(tmp_path / "robots" / "test_robot")
+    assert {issue.slot for issue in validate_ik_map(preset.urdf_path, preset.ik_map)} == {"head"}
+
+    response = service.preflight_retarget(_request(motion_id, robot_id))
+
+    assert response.status is PreflightStatus.READY, response.error
+    assert not any(check.code == "ROBOT_CONFIGURATION_INVALID" for check in response.checks)
+
+
+def test_scaler_need_not_cover_a_dropped_optional_ik_slot(tmp_path: Path) -> None:
+    service, motion_id, robot_id, _ = _setup(
+        tmp_path,
+        calibration=False,
+        scaler=True,
+        scaler_text=(
+            "human_height_assumption: 1.7\n"
+            "model_height: 1.0\n"
+            "joint_scales:\n"
+            "  hips: 1.0\n"
+            "  chest: 1.0\n"
+            "joint_offsets: {}\n"
+        ),
+        robot_urdf=_LEGACY_HEAD_ROBOT_URDF,
+        robot_ik_map=_LEGACY_HEAD_IK_MAP,
+    )
+
+    response = service.preflight_retarget(_request(motion_id, robot_id))
+
+    assert response.status is PreflightStatus.READY, response.error
+    assert response.plan is not None
+    assert response.plan.parameters["retarget_profile"] == "bundled_scaler"
+
+
+def test_invalid_critical_ik_slot_still_rejects_preflight(tmp_path: Path) -> None:
+    service, motion_id, robot_id, _ = _setup(
+        tmp_path,
+        robot_urdf=_LEGACY_HEAD_ROBOT_URDF,
+        robot_ik_map="  hips: base\n  chest: torso\n  left_knee: right_knee_link\n",
+    )
+
+    response = service.preflight_retarget(_request(motion_id, robot_id))
+
+    assert response.status is PreflightStatus.REJECTED
+    assert response.error is not None
+    assert response.error.code == "ROBOT_CONFIGURATION_INVALID"
+    assert response.error.details["slots"] == ["left_knee"]
+
+
 def test_robot_asset_is_required_and_backend_cannot_override_routing(
     tmp_path: Path,
 ) -> None:
@@ -600,9 +759,34 @@ def test_robot_asset_is_required_and_backend_cannot_override_routing(
     assert wrong_backend.error.code == "BACKEND_INCOMPATIBLE"
 
 
-def test_terrain_scene_preflight_freezes_interaction_mesh_without_newton_options(
+def test_plain_motion_may_choose_frax_which_takes_no_ik_iterations(tmp_path: Path) -> None:
+    service, motion_id, robot_id, _ = _setup(tmp_path, calibration=False, scaler=True)
+
+    response = service.preflight_retarget(_request(motion_id, robot_id, backend="frax"))
+    rejected = service.preflight_retarget(
+        _request(
+            motion_id,
+            robot_id,
+            backend="frax",
+            parameters={"run_mode": "smoke", "ik_iterations": 24},
+        )
+    )
+
+    assert response.status is PreflightStatus.READY
+    assert response.plan is not None
+    assert response.plan.backend == "frax"
+    assert response.plan.parameters["retarget_profile"] == "bundled_scaler"
+    assert "ik_iterations" not in response.plan.parameters
+    assert rejected.status is PreflightStatus.REJECTED
+    assert rejected.error is not None
+    assert rejected.error.code == "INVALID_PARAMETER"
+
+
+@pytest.mark.parametrize("backend", ["interaction_mesh", "frax"])
+def test_terrain_scene_preflight_freezes_scene_backend_without_newton_options(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    backend: str,
 ) -> None:
     service, motion_id, robot_id, calibration_id = _setup(tmp_path)
     assets = service._asset_service  # noqa: SLF001 - focused routing fixture
@@ -619,18 +803,23 @@ def test_terrain_scene_preflight_freezes_interaction_mesh_without_newton_options
                 "metadata": {
                     **result.metadata,
                     "content_parsed": True,
-                    "recommended_backend": "interaction_mesh",
+                    "recommended_backend": "interaction_mesh",  # an older recommendation
                 },
             }
         )
 
     monkeypatch.setattr(assets, "inspect", inspect)
 
-    response = service.preflight_retarget(_request(motion_id, robot_id))
+    response = service.preflight_retarget(
+        # Without a request the first available compatible backend (FRAX) runs.
+        _request(motion_id, robot_id, backend="interaction_mesh")
+        if backend == "interaction_mesh"
+        else _request(motion_id, robot_id)
+    )
 
     assert response.status is PreflightStatus.READY
     assert response.plan is not None
-    assert response.plan.backend == "interaction_mesh"
+    assert response.plan.backend == backend
     assert response.plan.calibration_id == calibration_id
     assert response.plan.parameters["run_mode"] == "smoke"
     assert "ik_iterations" not in response.plan.parameters
@@ -940,3 +1129,22 @@ def test_closed_scheduler_rejects_without_creating_a_plan(tmp_path: Path) -> Non
     assert response.error is not None
     assert response.error.code == "SCHEDULER_CLOSED"
     assert response.error.retryable is True
+
+
+def test_unified_npz_with_a_terrain_sidecar_cannot_run_on_a_flat_solver(
+    tmp_path: Path, synthetic_terrain_motion
+) -> None:
+    """Scene content, not only the dataset name, decides the workflow category."""
+    service, motion_id, robot_id, _ = _setup(
+        tmp_path, sidecar_terrain=synthetic_terrain_motion.terrain
+    )
+
+    default = service.preflight_retarget(_request(motion_id, robot_id))
+    flat = service.preflight_retarget(_request(motion_id, robot_id, backend="newton"))
+
+    assert default.status is PreflightStatus.READY
+    assert default.plan is not None
+    assert default.plan.backend in {"frax", "interaction_mesh"}
+    assert flat.status is PreflightStatus.REJECTED
+    assert flat.error is not None
+    assert flat.error.code == "BACKEND_INCOMPATIBLE"

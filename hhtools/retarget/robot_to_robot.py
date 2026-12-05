@@ -33,7 +33,6 @@ import errno
 import hashlib
 import math
 import os
-import pickle
 import re
 import tempfile
 from collections.abc import Mapping
@@ -51,6 +50,7 @@ from hhtools.core.hierarchy import Hierarchy
 from hhtools.core.math import quaternion as Q
 from hhtools.core.motion import Motion
 from hhtools.io.isaaclab_trajectory import ISAACLAB_TRAINING_KEYS, decode_isaaclab_trajectory
+from hhtools.io.safe_pickle import safe_pickle_load
 from hhtools.retarget.calibration.calibration import (
     _collect_link_transforms_at_q,
     _ik_map_pairs,
@@ -663,8 +663,7 @@ def _load_pkl_trajectory(
     fallback_dof_names: tuple[str, ...] | None,
     source_fps: float | None = None,
 ) -> SourceTrajectory:
-    with path.open("rb") as fp:
-        blob = pickle.load(fp)
+    blob = safe_pickle_load(path)
     if isinstance(blob, dict):
         custom = _load_custom_robot_pkl_trajectory(
             blob,
@@ -1520,11 +1519,16 @@ def r2r_scene_scale_ratio(
 
 
 def suggested_r2r_backend(profile: str, *, has_scene: bool = False) -> str:
-    """Default retarget backend for an R2R upload profile."""
+    """Default retarget backend for an R2R upload profile.
+
+    Scene profiles use the FRAX scene solver when FRAX is installed and
+    interaction-mesh otherwise; plain trajectories use the default IK backend
+    (FRAX when installed, otherwise Newton).
+    """
+    from hhtools.retarget.frax_backend import default_backend_for_motion
+
     prof = (profile or "mimic").strip().lower()
-    if prof in ("intermimic", "meshmimic") or has_scene:
-        return "interaction_mesh"
-    return "newton"
+    return default_backend_for_motion(prof in ("intermimic", "meshmimic") or has_scene)
 
 
 def retarget_robot_to_robot(
@@ -1533,7 +1537,7 @@ def retarget_robot_to_robot(
     *,
     calibrated_joint_q: dict[str, float],
     source_motion: Motion,
-    backend: str = "newton",
+    backend: str | None = None,
     ik_iterations: int = 24,
     progress_callback=None,
 ) -> RetargetedMotion:
@@ -1542,15 +1546,63 @@ def retarget_robot_to_robot(
     ``calibrated_joint_q`` is the target robot's hand-aligned pose matching the
     source robot's rest skeleton (saved by the R2R calibration step).
 
-    ``backend`` is ``"newton"`` (GPU IK) or ``"interaction_mesh"`` (MPC on
-    terrain / interaction objects).  For the latter, attach scene data to
-    ``source_motion`` before calling (see
-    :func:`~hhtools.io.r2r_scene.attach_r2r_clip_scene_to_motion`).
+    ``backend`` is ``"frax"`` (CPU differential IK; the default when
+    installed), ``"newton"`` (GPU IK; the fallback) or ``"interaction_mesh"``
+    (MPC on terrain / interaction objects).  Terrain / objects attached to
+    ``source_motion`` (see
+    :func:`~hhtools.io.r2r_scene.attach_r2r_clip_scene_to_motion`) make
+    ``"frax"`` run the FRAX scene solver and ``"interaction_mesh"`` the MPC.
     """
     cfg, ref = _build_scaler_config(source_model, target_model, calibrated_joint_q)
     reference_key = f"robot_{source_model.preset.name}"
     identity_map = {n: n for n in ref.joint_names}
-    backend = (backend or "newton").strip().lower()
+    if not backend:
+        from hhtools.retarget.frax_backend import default_ik_backend
+
+        backend = default_ik_backend()
+    backend = backend.strip().lower()
+
+    if backend == "frax" and (
+        source_motion.terrain is not None or bool(source_motion.objects)
+    ):
+        from hhtools.retarget.frax_backend import FraxScenePipeline
+        from hhtools.retarget.newton_basic.scaler import HumanToRobotScaler
+
+        scaler = HumanToRobotScaler(
+            source_motion.hierarchy,
+            cfg,
+            human_height=float(ref.height_m),
+        )
+
+        def _scene_cb(stage: str, cur: int, tot: int) -> None:
+            if progress_callback is None:
+                return
+            tot = max(1, tot)
+            cur = max(0, min(cur, tot))
+            # precompute 0-30%, build 30-40%, solve (one compiled scan) 40-95%.
+            if stage == "precompute":
+                done = 0.3 * cur
+            elif stage == "build":
+                done = 0.3 * tot + 0.1 * cur
+            elif stage == "mpc":
+                done = 0.4 * tot + (0.55 * tot if cur >= tot else 0.0)
+            else:
+                done = 0.97 * tot
+            progress_callback(max(0, min(tot - 1, int(round(done)))), tot)
+
+        ret = FraxScenePipeline(target_model, scaler).run(
+            source_motion, progress_callback=_scene_cb
+        )
+        # Same ankle realignment as the interaction-mesh branch: a no-op for clips
+        # with a real interaction scene (the scene solver grounds the robot on the
+        # terrain / objects itself), kept for the prop-less edge case.
+        return align_retargeted_ankles_to_scaled_source(
+            target_model,
+            source_model,
+            source_motion,
+            ret,
+            calibrated_joint_q,
+        )
 
     if backend == "interaction_mesh":
         from hhtools.retarget.interaction_mesh.config import InteractionMeshPipelineConfig
@@ -1600,32 +1652,46 @@ def retarget_robot_to_robot(
             calibrated_joint_q,
         )
 
-    from hhtools.retarget.newton_basic import NewtonBasicPipeline
-    from hhtools.retarget.newton_basic._warp_config import configure as configure_warp
     from hhtools.robot.retarget_profile import (
         build_feet_stabilizer_config,
         build_pipeline_config_for_preset,
     )
 
-    configure_warp()
     feet_cfg = build_feet_stabilizer_config(
         target_model.preset,
         reference_key,
         model=target_model,
     )
-    pipeline = NewtonBasicPipeline(
-        target_model,
-        scaler_config=cfg,
-        pipeline_config=build_pipeline_config_for_preset(
-            target_model.preset,
-            reference_key,
-            ik_iterations=ik_iterations,
-        ),
-        feet_stabilizer_config=feet_cfg,
-        human_height=float(ref.height_m),
-        source_to_canonical=identity_map,
-        configure_warp=False,
+    pipeline_cfg = build_pipeline_config_for_preset(
+        target_model.preset,
+        reference_key,
+        ik_iterations=ik_iterations,
     )
+    if backend == "frax":
+        from hhtools.retarget.frax_backend import FraxPipeline
+
+        pipeline = FraxPipeline(
+            target_model,
+            scaler_config=cfg,
+            pipeline_config=pipeline_cfg,
+            feet_stabilizer_config=feet_cfg,
+            human_height=float(ref.height_m),
+            source_to_canonical=identity_map,
+        )
+    else:
+        from hhtools.retarget.newton_basic import NewtonBasicPipeline
+        from hhtools.retarget.newton_basic._warp_config import configure as configure_warp
+
+        configure_warp()
+        pipeline = NewtonBasicPipeline(
+            target_model,
+            scaler_config=cfg,
+            pipeline_config=pipeline_cfg,
+            feet_stabilizer_config=feet_cfg,
+            human_height=float(ref.height_m),
+            source_to_canonical=identity_map,
+            configure_warp=False,
+        )
     try:
         ret = pipeline.run(source_motion, progress_callback=progress_callback)
     except TypeError:

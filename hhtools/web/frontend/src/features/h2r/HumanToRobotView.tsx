@@ -20,6 +20,7 @@ import {
 } from "@/components/WorkflowSteps";
 import { useLocaleText } from "@/LocaleProvider";
 import { displayFileName } from "@/lib/api";
+import { useDefaultIkBackend, useFraxAvailable } from "@/lib/solvers";
 import {
   getHumanMotionLibrary,
   loadMotionLibraryEntry,
@@ -68,7 +69,7 @@ type Action =
   | "proposal"
   | "save"
   | "retarget";
-type Backend = "newton" | "interaction_mesh";
+type Backend = "newton" | "interaction_mesh" | "frax";
 
 interface StepStatus {
   readonly label: string;
@@ -249,6 +250,10 @@ export function HumanToRobotView({
   );
   const [retargetFps, setRetargetFps] = useState("");
   const [backend, setBackend] = useState<Backend>("newton");
+  const [backendTouched, setBackendTouched] = useState(false);
+  const hasScene = Boolean(motion?.terrain || motion?.objects?.length);
+  const fraxAvailable = useFraxAvailable();
+  useDefaultIkBackend(backend, setBackend, fraxAvailable, backendTouched);
   const actionRequest = useRef<AbortController | null>(null);
   const calibrationStatusRequest = useRef<AbortController | null>(null);
   const resultCallback = useRef(onRetargetResult);
@@ -313,11 +318,10 @@ export function HumanToRobotView({
   }, [motion?.token, references]);
 
   useEffect(() => {
-    if (
-      motion?.suggested_backend === "newton" ||
-      motion?.suggested_backend === "interaction_mesh"
-    ) {
-      setBackend(motion.suggested_backend);
+    const suggested = motion?.suggested_backend;
+    if (suggested === "frax" || suggested === "newton" || suggested === "interaction_mesh") {
+      setBackend(suggested);
+      setBackendTouched(false);
     }
   }, [motion?.token]);
 
@@ -445,7 +449,6 @@ export function HumanToRobotView({
       selectedJoint: selectedCalibrationJoint,
       disabled: Boolean(busy),
       onJointChange: (name, value) => {
-        setProposalValidation(null);
         setJointQ((current) =>
           setCalibrationJointValue(session.joint_limits, current, name, value),
         );
@@ -471,6 +474,8 @@ export function HumanToRobotView({
     const timer = window.setTimeout(() => {
       void previewCalibrationPose(robot.name, jointQ, {
         signal: request.signal,
+        reference: reference || undefined,
+        motion_token: motion?.token,
       })
         .then((pose) => {
           if (!request.signal.aborted) {
@@ -478,6 +483,9 @@ export function HumanToRobotView({
               jointWorld: pose.joint_world,
               groundOffsetZ: pose.ground_offset_z,
             });
+            if (pose.validation !== undefined) {
+              setProposalValidation(pose.validation ?? null);
+            }
             poseCallback.current?.(pose);
           }
         })
@@ -492,7 +500,7 @@ export function HumanToRobotView({
       window.clearTimeout(timer);
       request.abort();
     };
-  }, [jointQ, robot, session]);
+  }, [jointQ, motion?.token, reference, robot, session]);
 
   async function runAction(
     action: Action,
@@ -582,13 +590,18 @@ export function HumanToRobotView({
         groundOffsetZ: value.ground_offset_z,
       });
       setCalibrationBaseline(initial);
-      setProposalValidation(null);
+      setProposalValidation(value.validation ?? null);
       referenceCallback.current?.(value.reference);
       setStatus(
-        text(
-          "Edit joint values, then save calibration.",
-          "编辑关节值，然后保存标定。",
-        ),
+        value.validation && !value.validation.valid
+          ? text(
+              `Current pose is misaligned (score ${value.validation.score.toFixed(2)}). Click Auto-propose pose or adjust joints before saving.`,
+              `当前姿态未对齐参考姿态（评分 ${value.validation.score.toFixed(2)}）。请先点击「自动建议姿态」或调整关节后再保存。`,
+            )
+          : text(
+              "Edit joint values, then save calibration.",
+              "编辑关节值，然后保存标定。",
+            ),
       );
     });
   }
@@ -637,7 +650,7 @@ export function HumanToRobotView({
     });
   }
 
-  function persistCalibration() {
+  function persistCalibration(options?: { readonly allowInvalid?: boolean }) {
     if (!robot || !reference || !session || busy) return;
     calibrationStatusRequest.current?.abort();
     setChecking(false);
@@ -650,13 +663,26 @@ export function HumanToRobotView({
           reference,
           joint_q: safeJointQ,
           ...(motion?.token ? { motion_token: motion.token } : {}),
+          ...(options?.allowInvalid ? { allow_invalid: true } : {}),
         },
         { signal },
       );
       if (signal.aborted) return;
-      setCalibration({ calibrated: true, path: saved.path ?? null });
+      const nextValidation = saved.validation ?? proposalValidation;
+      setCalibration({
+        calibrated: true,
+        path: saved.path ?? null,
+        validation: nextValidation,
+      });
       closeCalibration();
-      setStatus(text("Calibration saved.", "标定已保存。"));
+      setStatus(
+        nextValidation && !nextValidation.valid
+          ? text(
+              `Calibration saved with alignment warnings (score ${nextValidation.score.toFixed(2)}).`,
+              `标定已保存（存在对齐告警，评分 ${nextValidation.score.toFixed(2)}）。`,
+            )
+          : text("Calibration saved.", "标定已保存。"),
+      );
     });
   }
 
@@ -685,7 +711,11 @@ export function HumanToRobotView({
       setStatus(
         backend === "newton"
           ? text("Starting Newton IK…", "正在启动 Newton IK…")
-          : text("Starting Interaction-Mesh…", "正在启动 Interaction-Mesh…"),
+          : backend === "frax"
+            ? hasScene
+              ? text("Starting FRAX scene solver…", "正在启动 FRAX 场景求解器…")
+              : text("Starting FRAX…", "正在启动 FRAX…")
+            : text("Starting Interaction-Mesh…", "正在启动 Interaction-Mesh…"),
       );
       const value = await retarget(
         {
@@ -745,12 +775,17 @@ export function HumanToRobotView({
             : checking
               ? { label: text("Checking…", "检查中…"), tone: "info" }
               : calibration?.calibrated
-                ? {
-                    label: calibration.bundled && !calibration.path
-                      ? text("Built-in", "内置")
-                      : text("Calibrated", "已标定"),
-                    tone: "success",
-                  }
+                ? calibration.validation && !calibration.validation.valid
+                  ? {
+                      label: text("Needs realignment", "需重新对齐"),
+                      tone: "warning",
+                    }
+                  : {
+                      label: calibration.bundled && !calibration.path
+                        ? text("Built-in", "内置")
+                        : text("Calibrated", "已标定"),
+                      tone: "success",
+                    }
                 : {
                     label: text("Not calibrated", "未标定"),
                     tone: motion && robot && reference ? "warning" : "neutral",
@@ -873,6 +908,20 @@ export function HumanToRobotView({
                   ? text("Edit calibration", "编辑标定")
                   : text("Calibrate", "标定")}
             </Button>
+            {!session &&
+            calibration?.calibrated &&
+            calibration.validation &&
+            !calibration.validation.valid ? (
+              <p
+                className="rounded-md border border-warning/40 bg-warning-muted px-2.5 py-2 text-[11px] leading-[1.45] text-warning"
+                role="status"
+              >
+                {text(
+                  `Saved calibration is misaligned with ${reference} (score ${calibration.validation.score.toFixed(2)}). Open Edit calibration and click Auto-propose pose.`,
+                  `已保存的标定未对齐 ${reference}（评分 ${calibration.validation.score.toFixed(2)}），可能导致手臂重定向失真。请点击「编辑标定」并执行「自动建议姿态」。`,
+                )}
+              </p>
+            ) : null}
             {session && (
               <CalibrationEditor
                 limits={session.joint_limits}
@@ -889,7 +938,6 @@ export function HumanToRobotView({
                 suggesting={busy === "proposal"}
                 assistantValidation={proposalValidation}
                 onChange={(value) => {
-                  setProposalValidation(null);
                   setJointQ(value);
                 }}
                 onDisplayChange={publishCalibrationDisplay}
@@ -920,9 +968,15 @@ export function HumanToRobotView({
                   onChange={(event) => {
                     const value = event.currentTarget.value as Backend;
                     setBackend(value);
+                    setBackendTouched(true);
                     clearResult();
                   }}
                 >
+                  {(fraxAvailable || backend === "frax") && (
+                    <option value="frax">
+                      {hasScene ? text("FRAX (scene solver)", "FRAX（场景求解器）") : "FRAX"}
+                    </option>
+                  )}
                   <option value="newton">Newton IK</option>
                   <option value="interaction_mesh">Interaction-Mesh</option>
                 </select>

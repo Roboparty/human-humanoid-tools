@@ -56,6 +56,7 @@ from hhtools.services.calibration_validation import (
     calibration_validation_identity,
 )
 from hhtools.services.plans import PlanStore, PlanStoreError, compute_plan_id
+from hhtools.services.routing import compatible_backends_for_category
 from hhtools.utils.paths import user_robot_dir
 
 _PLAN_SEMANTICS = "hhtools.retarget.plan.v1"
@@ -246,16 +247,29 @@ def _raise_inspection_error(
     )
 
 
-def _backend_for_category(category: AssetCategory) -> str:
-    if category is AssetCategory.PLAIN_MOTION:
-        return "newton"
-    if category in {AssetCategory.OBJECT_INTERACTION, AssetCategory.TERRAIN_SCENE}:
-        return "interaction_mesh"
-    _fail(
-        "BACKEND_INCOMPATIBLE",
-        "The registered input category is not supported by retarget preflight.",
-        details={"category": category.value},
-    )
+def _backend_for_category(
+    category: AssetCategory,
+    capabilities: CapabilityResponse | None = None,
+) -> str:
+    """Recommend the first compatible backend that is available.
+
+    Compatible backends are listed in preference order (FRAX before Newton for
+    plain motion).  When ``capabilities`` is given, an unavailable preference
+    is skipped so a smaller install still gets a runnable recommendation.
+    """
+    candidates = compatible_backends_for_category(category)
+    if not candidates:
+        _fail(
+            "BACKEND_INCOMPATIBLE",
+            "The registered input category is not supported by retarget preflight.",
+            details={"category": category.value},
+        )
+    if capabilities is not None:
+        available = {item.backend_id for item in capabilities.backends if item.available}
+        for backend_id in candidates:
+            if backend_id in available:
+                return backend_id
+    return candidates[0]
 
 
 def _backend_capability(
@@ -569,10 +583,25 @@ def _inspect_motion(
                 "CONTENT_REQUIRES_ISOLATED_VALIDATION",
             )
         )
+        source_format = inspection.source_format or "unknown"
         _fail(
             validation_code,
-            "The motion format requires an isolated content validator before execution.",
-            details={"source_format": inspection.source_format or "unknown"},
+            (
+                "The motion file could not be validated safely in-process "
+                "(only pure-data OMOMO/PARC pickles and PyTorch weights_only=True "
+                "GVHMR checkpoints are accepted without isolated validation)."
+            ),
+            details={"source_format": source_format},
+            next_action=NextAction(
+                actor="human",
+                action="convert_motion_asset",
+                message=(
+                    "Re-export this motion as a portable pure-data format (.npz, .bvh, "
+                    ".npy, or a weights_only-compatible .pt checkpoint) and register the "
+                    "converted bundle."
+                ),
+                parameters={"source_format": source_format},
+            ),
         )
     if inspection.frame_count is None or inspection.frame_count <= 0:
         _fail(
@@ -875,7 +904,14 @@ def _robot_bundle_and_preset(
             "The robot DOF order contains joints that are not actuated by the URDF.",
             details={"joint_names": invalid_dofs},
         )
-    if not preset.ik_map:
+    from hhtools.robot.kinematics import effective_ik_map, validate_ik_map
+
+    # Validate the same mapping the solvers and scalers use at runtime: invalid
+    # optional slots (e.g. a legacy G1 ``head: head_link`` at the pelvis origin)
+    # are dropped there, so they must not block preflight either. Critical
+    # slots are never dropped and still fail below.
+    ik_map = effective_ik_map(preset)
+    if not ik_map:
         _fail(
             "ROBOT_CONFIGURATION_INVALID",
             "The robot preset must declare a non-empty IK mapping.",
@@ -884,7 +920,7 @@ def _robot_bundle_and_preset(
     missing_links = sorted(
         {
             str(link)
-            for link in preset.ik_map.values()
+            for link in ik_map.values()
             if not isinstance(link, str) or not link or link not in links
         }
     )
@@ -895,9 +931,7 @@ def _robot_bundle_and_preset(
             details={"link_names": missing_links},
         )
     try:
-        from hhtools.robot.kinematics import validate_ik_map
-
-        issues = validate_ik_map(preset_urdf, dict(preset.ik_map))
+        issues = validate_ik_map(preset_urdf, ik_map)
     except (ElementTree.ParseError, OSError, RuntimeError, ValueError):
         _fail(
             "ROBOT_CONFIGURATION_INVALID",
@@ -954,7 +988,9 @@ def _validate_scaler_semantics(scaler: Any, preset: RobotPreset) -> None:
         raise ValueError("scaler scale mode is unsupported")
     if getattr(scaler, "scale_anchor", None) not in {"origin", "root"}:
         raise ValueError("scaler scale anchor is unsupported")
-    missing_ik_slots = set(preset.ik_map).difference(joint_scales)
+    from hhtools.robot.kinematics import effective_ik_map
+
+    missing_ik_slots = set(effective_ik_map(preset)).difference(joint_scales)
     if missing_ik_slots:
         raise ValueError("scaler does not cover the robot IK mapping")
     offsets = getattr(scaler, "joint_offsets", {})
@@ -1154,7 +1190,7 @@ def _retarget_profile(
 ) -> tuple[str, str, str | None, float, str, str]:
     manual = _manual_calibration(preset, reference, limits, robot_bundle)
     scaler = None
-    if backend == "newton" and manual is None:
+    if backend in ("newton", "frax") and manual is None:
         scaler = _bundled_scaler(preset, reference, robot_bundle)
     if manual is None and scaler is None:
         if request.calibration_id is not None:
@@ -1331,9 +1367,12 @@ class PreflightService:
                     },
                 )
             )
-            recommended_backend = _backend_for_category(motion_inspection.category)
+            capabilities = self._capabilities_provider()
+            recommended_backend = _backend_for_category(motion_inspection.category, capabilities)
             requested_backend = request.backend or recommended_backend
-            if requested_backend != recommended_backend:
+            if requested_backend not in compatible_backends_for_category(
+                motion_inspection.category
+            ):
                 _fail(
                     "BACKEND_INCOMPATIBLE",
                     "The requested backend does not support this motion category.",
@@ -1344,7 +1383,6 @@ class PreflightService:
                     },
                 )
 
-            capabilities = self._capabilities_provider()
             backend = _backend_capability(capabilities, requested_backend)
             if motion_inspection.category not in backend.supported_categories:
                 _fail(

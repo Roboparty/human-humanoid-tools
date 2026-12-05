@@ -152,12 +152,23 @@ def _fixture(
     profile_storage: str = "robot_bundle",
     semantics: str = "hhtools.retarget.plan.v1",
     category: str | None = None,
+    backend: str = "newton",
+    sidecar_terrain: object | None = None,
 ) -> _Fixture:
     motion_root = tmp_path / "motions"
     robot_root = tmp_path / "robots"
     motion_path = motion_root / "walk.npz"
     robot_dir = robot_root / "test_robot"
     _write_motion(motion_path)
+    if sidecar_terrain is not None:
+        from hhtools.io.parc_export import save_parc_pkl
+
+        save_parc_pkl(
+            motion_path.with_suffix(".pkl"),
+            motion_data=None,
+            terrain_data=sidecar_terrain,
+            misc_data=None,
+        )
     robot_urdf, scaler = _write_robot(robot_dir)
     if profile_source == "calibration" and profile_storage == "user_calibration":
         calibration_path = _write_user_calibration(tmp_path / "user-robots")
@@ -200,6 +211,8 @@ def _fixture(
         "retarget_profile": profile_source,
         "ik_iterations": 24,
     }
+    if backend != "newton":
+        del parameters["ik_iterations"]
     profile_payload: dict[str, object] = {
         "source": profile_source,
         "calibration_id": calibration_id,
@@ -230,7 +243,7 @@ def _fixture(
             "digest": robot.asset_id.removeprefix("asset:sha256:"),
             "robot_id": "test_robot",
         },
-        "backend": "newton",
+        "backend": backend,
         "retarget_profile": profile_payload,
         "output": {"format": "csv", "policy": "create_new"},
         "parameters": parameters,
@@ -241,7 +254,7 @@ def _fixture(
         motion_asset_id=motion.asset_id,
         robot_id="test_robot",
         robot_asset_id=robot.asset_id,
-        backend="newton",
+        backend=backend,
         calibration_id=calibration_id,
         output_format="csv",
         output_policy=OutputPolicy.CREATE_NEW,
@@ -431,6 +444,70 @@ def test_changed_asset_bytes_make_the_plan_stale(
     assert "ASSET_HASH_MISMATCH" in captured.value.error.details["reason_code"]
     assert captured.value.error.next_action is not None
     assert captured.value.error.next_action.action == "run_preflight"
+
+
+def test_replaced_terrain_sidecar_makes_the_plan_stale(
+    tmp_path: Path, synthetic_terrain_motion
+) -> None:
+    import dataclasses
+
+    from hhtools.io.parc_export import save_parc_pkl
+
+    terrain = synthetic_terrain_motion.terrain
+    fixture = _fixture(tmp_path, backend="frax", sidecar_terrain=terrain)
+    assert fixture.payload["motion"]["category"] == "terrain_scene"  # type: ignore[index]
+    service = RetargetService(
+        fixture.store,
+        fixture.assets,
+        provenance_provider=_fixed_provenance,
+    )
+    service.get_job_spec(fixture.plan.plan_id)
+
+    other = dataclasses.replace(terrain, hf=terrain.hf + 0.25)
+    save_parc_pkl(
+        fixture.motion_path.with_suffix(".pkl"),
+        motion_data=None,
+        terrain_data=other,
+        misc_data=None,
+    )
+
+    with pytest.raises(RetargetServiceError) as captured:
+        service.get_job_spec(fixture.plan.plan_id)
+
+    _assert_error(captured, "PLAN_STALE")
+    assert "ASSET_HASH_MISMATCH" in captured.value.error.details["reason_code"]
+
+
+def test_plain_motion_plan_may_use_frax_instead_of_the_recommended_newton(
+    tmp_path: Path,
+) -> None:
+    fixture = _fixture(tmp_path, backend="frax")
+    service = RetargetService(
+        fixture.store,
+        fixture.assets,
+        provenance_provider=_fixed_provenance,
+    )
+
+    spec = service.get_job_spec(fixture.plan.plan_id)
+
+    assert spec.backend == "frax"
+    assert "ik_iterations" not in spec.effective_parameters
+
+
+def test_frax_plan_is_stale_once_the_motion_routing_projection_changes(
+    tmp_path: Path,
+) -> None:
+    fixture = _fixture(tmp_path, backend="frax", category="terrain_scene")
+    service = RetargetService(
+        fixture.store,
+        fixture.assets,
+        provenance_provider=_fixed_provenance,
+    )
+
+    with pytest.raises(RetargetServiceError) as captured:
+        service.get_job_spec(fixture.plan.plan_id)
+
+    _assert_error(captured, "PLAN_STALE")
 
 
 def test_changed_routing_projection_makes_the_plan_stale(tmp_path: Path) -> None:

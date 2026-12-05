@@ -123,3 +123,65 @@ def test_install_rp1_does_not_replace_user_changes_without_explicit_replace(
         installer._install(source, library, replace=False)
 
     assert preset.read_bytes() == modified
+
+
+def test_install_records_generated_default_calibrations_in_source_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rp1_archive: tuple[installer.RobotSource, Path, bytes, bytes],
+) -> None:
+    source, archive, _, _ = rp1_archive
+    _use_archive(monkeypatch, archive)
+
+    def _stub_generate(staged: Path) -> int:
+        (staged / "retarget_calibration_smpl.yaml").write_text(
+            "robot: rp1\nreference: smpl\ncalibrated_joint_q: {}\n",
+            encoding="utf-8",
+        )
+        return 1
+
+    monkeypatch.setattr(installer, "_generate_builtin_calibrations", _stub_generate)
+    library = tmp_path / "robots"
+    library.mkdir()
+
+    message = installer._install(source, library, replace=False)
+    assert "1 default calibrations" in message
+    installed = library / "rp1"
+    manifest = json.loads((installed / "SOURCE.json").read_text(encoding="utf-8"))
+    paths = {record["path"] for record in manifest["installed_files"]}
+    assert "retarget_calibration_smpl.yaml" in paths
+    assert installer._is_up_to_date(source, installed)
+
+
+def test_preset_with_stale_invalid_ik_slot_is_not_up_to_date(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rp1_archive: tuple[installer.RobotSource, Path, bytes, bytes],
+) -> None:
+    source, archive, _, _ = rp1_archive
+    _use_archive(monkeypatch, archive)
+    library = tmp_path / "robots"
+    library.mkdir()
+    installer._install(source, library, replace=False)
+    installed = library / "rp1"
+    assert installer._is_up_to_date(source, installed)
+
+    # Simulate an older installer: its scaffold wrote an optional slot that
+    # today's IK-map validation rejects, and recorded that file in SOURCE.json.
+    robot_yaml = installed / "robot.yaml"
+    preset = yaml.safe_load(robot_yaml.read_text(encoding="utf-8"))
+    preset["ik_map"]["left_elbow"] = "missing_link"
+    robot_yaml.write_text(yaml.safe_dump(preset, sort_keys=False), encoding="utf-8")
+    manifest_path = installed / "SOURCE.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["installed_files"] = installer._installed_files(installed)
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+    assert not installer._is_up_to_date(source, installed)
+    with pytest.raises(FileExistsError, match="pass --replace"):
+        installer._install(source, library, replace=False)
+
+    installer._install(source, library, replace=True)
+    reinstalled = yaml.safe_load(robot_yaml.read_text(encoding="utf-8"))
+    assert "missing_link" not in reinstalled["ik_map"].values()
+    assert installer._is_up_to_date(source, installed)

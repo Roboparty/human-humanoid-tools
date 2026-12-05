@@ -1,8 +1,9 @@
 # meshmimic/holosoma source manifest
-# Shared by every clip under meshmimic/holosoma/*/, so each clip folder
-# only needs {joint_positions.npy, terrain.obj}. The hhtools meshmimic-holosoma
-# adapter reads this file to resolve the skeleton topology, framerate, and
-# coordinate conventions of the joint_positions.npy in every sibling clip.
+# Every bundled clip folder carries an identical copy of this file, so each clip
+# is a self-contained bundle: the Agent registers one clip directory at a time and
+# hashes every file it reads. The hhtools meshmimic-holosoma adapter reads the
+# nearest source.yaml (the clip folder first, then up to three parent folders) to
+# resolve the skeleton topology, framerate, and coordinate conventions of the clip.
 
 schema_version: 1
 source: holosoma

@@ -42,7 +42,10 @@ from hhtools.retarget.interaction_mesh.motion_bridge import (
     ScaledMotionScene,
     scale_motion_and_objects,
 )
-from hhtools.retarget.interaction_mesh.mujoco_jacobians import pack_joint_q_csv
+from hhtools.retarget.interaction_mesh.mujoco_jacobians import (
+    pack_joint_q_csv,
+    unpack_joint_q_csv,
+)
 from hhtools.retarget.interaction_mesh.mujoco_scene import MujocoScene, require_mujoco_model
 from hhtools.retarget.newton_basic.human_aliases import auto_source_to_canonical
 from hhtools.retarget.newton_basic.scaler import HumanToRobotScaler
@@ -55,6 +58,35 @@ _log = logging.getLogger(__name__)
 # (logging only).  Bounds a second full-clip ``mj_forward`` pass on long
 # terrain clips without changing the exported trajectory.
 _ALIGNMENT_DIAG_MAX_FRAMES = 256
+
+
+@dataclass
+class SceneTargets:
+    """Scaled position targets for the robot's tracked points (front half of a scene retarget)."""
+
+    #: ``(F, P, 3)`` float32 world targets, one per entry of ``robot_points``.
+    positions: NDArray[np.float32]
+    #: The tracked robot points (mapped links plus collision-derived contact points).
+    robot_points: list  # list[RobotMpcPoint]
+    #: Robot link / MuJoCo body name per ik_map entry.
+    robot_links: list[str]
+    #: Source floor height subtracted before scaling (source units).
+    z_min: float
+    #: Uniform scene scale (robot height / human height).
+    smpl_scale: float
+    #: ``(F, 4)`` continuous source pelvis quaternions (xyzw), or ``None`` when the
+    #: root orientation must not be taken from the source.
+    source_root_quat_xyzw: NDArray[np.float64] | None
+    #: Per-side summary of the foot-target projection out of the terrain, or ``None`` when it
+    #: did not run (no terrain, or ``terrain_foot_target_projection`` off).
+    foot_target_projection: dict | None = None
+    #: ``(F, P, 3)`` scaled source targets *before* the foot projection (the yellow overlay).
+    #: The same array as ``positions`` when nothing moved; ``None`` means "same as positions".
+    source_positions: NDArray[np.float32] | None = None
+
+    def __post_init__(self) -> None:
+        if self.source_positions is None:
+            self.source_positions = self.positions
 
 
 @dataclass
@@ -91,6 +123,29 @@ class InteractionMeshPipeline:
             motion.hierarchy, scaler_cfg, human_height=human_height,
         )
         return cls(robot=robot, scaler=scaler, cfg=cfg or InteractionMeshPipelineConfig())
+
+    @staticmethod
+    def _with_finite_terrain(motion: Motion) -> Motion:
+        """``motion`` with its terrain sanitised (:func:`~.collision.sanitize_terrain`).
+
+        Cells without a finite height (NaN, +/-inf) become solid at the tallest finite height;
+        a terrain with no finite cell raises ``ValueError``.  ``motion`` itself is returned when
+        there is nothing to fix, and is never modified.
+        """
+        if motion.terrain is None:
+            return motion
+        import dataclasses
+
+        from hhtools.retarget.interaction_mesh.collision import sanitize_terrain
+
+        terrain = sanitize_terrain(motion.terrain)
+        if terrain is motion.terrain:
+            return motion
+        _log.warning(
+            "Terrain has non-finite height cells; treating them as solid at the tallest "
+            "finite height"
+        )
+        return dataclasses.replace(motion, terrain=terrain)
 
     def scale_scene(self, motion: Motion) -> ScaledMotionScene:
         """Human + ``motion.objects`` in the same scaled world frame as mimic."""
@@ -431,10 +486,12 @@ class InteractionMeshPipeline:
         the Laplacian optimization requires.
         """
         from hhtools.robot.ik_map_policy import filter_ik_map_for_motion
+        from hhtools.robot.kinematics import effective_ik_map
 
-        # OmniContact + G1: drop head so waist_pitch does not track head bob.
+        # Drop geometrically invalid optional slots (e.g. G1's pelvis-origin
+        # fixed head_link) and apply motion-specific policy.
         ik_map = filter_ik_map_for_motion(
-            self.robot.preset.ik_map,
+            effective_ik_map(self.robot.preset),
             self.robot.preset.name,
             motion,
         )
@@ -609,24 +666,22 @@ class InteractionMeshPipeline:
         )
         return all_pos.astype(np.float32), all_quat.astype(np.float32), z_min, smpl_scale
 
-    def precompute_laplacian_targets(
+    def prepare_scene_targets(
         self,
         motion: Motion,
         *,
         mj_model=None,
-        progress_callback: Callable[[int, int], None] | None = None,
-    ):
-        """Per-frame Laplacian targets using only IK-mapped joints.
+    ) -> SceneTargets:
+        """Scaled robot-point targets, floor/scale parameters and source pelvis quaternions.
 
-        Returns ``(targets, robot_links, z_min, smpl_scale)`` so callers
-        can reuse the scaling parameters (e.g. for terrain height maps).
+        This is the front half of :meth:`precompute_laplacian_targets` (no
+        Delaunay / Laplacian work), reusable by solvers that only need the
+        scaled position targets.
         """
         from hhtools.retarget.interaction_mesh.contact_points import build_contact_mpc_points
-        from hhtools.retarget.interaction_mesh.mpc_loop import (
-            RobotMpcPoint,
-            precompute_target_laplacians,
-        )
+        from hhtools.retarget.interaction_mesh.mpc_loop import RobotMpcPoint
 
+        motion = self._with_finite_terrain(motion)
         source_indices, robot_links, canonical_names = self._resolve_mapped_joints(motion)
         if mj_model is not None:
             robot_links = self._validate_body_names_against_mujoco(
@@ -674,6 +729,137 @@ class InteractionMeshPipeline:
         )
         mapped_pos = self._enforce_mapped_ankle_laterality(mapped_pos, robot_points)
 
+        source_positions = mapped_pos
+        foot_target_projection = None
+        if motion.terrain is not None and self.cfg.terrain_foot_target_projection:
+            from hhtools.retarget.interaction_mesh.target_projection import (
+                project_foot_targets,
+            )
+
+            mapped_pos, foot_target_projection = project_foot_targets(
+                mapped_pos,
+                robot_points,
+                self.scaled_terrain(motion, z_min, smpl_scale),
+                surface=self.cfg.terrain_foot_target_surface,
+                fps=float(motion.framerate),
+            )
+            if not any(i["frames_shifted"] for i in foot_target_projection.values()):
+                mapped_pos = source_positions  # nothing moved: keep the very same array
+            _log.info(
+                "Foot targets moved out of the terrain: %s",
+                "; ".join(
+                    f"{side} {i['frames_shifted']} frames (max {i['max_shift_m'] * 100:.1f} cm, "
+                    f"{i['frames_uncleared']} uncleared, jump "
+                    f"{i['max_jump_raw_m'] * 100:.1f} -> {i['max_jump_ramped_m'] * 100:.1f} cm)"
+                    for side, i in foot_target_projection.items()
+                )
+                or "no foot points",
+            )
+
+        source_root_quat_xyzw = None
+        # Continuous source pelvis quaternions for **every** frame.
+        # The SQP locks the FREE-joint orientation to these values so the
+        # floating base cannot flip into another orientation basin during
+        # ground rolls (the root cause of stand-up leg / yaw teleports).
+        # Use the **raw** source quaternion (no ``source_body_quat``)
+        # because :meth:`_build_scaled_source_pose` and the heightfield
+        # transform also keep the source frame.
+        #
+        # Position-only datasets (OMOMO, holosoma, …) leave every joint
+        # quaternion at identity.  Locking the FREE joint to that identity
+        # freezes yaw for the whole clip — the actor looks "heading-locked"
+        # while the body still translates.  Skip the attach so SQP can yaw
+        # freely from position / Laplacian costs.
+        #
+        # OmniContact / 2-segment Mixamo BVH also skip: Mixamo ``Hips``
+        # local axes are (+Z forward, +Y up) after Y→Z, while the robot
+        # FREE joint is (+X forward, +Z up).  Copying the hips quat into
+        # the FREE joint tips the robot ~90° and folds the arms behind
+        # the back even though wrist *positions* are in front of the box.
+        try:
+            from hhtools.core.math import quaternion as Q
+
+            pelvis_idx = self._pelvis_source_index(motion)
+            F = int(mapped_pos.shape[0])
+            if (
+                pelvis_idx >= 0
+                and motion.quaternions.shape[0] >= F
+                and F > 0
+                and self._pelvis_orientations_are_informative(
+                    motion, pelvis_idx, F,
+                )
+                and not self._skip_source_root_quat_lock(motion)
+            ):
+                source_root_quat_xyzw = Q.ensure_continuous(
+                    Q.normalize(
+                        np.asarray(
+                            motion.quaternions[:F, pelvis_idx],
+                            dtype=np.float64,
+                        )
+                    )
+                )
+        except Exception:
+            source_root_quat_xyzw = None
+
+        return SceneTargets(
+            positions=mapped_pos,
+            robot_points=robot_points,
+            robot_links=robot_links,
+            z_min=z_min,
+            smpl_scale=smpl_scale,
+            source_root_quat_xyzw=source_root_quat_xyzw,
+            foot_target_projection=foot_target_projection,
+            source_positions=source_positions,
+        )
+
+    def scaled_terrain(
+        self, motion: Motion, z_min: float, smpl_scale: float,
+    ) -> TerrainHeightfield | None:
+        """The motion's heightfield in the solver frame (scene scale, floor-referenced), or None."""
+        if motion.terrain is None:
+            return None
+        return motion.terrain.scaled(
+            float(smpl_scale),
+            z_offset=float(terrain_heightfield_z_offset_world(motion, z_min)),
+        )
+
+    def precompute_laplacian_targets(
+        self,
+        motion: Motion,
+        *,
+        mj_model=None,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ):
+        """Per-frame Laplacian targets using only IK-mapped joints.
+
+        Returns ``(targets, robot_links, z_min, smpl_scale, robot_points)`` so callers
+        can reuse the scaling parameters (e.g. for terrain height maps).
+        """
+        return self._precompute_laplacian_targets_with_scene(
+            motion, mj_model=mj_model, progress_callback=progress_callback,
+        )[0]
+
+    def _precompute_laplacian_targets_with_scene(
+        self,
+        motion: Motion,
+        *,
+        mj_model=None,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ):
+        """:meth:`precompute_laplacian_targets` plus the :class:`SceneTargets` it was built from.
+
+        Returns ``((targets, robot_links, z_min, smpl_scale, robot_points), scene_targets)``.
+        Nothing is stored on ``self``, so a run owns the scene targets it reports.
+        """
+        from hhtools.retarget.interaction_mesh.mpc_loop import precompute_target_laplacians
+
+        scene_targets = self.prepare_scene_targets(motion, mj_model=mj_model)
+        robot_links = scene_targets.robot_links
+        robot_points = scene_targets.robot_points
+        z_min = scene_targets.z_min
+        smpl_scale = scene_targets.smpl_scale
+        mapped_pos = scene_targets.positions
+
         obj_positions, object_points = self._build_scaled_object_points(
             motion, z_min, smpl_scale,
         )
@@ -713,60 +899,21 @@ class InteractionMeshPipeline:
             progress_callback=progress_callback,
         )
 
-        # Attach continuous source pelvis quaternions on **every** frame.
-        # The SQP locks the FREE-joint orientation to these values so the
-        # floating base cannot flip into another orientation basin during
-        # ground rolls (the root cause of stand-up leg / yaw teleports).
-        # Use the **raw** source quaternion (no ``source_body_quat``)
-        # because :meth:`_build_scaled_source_pose` and the heightfield
-        # transform also keep the source frame.
-        #
-        # Position-only datasets (OMOMO, holosoma, …) leave every joint
-        # quaternion at identity.  Locking the FREE joint to that identity
-        # freezes yaw for the whole clip — the actor looks "heading-locked"
-        # while the body still translates.  Skip the attach so SQP can yaw
-        # freely from position / Laplacian costs.
-        #
-        # OmniContact / 2-segment Mixamo BVH also skip: Mixamo ``Hips``
-        # local axes are (+Z forward, +Y up) after Y→Z, while the robot
-        # FREE joint is (+X forward, +Z up).  Copying the hips quat into
-        # the FREE joint tips the robot ~90° and folds the arms behind
-        # the back even though wrist *positions* are in front of the box.
-        try:
-            from hhtools.core.math import quaternion as Q
-
-            pelvis_idx = self._pelvis_source_index(motion)
-            F = len(targets)
-            if (
-                pelvis_idx >= 0
-                and motion.quaternions.shape[0] >= F
-                and F > 0
-                and self._pelvis_orientations_are_informative(
-                    motion, pelvis_idx, F,
-                )
-                and not self._skip_source_root_quat_lock(motion)
-            ):
-                qs = Q.ensure_continuous(
-                    Q.normalize(
-                        np.asarray(
-                            motion.quaternions[:F, pelvis_idx],
-                            dtype=np.float64,
-                        )
+        # Attach the continuous source pelvis quaternion on every frame (see
+        # :meth:`prepare_scene_targets` for when it is withheld).
+        quats = scene_targets.source_root_quat_xyzw
+        if quats is not None:
+            for f in range(min(len(targets), quats.shape[0])):
+                pq = quats[f]
+                if float(np.linalg.norm(pq)) > 1e-9:
+                    targets[f].source_root_quat_xyzw = (
+                        float(pq[0]),
+                        float(pq[1]),
+                        float(pq[2]),
+                        float(pq[3]),
                     )
-                )
-                for f in range(F):
-                    pq = qs[f]
-                    if float(np.linalg.norm(pq)) > 1e-9:
-                        targets[f].source_root_quat_xyzw = (
-                            float(pq[0]),
-                            float(pq[1]),
-                            float(pq[2]),
-                            float(pq[3]),
-                        )
-        except Exception:
-            pass
 
-        return targets, robot_links, z_min, smpl_scale, robot_points
+        return (targets, robot_links, z_min, smpl_scale, robot_points), scene_targets
 
     @staticmethod
     def _pelvis_orientations_are_informative(
@@ -782,9 +929,14 @@ class InteractionMeshPipeline:
         )
         if qs.ndim != 2 or qs.shape[0] == 0 or qs.shape[1] != 4:
             return False
-        identity = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
-        # Same threshold as the scaler's position-only heading probe.
-        return float(np.abs(qs - identity[None, :]).max()) >= 0.01
+        from hhtools.retarget.interaction_mesh.mpc_loop import (
+            IDENTITY_QUAT_TOLERANCE,
+            quat_deviation_from_identity,
+        )
+
+        # Same threshold as the scaler's position-only heading probe; ``q`` and ``-q`` are one
+        # rotation, so a clip of ``(0, 0, 0, -1)`` is as uninformative as ``(0, 0, 0, 1)``.
+        return float(quat_deviation_from_identity(qs).max()) >= IDENTITY_QUAT_TOLERANCE
 
     @staticmethod
     def _skip_source_root_quat_lock(motion: Motion) -> bool:
@@ -1197,8 +1349,10 @@ class InteractionMeshPipeline:
             op *= smpl_scale
             obj_positions.append(op)
 
+            # ``extents`` are metres (the viewer draws them as is); ``ob.scale`` converts raw
+            # mesh vertices and must not be applied again (0.01 on OmniContact meshes).
             ext = np.asarray(ob.extents, dtype=np.float32).reshape(3)
-            ext = ext * float(ob.scale) * float(smpl_scale)
+            ext = ext * float(smpl_scale)
             local = sample_axis_aligned_box(self.cfg.object_surface_samples, ext)
             F = int(op.shape[0])
             pts = np.zeros((F, local.shape[0], 3), dtype=np.float32)
@@ -1260,7 +1414,7 @@ class InteractionMeshPipeline:
         K = max(8, int(self.cfg.terrain_surface_samples))
 
         z_terrain = float(terrain_heightfield_z_offset_world(motion, z_min))
-        scaled_terrain = terrain.scaled(smpl_scale, z_offset=z_terrain)
+        scaled_terrain = self.scaled_terrain(motion, z_min, smpl_scale)
         nx, ny = int(scaled_terrain.shape[0]), int(scaled_terrain.shape[1])
         if nx < 2 or ny < 2:
             return None
@@ -1373,6 +1527,7 @@ class InteractionMeshPipeline:
 
         from hhtools.retarget.interaction_mesh.collision import (
             build_collision_model_with_hfield,
+            collision_ground_z,
         )
 
         urdf_path = getattr(self.robot.preset, "urdf_path", None)
@@ -1384,12 +1539,7 @@ class InteractionMeshPipeline:
             return None, None, []
         urdf_dir = Path(urdf_path).parent
 
-        terrain_robot = None
-        if motion.terrain is not None:
-            terrain_robot = motion.terrain.scaled(
-                smpl_scale,
-                z_offset=float(terrain_heightfield_z_offset_world(motion, z_min)),
-            )
+        terrain_robot = self.scaled_terrain(motion, z_min, smpl_scale)
 
         try:
             coll_model, tmp_files = build_collision_model_with_hfield(
@@ -1398,7 +1548,7 @@ class InteractionMeshPipeline:
                 terrain_robot,
                 base_xml=base_xml,
                 add_ground=True,
-                ground_z=0.0,
+                ground_z=collision_ground_z(terrain_robot),
             )
         except Exception as exc:
             _log.error(
@@ -1427,6 +1577,9 @@ class InteractionMeshPipeline:
         )
         from hhtools.retarget.retarget_result import RetargetedMotion
 
+        # Terrain without a height somewhere is made finite once, here, before grounding, the
+        # Laplacian anchors, the collision scene and the Z-snap read it.
+        motion = self._with_finite_terrain(motion)
         scene = MujocoScene.from_robot(self.robot)
         mj = scene.model
 
@@ -1434,7 +1587,10 @@ class InteractionMeshPipeline:
             if progress_callback is not None:
                 progress_callback("precompute", cur, tot)
 
-        targets, robot_links, z_min, smpl_scale, robot_points = self.precompute_laplacian_targets(
+        (
+            (targets, robot_links, z_min, smpl_scale, robot_points),
+            scene_targets,
+        ) = self._precompute_laplacian_targets_with_scene(
             motion, mj_model=mj, progress_callback=_pre_cb,
         )
 
@@ -1559,22 +1715,6 @@ class InteractionMeshPipeline:
                             out_s[t, c] = (1.0 - b) * out_s[t, c] + b * out_s[t - 1, c]
                     joint_q = out_s
 
-        # ---- Diagnostic: per-clip alignment quality vs. yellow-skeleton ----
-        # Measures the residual between every retargeted robot
-        # contact-point world position and its scaled-source target
-        # (i.e. the yellow-overlay landmark it was supposed to hit).
-        # This is the same quantity the user complains about when
-        # they say "the robot doesn't track the yellow skeleton" —
-        # logging it explicitly turns "feels off" into "12 cm at the
-        # left wrist", which is far easier to debug.  Cheap (one
-        # ``mj_forward`` per frame in the pre-existing collision
-        # model) and only runs once per clip, so the cost is
-        # negligible relative to the SQP itself.
-        align_summary = self._summarise_alignment_quality(
-            traj, targets, robot_points,
-            mj_model=coll_model if coll_model is not None else mj,
-        )
-
         # ---- Z-snap to terrain ----------------------------------
         # The SQP only enforces ``foot ≥ terrain`` via hard non-
         # penetration; nothing pulls the foot **down** to actually
@@ -1582,51 +1722,69 @@ class InteractionMeshPipeline:
         # genuinely airborne for some frames may end the entire
         # retargeted trajectory floating a few centimetres above
         # the heightfield even at frames where contact was clearly
-        # intended.  Per the user spec, the lowest foot point over
-        # the **whole** clip should sit exactly on the heightfield
-        # (gap = 0); anything above that "floor offset" is removed
-        # in a single global Z translation that preserves all
-        # relative motion (jumps, stairs, terrain following).
+        # intended.  A clip whose feet clear the terrain in every
+        # frame is therefore lowered in one global Z translation
+        # until its lowest foot point touches the terrain, which
+        # preserves all relative motion (jumps, stairs, terrain
+        # following).
         #
-        # We re-use the SAME collision model that the SQP just
-        # solved against — so foot geoms and the heightfield
-        # exist in a single MuJoCo scene at the right scale — but
-        # measure the gap **geometrically** (foot OBB lowest Z vs
-        # bilinear-interp terrain Z at that XY) rather than via
-        # ``mj_geomDistance``.  The latter returns ambiguous deep-
-        # penetration depths for any foot pose that intersects the
-        # hfield solid (a known MuJoCo limitation for non-convex
-        # primitives), which would falsely report the entire clip
-        # as "in penetration" and disable the snap.  The OBB-Z vs
-        # bilinear-Z formulation is what the user wrote in their
-        # spec ("足端最低点和跑酷地形之间的距离") and is robust
-        # against constraint slack at SQP termination.
+        # The clip is never lifted.  Contact or penetration in any
+        # frame means the solver already put the feet on the
+        # terrain; a toe grazing a box side in one frame would
+        # otherwise lift every other frame off the ground.
+        #
+        # The gap is measured geometrically on the SQP's collision
+        # model rather than with ``mj_geomDistance`` (ambiguous for
+        # deep hfield penetration): every foot collision point
+        # (convex-hull vertex or primitive surface sample) against
+        # the terrain read as columns, at that point's own XY.  See
+        # :mod:`~hhtools.retarget.interaction_mesh.terrain_clearance`.
         floor_offset = 0.0
         signed_min_gap = float("nan")
         used_terrain_snap = False
         if coll_model is not None and motion.terrain is not None:
-            terrain_robot = motion.terrain.scaled(
-                float(smpl_scale),
-                z_offset=float(terrain_heightfield_z_offset_world(motion, z_min)),
+            from hhtools.retarget.interaction_mesh.collision import collision_ground_z
+            from hhtools.retarget.interaction_mesh.terrain_clearance import (
+                foot_terrain_clearance,
+                terrain_snap_offset,
             )
-            signed_min_gap = self._terrain_signed_min_gap_geom(
+
+            terrain_robot = self.scaled_terrain(motion, z_min, smpl_scale)
+            # Same ground plane as the collision scene the SQP solved against.
+            clearance = foot_terrain_clearance(
                 coll_model, coll_data, joint_q, terrain_robot,
+                floor_z=collision_ground_z(terrain_robot),
             )
-            # Bidirectional: float → push down; penetrate → lift up, so the
-            # clip-wide minimum foot↔terrain gap is exactly 0.
-            floor_offset = float(signed_min_gap) if np.isfinite(signed_min_gap) else 0.0
+            signed_min_gap = clearance.min_signed_distance
+            floor_offset = terrain_snap_offset(
+                signed_min_gap, clearance.min_vertical_clearance,
+            )
             used_terrain_snap = True
-            if abs(floor_offset) > 1e-4:
+            if floor_offset > 0.0:
                 joint_q = joint_q.copy()
                 joint_q[:, 2] -= np.float32(floor_offset)
                 _log.info(
-                    "Z-snap: Δz=%+.4fm so the lowest foot point during the "
-                    "trajectory touches the terrain (was gap %+.4fm)",
+                    "Z-snap: lowered the clip by %.4fm so its lowest foot point "
+                    "touches the terrain (feet clear in every frame, min gap %+.4fm)",
                     floor_offset,
                     signed_min_gap,
                 )
-        elif bool(getattr(self.cfg, "clip_floor_snap", True)):
+            elif np.isfinite(signed_min_gap):
+                _log.info(
+                    "Z-snap: not applied; the feet touch or penetrate the terrain "
+                    "(min signed gap %+.4fm at frame %d)",
+                    signed_min_gap,
+                    int(np.argmin(clearance.signed_distance)),
+                )
+            else:
+                _log.warning(
+                    "Z-snap: not applied; foot-terrain clearance could not be measured "
+                    "in every frame (no foot collision geoms, or non-finite poses)",
+                )
+        elif motion.terrain is None and bool(getattr(self.cfg, "clip_floor_snap", True)):
             # Flat-ground clips (LAFAN, etc.): no heightfield — snap sole to z=0.
+            # A terrain clip whose clearance could not be measured (no collision
+            # model) keeps its root height: z = 0 is not its floor.
             from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor
 
             joint_q, floor_offset = snap_joint_q_clip_floor(
@@ -1635,6 +1793,31 @@ class InteractionMeshPipeline:
                 root_coord_count=7,
                 ground_z=0.0,
             )
+
+        from hhtools.robot.retarget_profile import apply_upper_body_roll_narrowing_post_ik
+
+        joint_q = apply_upper_body_roll_narrowing_post_ik(
+            joint_q,
+            dof_names,
+            self.robot.preset,
+            root_coord_count=7,
+            robot_model=self.robot,
+        )
+
+        # ---- Diagnostic: per-clip alignment quality vs. the solver / source targets ----
+        # Residual between every robot contact-point world position and (a) its solver target
+        # (the scaled source landmark, foot targets moved out of the terrain when the projection
+        # ran) and (b) the scaled source before that projection (``alignment_source_*``).  It is
+        # measured on the *returned* motion (after the terrain snap, foot clamps and
+        # post-processing), converted back to MuJoCo qpos, so it describes what the user gets.
+        # Cheap (one ``mj_forward`` per sampled frame), runs once per clip.
+        align_model = coll_model if coll_model is not None else mj
+        align_summary = self._summarise_alignment_quality(
+            unpack_joint_q_csv(align_model, dof_names, joint_q),
+            targets, robot_points,
+            mj_model=align_model,
+            source_positions=scene_targets.source_positions,
+        )
 
         fallback_reasons: list[str] = []
         if self.cfg.enable_collision and used_collision_mode == "none":
@@ -1670,6 +1853,10 @@ class InteractionMeshPipeline:
                 else float("nan")
             ),
             "terrain_floor_offset": float(floor_offset),
+            # The SQP collided with the terrain, so the root height is absolute in its frame.
+            "terrain_grounded": bool(used_terrain_snap),
+            # The interaction objects are part of the scene the Laplacian targets are built in.
+            "objects_grounded": bool(getattr(motion, "objects", None)),
             "terrain_signed_min_gap": float(signed_min_gap),
             "clip_floor_snap_m": float(floor_offset) if not used_terrain_snap else 0.0,
             "position_weight": float(self.cfg.position_weight),
@@ -1678,6 +1865,9 @@ class InteractionMeshPipeline:
             "alignment_pelvis_m": align_summary["pelvis_m"],
             "alignment_wrist_m": align_summary["wrist_m"],
             "alignment_ankle_m": align_summary["ankle_m"],
+            "alignment_source_mean_m": align_summary["source_mean_m"],
+            "alignment_source_max_m": align_summary["source_max_m"],
+            "foot_target_projection": scene_targets.foot_target_projection,
             "execution_provenance": {
                 "backend": "interaction_mesh",
                 "device": "cpu",
@@ -1694,16 +1884,6 @@ class InteractionMeshPipeline:
             "osqp_fallback_count": execution_diagnostics["osqp_fallback_count"],
         }
 
-        from hhtools.robot.retarget_profile import apply_upper_body_roll_narrowing_post_ik
-
-        joint_q = apply_upper_body_roll_narrowing_post_ik(
-            joint_q,
-            dof_names,
-            self.robot.preset,
-            root_coord_count=7,
-            robot_model=self.robot,
-        )
-
         return RetargetedMotion(
             name=motion.name or "interaction_mesh",
             joint_q=joint_q,
@@ -1715,20 +1895,24 @@ class InteractionMeshPipeline:
 
     @staticmethod
     def _summarise_alignment_quality(
-        traj: NDArray[np.float64],
+        traj: NDArray[np.float64],  # MuJoCo qpos per frame (F, nq)
         targets,
         robot_points,
         *,
         mj_model,
+        source_positions: NDArray | None = None,
     ) -> dict[str, float]:
         """Mean/max world-space residual between robot points and targets.
 
         Diagnostic only — the SQP has already converged, so this just
         replays each frame's qpos through MuJoCo's forward kinematics
         and compares ``robot_points[i]`` world position against
-        ``targets[f].source_vertices[i]`` (which is the **same**
-        scaled-source landmark that the yellow overlay renders for
-        that joint).  Logged at ``info`` level so the user can see
+        ``targets[f].source_vertices[i]`` (the solver target: the scaled-source
+        landmark, with foot targets moved out of the terrain when that ran).
+        ``source_positions`` (``(F, P, 3)``, the scaled source before the foot
+        projection, i.e. what the yellow overlay renders) adds the
+        ``source_mean_m`` / ``source_max_m`` residuals; without it they equal
+        ``mean_m`` / ``max_m``.  Logged at ``info`` level so the user can see
         "is the robot tracking the yellow skeleton" directly without
         running an external script.
         """
@@ -1739,6 +1923,7 @@ class InteractionMeshPipeline:
                 "mean_m": float("nan"), "max_m": float("nan"),
                 "pelvis_m": float("nan"), "wrist_m": float("nan"),
                 "ankle_m": float("nan"),
+                "source_mean_m": float("nan"), "source_max_m": float("nan"),
             }
         nh = int(targets[0].n_human_vertices)
         F = int(traj.shape[0])
@@ -1760,6 +1945,10 @@ class InteractionMeshPipeline:
             body_ids.append(int(bid))
         d = mujoco.MjData(mj_model)
         all_err = np.zeros((len(sample_idx), nh), dtype=np.float64)
+        src_err = np.zeros_like(all_err)
+        src = None
+        if source_positions is not None:
+            src = np.asarray(source_positions, dtype=np.float64)
         for row_i, f in enumerate(sample_idx):
             f = int(f)
             target_pos = np.asarray(
@@ -1774,6 +1963,11 @@ class InteractionMeshPipeline:
                 off = np.asarray(robot_points[i].local_offset, dtype=np.float64).reshape(3)
                 p_w = d.xpos[bid].astype(np.float64) + R @ off
                 all_err[row_i, i] = float(np.linalg.norm(p_w - target_pos[i]))
+                src_err[row_i, i] = (
+                    float(np.linalg.norm(p_w - src[f, i]))
+                    if src is not None
+                    else all_err[row_i, i]
+                )
         # Per-semantic subsets so we can spot which body region drifts.
         wrist_idx = [i for i, p in enumerate(robot_points[:nh]) if "wrist" in str(p.semantic).lower()]
         ankle_idx = [i for i, p in enumerate(robot_points[:nh]) if "ankle" in str(p.semantic).lower()]
@@ -1783,149 +1977,19 @@ class InteractionMeshPipeline:
             "pelvis_m": float(all_err[:, 0].mean()) if nh > 0 else float("nan"),
             "wrist_m": float(all_err[:, wrist_idx].mean()) if wrist_idx else float("nan"),
             "ankle_m": float(all_err[:, ankle_idx].mean()) if ankle_idx else float("nan"),
+            "source_mean_m": float(src_err.mean()),
+            "source_max_m": float(src_err.max()),
         }
         _log.info(
-            "Yellow-skeleton alignment: mean %.3fm  max %.3fm  "
-            "(pelvis %.3fm, wrist %.3fm, ankle %.3fm) — "
-            "sampled %d/%d frames, n_points=%d",
+            "Alignment of the returned motion, solver targets: mean %.3fm  max %.3fm  "
+            "(pelvis %.3fm, wrist %.3fm, ankle %.3fm); source (pre-projection) targets: "
+            "mean %.3fm  max %.3fm — sampled %d/%d frames, n_points=%d",
             out["mean_m"], out["max_m"],
             out["pelvis_m"], out["wrist_m"], out["ankle_m"],
+            out["source_mean_m"], out["source_max_m"],
             len(sample_idx), F, nh,
         )
         return out
 
-    @staticmethod
-    def _terrain_signed_min_gap_geom(
-        coll_model,
-        coll_data,
-        joint_q: NDArray[np.float32],
-        terrain_robot: TerrainHeightfield,
-    ) -> float:
-        """Signed minimum foot-OBB-bottom ↔ terrain-elevation gap.
 
-        For every frame and every foot **body** (URDF link whose
-        name contains ``"foot"``, ``"ankle"`` or ``"toe"``) we:
-
-        1. Compute the body's world XY from ``data.xpos``.
-        2. Query the heightfield's bilinearly-interpolated elevation
-           at that XY — this is "the terrain the foot is standing on".
-        3. Compute the lowest world-Z point reachable by any
-           collidable geom rigidly attached to that body.  We use
-           the OBB closed-form ``z_min = xpos.z − Σ |R[2,i]| · h_i``
-           where ``R`` is ``geom_xmat`` and ``h`` is the local AABB
-           half-extents from ``geom_aabb`` — exact for boxes/spheres
-           and for mesh geoms whose AABB is precomputed by MuJoCo.
-        4. Track the minimum of ``z_min − terrain_z`` over the
-           whole clip.
-
-        Querying terrain at the *body* XY (rather than at every OBB
-        corner XY) is what the user's "foot point vs terrain"
-        requirement captures: we don't want the lowest corner to
-        sample a different stair next to the foot's standing
-        location, which would falsely report metres of "penetration"
-        because the OBB corner happens to sit over a tall box.
-
-        Returns the signed minimum gap; negative values mean some
-        frame already shows the foot sole sitting below the
-        heightfield (constraint slack at SQP termination) and the
-        caller is responsible for clamping to ``≥ 0`` before using
-        it as a Z-snap offset.
-
-        Frames whose foot XY falls outside the heightfield extent
-        are skipped — the source clip likely has the actor stepping
-        off the hfield's footprint and the gap there isn't well
-        defined.
-        """
-        import mujoco
-
-        # Group collidable geoms by foot body so we can reduce
-        # "lowest world-Z" per body × frame.
-        foot_body_to_geoms: dict[int, list[int]] = {}
-        for g in range(coll_model.ngeom):
-            if int(coll_model.geom_contype[g]) == 0 and int(coll_model.geom_conaffinity[g]) == 0:
-                continue
-            bid = int(coll_model.geom_bodyid[g])
-            bname = (mujoco.mj_id2name(coll_model, mujoco.mjtObj.mjOBJ_BODY, bid) or "").lower()
-            if any(tag in bname for tag in ("foot", "ankle", "toe")):
-                foot_body_to_geoms.setdefault(bid, []).append(g)
-        if not foot_body_to_geoms:
-            return 0.0
-
-        actuated_qadr: list[int] = []
-        for j in range(coll_model.njnt):
-            jt = int(coll_model.jnt_type[j])
-            if jt in (int(mujoco.mjtJoint.mjJNT_HINGE),
-                      int(mujoco.mjtJoint.mjJNT_SLIDE)):
-                actuated_qadr.append(int(coll_model.jnt_qposadr[j]))
-
-        nx, ny = terrain_robot.hf.shape
-        min_x = float(terrain_robot.min_point[0])
-        min_y = float(terrain_robot.min_point[1])
-        dx = float(terrain_robot.dx)
-        ext_x = (nx - 1) * dx
-        ext_y = (ny - 1) * dx
-        hf = terrain_robot.hf.astype(np.float64, copy=False)
-
-        def hf_at(x: float, y: float) -> float | None:
-            if x < min_x or x > min_x + ext_x or y < min_y or y > min_y + ext_y:
-                return None
-            fx = (x - min_x) / dx
-            fy = (y - min_y) / dx
-            i0 = int(np.clip(int(fx), 0, nx - 2))
-            j0 = int(np.clip(int(fy), 0, ny - 2))
-            tx = fx - i0
-            ty = fy - j0
-            h00 = float(hf[i0, j0]); h10 = float(hf[i0 + 1, j0])
-            h01 = float(hf[i0, j0 + 1]); h11 = float(hf[i0 + 1, j0 + 1])
-            return ((1 - tx) * (1 - ty) * h00 + tx * (1 - ty) * h10
-                    + (1 - tx) * ty * h01 + tx * ty * h11)
-
-        F = int(joint_q.shape[0])
-        min_gap = float("inf")
-        for f in range(F):
-            row = joint_q[f]
-            coll_data.qpos[:3] = row[:3]
-            coll_data.qpos[3] = float(row[6])
-            coll_data.qpos[4] = float(row[3])
-            coll_data.qpos[5] = float(row[4])
-            coll_data.qpos[6] = float(row[5])
-            for k, qadr in enumerate(actuated_qadr):
-                coll_data.qpos[qadr] = float(row[7 + k])
-            mujoco.mj_forward(coll_model, coll_data)
-            for bid, geoms in foot_body_to_geoms.items():
-                # Body XY (= the foot's standing location).
-                bx, by, _ = coll_data.xpos[bid]
-                h_terrain = hf_at(float(bx), float(by))
-                if h_terrain is None:
-                    continue
-                # Lowest reachable world-Z over all collidable geoms
-                # rigidly attached to this foot body.  Closed-form
-                # OBB minimum-Z: z_c − Σ |R[2,i]| · h_i.  Includes
-                # the AABB centre offset ``ab[:3]`` projected onto
-                # world Z so spheres / capsules whose local centres
-                # are non-zero don't drift up.
-                z_lowest = float("inf")
-                for g in geoms:
-                    cw_z = float(coll_data.geom_xpos[g, 2])
-                    R = np.asarray(
-                        coll_data.geom_xmat[g], dtype=np.float64,
-                    ).reshape(3, 3)
-                    ab = np.asarray(
-                        coll_model.geom_aabb[g], dtype=np.float64,
-                    )
-                    centre_z = float(R[2] @ ab[:3])
-                    half_z = float(np.abs(R[2]) @ ab[3:])
-                    z_geom = cw_z + centre_z - half_z
-                    if z_geom < z_lowest:
-                        z_lowest = z_geom
-                if not np.isfinite(z_lowest):
-                    continue
-                gap = z_lowest - h_terrain
-                if gap < min_gap:
-                    min_gap = gap
-        if not np.isfinite(min_gap):
-            return float("nan")
-        return float(min_gap)
-
-
-__all__ = ["InteractionMeshPipeline", "InteractionMeshPipelineConfig"]
+__all__ = ["InteractionMeshPipeline", "InteractionMeshPipelineConfig", "SceneTargets"]

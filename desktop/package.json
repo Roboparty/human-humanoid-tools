@@ -1,6 +1,6 @@
 {
   "name": "hhtools-desktop",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "private": true,
   "license": "Apache-2.0",
   "description": "Desktop GUI shell for human-humanoid-tools",
@@ -27,7 +27,7 @@
     "test": "vitest run --config vitest.config.ts",
     "test:e2e": "npm run build && playwright test --config playwright.config.ts",
     "dist:win": "npm run prepare:electron && npm run build && npm run prepare:runtime && npm run prepare:builtin && electron-builder --win nsis",
-    "dist:linux": "npm run prepare:electron && npm run build && npm run prepare:builtin && npm run prepare:bootstrap && electron-builder --linux deb --x64",
+    "dist:linux": "npm run prepare:electron && npm run build && npm run prepare:builtin && npm run prepare:bootstrap && electron-builder --linux deb --x64 --publish never",
     "dist:mac": "node scripts/check-mac-host.mjs && npm run prepare:electron && npm run build && npm run prepare:builtin && npm run prepare:bootstrap && electron-builder --mac dmg zip --arm64"
   },
   "devDependencies": {
@@ -165,7 +165,7 @@
         "libuuid1",
         "libsecret-1-0",
         "libgbm1",
-        "libasound2",
+        "libasound2t64 (>= 1.0.17) | libasound2 (>= 1.0.17)",
         "ca-certificates",
         "pkexec"
       ],

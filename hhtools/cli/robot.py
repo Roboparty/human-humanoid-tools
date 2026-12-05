@@ -7,6 +7,8 @@ Subcommands:
 * ``hhtools robot schema <name> [--out PATH]`` — write the CSV column header
   for retargeted trajectories.
 * ``hhtools robot add`` — wizard scaffold (placeholder until milestone M9).
+* ``hhtools robot frax-collision <name>`` — print or save the FRAX sphere
+  collision model.
 
 All commands route through :mod:`hhtools.robot.registry` so the CLI and the
 viewer see exactly the same preset list.
@@ -525,6 +527,141 @@ def scaffold(
                 f"[yellow]skipped[/] {result.yaml_path.name}  [dim]({result.actions[0]})[/]"
             )
     refresh()
+
+
+@app.command("calibrate")
+def calibrate_robot(
+    name: str = typer.Argument(..., help="Preset name (see `hhtools robot list`)."),
+    reference: list[str] | None = typer.Option(
+        None,
+        "--reference",
+        "-r",
+        help=(
+            "Reference skeleton(s) to calibrate (repeatable). "
+            "Defaults to all static references (smplx, smpl, gvhmr, soma_bvh, "
+            "lafan_bvh, mocap_bvh, xsens_mocap)."
+        ),
+    ),
+    only_existing: bool = typer.Option(
+        False,
+        "--only-existing",
+        help="Only check and repair calibration files that already exist for this robot.",
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force/--no-force",
+        help="Regenerate calibrations even when the existing file already passes validation.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Validate and report planned changes without modifying files.",
+    ),
+) -> None:
+    """Validate and auto-generate/repair geometric calibrations for a robot preset.
+
+    Existing invalid calibrations (e.g. saved at URDF zero pose with hanging
+    arms against a T-pose reference) are archived under ``.calibration-archive/``
+    before being replaced with a validated limit-constrained pose.
+    """
+    refresh()
+    preset = _get_preset(name)
+    if preset.urdf_path is None or not preset.urdf_path.is_file():
+        _console.print(f"[red]robot {name!r} has no URDF on disk[/]")
+        raise typer.Exit(code=1)
+
+    from hhtools.retarget.calibration.assistant import generate_default_calibrations
+
+    model = load_robot(preset, compile_mjcf=False)
+    policy = "force" if force else "missing_or_invalid"
+    results = generate_default_calibrations(
+        model,
+        references=reference,
+        existing_policy=policy,
+        only_existing=only_existing,
+        dry_run=dry_run,
+    )
+    if not results:
+        _console.print("[yellow]No matching calibration references to process.[/]")
+        return
+
+    table = Table(title=f"Calibration: {preset.name}", show_header=True)
+    table.add_column("Reference", style="cyan")
+    table.add_column("Previous")
+    table.add_column("Result")
+    table.add_column("Action")
+    table.add_column("Details", style="dim")
+
+    skipped_invalid = 0
+    for item in results:
+        prev = (
+            "—"
+            if item.previous_valid is None
+            else (
+                f"[green]valid ({item.previous_score:.2f})[/]"
+                if item.previous_valid
+                else f"[red]invalid ({item.previous_score:.2f})[/]"
+            )
+        )
+        curr = (
+            f"[green]valid ({item.score:.2f})[/]"
+            if item.valid
+            else f"[red]invalid ({item.score:.2f})[/]"
+        )
+        detail = ""
+        if item.alignment_errors:
+            detail = f"errors: {', '.join(item.alignment_errors)}"
+        elif item.archived_path is not None:
+            detail = f"archived -> {item.archived_path.name}"
+        elif item.path is not None:
+            detail = str(item.path)
+        table.add_row(item.reference, prev, curr, item.action, detail)
+        if item.action == "skipped_invalid":
+            skipped_invalid += 1
+
+    _console.print(table)
+    if skipped_invalid:
+        _console.print(
+            f"[yellow]{skipped_invalid} reference(s) could not reach valid geometric alignment "
+            "automatically; inspect in the Web calibration editor.[/]"
+        )
+
+
+@app.command("frax-collision")
+def frax_collision(
+    name: str = typer.Argument(..., help="Preset name (see `hhtools robot list`)."),
+    out: Path | None = typer.Option(
+        None,
+        "--out",
+        "-o",
+        help=(
+            "Write the YAML here.  Saving it as frax_collision.yaml in the robot "
+            "folder makes the FRAX backend use it instead of the automatic model."
+        ),
+    ),
+) -> None:
+    """Print (or save) the sphere collision model the FRAX backend uses for a robot."""
+    refresh()
+    preset = _get_preset(name)
+    if preset.urdf_path is None or not preset.urdf_path.is_file():
+        _console.print(f"[red]robot {name!r} has no URDF on disk[/]")
+        raise typer.Exit(code=1)
+    from hhtools.retarget.frax_backend.collision import (
+        collision_spec_for_robot,
+        dump_collision_spec,
+    )
+
+    spec = collision_spec_for_robot(load_robot(preset))
+    text = dump_collision_spec(spec)
+    if out is None:
+        typer.echo(text, nl=False)
+        return
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding="utf-8")
+    _console.print(
+        f"[green]wrote[/] {out}  [dim](source: {spec.source}, {spec.sphere_count} spheres, "
+        f"{len(spec.self_collision_pairs)} self-collision link pairs)[/]"
+    )
 
 
 # --------------------------------------------------------------------------- internals

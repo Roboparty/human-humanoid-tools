@@ -363,6 +363,171 @@ def test_job_history_survives_app_restart(tmp_path: Path, monkeypatch) -> None:
         assert config["request"]["source_path"].endswith("missing.csv")
 
 
+def test_cli_for_frax_h2r_job_selects_the_backend_without_ik_iterations(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    app = _create_test_app(tmp_path, monkeypatch)
+    source = tmp_path / "walk.npz"
+    source.write_bytes(b"test")
+    job = server_state.Job(
+        id="cli-frax-job",
+        kind="retarget",
+        request={
+            "source_path": str(source),
+            "robot": "unitree_g1",
+            "backend": "frax",
+            "reference": "smpl",
+            "human_height": 1.72,
+            "ik_iterations": 24,
+        },
+    )
+    with app.state.session_state.job_lock:
+        app.state.session_state.jobs[job.id] = job
+
+    with TestClient(app) as client:
+        cli = client.get(f"/api/job/{job.id}/cli").json()
+
+    assert cli["available"] is True
+    assert "hhtools retarget run" in cli["command"]
+    assert "--backend frax" in cli["command"]
+    assert "--ik-iterations" not in cli["command"]
+
+
+def test_cli_for_frax_scene_h2r_job_uses_the_frax_scene_solver_command(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    app = _create_test_app(tmp_path, monkeypatch)
+    source = tmp_path / "parkour_1.pkl"
+    source.write_bytes(b"test")
+    job = server_state.Job(
+        id="cli-frax-scene-job",
+        kind="retarget",
+        request={
+            "source_path": str(source),
+            "robot": "unitree_g1",
+            "backend": "frax",
+            "has_scene": True,
+            "reference": "smpl",
+            "human_height": 1.72,
+            "ik_iterations": 24,
+        },
+    )
+    with app.state.session_state.job_lock:
+        app.state.session_state.jobs[job.id] = job
+
+    with TestClient(app) as client:
+        cli = client.get(f"/api/job/{job.id}/cli").json()
+
+    assert cli["available"] is True
+    assert "hhtools retarget interaction-mesh run" in cli["command"]
+    assert "--solver frax" in cli["command"]
+    assert "--ik-iterations" not in cli["command"]
+
+
+def test_cli_for_interaction_mesh_h2r_job_explicitly_selects_osqp_solver(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    app = _create_test_app(tmp_path, monkeypatch)
+    source = tmp_path / "parkour_1.pkl"
+    source.write_bytes(b"test")
+    job = server_state.Job(
+        id="cli-im-scene-job",
+        kind="retarget",
+        request={
+            "source_path": str(source),
+            "robot": "unitree_g1",
+            "backend": "interaction_mesh",
+            "has_scene": True,
+            "reference": "smpl",
+            "human_height": 1.72,
+            "ik_iterations": 24,
+        },
+    )
+    with app.state.session_state.job_lock:
+        app.state.session_state.jobs[job.id] = job
+
+    with TestClient(app) as client:
+        cli = client.get(f"/api/job/{job.id}/cli").json()
+
+    assert cli["available"] is True
+    assert "hhtools retarget interaction-mesh run" in cli["command"]
+    assert "--solver osqp" in cli["command"]
+    assert "--solver frax" not in cli["command"]
+
+
+def test_r2r_retarget_route_does_not_poison_cached_robot_mjcf(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Deferred ``compile_mjcf=False`` robot cache entries upgrade on compiled access."""
+    from hhtools.robot import registry as robot_registry
+    from hhtools.web.server.routes import r2r as r2r_routes
+
+    robot_dir = tmp_path / "mini_robot"
+    robot_dir.mkdir()
+    (robot_dir / "mini.urdf").write_text(
+        '<?xml version="1.0"?>\n'
+        '<robot name="mini">'
+        '<link name="pelvis">'
+        '<inertial><origin xyz="0 0 0"/><mass value="1.0"/>'
+        '<inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>'
+        '<collision><geometry><box size="0.2 0.2 0.2"/></geometry></collision>'
+        "</link>"
+        '<link name="foot">'
+        '<inertial><origin xyz="0 0 0"/><mass value="0.5"/>'
+        '<inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>'
+        '<collision><geometry><box size="0.2 0.1 0.04"/></geometry></collision>'
+        "</link>"
+        '<joint name="hip_joint" type="revolute">'
+        '<parent link="pelvis"/><child link="foot"/>'
+        '<origin xyz="0 0 -0.4" rpy="0 0 0"/>'
+        '<axis xyz="0 1 0"/><limit lower="-1.5" upper="1.5" effort="50" velocity="10"/>'
+        "</joint>"
+        "</robot>\n",
+        encoding="utf-8",
+    )
+    (robot_dir / "robot.yaml").write_text(
+        "name: mini\n"
+        "urdf: mini.urdf\n"
+        "dof_order:\n  - hip_joint\n"
+        "ik_map:\n  hips: pelvis\n  left_ankle: foot\n",
+        encoding="utf-8",
+    )
+    preset = robot_registry.preset_from_dir(robot_dir)
+
+    app = _create_test_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(robot_registry, "get", lambda _name: preset)
+    monkeypatch.setattr(
+        r2r_routes,
+        "_build_r2r_calibration_session",
+        lambda tgt, _src: {"has_mjcf": tgt.mujoco_model is not None},
+    )
+
+    with TestClient(app) as client:
+        # Step 1: calibration/save calls _r2r_get_model(target, compile_mjcf=False)
+        save_resp = client.post(
+            "/api/r2r/calibration/save",
+            json={"target": preset.name, "source": preset.name, "joint_q": {"hip_joint": 0.0}},
+        )
+        assert save_resp.status_code == 200
+        cached = app.state.session_state.robots[preset.name]
+        assert cached.mujoco_model is None
+
+        # Step 2: calibration/session calls _r2r_get_model(target, compile_mjcf=True)
+        # and must upgrade the cached URDFRobotModel in place instead of reusing None.
+        sess_resp = client.post(
+            "/api/r2r/calibration/session",
+            json={"target": preset.name, "source": preset.name},
+        )
+        assert sess_resp.status_code == 200
+        assert sess_resp.json()["has_mjcf"] is True
+        assert app.state.session_state.robots[preset.name].mujoco_model is not None
+        assert app.state.session_state.robots[preset.name].mjcf_xml != ""
+
+
 def test_cli_and_config_download_for_source_backed_h2r_job(
     tmp_path: Path,
     monkeypatch,
@@ -517,3 +682,28 @@ def test_failed_only_replay_filters_batch_entries(
         assert config["parent_job_id"] == original.id
         assert config["spec"]["request"]["out_dir"] == "original_failed_retry"
         assert [entry["stem"] for entry in config["spec"]["request"]["entries"]] == ["second"]
+
+
+def test_solver_list_reports_frax_availability_from_dependency_probes(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from hhtools.services import capabilities
+
+    app = _create_test_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(capabilities, "_module_available", lambda name: name != "elastiqp")
+
+    with TestClient(app) as client:
+        solvers = {item["id"]: item for item in client.get("/api/solvers").json()["solvers"]}
+
+    assert set(solvers) == {"newton", "frax", "interaction_mesh"}
+    assert solvers["newton"]["available"] is True
+    assert solvers["frax"]["available"] is False
+    assert solvers["frax"]["experimental"] is False
+    assert solvers["frax"]["reason"] == "missing dependencies: elastiqp"
+    assert solvers["frax"]["categories"] == [
+        "plain_motion",
+        "robot_trajectory",
+        "object_interaction",
+        "terrain_scene",
+    ]

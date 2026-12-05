@@ -17,11 +17,23 @@ import type {
 import type { CalibrationJointWorld } from "@/stage/calibrationInteraction";
 import type { ExecutionProvenance } from "@/types/execution";
 
+export interface CalibrationValidation {
+  readonly valid: boolean;
+  readonly score: number;
+  readonly changed_joint_count: number;
+  readonly edge_errors_deg: Readonly<Record<string, number>>;
+  readonly near_limit_joints: readonly string[];
+  readonly alignment_errors: readonly string[];
+  readonly alignment_warnings: readonly string[];
+  readonly foot_height_delta_m?: number | null;
+}
+
 export interface CalibrationStatus {
   readonly calibrated: boolean;
   readonly bundled?: boolean;
   readonly path?: string | null;
   readonly joint_q?: Readonly<Record<string, number>> | null;
+  readonly validation?: CalibrationValidation | null;
 }
 
 export interface CalibrationJointLimit {
@@ -42,6 +54,7 @@ export interface CalibrationSession {
   readonly reference_name: string;
   readonly ground_offset_z: number;
   readonly has_saved_calibration: boolean;
+  readonly validation?: CalibrationValidation | null;
 }
 
 export interface CalibrationPose {
@@ -49,20 +62,12 @@ export interface CalibrationPose {
   readonly link_transforms: Readonly<Record<string, StageMatrix4>>;
   readonly joint_world: Readonly<Record<string, CalibrationJointWorld>>;
   readonly ground_offset_z: number;
+  readonly validation?: CalibrationValidation | null;
 }
 
 export interface CalibrationProposal {
   readonly joint_q: Readonly<Record<string, number>>;
-  readonly validation: {
-    readonly valid: boolean;
-    readonly score: number;
-    readonly changed_joint_count: number;
-    readonly edge_errors_deg: Readonly<Record<string, number>>;
-    readonly near_limit_joints: readonly string[];
-    readonly alignment_errors: readonly string[];
-    readonly alignment_warnings: readonly string[];
-    readonly foot_height_delta_m?: number | null;
-  };
+  readonly validation: CalibrationValidation;
 }
 
 export interface H2rScenePayload {
@@ -96,7 +101,7 @@ export interface RetargetRequest {
   readonly robot: string;
   readonly motion_token: string;
   readonly reference: string;
-  readonly backend: "newton" | "interaction_mesh";
+  readonly backend: "newton" | "interaction_mesh" | "frax";
   readonly retarget_fps?: number;
 }
 
@@ -177,9 +182,14 @@ export function saveCalibration(
     readonly reference: string;
     readonly joint_q: Readonly<Record<string, number>>;
     readonly motion_token?: string;
+    readonly allow_invalid?: boolean;
   },
   options: RequestOptions = {},
-): Promise<{ readonly ok: boolean; readonly path?: string }> {
+): Promise<{
+  readonly ok: boolean;
+  readonly path?: string;
+  readonly validation?: CalibrationValidation | null;
+}> {
   return jsonPost("/api/calibration/save", body, options);
 }
 
@@ -199,9 +209,21 @@ export function proposeCalibration(
 export function previewCalibrationPose(
   robot: string,
   jointQ: Readonly<Record<string, number>>,
-  options: RequestOptions = {},
+  options: RequestOptions & {
+    readonly reference?: string;
+    readonly motion_token?: string;
+  } = {},
 ): Promise<CalibrationPose> {
-  return jsonPost("/api/robot/fk_preview", { robot, joint_q: jointQ }, options);
+  return jsonPost(
+    "/api/robot/fk_preview",
+    {
+      robot,
+      joint_q: jointQ,
+      ...(options.reference ? { reference: options.reference } : {}),
+      ...(options.motion_token ? { motion_token: options.motion_token } : {}),
+    },
+    options,
+  );
 }
 
 export function loadScaledPreview(
