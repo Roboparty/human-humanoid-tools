@@ -647,6 +647,16 @@ def _pick_elbow(km: KinematicModel, side: str, wrist: str | None) -> str | None:
     if wrist is not None:
         ancestors = [l for l in elbows if l != wrist and km.is_ancestor(l, wrist)]
         if ancestors:
+            if km.has_non_degenerate_geometry:
+                wrist_pt = km.rest_point(wrist)
+                if wrist_pt is not None:
+                    separated = [
+                        name
+                        for name in ancestors
+                        if (pt := km.rest_point(name)) is None or math.dist(pt, wrist_pt) > 1e-3
+                    ]
+                    if separated:
+                        ancestors = separated
             return max(ancestors, key=lambda name: (km.depth(name), name))
     return max(elbows, key=lambda name: (km.depth(name), name))
 

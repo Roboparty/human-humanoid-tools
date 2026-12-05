@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import io
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -45,6 +46,15 @@ _EDGE_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("right_shin", "right_knee", "right_ankle", "right_leg"),
 )
 _REQUIRED_GROUPS = frozenset({"left_arm", "right_arm", "left_leg", "right_leg"})
+DEFAULT_STATIC_CALIBRATION_REFERENCES: tuple[str, ...] = (
+    "smplx",
+    "smpl",
+    "gvhmr",
+    "soma_bvh",
+    "lafan_bvh",
+    "mocap_bvh",
+    "xsens_mocap",
+)
 _GROUP_ENDPOINTS = {
     "left_arm": ("left_shoulder", "left_wrist"),
     "right_arm": ("right_shoulder", "right_wrist"),
@@ -648,8 +658,7 @@ def render_calibration_preview_png(
     ratios = [
         float(np.linalg.norm(robot[name]) / np.linalg.norm(human[name]))
         for name in common
-        if float(np.linalg.norm(human[name])) > 1e-6
-        and float(np.linalg.norm(robot[name])) > 1e-6
+        if float(np.linalg.norm(human[name])) > 1e-6 and float(np.linalg.norm(robot[name])) > 1e-6
     ]
     scale = float(np.median(ratios)) if ratios else 1.0
     human = {name: point * scale for name, point in human.items()}
@@ -713,9 +722,7 @@ def render_calibration_preview_png(
                 panel_left
                 + panel_width / 2
                 + (float(point[axis]) - horizontal_center) * scale_value,
-                panel_top
-                + panel_height / 2
-                - (float(point[2]) - vertical_center) * scale_value,
+                panel_top + panel_height / 2 - (float(point[2]) - vertical_center) * scale_value,
             )
 
         for _key, parent, child, _group in _EDGE_SPECS:
@@ -770,14 +777,223 @@ def render_calibration_preview_png(
     return output.getvalue()
 
 
+def serialize_calibration_assessment(assessment: CalibrationAssessment) -> dict[str, Any]:
+    """Serialize a :class:`CalibrationAssessment` into a JSON-friendly mapping."""
+
+    return {
+        "valid": assessment.valid,
+        "score": round(assessment.score, 6),
+        "changed_joint_count": assessment.changed_joint_count,
+        "edge_errors_deg": {
+            str(key): round(float(value), 2) for key, value in assessment.edge_errors_deg.items()
+        },
+        "near_limit_joints": list(assessment.near_limit_joints),
+        "alignment_errors": list(assessment.alignment_errors),
+        "alignment_warnings": list(assessment.alignment_warnings),
+        "foot_height_delta_m": assessment.foot_height_delta_m,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class CalibrationGenerationResult:
+    reference: str
+    action: Literal[
+        "saved",
+        "repaired",
+        "kept_valid",
+        "skipped_invalid",
+        "would_save",
+        "would_repair",
+    ]
+    valid: bool
+    score: float
+    previous_valid: bool | None = None
+    previous_score: float | None = None
+    path: Path | None = None
+    archived_path: Path | None = None
+    alignment_errors: tuple[str, ...] = ()
+
+
+def _archive_existing_calibration(existing_path: Path) -> Path:
+    data = existing_path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()[:12]
+    archive_dir = existing_path.parent / ".calibration-archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = archive_dir / f"{existing_path.stem}.{digest}{existing_path.suffix}"
+    if not archive_path.exists():
+        archive_path.write_bytes(data)
+    return archive_path
+
+
+def generate_default_calibrations(  # noqa: PLR0912, PLR0915 - orchestration across references
+    model: URDFRobotModel,
+    *,
+    references: Iterable[str] | None = None,
+    existing_policy: Literal["missing", "missing_or_invalid", "force"] = "missing_or_invalid",
+    only_existing: bool = False,
+    target_dir: Path | None = None,
+    archive_existing: bool = True,
+    prefer_user_overlay: bool = True,
+    dry_run: bool = False,
+    notes: str = "auto-generated validated default calibration",
+) -> list[CalibrationGenerationResult]:
+    """Generate and persist validated default calibrations for static references.
+
+    Only candidates passing :func:`assess_calibration_pose` (``valid=True``) are
+    written.  When repairing an invalid existing calibration file and
+    ``archive_existing`` is enabled, a copy of the prior file is preserved under
+    ``.calibration-archive/`` next to the replaced file.
+    """
+    from .calibration import (
+        RobotRetargetCalibration,
+        derive_calibration_params,
+        load_calibration,
+        normalize_calibration_reference,
+        resolve_preset_calibration_file,
+        save_calibration,
+        save_calibration_for_preset,
+    )
+
+    selected_refs: list[str] = []
+    for raw in references or DEFAULT_STATIC_CALIBRATION_REFERENCES:
+        canonical = normalize_calibration_reference(str(raw).strip())
+        if canonical == "glb" or not canonical:
+            continue
+        if canonical not in selected_refs:
+            selected_refs.append(canonical)
+
+    results: list[CalibrationGenerationResult] = []
+    for ref in selected_refs:
+        existing_path: Path | None = None
+        if target_dir is not None:
+            candidate_path = target_dir / f"retarget_calibration_{ref}.yaml"
+            if candidate_path.is_file():
+                existing_path = candidate_path
+        else:
+            existing_path = resolve_preset_calibration_file(model.preset, ref)
+
+        if only_existing and existing_path is None:
+            continue
+
+        previous_valid: bool | None = None
+        previous_score: float | None = None
+        if existing_path is not None:
+            try:
+                existing_cal = load_calibration(existing_path)
+                prev_assessment = assess_calibration_pose(
+                    model,
+                    ref,
+                    existing_cal.calibrated_joint_q,
+                )
+                previous_valid = prev_assessment.valid
+                previous_score = prev_assessment.score
+            except Exception:  # noqa: BLE001 - corrupt existing YAML counts as invalid
+                previous_valid = False
+                previous_score = 0.0
+
+            if existing_policy == "missing" or (
+                existing_policy == "missing_or_invalid" and previous_valid
+            ):
+                results.append(
+                    CalibrationGenerationResult(
+                        reference=ref,
+                        action="kept_valid",
+                        valid=bool(previous_valid),
+                        score=float(previous_score or 0.0),
+                        previous_valid=previous_valid,
+                        previous_score=previous_score,
+                        path=existing_path,
+                    )
+                )
+                continue
+
+        proposed_q, assessment = propose_calibration_pose(model, ref)
+        if not assessment.valid:
+            results.append(
+                CalibrationGenerationResult(
+                    reference=ref,
+                    action="skipped_invalid",
+                    valid=False,
+                    score=assessment.score,
+                    previous_valid=previous_valid,
+                    previous_score=previous_score,
+                    path=existing_path,
+                    alignment_errors=assessment.alignment_errors,
+                )
+            )
+            continue
+
+        replacing = existing_path is not None
+        if dry_run:
+            results.append(
+                CalibrationGenerationResult(
+                    reference=ref,
+                    action="would_repair" if replacing else "would_save",
+                    valid=True,
+                    score=assessment.score,
+                    previous_valid=previous_valid,
+                    previous_score=previous_score,
+                    path=existing_path,
+                    alignment_errors=assessment.alignment_errors,
+                )
+            )
+            continue
+
+        archived_path: Path | None = None
+        if replacing and archive_existing and existing_path is not None:
+            try:
+                archived_path = _archive_existing_calibration(existing_path)
+            except OSError:
+                archived_path = None
+
+        cal = RobotRetargetCalibration(
+            robot=model.preset.name,
+            reference=ref,
+            calibrated_joint_q=dict(proposed_q),
+            notes=notes,
+        )
+        derived = derive_calibration_params(cal, model)
+        if target_dir is not None:
+            saved_path = save_calibration(
+                cal,
+                target_dir / f"retarget_calibration_{ref}.yaml",
+                derived=derived,
+            )
+        else:
+            saved_path = save_calibration_for_preset(
+                cal,
+                model.preset,
+                derived=derived,
+                prefer_user_overlay=prefer_user_overlay,
+            )
+        results.append(
+            CalibrationGenerationResult(
+                reference=ref,
+                action="repaired" if replacing else "saved",
+                valid=True,
+                score=assessment.score,
+                previous_valid=previous_valid,
+                previous_score=previous_score,
+                path=saved_path,
+                archived_path=archived_path,
+                alignment_errors=assessment.alignment_errors,
+            )
+        )
+    return results
+
+
 __all__ = [
     "CALIBRATION_ALGORITHM",
     "CALIBRATION_PREVIEW_HEIGHT",
     "CALIBRATION_PREVIEW_WIDTH",
+    "DEFAULT_STATIC_CALIBRATION_REFERENCES",
     "R2R_CALIBRATION_ALGORITHM",
     "CalibrationAssessment",
+    "CalibrationGenerationResult",
     "assess_calibration_pose",
+    "generate_default_calibrations",
     "normalized_joint_q",
     "propose_calibration_pose",
     "render_calibration_preview_png",
+    "serialize_calibration_assessment",
 ]
