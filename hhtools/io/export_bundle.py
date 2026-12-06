@@ -195,16 +195,20 @@ def _bake_export_joint_q(
     """Bake viewer ``mesh_z_lift`` into robot ``root_z`` for CSV/PKL export.
 
     Not for a result the solver already placed in the scene's frame: grounded against its
-    terrain (``meta["terrain_grounded"]``) or solved around its interaction objects
-    (``meta["objects_grounded"]``).  Its root height is absolute in the frame the terrain and
-    object sidecars are exported in, and the playback lift, which rests the mesh sole on the
-    yellow overlay's foot *joint*, would move the robot by the height of that joint above the
-    sole: above the exported terrain, or away from the object it holds (4-5 cm on the
-    OmniContact carry clips).
+    terrain (``meta["terrain_grounded"]``), solved around its interaction objects
+    (``meta["objects_grounded"]``), or sole-grounded onto ``z = 0`` by an R2R pipeline
+    (``meta["sole_grounded"]``).  Its root height is already absolute in the export frame,
+    and re-aligning against a yellow overlay joint would shift the robot off the floor,
+    above the exported terrain, or away from the object it holds.
     """
+    from hhtools.core.grounding import SOLE_GROUNDED_META_KEY
     from hhtools.io.scene_serialize import bake_playback_mesh_z_lift_into_joint_q
 
-    grounded = meta.get("terrain_grounded") or meta.get("objects_grounded")
+    grounded = (
+        meta.get("terrain_grounded")
+        or meta.get("objects_grounded")
+        or meta.get(SOLE_GROUNDED_META_KEY)
+    )
     if model is None or not hasattr(model, "trimesh_scene") or grounded:
         return np.asarray(joint_q, dtype=np.float32), 0.0
 

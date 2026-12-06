@@ -14,14 +14,18 @@ See :func:`use_split_terrain_grounding`.
 
 from __future__ import annotations
 
+import logging
 import re
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import NDArray
 
 if TYPE_CHECKING:
     from hhtools.core.motion import Motion
+
+_log = logging.getLogger(__name__)
 
 # Meshmimic MoCap export tree (see ``hhtools.services.motion_library``).
 _SPLIT_GROUNDING_FOLDER_LABEL = "20260429_mocap"
@@ -38,6 +42,18 @@ _FOOT_NAME_RE = re.compile(
 #: is one sole thickness above the floor, and the skeleton carries no toe bone to
 #: reveal it.  Such producers measure their own contact plane and declare it here.
 SOURCE_FLOOR_META_KEY = "source_floor_z_world"
+
+#: ``RetargetedMotion.meta`` flag marking flat-ground R2R outputs whose target
+#: mesh soles were already planted on ``z = 0`` by the solver's clip-floor snap.
+SOLE_GROUNDED_META_KEY = "sole_grounded"
+
+#: ``Motion.meta`` key storing the source robot's rest sole depth below its
+#: ankle link origin (metres) so R2R solvers share one consistent ``d_src``.
+R2R_SOURCE_SOLE_THICKNESS_META_KEY = "robot_to_robot_source_sole_thickness_m"
+
+#: ``Motion.meta`` key storing the source robot's zero-pose hip-above-ankle
+#: height (metres) so upright contact gates scale with source robot stature.
+R2R_SOURCE_REST_LEG_HEIGHT_META_KEY = "robot_to_robot_source_rest_leg_height_m"
 
 
 def foot_contact_bone_indices(bone_names: tuple[str, ...]) -> NDArray[np.int64]:
@@ -331,7 +347,83 @@ def terrain_heightfield_z_offset_world(motion: "Motion", z_human_floor_m: float)
     return min(float(z_human_floor_m), float(np.min(terr.hf)))
 
 
+def resolve_r2r_scene_z_offsets(
+    source_motion: Any,
+    meta: Mapping[str, Any] | None = None,
+) -> tuple[float, float]:
+    """Return ``(z_offset_objects, z_offset_terrain)`` matching the R2R solver frame.
+
+    Prefers ``source_z_min`` / ``source_terrain_z_offset`` stamped by the scene
+    solver on ``meta`` so preview, export, and solver share one coordinate frame.
+    Falls back cleanly to :func:`declared_source_floor_z_world`,
+    :func:`human_source_floor_z_world`, and
+    :func:`terrain_heightfield_z_offset_world` when ``meta`` is absent.
+    """
+    m = meta if isinstance(meta, Mapping) else {}
+    z_offset: float | None = None
+    z_raw = m.get("source_z_min")
+    if z_raw is not None:
+        try:
+            val = float(z_raw)
+            if np.isfinite(val):
+                z_offset = val
+        except (TypeError, ValueError):
+            pass
+    if z_offset is None:
+        declared = declared_source_floor_z_world(source_motion)
+        if declared is not None:
+            z_offset = float(declared)
+        else:
+            pos = getattr(source_motion, "positions", None)
+            if pos is not None and np.asarray(pos).size > 0:
+                z_offset = float(human_source_floor_z_world(source_motion))
+            else:
+                z_offset = 0.0
+    if not np.isfinite(z_offset):
+        z_offset = 0.0
+
+    z_terrain_raw = m.get("source_terrain_z_offset")
+    if z_terrain_raw is not None:
+        try:
+            val = float(z_terrain_raw)
+            if np.isfinite(val):
+                return z_offset, val
+        except (TypeError, ValueError):
+            pass
+    if getattr(source_motion, "terrain", None) is not None:
+        z_terrain = float(terrain_heightfield_z_offset_world(source_motion, z_offset))
+        if np.isfinite(z_terrain):
+            return z_offset, z_terrain
+    return z_offset, z_offset
+
+
+def resolve_r2r_scene_scale(
+    scale_ratio: float,
+    meta: Mapping[str, Any] | None = None,
+) -> float:
+    """Return the uniform R2R scene scale, preferring solver ``meta['smpl_scale']``."""
+    ratio = float(scale_ratio)
+    if isinstance(meta, Mapping) and meta.get("smpl_scale") is not None:
+        try:
+            solved = float(meta["smpl_scale"])
+        except (TypeError, ValueError):
+            solved = float("nan")
+        if np.isfinite(solved) and solved > 0.0:
+            if ratio > 0.0 and abs(solved - ratio) / max(solved, 1e-6) > 0.01:
+                _log.warning(
+                    "R2R scene scale mismatch: meta smpl_scale=%.5f vs scale_ratio=%.5f; "
+                    "using solver smpl_scale",
+                    solved,
+                    ratio,
+                )
+            return solved
+    return ratio
+
+
 __all__ = [
+    "R2R_SOURCE_REST_LEG_HEIGHT_META_KEY",
+    "R2R_SOURCE_SOLE_THICKNESS_META_KEY",
+    "SOLE_GROUNDED_META_KEY",
     "SOURCE_FLOOR_META_KEY",
     "clip_floor_z_in_positions",
     "declared_source_floor_z_world",
@@ -341,6 +433,8 @@ __all__ = [
     "motion_has_upright_stance",
     "parc_ms_shares_human_terrain_z",
     "preferred_floor_contact_bone_indices",
+    "resolve_r2r_scene_scale",
+    "resolve_r2r_scene_z_offsets",
     "retarget_source_floor_z_world",
     "terrain_heightfield_z_offset_world",
     "use_split_terrain_grounding",

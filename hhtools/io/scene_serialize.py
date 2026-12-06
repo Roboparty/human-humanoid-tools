@@ -775,6 +775,7 @@ def serialize_robot_trajectory(
     ground_follow: bool = False,
     preserve_absolute_z: bool = False,
     yellow_align: str = "sole",
+    allow_playback_lift: bool = True,
 ):
     """Per-frame root transform + DOF values + per-link world transforms.
 
@@ -814,15 +815,22 @@ def serialize_robot_trajectory(
     # When foot-follow is off, compute the grounding lift ONCE at the first
     # played frame and reuse it for all frames (same helper as CSV/PKL bake).
     const_lift = 0.0
-    # A result the solver already placed in the scene's frame (grounded on its
-    # terrain / around its objects) is shown as solved, exactly as the export
-    # writes it: a lift onto the yellow overlay's foot joint would move it off
-    # the terrain or the object it holds.
+    # A result the solver already placed in the world frame (grounded on its
+    # terrain, around its objects, or sole-grounded on z=0 by R2R) is shown as
+    # solved, exactly as the export writes it: lifting it onto a yellow overlay
+    # joint would move it off the floor, the terrain, or the object it holds.
+    from hhtools.core.grounding import SOLE_GROUNDED_META_KEY
+
     meta = getattr(retargeted, "meta", None) or {}
-    scene_grounded = bool(meta.get("terrain_grounded") or meta.get("objects_grounded"))
-    if scene_grounded:
+    solver_grounded = bool(
+        meta.get("terrain_grounded")
+        or meta.get("objects_grounded")
+        or meta.get(SOLE_GROUNDED_META_KEY)
+    )
+    skip_lift = solver_grounded or not bool(allow_playback_lift)
+    if skip_lift:
         ground_follow = False
-    if not ground_follow and not scene_grounded and len(idx) > 0:
+    if not ground_follow and not skip_lift and len(idx) > 0:
         const_lift = constant_playback_mesh_z_lift(
             model,
             retargeted,

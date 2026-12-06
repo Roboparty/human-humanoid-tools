@@ -267,6 +267,10 @@ class InteractionMeshPipelineConfig:
     # geometric heightfield Z-snap; this covers LAFAN-style flat floors.
     # Independent of ``post_mpc_foot_clamps``.
     clip_floor_snap: bool = True
+    # Use :func:`~hhtools.retarget.clip_ground_snap.robust_floor_z_from_samples`
+    # when snapping flat-ground clips.  Defaults ``False`` for H2R parity; R2R
+    # enables it explicitly.
+    clip_floor_snap_robust: bool = False
     # Post-MPC hip abduction spread when solved foot meshes interpenetrate or
     # ankles cross (same mesh-gated clamp as NewtonBasic).  Position-only
     # MPC has a near-zero gradient on ``hip_yaw`` / laterality when left and

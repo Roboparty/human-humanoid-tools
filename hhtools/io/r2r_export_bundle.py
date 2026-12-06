@@ -13,11 +13,17 @@ from __future__ import annotations
 import logging
 import pickle
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from hhtools.core.grounding import (
+    SOLE_GROUNDED_META_KEY,
+    resolve_r2r_scene_scale,
+    resolve_r2r_scene_z_offsets,
+)
 from hhtools.io.export_bundle import (
     _bake_export_joint_q,
     _robot_pkl_blob,
@@ -28,27 +34,7 @@ from hhtools.io.export_bundle import (
 )
 
 _log = logging.getLogger(__name__)
-
-
-def _r2r_scaled_source_foot_z(source_motion, ratio: float) -> float | None:
-    """Lowest source ankle/foot Z after the same uniform scale as the yellow overlay."""
-    from hhtools.io.scene_serialize import _scaled_overlay_foot_z
-
-    hierarchy = getattr(source_motion, "hierarchy", None)
-    names = list(getattr(hierarchy, "bone_names", []) or [])
-    positions = np.asarray(getattr(source_motion, "positions", None), dtype=np.float64)
-    if not names or positions.ndim != 3 or positions.shape[0] == 0:
-        return None
-    from hhtools.core.grounding import retarget_source_floor_z_world
-
-    z_min = float(retarget_source_floor_z_world(source_motion))
-    scaled = np.asarray(positions[:1], dtype=np.float32).copy()
-    scaled[:, :, 2] -= np.float32(z_min)
-    scaled *= float(ratio)
-    return _scaled_overlay_foot_z(
-        {"bone_names": names, "positions": scaled.tolist()},
-        0,
-    )
+_R2R_DEFAULT_UPLOAD_PROFILE = "mimic"
 
 
 def resolve_r2r_source_clip_dir(entry: dict[str, Any]) -> Path | None:
@@ -99,6 +85,34 @@ def clip_has_export_scene(clip_dir: Path, *, stem: str, profile: str = "") -> bo
     return False
 
 
+def r2r_entry_has_scene(
+    entry: Mapping[str, Any] | None,
+    *,
+    source_motion: Any = None,
+    stem: str = "",
+    profile: str = "",
+    fallback_dir: Path | None = None,
+) -> bool:
+    """Unified scene-presence predicate shared by R2R web preview, agent preview, and export."""
+    from hhtools.core.anatomy import motion_has_interaction_scene
+
+    if source_motion is not None and motion_has_interaction_scene(source_motion):
+        return True
+    e = dict(entry) if isinstance(entry, Mapping) else {}
+    if bool(e.get("has_scene")):
+        return True
+    clip_dir = resolve_r2r_source_clip_dir(e)
+    if clip_dir is None and fallback_dir is not None:
+        cand = Path(fallback_dir)
+        if cand.is_dir():
+            clip_dir = cand
+    if clip_dir is None:
+        return False
+    eff_stem = sanitize_export_stem(stem or str(e.get("stem") or "r2r"))
+    eff_profile = str(profile or e.get("upload_profile") or _R2R_DEFAULT_UPLOAD_PROFILE)
+    return clip_has_export_scene(clip_dir, stem=eff_stem, profile=eff_profile)
+
+
 def _terrain_src_path(clip_dir: Path, stem: str) -> Path | None:
     clip_dir = Path(clip_dir)
     cand = clip_dir / f"{stem}_terrain.obj"
@@ -108,7 +122,13 @@ def _terrain_src_path(clip_dir: Path, stem: str) -> Path | None:
     return hits[0] if hits else None
 
 
-def _export_scaled_terrain_obj(src: Path, dst: Path, ratio: float) -> bool:
+def _export_scaled_terrain_obj(
+    src: Path,
+    dst: Path,
+    ratio: float,
+    *,
+    z_offset: float = 0.0,
+) -> bool:
     try:
         import trimesh
 
@@ -116,6 +136,9 @@ def _export_scaled_terrain_obj(src: Path, dst: Path, ratio: float) -> bool:
         verts = np.asarray(loaded.vertices, dtype=np.float64)
         if verts.size == 0:
             return False
+        verts = verts.copy()
+        if z_offset != 0.0:
+            verts[:, 2] -= float(z_offset)
         loaded.vertices = (verts * float(ratio)).astype(np.float32)
         dst.parent.mkdir(parents=True, exist_ok=True)
         loaded.export(str(dst))
@@ -153,6 +176,7 @@ def _write_r2r_object_tracks(
     source_clip_dir: Path,
     *,
     ratio: float,
+    z_offset: float = 0.0,
     sample_rate: float,
     num_frames: int,
     fmt: str,
@@ -165,7 +189,10 @@ def _write_r2r_object_tracks(
         ob = _load_object_track_csv(src_csv)
         if ob is None:
             continue
-        positions = np.asarray(ob["positions"], dtype=np.float32) * np.float32(ratio)
+        positions = np.asarray(ob["positions"], dtype=np.float32).copy()
+        if z_offset != 0.0:
+            positions[:, 2] -= np.float32(z_offset)
+        positions *= np.float32(ratio)
         quat_xyzw = np.asarray(ob["quaternions"], dtype=np.float32)
         positions, quat_xyzw = _align_track_frames(positions, quat_xyzw, int(num_frames))
         extents = np.asarray(ob["extents"], dtype=np.float32) * np.float32(ratio)
@@ -200,12 +227,13 @@ def _copy_r2r_scene_meshes(
     stem: str,
     *,
     ratio: float,
+    z_terrain: float = 0.0,
 ) -> list[str]:
     copied: list[str] = []
     terrain_src = _terrain_src_path(source_clip_dir, stem)
     if terrain_src is not None:
         dst = clip_dir / f"{stem}_terrain.obj"
-        if _export_scaled_terrain_obj(terrain_src, dst, ratio):
+        if _export_scaled_terrain_obj(terrain_src, dst, ratio, z_offset=z_terrain):
             copied.append(dst.name)
 
     mesh_srcs: list[Path] = []
@@ -281,12 +309,17 @@ def write_r2r_export_bundle(
     source_path = entry.get("source_path")
     source_clip_dir = resolve_r2r_source_clip_dir(entry) or out_root
     profile = str(entry.get("upload_profile") or "")
-    has_scene = bool(entry.get("has_scene")) or clip_has_export_scene(
-        source_clip_dir, stem=stem, profile=profile,
+    has_scene = r2r_entry_has_scene(
+        entry,
+        source_motion=source_motion,
+        stem=stem,
+        profile=profile,
+        fallback_dir=source_clip_dir,
     )
 
     joint_q, sample_rate = resample_fn(retargeted, fps)
-    ratio = float(scene_scale_ratio)
+    meta = dict(getattr(retargeted, "meta", {}) or {})
+    ratio = resolve_r2r_scene_scale(float(scene_scale_ratio), meta)
 
     clip_dir = resolve_clip_export_dir(
         out_root, stem, source_path, has_scene=has_scene,
@@ -295,26 +328,34 @@ def write_r2r_export_bundle(
         shutil.rmtree(clip_dir, ignore_errors=True)
     clip_dir.mkdir(parents=True, exist_ok=True)
 
-    meta = dict(getattr(retargeted, "meta", {}) or {})
     meta["retarget_backend"] = "r2r"
     meta["r2r_scale_ratio"] = f"{ratio:.6f}"
-    has_terrain = (
-        getattr(source_motion, "terrain", None) is not None
-        or _terrain_src_path(Path(source_clip_dir), stem) is not None
+    # ``yellow_foot_z`` is retained in the signature for call-site compatibility.
+    # R2R solvers ground the target robot on its own mesh soles (or scene
+    # frame) directly; lifting onto a scaled source ankle height floats or sinks
+    # cross-stature target soles whenever foot thicknesses differ.
+    if yellow_foot_z is not None:
+        _log.debug(
+            "r2r export ignoring deprecated yellow_foot_z=%.4f (using solver/sole grounding)",
+            float(yellow_foot_z),
+        )
+    grounded = bool(
+        meta.get("terrain_grounded")
+        or meta.get("objects_grounded")
+        or meta.get(SOLE_GROUNDED_META_KEY)
     )
-    if yellow_foot_z is None and not has_terrain:
-        yellow_foot_z = _r2r_scaled_source_foot_z(source_motion, ratio)
-
-    joint_q, playback_lift = _bake_export_joint_q(
-        target_model,
-        retargeted,
-        joint_q,
-        source_motion,
-        meta,
-        yellow_foot_z=yellow_foot_z,
-        preserve_absolute_z=has_terrain,
-        yellow_align="ankle",
-    )
+    if has_scene and not grounded:
+        playback_lift = 0.0
+    else:
+        joint_q, playback_lift = _bake_export_joint_q(
+            target_model,
+            retargeted,
+            joint_q,
+            source_motion,
+            meta,
+            yellow_foot_z=None,
+            preserve_absolute_z=False,
+        )
     if abs(playback_lift) > 1e-12:
         meta["playback_mesh_z_lift"] = f"{playback_lift:.6f}"
     ret2 = dataclasses.replace(
@@ -350,17 +391,23 @@ def write_r2r_export_bundle(
     object_tracks: list[str] = []
     mesh_names: list[str] = []
     if has_scene:
+        z_offset, z_terrain = resolve_r2r_scene_z_offsets(source_motion, meta)
         object_tracks = _write_r2r_object_tracks(
             clip_dir,
             source_clip_dir,
             ratio=ratio,
+            z_offset=z_offset,
             sample_rate=sample_rate,
             num_frames=int(joint_q.shape[0]),
             fmt=fmt,
             csv_header=csv_header,
         )
         mesh_names = _copy_r2r_scene_meshes(
-            clip_dir, source_clip_dir, stem, ratio=ratio,
+            clip_dir,
+            source_clip_dir,
+            stem,
+            ratio=ratio,
+            z_terrain=z_terrain,
         )
 
     if not has_scene:

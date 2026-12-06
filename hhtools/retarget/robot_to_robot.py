@@ -35,16 +35,22 @@ import math
 import os
 import re
 import tempfile
+import warnings
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import numpy as np
 from numpy.typing import NDArray
 
 from hhtools.core.grounding import (
+    R2R_SOURCE_REST_LEG_HEIGHT_META_KEY,
+    R2R_SOURCE_SOLE_THICKNESS_META_KEY,
+    SOLE_GROUNDED_META_KEY,
     SOURCE_FLOOR_META_KEY,
+    declared_source_floor_z_world,
     foot_floor_z_in_positions,
+    preferred_floor_contact_bone_indices,
 )
 from hhtools.core.hierarchy import Hierarchy
 from hhtools.core.math import quaternion as Q
@@ -216,10 +222,13 @@ def build_source_reference_pose(source_model: URDFRobotModel) -> HumanReferenceP
     the calibration math indexes directly by canonical name.  Positions are
     hips-relative, matching the human reference convention.
     """
+    from hhtools.robot.foot_geometry import snapshot_configuration
+
     ik_pairs = _ik_map_pairs(source_model)
-    saved = source_model.zero_configuration()
+    saved = snapshot_configuration(source_model)
+    zero_cfg = source_model.zero_configuration()
     try:
-        link_tx = _collect_link_transforms_at_q(source_model, saved)
+        link_tx = _collect_link_transforms_at_q(source_model, zero_cfg)
     finally:
         source_model.apply_configuration(saved)
     kp = _canonical_keypoints(link_tx, ik_pairs)
@@ -239,7 +248,7 @@ def build_source_reference_pose(source_model: URDFRobotModel) -> HumanReferenceP
     from hhtools.robot.standing_height import estimate_robot_standing_height
 
     try:
-        height = float(estimate_robot_standing_height(source_model, saved))
+        height = float(estimate_robot_standing_height(source_model, zero_cfg))
     except Exception:
         height = 0.0
     if not np.isfinite(height) or height < 0.5:
@@ -283,8 +292,16 @@ def source_trajectory_to_motion(
         )
 
     from hhtools.retarget.clip_ground_snap import (
-        _foot_link_parts,
-        _frame_min_foot_world_z,
+        UPRIGHT_ROOT_ABOVE_SOLE_M,
+        foot_link_parts,
+        frame_min_foot_world_z,
+        robust_floor_z_from_samples,
+    )
+    from hhtools.robot.foot_geometry import (
+        pelvis_offset_in_link_frame,
+        robot_rest_hip_above_ankle_m,
+        robot_rest_sole_depth_m,
+        snapshot_configuration,
     )
 
     ik_pairs = _ik_map_pairs(source_model)
@@ -299,7 +316,7 @@ def source_trajectory_to_motion(
 
     # Determine the canonical joint set / hierarchy from frame 0 (stable across
     # frames since the ik_map is fixed).
-    saved = source_model.zero_configuration()
+    saved = snapshot_configuration(source_model)
     try:
         cfg0 = {n: float(joint_q[0, 7 + i]) for i, n in enumerate(dof_names) if n in model_dof}
         link_tx0 = _collect_link_transforms_at_q(source_model, cfg0)
@@ -317,41 +334,75 @@ def source_trajectory_to_motion(
         # heuristics would read the ankle joints as the contact plane and bury
         # the source robot's soles by one foot thickness.  ``ik_map``-driven FK
         # already poses the model here, so measure the real sole plane in the
-        # same pass and declare it on the Motion.
-        foot_parts = _foot_link_parts(source_model)
-        sole_z_min: float | None = None
+        # same pass and declare it on the Motion.  Filter to upright frames and
+        # reject sparse shallow penetration outliers so brief prone/toe dips do
+        # not elevate the entire scaled skeleton and scene objects.
+        foot_parts = foot_link_parts(source_model)
+        pelvis_offset = pelvis_offset_in_link_frame(source_model) if foot_parts else None
+        sole_samples_all: list[tuple[int, float]] = []
+        sole_samples_upright: list[tuple[int, float]] = []
 
         for f in range(num_frames):
             cfg = {n: float(joint_q[f, 7 + i]) for i, n in enumerate(dof_names) if n in model_dof}
             link_tx = _collect_link_transforms_at_q(source_model, cfg)
-            kp = _canonical_keypoints(link_tx, ik_pairs, t_root=_root_matrix(joint_q[f]))
+            t_root = _root_matrix(joint_q[f])
+            kp = _canonical_keypoints(link_tx, ik_pairs, t_root=t_root)
             _augment_upper_chain(kp)
             for j, nm in enumerate(names):
                 p, q = kp.get(nm, (positions[f, j], quaternions[f, j]))
                 positions[f, j] = p
                 quaternions[f, j] = q
             if foot_parts:
-                sole_z = _frame_min_foot_world_z(
+                sole_z = frame_min_foot_world_z(
                     source_model,
                     joint_q[f, :7],
                     foot_parts=foot_parts,
                 )
-                if sole_z is not None and (sole_z_min is None or sole_z < sole_z_min):
-                    sole_z_min = float(sole_z)
+                if sole_z is not None and np.isfinite(sole_z):
+                    zf = float(sole_z)
+                    sole_samples_all.append((f, zf))
+                    upright_ref_z = float(joint_q[f, 2])
+                    if pelvis_offset is not None:
+                        upright_ref_z += float((t_root[:3, :3] @ pelvis_offset)[2])
+                    if upright_ref_z - zf >= float(UPRIGHT_ROOT_ABOVE_SOLE_M):
+                        sole_samples_upright.append((f, zf))
             if progress_callback is not None and (f == 0 or f == num_frames - 1 or f % 20 == 0):
                 progress_callback(f + 1, num_frames)
     finally:
         source_model.apply_configuration(saved)
 
     meta: dict[str, object] = {"robot_to_robot_source": source_model.preset.name}
-    if sole_z_min is not None:
+    rest_leg_h = robot_rest_hip_above_ankle_m(source_model)
+    if rest_leg_h is not None:
+        meta[R2R_SOURCE_REST_LEG_HEIGHT_META_KEY] = float(rest_leg_h)
+    ref_samples = sole_samples_upright if sole_samples_upright else sole_samples_all
+    sole_floor = (
+        robust_floor_z_from_samples([z for _, z in ref_samples])
+        if ref_samples
+        else None
+    )
+    if sole_floor is not None:
         # A sole can only ever sit below the ankles that carry it, so a reading
-        # above the ankle floor means the foot-mesh lookup produced garbage
-        # (corrupt geometry, unresolved scene node).  Fall back to the ankle
-        # heuristic rather than declaring a plane that would sink the clip.
-        ankle_floor = float(foot_floor_z_in_positions(positions, tuple(names)))
-        if sole_z_min <= ankle_floor + 1e-6:
-            meta[SOURCE_FLOOR_META_KEY] = sole_z_min
+        # above the matching ankle reference means the foot-mesh lookup produced
+        # garbage (corrupt geometry, unresolved scene node).  Evaluate the ankle
+        # reference on the exact same frames with the same translation-equivariant
+        # robust estimator so sparse dips cannot invalidate a valid sole plane.
+        foot_i = preferred_floor_contact_bone_indices(tuple(names))
+        ref_frames = np.asarray([f for f, _ in ref_samples], dtype=np.int64)
+        if foot_i.size >= 2:
+            ref_ankle_zs = positions[ref_frames][:, foot_i, 2].min(axis=1)
+        else:
+            ref_ankle_zs = positions[ref_frames, :, 2].min(axis=1)
+        ankle_floor = robust_floor_z_from_samples(ref_ankle_zs.tolist())
+        if ankle_floor is None:
+            ankle_floor = float(foot_floor_z_in_positions(positions, tuple(names)))
+        if sole_floor <= ankle_floor + 1e-6:
+            meta[SOURCE_FLOOR_META_KEY] = float(sole_floor)
+            # Zero-pose sole depth matches ``build_source_reference_pose`` (also
+            # zero-pose) and preserves intentional tiptoe/ankle-pitch elevation.
+            meta[R2R_SOURCE_SOLE_THICKNESS_META_KEY] = float(
+                robot_rest_sole_depth_m(source_model)
+            )
 
     return Motion(
         name=name,
@@ -1362,24 +1413,122 @@ def _build_scaler_config(
         build_scaler_config_soma_style,
     )
     from hhtools.retarget.newton_basic.rest_pose import rest_pose_from_reference
+    from hhtools.robot.foot_geometry import snapshot_configuration
 
-    ref = build_source_reference_pose(source_model)
-    rest_pose = rest_pose_from_reference(ref)
-    identity_map = {n: n for n in ref.joint_names}
-    cal = RobotRetargetCalibration(
-        robot=target_model.preset.name,
-        reference=f"robot_{source_model.preset.name}",  # type: ignore[arg-type]
-        calibrated_joint_q={str(k): float(v) for k, v in calibrated_joint_q.items()},
-        notes="robot-to-robot calibration",
-    )
-    cfg = build_scaler_config_soma_style(
-        cal,
-        target_model,
-        rest_pose,
-        src_to_canonical=identity_map,
-        reference_pose=ref,
-    )
+    saved_src = snapshot_configuration(source_model)
+    saved_tgt = snapshot_configuration(target_model)
+    try:
+        ref = build_source_reference_pose(source_model)
+        rest_pose = rest_pose_from_reference(ref)
+        identity_map = {n: n for n in ref.joint_names}
+        cal = RobotRetargetCalibration(
+            robot=target_model.preset.name,
+            reference=f"robot_{source_model.preset.name}",  # type: ignore[arg-type]
+            calibrated_joint_q={str(k): float(v) for k, v in calibrated_joint_q.items()},
+            notes="robot-to-robot calibration",
+        )
+        cfg = build_scaler_config_soma_style(
+            cal,
+            target_model,
+            rest_pose,
+            src_to_canonical=identity_map,
+            reference_pose=ref,
+        )
+    finally:
+        source_model.apply_configuration(saved_src)
+        target_model.apply_configuration(saved_tgt)
     return cfg, ref
+
+
+def _ensure_r2r_source_geometry_meta(
+    source_model: URDFRobotModel,
+    source_motion: Motion,
+) -> Motion:
+    """Ensure ``source_motion.meta`` carries consistent source sole/leg metrics.
+
+    Returns a shallow copy when keys are backfilled (never mutating the caller's
+    motion) so scaler calibration and Interaction-Mesh / FRAX-Scene share one
+    identical ``d_src`` and upright leg-height reference even on motions built
+    outside :func:`source_trajectory_to_motion`.
+    """
+    from hhtools.robot.foot_geometry import (
+        robot_rest_hip_above_ankle_m,
+        robot_rest_sole_depth_m,
+    )
+
+    raw_meta = getattr(source_motion, "meta", None)
+    meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    changed = False
+
+    if declared_source_floor_z_world(source_motion) is not None:
+        has_sole = False
+        if R2R_SOURCE_SOLE_THICKNESS_META_KEY in meta:
+            try:
+                val = float(meta[R2R_SOURCE_SOLE_THICKNESS_META_KEY])
+                has_sole = np.isfinite(val) and val >= 0.0
+            except (TypeError, ValueError):
+                has_sole = False
+        if not has_sole:
+            meta[R2R_SOURCE_SOLE_THICKNESS_META_KEY] = float(
+                robot_rest_sole_depth_m(source_model)
+            )
+            changed = True
+
+    has_leg_h = False
+    if R2R_SOURCE_REST_LEG_HEIGHT_META_KEY in meta:
+        try:
+            val = float(meta[R2R_SOURCE_REST_LEG_HEIGHT_META_KEY])
+            has_leg_h = np.isfinite(val) and val > 0.05
+        except (TypeError, ValueError):
+            has_leg_h = False
+    if not has_leg_h:
+        rest_leg_h = robot_rest_hip_above_ankle_m(source_model)
+        if rest_leg_h is not None:
+            meta[R2R_SOURCE_REST_LEG_HEIGHT_META_KEY] = float(rest_leg_h)
+            changed = True
+
+    return replace(source_motion, meta=meta) if changed else source_motion
+
+
+def _adjust_scaler_config_for_declared_sole_floor(
+    cfg,
+    source_model: URDFRobotModel,
+    source_motion: Motion,
+):
+    """Compensate ``cfg.root_z_offset`` when ``source_motion`` declares a sole floor.
+
+    ``build_scaler_config_soma_style`` computes ``root_z_offset`` against the
+    ankle-only reference skeleton.  When ``source_motion`` declares
+    :data:`SOURCE_FLOOR_META_KEY`, runtime floor normalization leaves standing
+    source pelvis heights ``d_src`` higher than the ankle floor, so flat-IK
+    targets float by ``+d_src`` unless ``root_z_offset`` subtracts
+    ``d_src * scale_root``.  When the source motion does *not* declare a sole
+    floor, ``cfg`` is returned untouched so ankle-grounded motions never sink.
+    """
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+    from hhtools.robot.foot_geometry import robot_rest_sole_depth_m
+
+    if not isinstance(cfg, ScalerConfig) or declared_source_floor_z_world(source_motion) is None:
+        return cfg
+
+    meta = getattr(source_motion, "meta", None)
+    d_src: float | None = None
+    if isinstance(meta, Mapping) and R2R_SOURCE_SOLE_THICKNESS_META_KEY in meta:
+        try:
+            val = float(meta[R2R_SOURCE_SOLE_THICKNESS_META_KEY])
+            if np.isfinite(val) and val >= 0.0:
+                d_src = val
+        except (TypeError, ValueError):
+            d_src = None
+    if d_src is None:
+        d_src = robot_rest_sole_depth_m(source_model)
+    if d_src <= 0.0:
+        return cfg
+    scale_root = float(cfg.joint_scales.get(cfg.root_joint, 1.0))
+    return replace(
+        cfg,
+        root_z_offset=float(cfg.root_z_offset) - d_src * scale_root,
+    )
 
 
 def _lowest_canonical_foot_z(
@@ -1417,17 +1566,20 @@ def align_retargeted_ankles_to_scaled_source(
     *,
     frame_index: int = 0,
 ) -> RetargetedMotion:
-    """Constant root-Z shift so target ankles match the scaled source overlay feet.
+    """Deprecated opt-in root-Z shift matching target ankles to the yellow overlay.
 
-    Clip-floor-snap plants the **target mesh sole** on ``z=0``.  The yellow
-    overlay uses source ankle keypoints after the declared sole-plane scale, so
-    those sit a sole-thickness above the ground.  Planting the mesh on the
-    overlay ankles (or snapping the overlay down to the mesh) leaves the robot
-    floating above the yellow skeleton.  This undoes that offset without a
-    second IK pass.
+    .. deprecated::
+        :func:`retarget_robot_to_robot` now grounds target soles directly on
+        ``z = 0`` (or the scaled scene frame).  Forcing target ankle height to
+        ``source_ankle * ratio`` floats or sinks cross-stature target soles
+        whenever source and target foot thicknesses do not scale identically.
     """
-    from dataclasses import replace
-
+    warnings.warn(
+        "align_retargeted_ankles_to_scaled_source is deprecated; R2R now grounds "
+        "directly on target soles instead of matching scaled source ankles.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     from hhtools.core.anatomy import motion_has_interaction_scene
 
     if motion_has_interaction_scene(source_motion):
@@ -1488,6 +1640,40 @@ def align_retargeted_ankles_to_scaled_source(
     meta = dict(getattr(retargeted, "meta", {}) or {})
     meta["r2r_yellow_ankle_align_m"] = float(delta)
     return replace(retargeted, joint_q=out, meta=meta)
+
+
+def _mark_r2r_sole_grounded(
+    retargeted: RetargetedMotion,
+    source_motion: Motion,
+) -> RetargetedMotion:
+    """Stamp ``meta["sole_grounded"] = True`` on flat-ground R2R solver outputs.
+
+    Every flat-ground R2R solver already plants the target robot's real mesh
+    soles on ``z = 0`` (recording ``clip_floor_snap_m``).  Marking that state
+    explicitly lets viewer serialization and CSV/PKL export preserve the
+    solver's exact grounding instead of lifting the robot onto a scaled source
+    ankle height.
+    """
+    from dataclasses import replace
+
+    q = getattr(retargeted, "joint_q", None)
+    meta = getattr(retargeted, "meta", None)
+    if (
+        getattr(source_motion, "terrain", None) is not None
+        or q is None
+        or not isinstance(meta, Mapping)
+    ):
+        return retargeted
+    q_arr = np.asarray(q)
+    if (
+        q_arr.ndim != 2
+        or q_arr.shape[0] == 0
+        or meta.get("terrain_grounded")
+        or meta.get("objects_grounded")
+        or meta.get("clip_floor_snap_applied") is not True
+    ):
+        return retargeted
+    return replace(retargeted, meta={**meta, SOLE_GROUNDED_META_KEY: True})
 
 
 def r2r_scene_scale_ratio(
@@ -1553,7 +1739,9 @@ def retarget_robot_to_robot(
     :func:`~hhtools.io.r2r_scene.attach_r2r_clip_scene_to_motion`) make
     ``"frax"`` run the FRAX scene solver and ``"interaction_mesh"`` the MPC.
     """
+    effective_motion = _ensure_r2r_source_geometry_meta(source_model, source_motion)
     cfg, ref = _build_scaler_config(source_model, target_model, calibrated_joint_q)
+    cfg = _adjust_scaler_config_for_declared_sole_floor(cfg, source_model, effective_motion)
     reference_key = f"robot_{source_model.preset.name}"
     identity_map = {n: n for n in ref.joint_names}
     if not backend:
@@ -1563,13 +1751,14 @@ def retarget_robot_to_robot(
     backend = backend.strip().lower()
 
     if backend == "frax" and (
-        source_motion.terrain is not None or bool(source_motion.objects)
+        effective_motion.terrain is not None or bool(effective_motion.objects)
     ):
         from hhtools.retarget.frax_backend import FraxScenePipeline
+        from hhtools.retarget.interaction_mesh.config import InteractionMeshPipelineConfig
         from hhtools.retarget.newton_basic.scaler import HumanToRobotScaler
 
         scaler = HumanToRobotScaler(
-            source_motion.hierarchy,
+            effective_motion.hierarchy,
             cfg,
             human_height=float(ref.height_m),
         )
@@ -1590,19 +1779,12 @@ def retarget_robot_to_robot(
                 done = 0.97 * tot
             progress_callback(max(0, min(tot - 1, int(round(done)))), tot)
 
-        ret = FraxScenePipeline(target_model, scaler).run(
-            source_motion, progress_callback=_scene_cb
-        )
-        # Same ankle realignment as the interaction-mesh branch: a no-op for clips
-        # with a real interaction scene (the scene solver grounds the robot on the
-        # terrain / objects itself), kept for the prop-less edge case.
-        return align_retargeted_ankles_to_scaled_source(
+        ret = FraxScenePipeline(
             target_model,
-            source_model,
-            source_motion,
-            ret,
-            calibrated_joint_q,
-        )
+            scaler,
+            front_config=InteractionMeshPipelineConfig(clip_floor_snap_robust=True),
+        ).run(effective_motion, progress_callback=_scene_cb)
+        return _mark_r2r_sole_grounded(ret, effective_motion)
 
     if backend == "interaction_mesh":
         from hhtools.retarget.interaction_mesh.config import InteractionMeshPipelineConfig
@@ -1610,14 +1792,14 @@ def retarget_robot_to_robot(
         from hhtools.retarget.newton_basic.scaler import HumanToRobotScaler
 
         scaler = HumanToRobotScaler(
-            source_motion.hierarchy,
+            effective_motion.hierarchy,
             cfg,
             human_height=float(ref.height_m),
         )
         pipe = InteractionMeshPipeline(
             robot=target_model,
             scaler=scaler,
-            cfg=InteractionMeshPipelineConfig(),
+            cfg=InteractionMeshPipelineConfig(clip_floor_snap_robust=True),
         )
 
         def _im_cb(stage: str, cur: int, tot: int) -> None:
@@ -1633,9 +1815,9 @@ def retarget_robot_to_robot(
 
         try:
             try:
-                ret = pipe.run(source_motion, progress_callback=_im_cb)
+                ret = pipe.run(effective_motion, progress_callback=_im_cb)
             except TypeError:
-                ret = pipe.run(source_motion)
+                ret = pipe.run(effective_motion)
         except ModuleNotFoundError as err:
             if "osqp" in str(err).lower():
                 raise ValueError(
@@ -1644,13 +1826,7 @@ def retarget_robot_to_robot(
                     "`uv sync --extra web`)."
                 ) from err
             raise
-        return align_retargeted_ankles_to_scaled_source(
-            target_model,
-            source_model,
-            source_motion,
-            ret,
-            calibrated_joint_q,
-        )
+        return _mark_r2r_sole_grounded(ret, effective_motion)
 
     from hhtools.robot.retarget_profile import (
         build_feet_stabilizer_config,
@@ -1662,10 +1838,13 @@ def retarget_robot_to_robot(
         reference_key,
         model=target_model,
     )
-    pipeline_cfg = build_pipeline_config_for_preset(
-        target_model.preset,
-        reference_key,
-        ik_iterations=ik_iterations,
+    pipeline_cfg = replace(
+        build_pipeline_config_for_preset(
+            target_model.preset,
+            reference_key,
+            ik_iterations=ik_iterations,
+        ),
+        clip_floor_snap_robust=True,
     )
     if backend == "frax":
         from hhtools.retarget.frax_backend import FraxPipeline
@@ -1693,13 +1872,7 @@ def retarget_robot_to_robot(
             configure_warp=False,
         )
     try:
-        ret = pipeline.run(source_motion, progress_callback=progress_callback)
+        ret = pipeline.run(effective_motion, progress_callback=progress_callback)
     except TypeError:
-        ret = pipeline.run(source_motion)
-    return align_retargeted_ankles_to_scaled_source(
-        target_model,
-        source_model,
-        source_motion,
-        ret,
-        calibrated_joint_q,
-    )
+        ret = pipeline.run(effective_motion)
+    return _mark_r2r_sole_grounded(ret, effective_motion)

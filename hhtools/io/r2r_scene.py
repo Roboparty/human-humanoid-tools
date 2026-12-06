@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import csv
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -289,13 +289,15 @@ def compute_r2r_target_scaled_scene(
     robot_path: Path,
     num_frames: int,
     framerate: float,
+    retargeted_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Scale source-robot terrain/objects for target-robot web preview.
 
-    Uses the same uniform ``ratio`` as the yellow overlay and
-    :func:`~hhtools.io.r2r_export_bundle.write_r2r_export_bundle`.
+    Uses the same uniform ``ratio`` and floor normalization as the R2R scene
+    solvers and :func:`~hhtools.io.r2r_export_bundle.write_r2r_export_bundle`.
     """
 
+    from hhtools.core.grounding import resolve_r2r_scene_scale, resolve_r2r_scene_z_offsets
     from hhtools.io.scene_serialize import _serialize_terrain
 
     scene_motion = attach_r2r_clip_scene_to_motion(
@@ -308,7 +310,8 @@ def compute_r2r_target_scaled_scene(
     if scene_motion.terrain is None and not scene_motion.objects:
         return None
 
-    ratio = float(scale_ratio)
+    ratio = resolve_r2r_scene_scale(scale_ratio, retargeted_meta)
+    z_min, z_terrain = resolve_r2r_scene_z_offsets(scene_motion, retargeted_meta)
     idx = _downsample_scene_frames(int(num_frames))
     payload: dict[str, Any] = {
         "scale_ratio": round(ratio, 5),
@@ -319,8 +322,12 @@ def compute_r2r_target_scaled_scene(
     }
 
     for i, ob in enumerate(scene_motion.objects):
+        ob_pos = np.asarray(ob.positions, dtype=np.float32).copy()
+        if z_min != 0.0:
+            ob_pos[:, 2] -= np.float32(z_min)
+        ob_pos *= np.float32(ratio)
         pos, quat = _align_track_frames(
-            np.asarray(ob.positions, dtype=np.float32) * np.float32(ratio),
+            ob_pos,
             np.asarray(ob.quaternions, dtype=np.float32),
             int(num_frames),
         )
@@ -337,7 +344,9 @@ def compute_r2r_target_scaled_scene(
         )
 
     if scene_motion.terrain is not None:
-        payload["terrain"] = _serialize_terrain(scene_motion.terrain.scaled(ratio))
+        payload["terrain"] = _serialize_terrain(
+            scene_motion.terrain.scaled(ratio, z_offset=z_terrain)
+        )
 
     return payload
 

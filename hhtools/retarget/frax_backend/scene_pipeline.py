@@ -1228,7 +1228,7 @@ class FraxScenePipeline:
         compilation) once that has started; the solve of the bundled clips
         takes a few seconds.
         """
-        from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor
+        from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor_with_status
         from hhtools.robot.retarget_profile import apply_upper_body_roll_narrowing_post_ik
 
         def stage(name: str, done: int, total: int) -> None:
@@ -1560,11 +1560,17 @@ class FraxScenePipeline:
                 )
                 signed_min_gap = min(signed_min_gap, th_gap)
         clip_floor_snap = 0.0
+        clip_floor_snap_applied = False
         if terrain is None and self.front.cfg.clip_floor_snap:
             unsnapped = joint_q
-            joint_q, clip_floor_snap = snap_joint_q_clip_floor(
-                self.robot, joint_q, root_coord_count=7, ground_z=0.0
+            joint_q, clip_floor_snap, measured = snap_joint_q_clip_floor_with_status(
+                self.robot,
+                joint_q,
+                root_coord_count=7,
+                ground_z=0.0,
+                robust=bool(getattr(self.front.cfg, "clip_floor_snap_robust", False)),
             )
+            reduced = False
             if object_gap_per_frame is not None and clip_floor_snap != 0.0:
                 # The snap must not create or deepen object penetration.
                 clip_floor_snap, reduced = _limit_root_shift(
@@ -1577,6 +1583,7 @@ class FraxScenePipeline:
                     )
                     joint_q = np.array(unsnapped, dtype=np.float32, copy=True)
                     joint_q[:, 2] -= np.float32(clip_floor_snap)
+            clip_floor_snap_applied = bool(measured and not reduced)
             floor_offset = clip_floor_snap
         object_min_gap = float("nan")
         if object_gap_per_frame is not None:
@@ -1613,6 +1620,7 @@ class FraxScenePipeline:
             "objects_grounded": "objects" in solver.constraints,
             "object_signed_min_gap": object_min_gap,
             "clip_floor_snap_m": float(clip_floor_snap),
+            "clip_floor_snap_applied": bool(clip_floor_snap_applied),
             "alignment_mean_m": float(err.mean()),
             "alignment_max_m": float(err.max()),
             "alignment_pelvis_m": group_mean("pelvis", "hips"),

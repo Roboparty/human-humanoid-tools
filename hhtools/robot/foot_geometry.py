@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -23,7 +24,11 @@ __all__ = [
     "pelvis_offset_in_link_frame",
     "quat_xyzw_to_rotmat",
     "resolve_leg_abduction_joints",
+    "robot_rest_hip_above_ankle_m",
+    "robot_rest_sole_depth_m",
+    "robot_rest_sole_depths_by_side",
     "scene_min_mesh_z",
+    "snapshot_configuration",
     "clamp_joint_q_foot_lateral_clearance",
 ]
 
@@ -226,7 +231,7 @@ def foot_sole_points_in_ankle_frames(
     """
 
     ik = dict(model.preset.ik_map or {})
-    contact = dict(zip(("left", "right"), _foot_contact_links(model), strict=True))
+    contact = _foot_contact_link_map(model)
     model.apply_configuration(model.zero_configuration())
     scene = model.urdf.scene
     try:
@@ -274,6 +279,232 @@ def foot_sole_points_in_ankle_frames(
             pass
         out[side] = points
     return out
+
+
+def snapshot_configuration(model: URDFRobotModel) -> dict[str, float]:
+    """Capture ``model``'s current actuated joint angles for later restoration."""
+    urdf = getattr(model, "urdf", None)
+    names = getattr(urdf, "actuated_joint_names", None)
+    cfg = getattr(urdf, "cfg", None)
+    if names is not None and cfg is not None and len(names) == len(cfg):
+        return {str(n): float(v) for n, v in zip(names, cfg, strict=True)}
+    return model.zero_configuration()
+
+
+def _scene_foot_world_min_z(
+    model: URDFRobotModel,
+    scene: Any,
+    foot_link: str,
+    *,
+    use_visual_cache: bool,
+) -> float | None:
+    if scene is None:
+        return None
+    try:
+        parents = dict(scene.graph.transforms.parents)
+    except Exception:
+        parents = {}
+    parts = [
+        (node, scene.graph[node][1])
+        for node in scene.graph.nodes_geometry
+        if parents.get(node) == foot_link
+    ]
+    if not parts and use_visual_cache:
+        parts = list(_foot_mesh_node_parts(model, foot_link))
+    if not parts:
+        short = foot_link.replace("_link", "")
+        parts = [
+            (node, scene.graph[node][1])
+            for node in scene.graph.nodes_geometry
+            if foot_link in node or (short and short in node)
+        ]
+    min_z: float | None = None
+    for node, geom_name in parts:
+        if not geom_name:
+            continue
+        if use_visual_cache:
+            vertices = _cached_geom_vertices(model, geom_name)
+        else:
+            geom = scene.geometry.get(geom_name)
+            raw = getattr(geom, "vertices", None)
+            vertices = np.asarray(raw, dtype=np.float64) if raw is not None else None
+        if vertices is None or vertices.ndim != 2 or vertices.shape[0] == 0:
+            continue
+        mat = np.asarray(scene.graph.get(node)[0], dtype=np.float64)
+        z = float(
+            (
+                mat[2, 0] * vertices[:, 0]
+                + mat[2, 1] * vertices[:, 1]
+                + mat[2, 2] * vertices[:, 2]
+                + mat[2, 3]
+            ).min()
+        )
+        if np.isfinite(z) and (min_z is None or z < min_z):
+            min_z = z
+    return min_z
+
+
+def _urdf_link_collision_world_min_z(
+    model: URDFRobotModel,
+    foot_link: str,
+) -> float | None:
+    """Lowest world-Z of ``foot_link``'s URDF ``<collision>`` primitives."""
+    link_map = getattr(model.urdf, "link_map", None) or {}
+    link_obj = link_map.get(foot_link)
+    collisions = getattr(link_obj, "collisions", None) or ()
+    if not collisions:
+        return None
+    try:
+        link_T = np.asarray(model.urdf.get_transform(foot_link), dtype=np.float64)
+    except Exception:
+        return None
+    min_z: float | None = None
+    for col in collisions:
+        geom = getattr(col, "geometry", None)
+        if geom is None:
+            continue
+        origin = getattr(col, "origin", None)
+        T = link_T @ np.asarray(origin, dtype=np.float64) if origin is not None else link_T
+        z: float | None = None
+        if getattr(geom, "box", None) is not None and getattr(geom.box, "size", None) is not None:
+            half = 0.5 * np.asarray(geom.box.size, dtype=np.float64).reshape(3)
+            z = float(T[2, 3] - np.sum(np.abs(T[2, :3]) * half))
+        elif getattr(geom, "sphere", None) is not None:
+            z = float(T[2, 3] - abs(float(geom.sphere.radius)))
+        elif getattr(geom, "cylinder", None) is not None:
+            half_len = 0.5 * abs(float(geom.cylinder.length))
+            rad = abs(float(geom.cylinder.radius))
+            axis_z = abs(float(T[2, 2]))
+            rad_z = float(np.sqrt(max(0.0, 1.0 - axis_z * axis_z)))
+            z = float(T[2, 3] - half_len * axis_z - rad * rad_z)
+        if z is not None and np.isfinite(z) and (min_z is None or z < min_z):
+            min_z = z
+    return min_z
+
+
+def _foot_contact_link_map(model: URDFRobotModel) -> dict[str, str | None]:
+    """Defensive left/right contact-link map tolerating non-2-tuple returns."""
+    links = tuple(_foot_contact_links(model) or ())
+    return {
+        "left": links[0] if len(links) >= 1 else None,
+        "right": links[1] if len(links) >= 2 else None,
+    }
+
+
+def robot_rest_sole_depths_by_side(
+    model: URDFRobotModel,
+    joint_q: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    """World-Z vertical distance from each ``*_ankle`` link down to its foot sole.
+
+    Evaluates FK at ``joint_q`` (default: zero configuration), restores the
+    caller's prior joint configuration in ``finally``, prefers visual foot
+    meshes and falls back to collision meshes/primitives for collision-only URDFs.
+    """
+    if (
+        getattr(model, "urdf", None) is None
+        or not callable(getattr(model, "apply_configuration", None))
+        or not callable(getattr(model, "zero_configuration", None))
+    ):
+        return {}
+    ik = dict(getattr(getattr(model, "preset", None), "ik_map", None) or {})
+    saved = snapshot_configuration(model)
+    pose = dict(joint_q) if joint_q is not None else model.zero_configuration()
+    out: dict[str, float] = {}
+    try:
+        contact = _foot_contact_link_map(model)
+        model.apply_configuration(pose)
+        vis_scene = getattr(model.urdf, "scene", None)
+        col_scene = getattr(model.urdf, "collision_scene", None)
+        for side in ("left", "right"):
+            ankle = _resolve_ik_link(ik, f"{side}_ankle")
+            foot = contact.get(side) or ankle
+            if not ankle or not foot:
+                continue
+            try:
+                ankle_T = np.asarray(model.urdf.get_transform(ankle), dtype=np.float64)
+            except Exception as exc:
+                _log.debug("ankle transform lookup failed for %s (%s): %s", ankle, side, exc)
+                continue
+            ankle_z = float(ankle_T[2, 3])
+            sole_z = _scene_foot_world_min_z(model, vis_scene, foot, use_visual_cache=True)
+            if sole_z is None:
+                sole_z = _scene_foot_world_min_z(model, col_scene, foot, use_visual_cache=False)
+            if sole_z is None:
+                sole_z = _urdf_link_collision_world_min_z(model, foot)
+            if sole_z is None or sole_z > ankle_z + 1e-6:
+                continue
+            out[side] = max(0.0, ankle_z - sole_z)
+    finally:
+        model.apply_configuration(saved)
+    return out
+
+
+def robot_rest_sole_depth_m(
+    model: URDFRobotModel,
+    joint_q: Mapping[str, float] | None = None,
+) -> float:
+    """Scalar rest sole depth (metres) below the ankle link origin."""
+    depths = robot_rest_sole_depths_by_side(model, joint_q=joint_q)
+    return float(max(depths.values())) if depths else 0.0
+
+
+def robot_rest_hip_above_ankle_m(
+    model: URDFRobotModel,
+    joint_q: Mapping[str, float] | None = None,
+) -> float | None:
+    """Zero-pose vertical leg height (mean hip Z minus min ankle Z, metres).
+
+    Restores the caller's prior joint configuration in ``finally``.  Returns
+    ``None`` when hip/pelvis or ankle links cannot be resolved.
+    """
+    if (
+        getattr(model, "urdf", None) is None
+        or not callable(getattr(model, "apply_configuration", None))
+        or not callable(getattr(model, "zero_configuration", None))
+    ):
+        return None
+    ik = dict(getattr(getattr(model, "preset", None), "ik_map", None) or {})
+    saved = snapshot_configuration(model)
+    pose = dict(joint_q) if joint_q is not None else model.zero_configuration()
+    try:
+        model.apply_configuration(pose)
+        hip_zs: list[float] = []
+        for canon in ("left_hip", "right_hip"):
+            link = _resolve_ik_link(ik, canon)
+            if not link:
+                continue
+            try:
+                tf = np.asarray(model.urdf.get_transform(link), dtype=np.float64)
+                hip_zs.append(float(tf[2, 3]))
+            except Exception:
+                continue
+        if not hip_zs:
+            pelvis = _resolve_ik_link(ik, "hips") or _resolve_ik_link(ik, "pelvis")
+            if pelvis:
+                try:
+                    hip_zs.append(
+                        float(np.asarray(model.urdf.get_transform(pelvis), dtype=np.float64)[2, 3])
+                    )
+                except Exception:
+                    pass
+        ankle_zs: list[float] = []
+        for canon in ("left_ankle", "right_ankle"):
+            link = _resolve_ik_link(ik, canon)
+            if not link:
+                continue
+            try:
+                ankle_zs.append(
+                    float(np.asarray(model.urdf.get_transform(link), dtype=np.float64)[2, 3])
+                )
+            except Exception:
+                continue
+    finally:
+        model.apply_configuration(saved)
+    if not hip_zs or not ankle_zs:
+        return None
+    height = float(np.mean(hip_zs) - min(ankle_zs))
+    return height if np.isfinite(height) and height > 0.05 else None
 
 
 def pelvis_offset_from_link_transforms(
