@@ -322,6 +322,11 @@ class PipelineConfig:
     # of ``post_ik_foot_clamps`` — keep this on by default so raw CSV exports
     # still touch the floor even when per-frame polish is disabled.
     clip_floor_snap: bool = True
+    # Use :func:`~hhtools.retarget.clip_ground_snap.robust_floor_z_from_samples`
+    # when snapping flat-ground clips so sparse, shallow penetration outliers do
+    # not float the entire trajectory.  Defaults ``False`` so H2R preserves
+    # historical exact-minimum semantics; R2R opts in explicitly.
+    clip_floor_snap_robust: bool = False
     # Post-IK ``_clamp_solved_foot_heights`` anti-float: when ``False``, only
     # lift the root if solved ankles penetrate the ground plane (soma-style
     # ``_clamp_foot_positions`` lift path).  Xsens mocap clips at high fps
@@ -507,7 +512,12 @@ class IKPipelineBase:
     ) -> RetargetedMotion:  # pragma: no cover - abstract
         raise NotImplementedError
 
-    def _result_meta(self, *, clip_floor_snap_m: float) -> dict[str, object]:
+    def _result_meta(
+        self,
+        *,
+        clip_floor_snap_m: float,
+        clip_floor_snap_applied: bool = False,
+    ) -> dict[str, object]:
         """``RetargetedMotion.meta`` for a single-clip solve."""
         return {
             "robot": self.robot.preset.name,
@@ -516,6 +526,7 @@ class IKPipelineBase:
             "ik_iterations": self.config.ik_iterations,
             "human_height": self.human_height,
             "clip_floor_snap_m": float(clip_floor_snap_m),
+            "clip_floor_snap_applied": bool(clip_floor_snap_applied),
             "execution_provenance": self.execution_provenance(),
         }
 
@@ -971,14 +982,18 @@ class IKPipelineBase:
             jq_out = self._clamp_solved_foot_lateral(jq_out)
 
         clip_floor_snap_m = 0.0
+        clip_floor_snap_applied = False
         if bool(getattr(self.config, "clip_floor_snap", True)):
-            from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor
+            from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor_with_status
 
-            jq_out, clip_floor_snap_m = snap_joint_q_clip_floor(
-                self.robot,
-                jq_out,
-                root_coord_count=self._root_coord_count,
-                ground_z=0.0,
+            jq_out, clip_floor_snap_m, clip_floor_snap_applied = (
+                snap_joint_q_clip_floor_with_status(
+                    self.robot,
+                    jq_out,
+                    root_coord_count=self._root_coord_count,
+                    ground_z=0.0,
+                    robust=bool(getattr(self.config, "clip_floor_snap_robust", False)),
+                )
             )
 
         from hhtools.robot.retarget_profile import apply_upper_body_roll_narrowing_post_ik
@@ -1003,6 +1018,7 @@ class IKPipelineBase:
                 "used_mjcf": self._used_mjcf,
                 "ik_iterations": self.config.ik_iterations,
                 "clip_floor_snap_m": float(clip_floor_snap_m),
+                "clip_floor_snap_applied": bool(clip_floor_snap_applied),
                 "human_height": self.human_height,
                 "execution_provenance": self.execution_provenance(),
             },
@@ -1610,14 +1626,18 @@ class IKPipelineBase:
             joint_q_out = self._clamp_solved_foot_lateral(joint_q_out)
 
         clip_floor_snap_m = 0.0
+        clip_floor_snap_applied = False
         if bool(getattr(self.config, "clip_floor_snap", True)):
-            from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor
+            from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor_with_status
 
-            joint_q_out, clip_floor_snap_m = snap_joint_q_clip_floor(
-                self.robot,
-                joint_q_out,
-                root_coord_count=self._root_coord_count,
-                ground_z=0.0,
+            joint_q_out, clip_floor_snap_m, clip_floor_snap_applied = (
+                snap_joint_q_clip_floor_with_status(
+                    self.robot,
+                    joint_q_out,
+                    root_coord_count=self._root_coord_count,
+                    ground_z=0.0,
+                    robust=bool(getattr(self.config, "clip_floor_snap_robust", False)),
+                )
             )
 
         from hhtools.robot.retarget_profile import apply_upper_body_roll_narrowing_post_ik
@@ -1636,6 +1656,9 @@ class IKPipelineBase:
             sample_rate=motion.framerate,
             dof_names=self.robot.dof_names(),
             root_coord_count=self._root_coord_count,
-            meta=self._result_meta(clip_floor_snap_m=clip_floor_snap_m),
+            meta=self._result_meta(
+                clip_floor_snap_m=clip_floor_snap_m,
+                clip_floor_snap_applied=clip_floor_snap_applied,
+            ),
             ik_targets=self._ik_target_trace(prepared.solved_target_positions),
         )

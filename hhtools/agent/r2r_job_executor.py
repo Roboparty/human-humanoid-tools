@@ -51,6 +51,8 @@ class PreparedR2RSource:
     playback: Any
     source_fps: float
     num_frames: int
+    source_path: Path | None = None
+    stem: str = ""
 
 
 @dataclass(frozen=True, slots=True)

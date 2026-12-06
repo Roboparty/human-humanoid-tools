@@ -726,8 +726,16 @@ class FraxPipeline(IKPipelineBase):
     def execution_provenance(self) -> dict[str, object]:
         return _execution_provenance(self._jax_state)
 
-    def _result_meta(self, *, clip_floor_snap_m: float) -> dict[str, object]:
-        meta = super()._result_meta(clip_floor_snap_m=clip_floor_snap_m)
+    def _result_meta(
+        self,
+        *,
+        clip_floor_snap_m: float,
+        clip_floor_snap_applied: bool = False,
+    ) -> dict[str, object]:
+        meta = super()._result_meta(
+            clip_floor_snap_m=clip_floor_snap_m,
+            clip_floor_snap_applied=clip_floor_snap_applied,
+        )
         meta.pop("ik_iterations", None)
         meta["frax"] = self.frax_summary()
         return meta

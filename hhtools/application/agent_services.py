@@ -722,6 +722,8 @@ def assemble_agent_services(
             playback=playback,
             source_fps=float(trajectory.framerate),
             num_frames=int(trajectory.joint_q.shape[0]),
+            source_path=resolved.source_path,
+            stem=resolved.stem,
         )
 
     def _agent_load_r2r_calibration(
@@ -770,11 +772,23 @@ def assemble_agent_services(
         retargeted: Any,
     ) -> R2RPreview:
         from hhtools.analysis.result_diagnostics import build_result_diagnostics
-        from hhtools.io.scene_serialize import (
-            _scaled_overlay_foot_z,
-            serialize_robot_trajectory,
-        )
+        from hhtools.io.r2r_export_bundle import r2r_entry_has_scene
+        from hhtools.io.scene_serialize import serialize_robot_trajectory
 
+        entry: dict[str, Any] = {
+            "source_path": str(source.source_path) if source.source_path is not None else "",
+            "clip_dir": (str(source.source_path.parent) if source.source_path is not None else ""),
+            "stem": source.stem,
+            "has_scene": False,
+            "upload_profile": "mimic",
+        }
+        has_scene = r2r_entry_has_scene(
+            entry,
+            source_motion=motion,
+            stem=source.stem,
+        )
+        # Note: ``scaled_preview`` is a visual reference of the uniformly scaled
+        # source skeleton; target feet ground on the target robot's own soles.
         scaled = _anchor_scaled_preview_to_ik_root(
             _compute_r2r_scaled_preview(
                 source_model,
@@ -788,10 +802,10 @@ def assemble_agent_services(
         target_trajectory = serialize_robot_trajectory(
             target_model,
             retargeted,
-            scaled_preview=scaled,
+            scaled_preview=None,
             max_frames=agent_preview_max_frames,
             ground_follow=False,
-            yellow_align="ankle",
+            allow_playback_lift=not has_scene,
         )
         source_trajectory = serialize_robot_trajectory(
             source_model,
@@ -814,7 +828,7 @@ def assemble_agent_services(
                 "diagnostics": diagnostics,
             },
             diagnostics=diagnostics,
-            yellow_foot_z=_scaled_overlay_foot_z(scaled, 0),
+            yellow_foot_z=None,
         )
 
     def _agent_write_r2r_export(

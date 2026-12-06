@@ -19,7 +19,7 @@ Architecture follows holosoma's InteractionMeshRetargeter:
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -949,6 +949,145 @@ class InteractionMeshPipeline:
         names = getattr(getattr(motion, "hierarchy", None), "bone_names", None)
         return bool(names) and is_two_segment_mixamo_like(names)
 
+    def _r2r_ankle_sole_z_adjustments(
+        self,
+        motion: Motion,
+        smpl_scale: float,
+    ) -> dict[str, float]:
+        """Per-side Z shift for R2R foot targets when source/target soles differ.
+
+        R2R motions declare :data:`SOURCE_FLOOR_META_KEY` at the source robot's
+        mesh soles, so ``scaled_pos`` places a standing source ankle at
+        ``d_src * smpl_scale`` above the support surface while the target
+        robot's ankle sits at ``d_tgt``.  Shifting foot/ankle targets by
+        ``d_tgt - d_src * smpl_scale`` (gated by per-frame uprightness) keeps
+        target soles planted on the floor or scaled terrain without disturbing
+        upper-body object contacts or prone/inverted poses.
+        """
+        from hhtools.core.grounding import (
+            R2R_SOURCE_SOLE_THICKNESS_META_KEY,
+            declared_source_floor_z_world,
+        )
+        from hhtools.robot.foot_geometry import robot_rest_sole_depths_by_side
+
+        meta = getattr(motion, "meta", None)
+        raw = (
+            meta.get(R2R_SOURCE_SOLE_THICKNESS_META_KEY)
+            if isinstance(meta, Mapping)
+            else None
+        )
+        if declared_source_floor_z_world(motion) is None or raw is None:
+            return {}
+        try:
+            d_src = float(raw)
+        except (TypeError, ValueError):
+            return {}
+        if not np.isfinite(d_src) or d_src < 0.0:
+            return {}
+
+        d_tgt_by_side = robot_rest_sole_depths_by_side(self.robot)
+        if not d_tgt_by_side:
+            return {}
+        # Use ``max`` as missing-side fallback to match ``robot_rest_sole_depth_m``.
+        fallback = float(max(d_tgt_by_side.values()))
+        scaled_src = d_src * float(smpl_scale)
+        dz = {
+            "left": d_tgt_by_side.get("left", fallback) - scaled_src,
+            "right": d_tgt_by_side.get("right", fallback) - scaled_src,
+        }
+        _log.debug(
+            "R2R sole-thickness ankle Z adjustment: d_src=%.4fm * scale=%.4f, "
+            "d_tgt=%s -> dz=%s",
+            d_src,
+            float(smpl_scale),
+            {k: round(v, 4) for k, v in d_tgt_by_side.items()},
+            {k: round(v, 4) for k, v in dz.items()},
+        )
+        return dz
+
+    @staticmethod
+    def _r2r_foot_point_side(semantic: str) -> str | None:
+        """Return ``'left'`` / ``'right'`` for foot-group semantics, else ``None``."""
+        sem = str(semantic).strip().lower()
+        if not any(tok in sem for tok in ("ankle", "foot", "toe", "heel", "sole")):
+            return None
+        if "left" in sem or sem.startswith(("l_", "l-", "l:")):
+            return "left"
+        if "right" in sem or sem.startswith(("r_", "r-", "r:")):
+            return "right"
+        _log.debug("R2R sole adjustment skipped foot point with unknown side: %r", semantic)
+        return None
+
+    @staticmethod
+    def _r2r_upright_foot_weights(
+        motion: Motion,
+        src_idx: int,
+        canonical_idx: dict[str, int],
+        *,
+        low_m: float | None = None,
+        high_m: float | None = None,
+    ) -> NDArray[np.float32]:
+        """Per-frame ``[0, 1]`` upright gate so prone/inverted feet are not Z-shifted.
+
+        Thresholds scale proportionally to the source robot's rest leg height
+        (``0.25 * leg_h`` to ``0.50 * leg_h``, defaulting to ``0.15–0.30 m`` for
+        a ``0.60 m`` leg height) so compact humanoids stay gated at full weight
+        when standing or squatting.
+        """
+        from hhtools.core.grounding import R2R_SOURCE_REST_LEG_HEIGHT_META_KEY
+
+        pos = np.asarray(motion.positions, dtype=np.float32)
+        F = int(pos.shape[0])
+        if F == 0:
+            return np.zeros(0, dtype=np.float32)
+        hip_indices = [
+            canonical_idx[k]
+            for k in ("left_hip", "right_hip")
+            if k in canonical_idx and 0 <= canonical_idx[k] < pos.shape[1]
+        ]
+        pelvis_i = next(
+            (
+                canonical_idx[k]
+                for k in ("hips", "pelvis")
+                if k in canonical_idx and 0 <= canonical_idx[k] < pos.shape[1]
+            ),
+            None,
+        )
+        if hip_indices:
+            hip_z = pos[:, hip_indices, 2].mean(axis=1)
+            if pelvis_i is not None:
+                hip_z = np.maximum(hip_z, pos[:, pelvis_i, 2])
+        elif pelvis_i is not None:
+            hip_z = pos[:, pelvis_i, 2]
+        else:
+            return np.ones(F, dtype=np.float32)
+        delta_z = hip_z - pos[:, src_idx, 2]
+        if low_m is None or high_m is None:
+            leg_h: float | None = None
+            meta = getattr(motion, "meta", None)
+            if isinstance(meta, Mapping) and R2R_SOURCE_REST_LEG_HEIGHT_META_KEY in meta:
+                try:
+                    val = float(meta[R2R_SOURCE_REST_LEG_HEIGHT_META_KEY])
+                    if np.isfinite(val) and val > 0.05:
+                        leg_h = val
+                except (TypeError, ValueError):
+                    leg_h = None
+            if leg_h is None:
+                positive = delta_z[np.isfinite(delta_z) & (delta_z > 0.05)]
+                if positive.size > 0:
+                    # Clamp fallback floor to 0.30 m so all-prone clips lacking
+                    # meta do not infer tiny thresholds and activate the shift.
+                    leg_h = max(float(np.percentile(positive, 90.0)), 0.30)
+                else:
+                    leg_h = 0.60
+            eff_low = float(low_m) if low_m is not None else max(0.25 * leg_h, 0.02)
+            eff_high = float(high_m) if high_m is not None else max(0.50 * leg_h, eff_low + 0.02)
+        else:
+            eff_low = float(low_m)
+            eff_high = float(high_m)
+        span = max(eff_high - eff_low, 1e-6)
+        return np.clip((delta_z - eff_low) / span, 0.0, 1.0).astype(np.float32)
+
     def _build_contact_scaled_positions(
         self,
         motion: Motion,
@@ -959,14 +1098,16 @@ class InteractionMeshPipeline:
         out = np.zeros((F, len(robot_points), 3), dtype=np.float32)
         src2can = auto_source_to_canonical(motion.hierarchy.bone_names)
         canonical_idx = self._canonical_source_indices(motion, src2can)
+        r2r_ankle_dz = self._r2r_ankle_sole_z_adjustments(motion, smpl_scale)
+        upright_cache: dict[int, NDArray[np.float32]] = {}
         for i, pt in enumerate(robot_points):
             src_idx = int(getattr(pt, "source_index", -1))
             if src_idx < 0 or src_idx >= int(scaled_pos.shape[1]):
                 continue
             anchor = scaled_pos[:, src_idx, :]
+            semantic = str(getattr(pt, "semantic", "")).lower()
             off = np.asarray(pt.local_offset, dtype=np.float32).reshape(3)
             if np.linalg.norm(off) > 1e-8:
-                semantic = str(getattr(pt, "semantic", "")).lower()
                 anchor = anchor + self._contact_offset_world(
                     semantic,
                     off,
@@ -975,6 +1116,16 @@ class InteractionMeshPipeline:
                     src_idx,
                     canonical_idx,
                 )
+            if r2r_ankle_dz:
+                side = self._r2r_foot_point_side(semantic)
+                dz = r2r_ankle_dz.get(side, 0.0) if side is not None else 0.0
+                if abs(dz) > 1e-6:
+                    w = upright_cache.get(src_idx)
+                    if w is None:
+                        w = self._r2r_upright_foot_weights(motion, src_idx, canonical_idx)
+                        upright_cache[src_idx] = w
+                    anchor = anchor.copy()
+                    anchor[:, 2] += np.float32(dz) * w
             out[:, i, :] = anchor
         return out, z_min, smpl_scale
 
@@ -1742,6 +1893,7 @@ class InteractionMeshPipeline:
         floor_offset = 0.0
         signed_min_gap = float("nan")
         used_terrain_snap = False
+        clip_floor_snap_applied = False
         if coll_model is not None and motion.terrain is not None:
             from hhtools.retarget.interaction_mesh.collision import collision_ground_z
             from hhtools.retarget.interaction_mesh.terrain_clearance import (
@@ -1785,13 +1937,16 @@ class InteractionMeshPipeline:
             # Flat-ground clips (LAFAN, etc.): no heightfield — snap sole to z=0.
             # A terrain clip whose clearance could not be measured (no collision
             # model) keeps its root height: z = 0 is not its floor.
-            from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor
+            from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor_with_status
 
-            joint_q, floor_offset = snap_joint_q_clip_floor(
-                self.robot,
-                joint_q,
-                root_coord_count=7,
-                ground_z=0.0,
+            joint_q, floor_offset, clip_floor_snap_applied = (
+                snap_joint_q_clip_floor_with_status(
+                    self.robot,
+                    joint_q,
+                    root_coord_count=7,
+                    ground_z=0.0,
+                    robust=bool(getattr(self.cfg, "clip_floor_snap_robust", False)),
+                )
             )
 
         from hhtools.robot.retarget_profile import apply_upper_body_roll_narrowing_post_ik
@@ -1859,6 +2014,7 @@ class InteractionMeshPipeline:
             "objects_grounded": bool(getattr(motion, "objects", None)),
             "terrain_signed_min_gap": float(signed_min_gap),
             "clip_floor_snap_m": float(floor_offset) if not used_terrain_snap else 0.0,
+            "clip_floor_snap_applied": bool(clip_floor_snap_applied),
             "position_weight": float(self.cfg.position_weight),
             "alignment_mean_m": align_summary["mean_m"],
             "alignment_max_m": align_summary["max_m"],

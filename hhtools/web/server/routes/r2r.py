@@ -293,8 +293,23 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 ik_iterations=ik_iters,
                 progress_callback=_cb,
             )
+            from hhtools.io.r2r_export_bundle import r2r_entry_has_scene
+            from hhtools.io.r2r_scene import compute_r2r_target_scaled_scene
             from hhtools.io.scene_serialize import serialize_robot_trajectory
+            from hhtools.retarget.interaction_mesh.heightfield import obj_to_heightfield
 
+            stem = sanitize_export_stem(rec.get("stem") or "r2r")
+            raw_prof = str(rec.get("upload_profile") or "")
+            scene_prof = raw_prof or "mimic"
+            src_has_scene = r2r_entry_has_scene(
+                rec,
+                source_motion=motion,
+                stem=stem,
+                profile=raw_prof,
+            )
+            # Note: ``scaled_preview`` is a visual reference of the uniformly
+            # scaled source skeleton; cross-stature target feet ground on the
+            # target robot's own soles rather than aligning to yellow ankles.
             scaled = _anchor_scaled_preview_to_ik_root(
                 _compute_r2r_scaled_preview(src, tgt, motion, calib),
                 ret,
@@ -303,9 +318,9 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             traj = serialize_robot_trajectory(
                 tgt,
                 ret,
-                scaled_preview=scaled,
+                scaled_preview=None,
                 ground_follow=False,
-                yellow_align="ankle",
+                allow_playback_lift=not src_has_scene,
             )
             from hhtools.analysis.result_diagnostics import build_result_diagnostics
 
@@ -315,19 +330,6 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 ik_map=tgt.preset.ik_map,
                 feet=tgt.preset.feet,
                 ik_targets=getattr(ret, "ik_targets", None),
-            )
-            from hhtools.io.r2r_export_bundle import clip_has_export_scene
-            from hhtools.io.r2r_scene import compute_r2r_target_scaled_scene
-            from hhtools.io.scene_serialize import _scaled_overlay_foot_z
-            from hhtools.retarget.interaction_mesh.heightfield import obj_to_heightfield
-
-            stem = sanitize_export_stem(rec.get("stem") or "r2r")
-            clip_dir_path = Path(rec.get("clip_dir") or Path(rec["source_path"]).parent)
-            scene_prof = str(rec.get("upload_profile") or "mimic")
-            src_has_scene = bool(rec.get("has_scene")) or clip_has_export_scene(
-                clip_dir_path,
-                stem=stem,
-                profile=scene_prof,
             )
             tgt_scene = None
             if src_has_scene and rec.get("clip_dir") and rec.get("source_path"):
@@ -340,10 +342,11 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                     robot_path=Path(rec["source_path"]),
                     num_frames=int(ret.num_frames),
                     framerate=float(ret.sample_rate),
+                    retargeted_meta=getattr(ret, "meta", None),
                 )
             export_token = uuid.uuid4().hex[:10]
             has_scene = src_has_scene
-            yellow_foot_z = _scaled_overlay_foot_z(scaled, 0)
+            yellow_foot_z = None
             r2r_entry = {
                 "source_path": rec.get("source_path"),
                 "clip_dir": rec.get("clip_dir"),
