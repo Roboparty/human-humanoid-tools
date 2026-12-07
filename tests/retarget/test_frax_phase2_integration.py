@@ -524,9 +524,16 @@ def test_phase2_calibrated_r_body_rest_rmat_and_r2r_mutual_exclusion(tmp_path: P
             frax_profile="emr",
         )
 
-    # Astra P2-homogeneity: scaling all configured task weights by alpha preserves
-    # the full EMR pipeline solution even when smooth_joint_filter_weight > 0!
-    def _run_scaled_pipeline(alpha: float) -> np.ndarray:
+    # Astra P2-homogeneity (R1 & R2): scaling all configured task weights by alpha preserves
+    # the full EMR pipeline solution even with smooth_joint_filter_weight > 0 AND lateral
+    # shoulder narrowing overrides!
+    narrow_yaml = tmp_path / "narrow_robot.yaml"
+    narrow_yaml.write_text(
+        "retarget:\n  joint_scale_multipliers:\n    left_shoulder: 0.25\n",
+        encoding="utf-8",
+    )
+
+    def _run_scaled_pipeline(alpha: float) -> tuple[np.ndarray, np.ndarray]:
         ik_scaled = {}
         for canon, spec in toy_base.preset.ik_map.items():
             if isinstance(spec, dict):
@@ -538,7 +545,17 @@ def test_phase2_calibrated_r_body_rest_rmat_and_r2r_mutual_exclusion(tmp_path: P
                 t_b = r_b = str(spec)
                 tw = rw = float(alpha)
             ik_scaled[canon] = {"t_body": t_b, "r_body": r_b, "t_weight": tw, "r_weight": rw}
-        toy_s = load_robot(replace(toy_base.preset, ik_map=ik_scaled))
+        toy_s = load_robot(
+            replace(
+                toy_base.preset,
+                ik_map=ik_scaled,
+                meta={**dict(toy_base.preset.meta), "yaml_path": str(narrow_yaml)},
+            )
+        )
+        from hhtools.robot.retarget_profile import joint_scale_narrowing_ratios
+
+        ratios = joint_scale_narrowing_ratios(toy_s.preset, robot_model=toy_s)
+        assert ratios.get("left_shoulder", 1.0) < 1.0
         p_s = FraxPipeline(
             toy_s,
             scaler_config=_scaler_for_walk(motion),
@@ -549,8 +566,12 @@ def test_phase2_calibrated_r_body_rest_rmat_and_r2r_mutual_exclusion(tmp_path: P
             ),
             frax_config=FraxConfig.from_profile("emr", frame_bucket=16),
         )
-        return p_s.run(motion).joint_q
+        from hhtools.retarget.frax_backend.pipeline import _configured_position_weights
 
-    jq_1 = _run_scaled_pipeline(1.0)
-    jq_3 = _run_scaled_pipeline(3.0)
+        w_pos, _ = _configured_position_weights(p_s, p_s.ik_mapping.entries)
+        return p_s.run(motion).joint_q, w_pos
+
+    jq_1, w_1 = _run_scaled_pipeline(1.0)
+    jq_3, w_3 = _run_scaled_pipeline(3.0)
+    assert np.allclose(w_3, 3.0 * w_1, rtol=1e-9, atol=1e-9)
     assert np.max(np.abs(jq_3 - jq_1)) < 5e-4

@@ -807,24 +807,49 @@ def _configured_position_weights(
     ``s_w / _HHTOOLS_REFERENCE_TASK_SCALE`` guarantees exact homogeneity across the
     full pipeline whenever configured tracking weights are multiplied by ``alpha``.
     """
-    from hhtools.robot.retarget_profile import effective_ik_t_weight
+    from hhtools.robot.retarget_profile import (
+        effective_ik_t_weight,
+        joint_scale_narrowing_ratios,
+    )
 
     preset = pipeline.robot.preset
     auto_canons = {e.canonical_name for e in getattr(pipeline, "_endpoint_entries", ())}
-    w_raw = np.asarray(
-        [
-            effective_ik_t_weight(e.canonical_name, e.t_weight, preset, robot_model=pipeline.robot)
-            for e in entries
-        ],
-        dtype=np.float64,
-    )
     if not pipeline.frax_config.scale_normalize_weights:
+        w_raw = np.asarray(
+            [
+                effective_ik_t_weight(
+                    e.canonical_name, e.t_weight, preset, robot_model=pipeline.robot
+                )
+                for e in entries
+            ],
+            dtype=np.float64,
+        )
         return w_raw, 1.0
+
+    # Under scale_normalize_weights, resolve narrowing floors proportionally to the
+    # configured task-weight scale so multiplying every configured tracking weight by
+    # alpha scales narrowed shoulders and all other objectives identically (Invariant 1).
     cfg_mask = np.asarray([e.canonical_name not in auto_canons for e in entries], dtype=bool)
-    w_for_scale = w_raw[cfg_mask] if np.any(cfg_mask) else w_raw
+    w_base = np.asarray([float(e.t_weight) for e in entries], dtype=np.float64)
+    s_base = compute_active_position_scale(
+        w_base[cfg_mask] if np.any(cfg_mask) else w_base,
+        fallback=_HHTOOLS_REFERENCE_TASK_SCALE,
+    )
+    base_scale = s_base / _HHTOOLS_REFERENCE_TASK_SCALE
+    narrowing = joint_scale_narrowing_ratios(preset, robot_model=pipeline.robot)
+    w_eff = np.empty(len(entries), dtype=np.float64)
+    for i, e in enumerate(entries):
+        ratio = narrowing.get(e.canonical_name)
+        if ratio is None or float(ratio) >= 1.0:
+            w_eff[i] = float(e.t_weight)
+        elif e.canonical_name in ("left_shoulder", "right_shoulder"):
+            w_eff[i] = max(float(e.t_weight), 8.0 * base_scale) / max(float(ratio), 0.25)
+        else:
+            w_eff[i] = float(e.t_weight) * min(4.0, 1.0 / max(float(ratio), 0.25))
+
+    w_for_scale = w_eff[cfg_mask] if np.any(cfg_mask) else w_eff
     s_w = compute_active_position_scale(w_for_scale, fallback=_HHTOOLS_REFERENCE_TASK_SCALE)
     derived_scale = s_w / _HHTOOLS_REFERENCE_TASK_SCALE
-    w_eff = w_raw.copy()
     if np.any(~cfg_mask):
         w_eff[~cfg_mask] *= derived_scale
     return w_eff, derived_scale

@@ -1853,8 +1853,6 @@ def retarget_robot_to_robot(
     if backend == "frax":
         from hhtools.retarget.frax_backend import FraxPipeline, frax_config_for_preset
 
-        if frax_config is not None and frax_profile is not None:
-            raise ValueError("pass either frax_config or frax_profile, not both")
         eff_frax_cfg = frax_config
         if eff_frax_cfg is None and frax_profile is not None:
             eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=frax_profile)

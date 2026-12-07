@@ -193,30 +193,38 @@ class FraxConfig:
             ("accel_weight", True),
         ):
             raw = getattr(self, fname)
-            if isinstance(raw, bool):
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
                 raise ValueError(f"retarget.frax.{fname} must be a finite number")
             val = float(raw)
             if not math.isfinite(val) or val < 0.0 or (val == 0.0 and not allow_zero):
                 cmp = ">= 0" if allow_zero else "> 0"
                 raise ValueError(f"retarget.frax.{fname} must be finite and {cmp}")
+            object.__setattr__(self, fname, val)
         if self.midpoint_weight is not None:
-            if isinstance(self.midpoint_weight, bool):
+            if isinstance(self.midpoint_weight, bool) or not isinstance(
+                self.midpoint_weight, (int, float)
+            ):
                 raise ValueError("retarget.frax.midpoint_weight must be a finite number or None")
             mw = float(self.midpoint_weight)
             if not math.isfinite(mw) or mw < 0.0:
                 raise ValueError("retarget.frax.midpoint_weight must be finite and >= 0")
+            object.__setattr__(self, "midpoint_weight", mw)
         if (
             isinstance(self.cbf_gain_dt_cap, bool)
+            or not isinstance(self.cbf_gain_dt_cap, (int, float))
             or not math.isfinite(float(self.cbf_gain_dt_cap))
             or not (0.0 < float(self.cbf_gain_dt_cap) <= 1.0)
         ):
             raise ValueError("retarget.frax.cbf_gain_dt_cap must lie in (0, 1]")
+        object.__setattr__(self, "cbf_gain_dt_cap", float(self.cbf_gain_dt_cap))
         if (
             isinstance(self.sca_decay, bool)
+            or not isinstance(self.sca_decay, (int, float))
             or not math.isfinite(float(self.sca_decay))
             or not (0.0 <= float(self.sca_decay) < 1.0)
         ):
             raise ValueError("retarget.frax.sca_decay must lie in [0, 1)")
+        object.__setattr__(self, "sca_decay", float(self.sca_decay))
         if self.profile != "legacy":
             from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
 
@@ -228,6 +236,20 @@ class FraxConfig:
                     f"FraxConfig(profile={self.profile!r}) does not expand profile defaults; "
                     f"use FraxConfig.from_profile({self.profile!r})"
                 )
+        elif not self._explicit_fields:
+            # Record direct-constructor non-default overrides so a subsequent
+            # ``.with_overrides(profile="emr")`` preserves explicit choices.
+            from dataclasses import MISSING
+
+            inferred: list[str] = []
+            for f in fields(self):
+                if f.name.startswith("_") or f.name == "profile":
+                    continue
+                default_val = f.default if f.default is not MISSING else f.default_factory()
+                if getattr(self, f.name) != default_val:
+                    inferred.append(f.name)
+            if inferred:
+                object.__setattr__(self, "_explicit_fields", frozenset(inferred))
 
     @classmethod
     def from_profile(cls, profile: FraxProfileName = "legacy", **overrides: Any) -> FraxConfig:

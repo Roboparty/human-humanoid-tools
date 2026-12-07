@@ -299,15 +299,25 @@ def test_phase2_frax_config_profile_expansion_and_validation(tmp_path):
     assert cfg_upgraded.self_collision_rows == 36  # preserved from yaml!
     assert cfg_upgraded.floor_margin == pytest.approx(0.003)
 
-    # Astra P2-config: reject non-integral counts and non-boolean flags via from_profile & yaml!
+    # Astra P2-config: reject non-integral counts, non-boolean flags, and string floats!
     with pytest.raises(ValueError, match="steps_per_frame"):
         FraxConfig.from_profile("emr", steps_per_frame=1.9)
     with pytest.raises(ValueError, match="stance_contact"):
         FraxConfig.from_profile("emr", stance_contact="false")
+    with pytest.raises(ValueError, match="accel_weight"):
+        FraxConfig.from_profile("emr", accel_weight="0.12")
     with pytest.raises(ValueError, match="regularization"):
         FraxConfig(regularization=True)
     with pytest.raises(ValueError, match="floor"):
         FraxConfig(floor=1)
+
+    # Normalized numeric storage & direct-constructor provenance (Astra R2 P2-3).
+    cfg_int_w = FraxConfig.from_profile("emr", accel_weight=1)
+    assert isinstance(cfg_int_w.accel_weight, float) and cfg_int_w.accel_weight == 1.0
+    cfg_direct = FraxConfig(steps_per_frame=4).with_overrides(profile="emr")
+    assert cfg_direct.profile == "emr"
+    assert cfg_direct.steps_per_frame == 4
+    assert cfg_direct.floor_mode == "points"
 
     yaml_path.write_text(
         yaml.safe_dump({"retarget": {"frax": {"steps_per_frame": 1.9}}}),
