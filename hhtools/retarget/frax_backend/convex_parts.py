@@ -583,7 +583,7 @@ def _eval_parts_distance_numpy(
 
     # Inside: exit through nearest exposed exterior plane (excluding both fully-marked
     # internal seams and partially-covered patches whose projected exit neighborhood is
-    # covered by the union of neighboring parts).
+    # continuously covered along [0, 1 mm] by the union of neighboring parts).
     has_ext = np.any(exterior, axis=-1)  # (K,)
     use_ext = np.where(has_ext[:, None], exterior, True)  # (K, P)
     use_ext_n = np.broadcast_to(use_ext[None, :, :], r.shape).copy()
@@ -592,7 +592,8 @@ def _eval_parts_distance_numpy(
         _hex_ang = np.arange(6, dtype=np.float64) * (np.pi / 3.0)
         _hex_cos = np.concatenate([[0.0], np.cos(_hex_ang)]) * 2.0e-4  # (7,)
         _hex_sin = np.concatenate([[0.0], np.sin(_hex_ang)]) * 2.0e-4  # (7,)
-        _depths = np.array([0.0, 5.0e-4, 1.0e-3], dtype=np.float64)  # (3,)
+        _ray_len = 1.0e-3
+        _ray_tol = 1.0e-5
         for k in active_ks:
             in_k = np.flatnonzero(~outside_part[:, k])
             if in_k.size == 0:
@@ -606,33 +607,47 @@ def _eval_parts_distance_numpy(
             e1_k = np.cross(nk, ref_ax)
             e1_k = e1_k / np.maximum(np.linalg.norm(e1_k, axis=-1, keepdims=True), 1e-12)
             e2_k = np.cross(nk, e1_k)
-            # 3-depth x 7-point tangent stencil (center + 6 hex points at 0.20 mm radius,
-            # depths 0 / 0.5 / 1.0 mm) checks union coverage independently per probe point so
-            # inclined partitions across neighboring parts stay internal while 0.2+ mm air gaps,
-            # internal pockets, vertical slits, and cliff edges stay exterior.
+            # 7-ray tangent stencil (center + 6 hex rays at 0.20 mm radius). For each ray
+            # x(t) = x_face + u_s + t * n_k (t in [0, 1 mm]), each convex neighbor m yields an
+            # exact closed interval [lo_m, hi_m]; union continuity across neighbors is verified
+            # analytically (accepts inclined splits while rejecting any air gap > 0.02 mm).
             u7_k = (
                 _hex_cos[:, None, None] * e1_k[None, :, :]
                 + _hex_sin[:, None, None] * e2_k[None, :, :]
             )  # (7, P, 3)
-            v21_k = (
-                _depths[:, None, None, None] * nk[None, None, :, :] + u7_k[None, :, :, :]
-            ).reshape(21, nk.shape[0], 3)
 
             step_face_k = np.maximum(-r[in_k, k, :], 0.0)  # (Nk, P)
             x_face_k = (
                 pts[in_k, None, :] + step_face_k[:, :, None] * nk[None, :, :]
             )  # (Nk, P, 3)
-            covered_21 = np.zeros((21, in_k.size, nk.shape[0]), dtype=bool)
-            for m in active_ks:
-                if m == k:
-                    continue
+            other_ms = [int(m) for m in active_ks if m != k]
+            n_other = len(other_ms)
+            los = np.full((n_other, 7, in_k.size, nk.shape[0]), np.inf, dtype=np.float64)
+            his = np.full((n_other, 7, in_k.size, nk.shape[0]), -np.inf, dtype=np.float64)
+            for m_i, m in enumerate(other_ms):
                 nm = normals[m]
                 r_face_km = np.einsum("npi,qi->npq", x_face_k, nm) - offsets[m][None, None, :]
-                shifts_km = np.einsum("jpi,qi->jpq", v21_k, nm)  # (21, P, P)
-                for j_i in range(21):
-                    r_j = r_face_km + shifts_km[j_i][None, :, :]
-                    covered_21[j_i] |= np.max(r_j, axis=-1) < 5e-5
-            inside_other_k = np.all(covered_21, axis=0)
+                g_km = nk @ nm.T  # (P, P)
+                pos_g = g_km[None, :, :] > 1e-12
+                neg_g = g_km[None, :, :] < -1e-12
+                safe_g = np.where(pos_g | neg_g, g_km[None, :, :], 1.0)
+                shifts_km = np.einsum("spi,qi->spq", u7_k, nm)  # (7, P, P)
+                for s_i in range(7):
+                    r_s = r_face_km + shifts_km[s_i][None, :, :]
+                    t_b = (_ray_tol - r_s) / safe_g
+                    par_bad = (~pos_g) & (~neg_g) & (r_s > _ray_tol)
+                    lo_q = np.where(neg_g, t_b, np.where(par_bad, np.inf, 0.0))
+                    hi_q = np.where(pos_g, t_b, np.where(par_bad, -np.inf, _ray_len))
+                    los[m_i, s_i] = np.maximum(np.max(lo_q, axis=-1), 0.0)
+                    his[m_i, s_i] = np.minimum(np.min(hi_q, axis=-1), _ray_len)
+            order = np.argsort(los, axis=0)
+            lo_s = np.take_along_axis(los, order, axis=0)
+            hi_s = np.take_along_axis(his, order, axis=0)
+            reach = np.zeros((7, in_k.size, nk.shape[0]), dtype=np.float64)
+            for m_i in range(n_other):
+                valid = (lo_s[m_i] <= hi_s[m_i]) & (lo_s[m_i] <= reach + 1e-9)
+                reach = np.where(valid, np.maximum(reach, hi_s[m_i]), reach)
+            inside_other_k = np.all(reach >= (_ray_len - 1e-9), axis=0)
             exposed_k = use_ext_n[in_k, k, :] & (~inside_other_k)
             has_exposed_k = np.any(exposed_k, axis=-1, keepdims=True)
             use_ext_n[in_k, k, :] = np.where(has_exposed_k, exposed_k, use_ext_n[in_k, k, :])

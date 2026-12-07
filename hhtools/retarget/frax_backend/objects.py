@@ -831,41 +831,64 @@ def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
                     u7_k = (2.0e-4 * hex_cos[:, None, None]) * e1_k[None, :, :] + (
                         2.0e-4 * hex_sin[:, None, None]
                     ) * e2_k[None, :, :]  # (7, P, 3)
-                    depths = jnp.array([0.0, 5.0e-4, 1.0e-3], dtype=nk.dtype)  # (3,)
-                    v21_k = (
-                        depths[:, None, None, None] * nk[None, None, :, :] + u7_k[None, :, :, :]
-                    ).reshape(21, nk.shape[0], 3)
 
                     step_face_k = jnp.maximum(-r[:, k, :], 0.0)  # (S, P)
                     x_face_k = (
                         local[:, None, :] + step_face_k[:, :, None] * nk[None, :, :]
                     )  # (S, P, 3)
+                    ray_len = jnp.asarray(1.0e-3, dtype=nk.dtype)
+                    ray_tol = jnp.asarray(1.0e-5, dtype=nk.dtype)
+                    empty_lo = jnp.full((7,) + step_face_k.shape, jnp.inf, dtype=nk.dtype)
+                    empty_hi = jnp.full((7,) + step_face_k.shape, -jnp.inf, dtype=nk.dtype)
 
-                    def _scan_m(cov21_acc, m):
+                    def _scan_m(_carry, m):
                         m_needed = part_active[m] & (m != k)
 
                         def _check_m(___):
                             nm = normals[m]
-                            # 3-depth x 7-point union coverage using ONE (S, P, P) residual
-                            # buffer (r_face_km): accepts inclined inter-part splits while
-                            # rejecting 0.2+ mm air gaps, pockets, slits, and cliff edges.
+                            # Exact 1-D convex interval [lo, hi] along each of the 7 tangent rays
+                            # x(t) = x_face + u_s + t * nk, t in [0, 1 mm], using ONE (S, P, P)
+                            # residual buffer (r_face_km).
                             r_face_km = (
                                 jnp.einsum("npi,qi->npq", x_face_k, nm) - offsets[m][None, None, :]
                             )
-                            shifts_km = jnp.einsum("jpi,qi->jpq", v21_k, nm)  # (21, P, P)
+                            g_km = jnp.einsum("pi,qi->pq", nk, nm)  # (P, P)
+                            pos_g = g_km[None, :, :] > 1e-12
+                            neg_g = g_km[None, :, :] < -1e-12
+                            safe_g = jnp.where(pos_g | neg_g, g_km[None, :, :], 1.0)
+                            shifts_km = jnp.einsum("spi,qi->spq", u7_k, nm)  # (7, P, P)
 
-                            def _scan_j(_carry, sh_j):
-                                hit_j = jnp.max(r_face_km + sh_j[None, :, :], axis=-1) < 5e-5
-                                return None, hit_j
+                            def _scan_s(_c, sh_s):
+                                r_s = r_face_km + sh_s[None, :, :]
+                                t_b = (ray_tol - r_s) / safe_g
+                                par_bad = (~pos_g) & (~neg_g) & (r_s > ray_tol)
+                                lo_q = jnp.where(neg_g, t_b, jnp.where(par_bad, jnp.inf, 0.0))
+                                hi_q = jnp.where(pos_g, t_b, jnp.where(par_bad, -jnp.inf, ray_len))
+                                lo_s = jnp.maximum(jnp.max(lo_q, axis=-1), 0.0)
+                                hi_s = jnp.minimum(jnp.min(hi_q, axis=-1), ray_len)
+                                return None, (lo_s, hi_s)
 
-                            _, hits_m = jax.lax.scan(_scan_j, None, shifts_km)  # (21, S, P)
-                            return cov21_acc | hits_m
+                            _, (lo_m, hi_m) = jax.lax.scan(_scan_s, None, shifts_km)
+                            return lo_m, hi_m
 
-                        return jax.lax.cond(m_needed, _check_m, lambda ___: cov21_acc, None), None
+                        return None, jax.lax.cond(
+                            m_needed, _check_m, lambda ___: (empty_lo, empty_hi), None
+                        )
 
-                    init_cov21 = jnp.zeros((21,) + step_face_k.shape, dtype=jnp.bool_)
-                    cov21_k, _ = jax.lax.scan(_scan_m, init_cov21, ks)
-                    inside_other_k = jnp.all(cov21_k, axis=0)
+                    _, (los, his) = jax.lax.scan(_scan_m, None, ks)  # (K, 7, S, P) each
+
+                    def _sweep_once(reach, _):
+                        def _absorb_m(r_acc, lohi):
+                            lo_i, hi_i = lohi
+                            valid = (lo_i <= hi_i) & (lo_i <= r_acc + 1e-9)
+                            return jnp.where(valid, jnp.maximum(r_acc, hi_i), r_acc), None
+
+                        r_next, _ = jax.lax.scan(_absorb_m, reach, (los, his))
+                        return r_next, None
+
+                    init_reach = jnp.zeros((7,) + step_face_k.shape, dtype=nk.dtype)
+                    reach, _ = jax.lax.scan(_sweep_once, init_reach, ks)
+                    inside_other_k = jnp.all(reach >= (ray_len - 1e-9), axis=0)
                     exposed_k = base_k & (~inside_other_k)
                     has_exposed_k = jnp.any(exposed_k, axis=-1, keepdims=True)
                     return jnp.where(has_exposed_k, exposed_k, base_k)

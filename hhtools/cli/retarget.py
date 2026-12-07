@@ -871,6 +871,10 @@ def interaction_mesh_run(
         }
         if abs(lift) > 1e-12:
             meta_out["playback_mesh_z_lift"] = f"{lift:.6f}"
+        if out_path.exists() and out_path.is_dir():
+            raise IsADirectoryError(
+                f"robot output destination {out_path} exists and is a directory"
+            )
         planned_tracks: list[tuple[Path, dict]] = []
         if sidecar_dir is not None:
             smpl_scale, z_off, _ = _resolve_export_scene_params(dict(ret.meta or {}), motion)

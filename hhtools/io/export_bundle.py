@@ -579,6 +579,10 @@ def _plan_object_tracks(
             (c if c.isalnum() or c in "._-" else "_" for c in str(blob["name"])),
         )
         obj_path = clip_dir / f"{filename_prefix}object_{idx}_{safe_name}.{ext}"
+        if obj_path.exists() and obj_path.is_dir():
+            raise IsADirectoryError(
+                f"object track destination {obj_path} exists and is a directory"
+            )
         obj_key = _export_path_key(obj_path)
         same_as_known = obj_path.exists() and any(
             p.exists() and os.path.samefile(obj_path, p) for p in (*protected_list, *seen_paths)
@@ -1011,17 +1015,13 @@ def write_retarget_export_bundle(
     )
     # Flat AMASS / LAFAN-style clips share one ``out_root`` (``clip_dir == out_root``).
     # Wiping ``clip_dir`` before each write would delete every prior CSV in a batch
-    # export — only replace dedicated per-clip bundle directories.
+    # export — only replace dedicated per-clip bundle directories, and only AFTER
+    # pre-validating primary + sidecar destinations so rejected exports leave existing
+    # bundles intact.
     flat_shared_dir = (
         not has_scene
         and clip_dir.resolve() == out_root.resolve()
     )
-    if flat_shared_dir:
-        clip_dir.mkdir(parents=True, exist_ok=True)
-    else:
-        if clip_dir.exists() and clip_dir.is_dir():
-            shutil.rmtree(clip_dir, ignore_errors=True)
-        clip_dir.mkdir(parents=True, exist_ok=True)
 
     csv_meta = {"retarget_backend": backend}
     if "playback_mesh_z_lift" in meta:
@@ -1038,11 +1038,16 @@ def write_retarget_export_bundle(
 
     primary_ext = "pkl" if fmt == "pkl" else "csv"
     primary_path = ensure_export_path(out_root, clip_dir / f"{stem}.{primary_ext}")
+    if primary_path.exists() and primary_path.is_dir():
+        raise IsADirectoryError(
+            f"primary export destination {primary_path} exists and is a directory"
+        )
     primary_key = _export_path_key(primary_path)
 
-    # Reserve primary artifact path before writing either output: if any object sidecar
-    # filename would collide with ``primary_path`` (including case-only aliases such as
-    # stem == "OBJECT_0_BOX"), assign a non-colliding sidecar prefix upfront.
+    # Reserve primary artifact path before touching disk: if any object sidecar filename
+    # would collide with ``primary_path`` (including case/Unicode aliases), assign a
+    # non-colliding sidecar prefix upfront, then pre-validate all planned sidecars
+    # against existing hard links / directories BEFORE cleaning ``clip_dir``.
     sidecar_prefix = ""
     raw_objects = list(getattr(source_motion, "objects", None) or [])
     if raw_objects:
@@ -1079,6 +1084,13 @@ def write_retarget_export_bundle(
             filename_prefix=sidecar_prefix,
             protected_paths=(primary_path,),
         )
+
+    if flat_shared_dir:
+        clip_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        if clip_dir.exists() and clip_dir.is_dir():
+            shutil.rmtree(clip_dir, ignore_errors=True)
+        clip_dir.mkdir(parents=True, exist_ok=True)
 
     if fmt == "pkl":
         blob: dict[str, object] = {

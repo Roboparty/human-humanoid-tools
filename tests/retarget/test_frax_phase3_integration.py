@@ -787,6 +787,44 @@ def test_short_object_track_without_mapped_hand_exports_aligned_frames(
     assert load_robot_csv(out_cafe / "OBJECT_0_CAFE\u0301.csv").joint_q.shape[0] == 4
     assert (out_cafe / "track_object_0_caf\u00e9.csv").is_file()
 
+    # Pre-existing hard-linked primary/sidecar inside an existing bundle directory must
+    # be rejected BEFORE shutil.rmtree(clip_dir) deletes the existing bundle.
+    import os
+
+    hl_bundle_root = tmp_path / "bundle_hardlink"
+    hl_bundle_dir = hl_bundle_root / "clip"
+    hl_bundle_dir.mkdir(parents=True)
+    b_primary = hl_bundle_dir / "clip.csv"
+    b_sidecar = hl_bundle_dir / "object_0_left.csv"
+    b_primary.write_text("bundle-sentinel\n", encoding="utf-8")
+    os.link(b_primary, b_sidecar)
+    left_prop = SceneObject(
+        name="left",
+        positions=np.tile([0.6, 0.0, 0.4], (4, 1)).astype(np.float32),
+        quaternions=np.tile([0.0, 0.0, 0.0, 1.0], (4, 1)).astype(np.float32),
+        extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+        mesh_path="",
+        scale=1.0,
+    )
+    motion_left = _walk_motion(
+        synthetic_terrain_motion, frames=4, terrain=None, objects=[left_prop]
+    )
+    with pytest.raises(ValueError, match="collides"):
+        write_retarget_export_bundle(
+            ret_4,
+            toy_no_hands,
+            motion_left,
+            hl_bundle_root,
+            stem="clip",
+            fps=None,
+            fmt="csv",
+            backend="frax",
+            resample_fn=_identity_resample,
+            pack_scene=False,
+        )
+    assert b_primary.read_text(encoding="utf-8") == "bundle-sentinel\n"
+    assert b_sidecar.read_text(encoding="utf-8") == "bundle-sentinel\n"
+
 
 def test_cli_refined_object_sidecars_isolated_and_collision_safe(
     toy, calibration, synthetic_terrain_motion, tmp_path: Path, monkeypatch
@@ -1054,6 +1092,34 @@ def test_cli_refined_object_sidecars_isolated_and_collision_safe(
     assert res_hl2.exit_code != 0
     assert p_primary.read_text(encoding="utf-8") == "primary-sentinel\n"
     assert p_sidecar.read_text(encoding="utf-8") == "primary-sentinel\n"
+
+    # 4c. A pre-existing directory at a planned sidecar filename must fail during preflight
+    #     BEFORE either the primary robot CSV or earlier object sidecars are written.
+    dir_case = tmp_path / "dir_sidecar_case"
+    dir_sidecars = dir_case / "clip_objects"
+    (dir_sidecars / "object_1_right.csv").mkdir(parents=True)
+    p_dir_primary = dir_case / "clip.csv"
+    res_dir_col = runner.invoke(
+        cli_app,
+        [
+            "retarget",
+            "interaction-mesh",
+            "run",
+            str(two_obj_path),
+            "--robot",
+            "toy",
+            "--solver",
+            "frax",
+            "--frax-profile",
+            "emr",
+            "--use-refined-object-poses",
+            "-o",
+            str(p_dir_primary),
+        ],
+    )
+    assert res_dir_col.exit_code != 0
+    assert not p_dir_primary.exists()
+    assert not (dir_sidecars / "object_0_left.csv").exists()
 
 
 def test_smoother_gate_enforces_configured_margins_and_legacy_skips_sole_stance(

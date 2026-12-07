@@ -487,10 +487,18 @@ def test_two_box_partial_coverage_with_80mm_strip_keeps_exposed_face() -> None:
     p_incl_l = reduce_convex_hull_planes(v_incl_l)
     p_incl_r = reduce_convex_hull_planes(v_incl_r)
 
+    def _slab(z0: float, z1: float):
+        b = trimesh.creation.box(extents=(0.100, 0.120, z1 - z0))
+        b.apply_translation([0.0, 0.0, 0.5 * (z0 + z1)])
+        return reduce_convex_hull_planes(np.asarray(b.vertices, dtype=np.float64))
+
     q_tj = np.array([[0.0, 0.0, -0.001]], dtype=np.float64)
     for case_parts, expect_exposed in (
         ([p_base, _upper_box(-0.050, 0.0), _upper_box(0.0, 0.050)], False),
         ([p_base, p_incl_l, p_incl_r], False),
+        ([p_base, _slab(0.0, 0.0005), _slab(0.0005, 0.030)], False),
+        ([p_base, _slab(0.0005, 0.030), _slab(-0.00025, 0.0)], True),
+        ([p_base, _slab(0.0, 0.00020), _slab(0.00025, 0.030)], True),
         ([p_base, _upper_box(-0.050, -0.00025), _upper_box(0.00025, 0.050)], True),
         ([p_base, _upper_box(-0.050, 0.0)], True),
     ):
