@@ -106,7 +106,7 @@ def segment_closest_points(
     safe_e = jnp.where(e_pos, e, 1.0)
 
     denom = a * e - b * b
-    non_parallel = denom > (eps * jnp.maximum(a * e, 1.0))
+    non_parallel = a_pos & e_pos & (denom > eps * (a * e))
     safe_denom = jnp.where(non_parallel, denom, 1.0)
 
     s = jnp.where(non_parallel, jnp.clip((b * f - c * e) / safe_denom, 0.0, 1.0), 0.0)
@@ -157,6 +157,8 @@ class PointFloorConstraint(InequalityConstraint):
         self.penalty = float(penalty)
         self.margin = float(margin)
         n = len(self.points)
+        if max_rows is not None and int(max_rows) <= 0:
+            raise ValueError(f"max_rows must be positive or None, got {max_rows!r}")
         self.max_rows = None if max_rows is None or int(max_rows) >= n else int(max_rows)
         self.num_rows = n if self.max_rows is None else self.max_rows
 
@@ -180,7 +182,8 @@ class PointFloorConstraint(InequalityConstraint):
         h = z - self.margin
         keep = slice(None) if self.max_rows is None else _top_k_smallest_indices(h, self.max_rows)
         jv, jw = self.robot._joint_jacobians(joint_tfs)
-        jac = point_jacobians(jv[self.joint_idx][keep], jw[self.joint_idx][keep], r[keep])
+        j_keep = jnp.asarray(self.joint_idx)[keep]
+        jac = point_jacobians(jv[j_keep], jw[j_keep], r[keep])
         return -jac[:, 2], self.gain * h[keep]
 
 
@@ -196,7 +199,8 @@ class LinkPointFloorConstraint(InequalityConstraint):
         robot: ``frax.Robot`` instance.
         joint_idx: ``[L]`` frax joint index per link.
         points: Sequence of ``[P_l, 3]`` arrays (joint-frame coordinates).
-        rows_per_link: Lowest points retained per link (capped by smallest ``P_l``).
+        rows_per_link: Lowest points retained per link (shorter links are padded with
+            inactive finite barriers so they do not shrink other links' row budgets).
         gain: CBF gain (1/s).
         penalty: Relaxation penalty.
         margin: Minimum clearance above ``z = 0`` (m).
@@ -309,6 +313,8 @@ class CapsuleSelfCollision(InequalityConstraint):
         self.gain = float(gain)
         self.penalty = float(DEFAULT_PENALTY if penalty is None else penalty)
         m = len(self.pairs)
+        if max_rows is not None and int(max_rows) <= 0:
+            raise ValueError(f"max_rows must be positive or None, got {max_rows!r}")
         self.max_rows = None if max_rows is None or int(max_rows) >= m else int(max_rows)
         self.num_rows = m if self.max_rows is None else self.max_rows
 
@@ -406,10 +412,15 @@ class LinkPairSelfCollision(SelfCollisionConstraint):
         self.margin = float(margin_arr) if not margin_arr.ndim else margin_arr
         if robot.has_root_collision_data:
             raise ValueError("LinkPairSelfCollision: spheres fixed to the root are not supported")
+        if max_rows is not None and int(max_rows) <= 0:
+            raise ValueError(f"max_rows must be positive or None, got {max_rows!r}")
+        if multi_links is not None and int(multi_links) < 0:
+            raise ValueError(f"multi_links must be non-negative or None, got {multi_links!r}")
         self.blocks = self._link_pair_blocks(robot)
         self.num_link_pairs = len(self.blocks["a"])
         self._set_num_rows(self.num_link_pairs, max_rows)
-        self.pairs_per_link = max(1, int(pairs_per_link))
+        block_width = int(self.blocks["offsets"].shape[1])
+        self.pairs_per_link = min(max(1, int(pairs_per_link)), max(1, block_width))
         self.multi_links = (
             self.num_rows if multi_links is None else min(int(multi_links), self.num_rows)
         )
@@ -440,12 +451,15 @@ class LinkPairSelfCollision(SelfCollisionConstraint):
         )
         offsets = np.full((n, k, k), -np.inf, dtype=np.float64)
         offsets[lp, sa, sb] = offset
+        valid = np.zeros((n, k, k), dtype=bool)
+        valid[lp, sa, sb] = True
         index = np.zeros((n, k, k), dtype=np.int64)
         index[lp, sa, sb] = np.arange(len(pairs))
         return {
             "a": link_pairs[:, 0],
             "b": link_pairs[:, 1],
             "offsets": offsets.reshape(n, k * k),
+            "valid": valid.reshape(n, k * k),
             "index": index.reshape(n, k * k),
         }
 
@@ -479,19 +493,30 @@ class LinkPairSelfCollision(SelfCollisionConstraint):
     def rows(self, q: jax.Array, ref: Any) -> tuple[jax.Array, jax.Array]:
         joint_tfs = self.robot.joint_to_world_transforms(q)
         h_min, idx, pos = self.closest_per_link_pair(joint_tfs)
+        keep_valid: jax.Array | None = None
         if self.pairs_per_link > 1:
             h_block, index = h_min, idx
+            valid_block = jnp.asarray(self.blocks["valid"])
             arg = jnp.argmin(h_block, axis=1)
             h1 = jnp.take_along_axis(h_block, arg[:, None], axis=1)[:, 0]
             i1 = jnp.take_along_axis(index, arg[:, None], axis=1)[:, 0]
+            v1 = jnp.take_along_axis(valid_block, arg[:, None], axis=1)[:, 0]
             n_sel = self.num_link_pairs if self.max_rows is None else self.max_rows
             sel = _top_k_smallest_indices(h1, n_sel)
             multi = sel[: self.multi_links]
-            extra = jax.lax.top_k((-h_block[multi]).astype(jnp.float32), self.pairs_per_link)[1][
-                :, 1:
-            ]
+            # Mask out the already-selected primary argmin slot in both h_rest and valid_rest
+            # so float64/float32 ties (and all-inf rows where top_k returns index 0) can never
+            # duplicate i1 or treat a masked primary slot as a valid extra pair.
+            cols = jnp.arange(h_block.shape[1])[None, :]
+            not_primary = cols != arg[multi, None]
+            h_rest = jnp.where(not_primary, h_block[multi], jnp.inf)
+            valid_rest = valid_block[multi] & not_primary
+            extra = jax.lax.top_k((-h_rest).astype(jnp.float32), self.pairs_per_link - 1)[1]
             keep = jnp.concatenate(
                 [i1[sel], jnp.take_along_axis(index[multi], extra, axis=1).reshape(-1)]
+            )
+            keep_valid = jnp.concatenate(
+                [v1[sel], jnp.take_along_axis(valid_rest, extra, axis=1).reshape(-1)]
             )
         else:
             keep = (
@@ -509,4 +534,9 @@ class LinkPairSelfCollision(SelfCollisionConstraint):
         )
         jv, jw = self.robot._joint_jacobians(joint_tfs)
         jac = self.robot._self_collision_jacobian(joint_tfs, jv, jw, pos, keep)
+        if keep_valid is not None:
+            # Padded slots carry zero Jacobian and a large positive inactive barrier so they
+            # never silently inject duplicated constraints for robot.sc_pairs[0].
+            jac = jnp.where(keep_valid[:, None], jac, 0.0)
+            h_keep = jnp.where(keep_valid, h_keep, jnp.asarray(1e6, dtype=h_keep.dtype))
         return -jac, self.gain * h_keep

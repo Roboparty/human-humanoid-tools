@@ -374,6 +374,86 @@ def test_overflow_counts_and_coincident_capsule_rows_finite(tmp_path: Path):
     assert np.all(np.isfinite(np.asarray(Gm)))
     assert np.all(np.isfinite(np.asarray(hm)))
 
+    # Short (1 mm) perpendicular segments must NOT be misclassified as parallel.
+    from hhtools.retarget.frax_backend.constraints import (
+        LinkPairSelfCollision,
+        segment_closest_points,
+    )
+
+    pa, pb = segment_closest_points(
+        jnp.array([[0.0, 0.0, 0.0]]),
+        jnp.array([[1e-3, 0.0, 0.0]]),
+        jnp.array([[5e-4, -5e-4, 0.0]]),
+        jnp.array([[5e-4, 5e-4, 0.0]]),
+    )
+    np.testing.assert_allclose(np.asarray(pa[0]), [5e-4, 0.0, 0.0], atol=1e-9)
+    np.testing.assert_allclose(np.asarray(pb[0]), [5e-4, 0.0, 0.0], atol=1e-9)
+
+    # Oversized pairs_per_link cleanly caps to k*k without crashing.
+    lpsc1 = LinkPairSelfCollision(robot, max_rows=None, pairs_per_link=999, gain=10.0)
+    assert lpsc1.pairs_per_link == int(lpsc1.blocks["offsets"].shape[1])
+    Glp1, hlp1 = lpsc1.rows(q0, {})
+    assert np.all(np.isfinite(np.asarray(Glp1)))
+    assert np.all(np.isfinite(np.asarray(hlp1)))
+
+    # Asymmetric multi-sphere model (left_arm: 2 spheres, right_arm: 1 sphere, leg: 1 sphere ->
+    # k=2, k*k=4): link pair (right_arm, leg) has only 1 valid sphere pair while pairs_per_link=2.
+    # Its padded 2nd slot MUST have zero Jacobian and +1e6*gain inactive RHS (never sc_pairs[0]).
+    from hhtools.retarget.frax_backend.collision import CollisionSpec
+    from hhtools.retarget.frax_backend.model import build_frax_robot_model
+    from hhtools.robot.base import RobotPreset
+    from hhtools.robot.loader import load_robot
+
+    urdf_asym = tmp_path / "asym_sc.urdf"
+    urdf_asym.write_text(
+        """<robot name="asym">
+  <link name="pelvis"><visual><geometry><box size="0.1 0.1 0.1"/></geometry></visual></link>
+  <link name="a1"><visual><geometry><sphere radius="0.04"/></geometry></visual></link>
+  <link name="a2"><visual><geometry><sphere radius="0.04"/></geometry></visual></link>
+  <link name="a3"><visual><geometry><sphere radius="0.04"/></geometry></visual></link>
+  <joint name="j1" type="revolute">
+    <parent link="pelvis"/><child link="a1"/><origin xyz="0 0.2 0"/><axis xyz="1 0 0"/>
+    <limit lower="-1" upper="1" effort="10" velocity="5"/>
+  </joint>
+  <joint name="j2" type="revolute">
+    <parent link="pelvis"/><child link="a2"/><origin xyz="0 -0.2 0"/><axis xyz="1 0 0"/>
+    <limit lower="-1" upper="1" effort="10" velocity="5"/>
+  </joint>
+  <joint name="j3" type="revolute">
+    <parent link="pelvis"/><child link="a3"/><origin xyz="0 0 0.3"/><axis xyz="1 0 0"/>
+    <limit lower="-1" upper="1" effort="10" velocity="5"/>
+  </joint>
+</robot>""",
+        encoding="utf-8",
+    )
+    preset_a = RobotPreset(
+        name="asym",
+        display_name="Asym",
+        root_dir=tmp_path,
+        urdf_path=urdf_asym,
+        dof_order=["j1", "j2", "j3"],
+        ik_map={"hips": "pelvis"},
+    )
+    spec_a = CollisionSpec(
+        spheres={
+            "a1": [((0.0, 0.0, 0.0), 0.04), ((0.0, 0.0, 0.05), 0.04)],
+            "a2": [((0.0, 0.0, 0.0), 0.04)],
+            "a3": [((0.0, 0.0, 0.0), 0.04)],
+        },
+        self_collision_pairs=[("a1", "a2"), ("a2", "a3")],
+    )
+    fm_a = build_frax_robot_model(load_robot(preset_a), collision=spec_a)
+    lpsc_a = LinkPairSelfCollision(fm_a.robot, max_rows=None, pairs_per_link=2, gain=10.0)
+    assert lpsc_a.pairs_per_link == 2
+    assert lpsc_a.num_rows == 4  # 2 link pairs * 2 rows each
+    q0_a = jnp.asarray(fm_a.robot.default_configuration, dtype=jnp.float64)
+    Ga, ha = lpsc_a.rows(q0_a, {})
+    Ga_np, ha_np = np.asarray(Ga), np.asarray(ha)
+    # Exactly 1 padded row (for ("a2", "a3") which only has 1 real sphere pair):
+    padded_mask = ha_np >= 1e6 * 10.0 - 1.0
+    assert int(np.sum(padded_mask)) == 1
+    np.testing.assert_allclose(Ga_np[padded_mask], 0.0, atol=1e-12)
+
 
 def test_program_cache_lru_linux_budget_and_block_programs(monkeypatch: pytest.MonkeyPatch):
     # 1. macOS/Windows fallback (map_count -> None): evicts down to max_droppable.
@@ -411,12 +491,28 @@ def test_program_cache_lru_linux_budget_and_block_programs(monkeypatch: pytest.M
     assert len(cache_linux) == 4
     assert cleared["n"] == 2
 
-    # 2b. setdefault / update / pop / popitem work cleanly under RLock without deadlocking.
+    # 2b. setdefault / update / |= / pop / reserve=1 work cleanly under RLock without deadlocking.
     assert cache_linux.setdefault("only", -1) == 99
     assert cache_linux.setdefault("new_k", 123) == 123
     cache_linux.update({"u1": 1, "u2": 2})
+    cache_linux |= {"u3": 3}
     assert cache_linux.pop("u1") == 1
-    assert "u2" in cache_linux and "new_k" in cache_linux
+    assert "u2" in cache_linux and "u3" in cache_linux and "new_k" in cache_linux
+
+    # reserve=1 evicts proactively before compiling a new entry when at max_droppable.
+    monkeypatch.setattr(bp, "map_count", lambda: None)
+    cache_res = bp.ProgramCache(max_droppable=2)
+    cache_res["x1"] = 1
+    cache_res["x2"] = 2
+    assert cache_res.make_room(reserve=1) == 1
+    assert len(cache_res) == 1 and "x2" in cache_res
+
+    # Linux map-budget eviction is NOT suppressed when also 1 entry over max_droppable.
+    monkeypatch.setattr(bp, "map_count", lambda: 50_000)
+    cache_both = bp.ProgramCache(map_budget=40_000, max_droppable=8)
+    for i in range(9):
+        cache_both[f"k{i}"] = i
+    assert cache_both.make_room() == 3  # max(n_over=1, 9//3=3) == 3
 
     # 3. RowProgram / MapProgram / ScanProgram match exact reference on non-multiple length.
     from hhtools.retarget.frax_backend._jax_env import import_frax

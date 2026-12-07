@@ -149,6 +149,10 @@ class ProgramCache(dict):
             for k, v in dict(*args, **kwargs).items():
                 self[k] = v
 
+    def __ior__(self, other: Any) -> ProgramCache:
+        self.update(other)
+        return self
+
     def clear(self) -> None:
         with self._lock:
             had_entries = len(self) > 0
@@ -158,15 +162,16 @@ class ProgramCache(dict):
             _clear_jax_caches_if_loaded()
             gc.collect()
 
-    def make_room(self, *, protect: Collection[Any] = ()) -> int:
+    def make_room(self, *, protect: Collection[Any] = (), reserve: int = 0) -> int:
         """Evict LRU droppable entries if over map budget or ``max_droppable``.
 
-        Keys in ``protect`` are never evicted, and Linux map-budget pressure
-        never evicts the last remaining entry in this cache (avoiding compile /
-        evict thrashing when another part of the process pushes ``/proc/self/maps``
-        past ``map_budget``).
+        Pass ``reserve=1`` *before* compiling a new entry so insertion keeps
+        ``len(droppable) <= max_droppable``. Keys in ``protect`` are never
+        evicted, and Linux map-budget pressure never evicts the last remaining
+        entry in this cache.
         """
         protected = set(protect)
+        res_n = max(0, int(reserve))
         with self._lock:
             all_droppable = sorted(
                 (k for k in list(self.keys()) if self.droppable(k)),
@@ -176,15 +181,14 @@ class ProgramCache(dict):
             if not victims:
                 return 0
             count = map_count()
-            to_drop: list[Any] = []
-            if len(all_droppable) > self.max_droppable:
-                n_over = len(all_droppable) - self.max_droppable
-                to_drop = victims[:n_over]
-            elif count is not None and count >= self.map_budget and len(all_droppable) > 1:
+            n_over = max(0, len(all_droppable) + res_n - self.max_droppable)
+            n_map_drop = 0
+            if count is not None and count >= self.map_budget and len(all_droppable) > 1:
                 # Over Linux map budget: drop oldest third while preserving >= 1 entry.
                 max_evict = len(all_droppable) - 1
-                n_drop = min(max(len(all_droppable) // 3, 1), max_evict, len(victims))
-                to_drop = victims[:n_drop]
+                n_map_drop = min(max(len(all_droppable) // 3, 1), max_evict)
+            n_drop = min(max(n_over, n_map_drop), len(victims))
+            to_drop = victims[:n_drop]
 
             for k in to_drop:
                 super().__delitem__(k)
@@ -206,7 +210,14 @@ class ProgramCache(dict):
 def _rows(tree: Any) -> int:
     import jax
 
-    return len(jax.tree.leaves(tree)[0])
+    leaves = jax.tree.leaves(tree)
+    if not leaves:
+        return 0
+    n = len(leaves[0])
+    for leaf in leaves[1:]:
+        if len(leaf) != n:
+            raise ValueError(f"mismatched leading row counts across inputs: {n} vs {len(leaf)}")
+    return n
 
 
 def _block(tree: Any, start: int, size: int) -> Any:
@@ -251,9 +262,10 @@ def _row(tree: Any, i: Any) -> Any:
 
 def _store(bufs: Any, values: Any, i: Any) -> Any:
     import jax
+    import jax.numpy as jnp
 
     return jax.tree.map(
-        lambda b, v: jax.lax.dynamic_update_index_in_dim(b, v.astype(b.dtype), i, 0),
+        lambda b, v: jax.lax.dynamic_update_index_in_dim(b, jnp.asarray(v, dtype=b.dtype), i, 0),
         bufs,
         values,
     )
@@ -281,6 +293,8 @@ class RowProgram:
         import jax
 
         self.block = int(block)
+        if self.block <= 0:
+            raise ValueError(f"block must be >= 1, got {block!r}")
         row = tuple(_row_example(r) for r in rows)
         lowered = jax.jit(jax.vmap(fn)).lower(*_zeros(self.block, row))
         self._shapes = jax.tree.map(
@@ -308,12 +322,15 @@ class MapProgram:
 
         blocks_in = block if isinstance(block, tuple | list) else (block,)
         self.blocks = tuple(sorted({int(b) for b in blocks_in}))
+        if not self.blocks or self.blocks[0] <= 0:
+            raise ValueError(f"block sizes must be non-empty positive integers, got {block!r}")
         self.block = self.blocks[-1]
         self._row = tuple(_row_example(r) for r in rows)
         self._consts = tuple(consts)
         self._fn = jax.jit(fn, inline=True)
         self._shapes = jax.eval_shape(self._fn, *self._row, *self._consts)
         self._progs: dict[int, Any] = {}
+        self._prog_lock = threading.Lock()
         self._n_rows = len(rows)
         if len(self.blocks) == 1:
             self._program(self.block)
@@ -322,22 +339,28 @@ class MapProgram:
         import jax
         import jax.numpy as jnp
 
-        if size not in self._progs:
-            fn, shapes = self._fn, self._shapes
+        prog = self._progs.get(size)
+        if prog is not None:
+            return prog
+        with self._prog_lock:
+            prog = self._progs.get(size)
+            if prog is None:
+                fn, shapes = self._fn, self._shapes
 
-            def run(n, xs, cs):
-                def body(i, bufs):
-                    y = fn(*_row(xs, i), *cs)
-                    return _store(bufs, y, i)
+                def run(n, xs, cs):
+                    def body(i, bufs):
+                        y = fn(*_row(xs, i), *cs)
+                        return _store(bufs, y, i)
 
-                return jax.lax.fori_loop(0, n, body, _zeros(size, shapes))
+                    return jax.lax.fori_loop(0, n, body, _zeros(size, shapes))
 
-            self._progs[size] = (
-                jax.jit(run)
-                .lower(jnp.zeros((), jnp.int32), _zeros(size, self._row), self._consts)
-                .compile()
-            )
-        return self._progs[size]
+                prog = (
+                    jax.jit(run)
+                    .lower(jnp.zeros((), jnp.int32), _zeros(size, self._row), self._consts)
+                    .compile()
+                )
+                self._progs[size] = prog
+        return prog
 
     def _plan(self, total: int) -> list[tuple[int, int, int]]:
         plan: list[tuple[int, int, int]] = []
@@ -376,6 +399,8 @@ class ScanProgram:
         import jax.numpy as jnp
 
         self.block = int(block)
+        if self.block <= 0:
+            raise ValueError(f"block must be >= 1, got {block!r}")
         row_ex = _row_example(row)
         state_ex = _row_example(state)
         step_jit = jax.jit(step, inline=True)
