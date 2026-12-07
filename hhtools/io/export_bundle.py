@@ -209,9 +209,9 @@ def _bake_export_joint_q(
     from hhtools.io.scene_serialize import bake_playback_mesh_z_lift_into_joint_q
 
     grounded = (
-        meta.get("terrain_grounded")
-        or meta.get("objects_grounded")
-        or meta.get(SOLE_GROUNDED_META_KEY)
+        is_meta_flag_true(meta, "terrain_grounded")
+        or is_meta_flag_true(meta, "objects_grounded")
+        or is_meta_flag_true(meta, SOLE_GROUNDED_META_KEY)
         or is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY)
     )
     if model is None or not hasattr(model, "trimesh_scene") or grounded:
@@ -294,6 +294,8 @@ def _robot_pkl_blob(
     nq_act = joint_q.shape[1] - 7
     actuated_dof_names = dof_all[-nq_act:] if len(dof_all) >= nq_act else dof_all
 
+    from hhtools.core.grounding import serialize_meta_strings
+
     return {
         "joint_q": joint_q_wxyz,
         "dof_names": actuated_dof_names,
@@ -302,7 +304,7 @@ def _robot_pkl_blob(
         "root_quat_format": "wxyz",
         "smpl_scale": float(meta.get("smpl_scale", 1.0)),
         "z_offset": float(meta.get("source_z_min", 0.0)),
-        "meta": {k: str(v) for k, v in meta.items()},
+        "meta": serialize_meta_strings(meta),
     }
 
 
@@ -749,10 +751,20 @@ def write_retarget_export_bundle(
         retargeted, source_motion, t_start=t_start, t_end=t_end,
     )
 
+    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, is_meta_flag_true
+
+    fmt = (fmt or "csv").lower()
+    raw_meta = getattr(retargeted, "meta", {}) or {}
+    if fmt != "pkl" and not csv_header and is_meta_flag_true(raw_meta, FLIGHT_PRESERVED_META_KEY):
+        raise ValueError(
+            "cannot export a flight_preserved trajectory as a headerless CSV "
+            "(csv_header=False drops '# flight_preserved: True', causing reload "
+            "playback to ground the clip); export with csv_header=True or fmt='pkl'"
+        )
+
     out_root = Path(out_root)
     out_root.mkdir(parents=True, exist_ok=True)
     stem = sanitize_export_stem(stem)
-    fmt = (fmt or "csv").lower()
     has_scene = motion_has_scene(source_motion)
 
     joint_q, sample_rate = resample_fn(retargeted, fps)
@@ -789,8 +801,6 @@ def write_retarget_export_bundle(
         if clip_dir.exists() and clip_dir.is_dir():
             shutil.rmtree(clip_dir, ignore_errors=True)
         clip_dir.mkdir(parents=True, exist_ok=True)
-
-    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, is_meta_flag_true
 
     csv_meta = {"retarget_backend": backend}
     if "playback_mesh_z_lift" in meta:

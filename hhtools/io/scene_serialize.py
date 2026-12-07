@@ -832,9 +832,9 @@ def serialize_robot_trajectory(
 
     meta = getattr(retargeted, "meta", None) or {}
     solver_grounded = bool(
-        meta.get("terrain_grounded")
-        or meta.get("objects_grounded")
-        or meta.get(SOLE_GROUNDED_META_KEY)
+        is_meta_flag_true(meta, "terrain_grounded")
+        or is_meta_flag_true(meta, "objects_grounded")
+        or is_meta_flag_true(meta, SOLE_GROUNDED_META_KEY)
         or is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY)
     )
     skip_lift = solver_grounded or not bool(allow_playback_lift)

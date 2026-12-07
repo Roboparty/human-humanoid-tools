@@ -75,6 +75,19 @@ def save_robot_csv(
 
     Returns the resolved path.
     """
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        is_meta_flag_true,
+        serialize_meta_strings,
+    )
+
+    if not include_header and is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY):
+        raise ValueError(
+            "cannot save a flight_preserved trajectory with include_header=False "
+            "(headerless CSV drops '# flight_preserved: True', causing reload "
+            "playback to ground the clip); save with include_header=True"
+        )
+
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -97,16 +110,16 @@ def save_robot_csv(
             f"count {num_frames}"
         )
 
-    meta = dict(meta or {})
+    meta_str = serialize_meta_strings(meta)
     if include_header:
-        meta.setdefault("robot", robot.preset.name)
-        meta.setdefault("sample_rate", f"{sample_rate:.6f}")
-        meta.setdefault("num_dofs", str(len(robot.dof_names())))
+        meta_str.setdefault("robot", robot.preset.name)
+        meta_str.setdefault("sample_rate", f"{sample_rate:.6f}")
+        meta_str.setdefault("num_dofs", str(len(robot.dof_names())))
 
     with target.open("w", newline="", encoding="utf-8") as fp:
         if include_header:
-            for key in sorted(meta):
-                fp.write(f"# {key}: {meta[key]}\n")
+            for key in sorted(meta_str):
+                fp.write(f"# {key}: {meta_str[key]}\n")
             fp.write(",".join(header) + "\n")
         body = np.column_stack(
             [times.reshape(-1, 1), np.asarray(joint_q, dtype=np.float64)],

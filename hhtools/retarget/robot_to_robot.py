@@ -1675,8 +1675,8 @@ def _mark_r2r_sole_grounded(
     if (
         q_arr.ndim != 2
         or q_arr.shape[0] == 0
-        or meta.get("terrain_grounded")
-        or meta.get("objects_grounded")
+        or is_meta_flag_true(meta, "terrain_grounded")
+        or is_meta_flag_true(meta, "objects_grounded")
         or is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY)
         or meta.get("clip_floor_snap_applied") is not True
     ):

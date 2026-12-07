@@ -413,6 +413,82 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
             f["mesh_z_lift"] == pytest.approx(0.0, abs=1e-9) for f in pb_h2r_reload["frames"]
         )
 
+    # Astra R6 P1: headerless CSV export MUST reject flight_preserved clips (lossy on reopen),
+    # while grounded clips still export cleanly with csv_header=False.
+    from hhtools.io.robot_csv import save_robot_csv
+
+    with pytest.raises(ValueError, match="flight_preserved"):
+        write_retarget_export_bundle(
+            res_flight_sph,
+            toy_vis,
+            flight_65_motion,
+            tmp_path / "export_h2r_nohdr",
+            stem="flight_h2r",
+            fps=None,
+            fmt="csv",
+            backend="frax",
+            csv_header=False,
+            resample_fn=lambda ret, _fps: (ret.joint_q, ret.sample_rate),
+        )
+    assert not (tmp_path / "export_h2r_nohdr").exists()
+    with pytest.raises(ValueError, match="flight_preserved"):
+        save_robot_csv(
+            tmp_path / "direct_nohdr.csv",
+            robot=toy_vis,
+            joint_q=res_flight_sph.joint_q,
+            sample_rate=res_flight_sph.sample_rate,
+            meta={"flight_preserved": True},
+            include_header=False,
+        )
+    assert not (tmp_path / "direct_nohdr.csv").exists()
+    grounded_nohdr = write_retarget_export_bundle(
+        res_ground,
+        toy,
+        motion_walk,
+        tmp_path / "export_ground_nohdr",
+        stem="ground_h2r",
+        fps=None,
+        fmt="csv",
+        backend="frax",
+        csv_header=False,
+        resample_fn=lambda ret, _fps: (ret.joint_q, ret.sample_rate),
+    )
+    assert grounded_nohdr.exists()
+
+    # Astra R6 P2 & Opus R6 P2: numeric true flag (1.0) canonicalizes to "True" on export,
+    # and string "False" for grounding flags is never treated as truthy.
+    import dataclasses as _dc
+
+    res_num_flight = _dc.replace(
+        res_flight_sph, meta={**res_flight_sph.meta, "flight_preserved": 1.0}
+    )
+    h2r_num_pkl = write_retarget_export_bundle(
+        res_num_flight,
+        toy_vis,
+        flight_65_motion,
+        tmp_path / "export_h2r_num_pkl",
+        stem="flight_h2r_num",
+        fps=None,
+        fmt="pkl",
+        backend="frax",
+        resample_fn=lambda ret, _fps: (ret.joint_q, ret.sample_rate),
+    )
+    h2r_num_traj = load_source_trajectory(h2r_num_pkl, source_model=toy_vis)
+    assert h2r_num_traj.meta.get("flight_preserved") == "True"
+    h2r_num_reloaded = trajectory_to_retargeted_motion(toy_vis, h2r_num_traj, name="flight_num")
+    assert h2r_num_reloaded.meta.get("flight_preserved") is True
+    pb_num = serialize_robot_trajectory(toy_vis, h2r_num_reloaded)
+    assert all(f["mesh_z_lift"] == pytest.approx(0.0, abs=1e-9) for f in pb_num["frames"])
+
+    res_str_false = _dc.replace(
+        res_flight_sph,
+        meta={"terrain_grounded": "False", "objects_grounded": "False", "sole_grounded": "False"},
+    )
+    _bq_sf, lift_sf = bake_export_root_z(toy_vis, res_str_false, source_motion=flight_65_motion)
+    assert abs(lift_sf) > 0.1
+    pb_sf = serialize_robot_trajectory(toy_vis, res_str_false)
+    assert abs(pb_sf["frames"][0]["mesh_z_lift"]) > 0.1
+
     # Underground pose with no credible stance MUST still be lifted upward (delta < 0 allowed!).
     jq_under = res_flight_sph.joint_q[:4].copy()
     snapped_base, _delta_base, meas_base = pipe_sph._apply_clip_floor_snap(jq_under)
@@ -497,6 +573,44 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
         assert all(
             f["mesh_z_lift"] == pytest.approx(0.0, abs=1e-9) for f in pb_r2r_reload["frames"]
         )
+
+    # Astra R6 P1 & P2 on R2R bundle: reject csv_header=False on flight_preserved,
+    # and canonicalize numeric 1.0 across both R2R CSV and R2R PKL exports.
+    with pytest.raises(ValueError, match="flight_preserved"):
+        write_r2r_export_bundle(
+            res_tall_air,
+            toy_vis,
+            tall_air,
+            scene_scale_ratio=1.0,
+            entry={"has_scene": False},
+            out_root=tmp_path / "export_r2r_nohdr",
+            stem="r2r_air",
+            fps=None,
+            fmt="csv",
+            csv_header=False,
+            resample_fn=lambda ret, _fps: (ret.joint_q, ret.sample_rate),
+        )
+    assert not (tmp_path / "export_r2r_nohdr").exists()
+    res_r2r_num = _dc.replace(res_tall_air, meta={**res_tall_air.meta, "flight_preserved": 1.0})
+    for exp_fmt in ("csv", "pkl"):
+        r2r_num_out = write_r2r_export_bundle(
+            res_r2r_num,
+            toy_vis,
+            tall_air,
+            scene_scale_ratio=1.0,
+            entry={"has_scene": False},
+            out_root=tmp_path / f"export_r2r_num_{exp_fmt}",
+            stem="r2r_air_num",
+            fps=None,
+            fmt=exp_fmt,
+            resample_fn=lambda ret, _fps: (ret.joint_q, ret.sample_rate),
+        )
+        r2r_num_traj = load_source_trajectory(r2r_num_out, source_model=toy_vis)
+        assert r2r_num_traj.meta.get("flight_preserved") == "True"
+        r2r_num_reloaded = trajectory_to_retargeted_motion(toy_vis, r2r_num_traj, name="r2r_num")
+        assert r2r_num_reloaded.meta.get("flight_preserved") is True
+        pb_r2r_num = serialize_robot_trajectory(toy_vis, r2r_num_reloaded)
+        assert all(f["mesh_z_lift"] == pytest.approx(0.0, abs=1e-9) for f in pb_r2r_num["frames"])
 
     # 1c. Single NaN ankle sample inside a stationary stance does not freeze clip (Astra R2 P1-1).
     nan_ank_pos = motion_walk.positions.copy()

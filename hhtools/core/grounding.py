@@ -76,6 +76,34 @@ def is_meta_flag_true(meta: Mapping[str, Any] | None, key: str) -> bool:
         return raw.strip().lower() in ("true", "1", "yes")
     return False
 
+
+_GROUNDING_BOOL_META_KEYS = (
+    "terrain_grounded",
+    "objects_grounded",
+    SOLE_GROUNDED_META_KEY,
+    FLIGHT_PRESERVED_META_KEY,
+)
+
+
+def serialize_meta_strings(meta: Mapping[str, Any] | None) -> dict[str, str]:
+    """Stringify metadata while canonicalizing grounding boolean flags.
+
+    Ensures any truthy grounding flag accepted by :func:`is_meta_flag_true`
+    (such as ``True``, ``1``, or ``1.0``) serializes as canonical ``"True"``
+    and falsy values serialize as ``"False"``, so CSV/PKL reload round-trips
+    preserve exact flag semantics.
+    """
+    if not isinstance(meta, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in meta.items():
+        key_str = str(key)
+        if key_str in _GROUNDING_BOOL_META_KEYS:
+            out[key_str] = "True" if is_meta_flag_true(meta, key_str) else "False"
+        else:
+            out[key_str] = str(value)
+    return out
+
 #: ``Motion.meta`` key storing the source robot's rest sole depth below its
 #: ankle link origin (metres) so R2R solvers share one consistent ``d_src``.
 R2R_SOURCE_SOLE_THICKNESS_META_KEY = "robot_to_robot_source_sole_thickness_m"
@@ -467,6 +495,7 @@ __all__ = [
     "resolve_r2r_scene_scale",
     "resolve_r2r_scene_z_offsets",
     "retarget_source_floor_z_world",
+    "serialize_meta_strings",
     "terrain_heightfield_z_offset_world",
     "use_split_terrain_grounding",
 ]

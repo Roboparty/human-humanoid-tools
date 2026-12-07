@@ -527,6 +527,7 @@ def retarget(
         else:
             out_path = output / f"{motion.name or src.stem}.csv"
 
+        from hhtools.core.grounding import serialize_meta_strings
         from hhtools.io.export_bundle import bake_export_root_z
 
         joint_q, lift = bake_export_root_z(robot_model, retargeted, source_motion=motion)
@@ -535,7 +536,7 @@ def retarget(
             "source_format": motion.meta.get("source_format", ""),
             "retarget_backend": backend,
             **({"ik_iterations": str(ik_iterations)} if backend == "newton" else {}),
-            **{k: str(v) for k, v in retargeted.meta.items()},
+            **serialize_meta_strings(retargeted.meta),
         }
         if abs(lift) > 1e-12:
             meta_out["playback_mesh_z_lift"] = f"{lift:.6f}"
@@ -751,6 +752,7 @@ def interaction_mesh_run(
             )
         ret = pipe.run(motion, progress_callback=_scene_progress_echo(f"interaction-mesh/{solver}"))
         out_path = output if output_is_file else output / f"{motion.name or src.stem}.csv"
+        from hhtools.core.grounding import serialize_meta_strings
         from hhtools.io.export_bundle import bake_export_root_z
 
         joint_q, lift = bake_export_root_z(robot_model, ret, source_motion=motion)
@@ -758,7 +760,7 @@ def interaction_mesh_run(
             "source": str(src),
             # The solver that ran: "frax" for the FRAX scene solver.
             "retarget_backend": "frax" if solver == "frax" else "interaction_mesh",
-            **{k: str(v) for k, v in ret.meta.items()},
+            **serialize_meta_strings(ret.meta),
         }
         if abs(lift) > 1e-12:
             meta_out["playback_mesh_z_lift"] = f"{lift:.6f}"
