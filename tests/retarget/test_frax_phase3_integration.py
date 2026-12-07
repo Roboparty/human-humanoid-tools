@@ -246,11 +246,17 @@ def test_emr_profile_stair_terrain_end_to_end(toy, calibration, synthetic_terrai
     assert (dof >= lower[order] - 1e-5).all() and (dof <= upper[order] + 1e-5).all()
     assert res_emr.meta["terrain_signed_min_gap"] >= -0.012
 
-    # Position-only motion cleanly skips arm_rot while keeping terrain/no_slip/smoother active
-    pos_only = _walk_motion(synthetic_terrain_motion, frames=12, terrain=_stair_terrain())
-    res_po = pipe_emr.run(pos_only)
-    assert res_po.meta["frax"]["arm_rotations_links"] == 0
-    assert "arm_rot" not in res_po.meta["frax"]["tasks"]
+    # Disabling arm_rotations cleanly omits arm_rot while keeping terrain/no_slip/smoother active
+    pipe_no_arm = FraxScenePipeline.from_calibration(
+        toy,
+        motion,
+        calibration,
+        frax_config=FraxConfig.from_profile("emr"),
+        scene_config=FraxSceneConfig.from_profile("emr", arm_rotations=False),
+    )
+    res_no_arm = pipe_no_arm.run(motion)
+    assert res_no_arm.meta["frax"]["arm_rotations_links"] == 0
+    assert "arm_rot" not in res_no_arm.meta["frax"]["tasks"]
 
 
 def test_emr_profile_open_cup_hoi_cavity_feedback_and_export(

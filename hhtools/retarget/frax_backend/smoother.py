@@ -583,6 +583,74 @@ def _worse_frame_mask(
     return below.reshape(gap_cur.shape[0], -1).any(axis=1)
 
 
+def _blend_trajectories(
+    q_a: NDArray[np.float64],
+    q_b: NDArray[np.float64],
+    alpha: NDArray[np.float64],
+    euc_cols: list[int],
+) -> NDArray[np.float32]:
+    """Blend ``q_a -> q_b`` with per-frame weight ``alpha`` in [0, 1] (SLERP on root quat)."""
+    w = np.clip(np.asarray(alpha, dtype=np.float64), 0.0, 1.0)
+    out = q_a.copy()
+    out[:, euc_cols] = (1.0 - w[:, None]) * q_a[:, euc_cols] + w[:, None] * q_b[:, euc_cols]
+    out[:, 3:7] = _slerp_quats_xyzw(q_a[:, 3:7], q_b[:, 3:7], w)
+    return out.astype(np.float32)
+
+
+def _smooth_retract_to_pre(
+    q_pre: NDArray[np.float32],
+    q_cand: NDArray[np.float32],
+    gap_pre: NDArray[np.float64],
+    gap_fn: Callable[[NDArray], NDArray],
+    *,
+    tol: float,
+    euc_cols: list[int],
+    ramp_half_width: int = 4,
+    bisect_steps: int = 6,
+) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
+    """Smoothly retract ``q_cand`` toward ``q_pre`` where constraints worsen (no 1-frame spikes).
+
+    Uses per-frame bisection on ``alpha in [0, 1]`` (``alpha=1`` keeps ``q_cand``, ``alpha=0``
+    returns ``q_pre``) followed by a centered min-filter + box average so neighboring frames
+    ramp smoothly into any retracted frame rather than jumping discontinuously.
+    """
+    from scipy.ndimage import minimum_filter1d, uniform_filter1d
+
+    T = int(q_pre.shape[0])
+    qa = q_pre.astype(np.float64)
+    qb = q_cand.astype(np.float64)
+
+    def worse(alpha: NDArray[np.float64]) -> NDArray[np.bool_]:
+        blended = _blend_trajectories(qa, qb, alpha, euc_cols)
+        return _worse_frame_mask(gap_pre, np.asarray(gap_fn(blended), dtype=np.float64), tol)
+
+    alpha = np.ones(T, dtype=np.float64)
+    bad = worse(alpha)
+    if not bad.any():
+        return q_cand, bad
+
+    lo = np.zeros(T, dtype=np.float64)
+    hi = np.ones(T, dtype=np.float64)
+    for _ in range(int(bisect_steps)):
+        mid = 0.5 * (lo + hi)
+        ok = ~worse(mid)
+        lo = np.where(ok, mid, lo)
+        hi = np.where(ok, hi, mid)
+    alpha = np.where(bad, lo, 1.0)
+
+    width = 2 * max(1, int(ramp_half_width)) + 1
+    alpha_smooth = minimum_filter1d(alpha, width, mode="nearest")
+    alpha_smooth = uniform_filter1d(alpha_smooth, width, mode="nearest")
+    alpha_smooth = np.minimum(alpha_smooth, alpha)
+    out = _blend_trajectories(qa, qb, alpha_smooth, euc_cols)
+    still_bad = _worse_frame_mask(gap_pre, np.asarray(gap_fn(out), dtype=np.float64), tol)
+    if still_bad.any():
+        alpha_final = np.where(still_bad, 0.0, alpha_smooth)
+        out = _blend_trajectories(qa, qb, alpha_final, euc_cols)
+        still_bad = _worse_frame_mask(gap_pre, np.asarray(gap_fn(out), dtype=np.float64), tol)
+    return out, still_bad
+
+
 def gate_and_project_violated_windows(
     joint_q_pre: NDArray,
     joint_q_smooth: NDArray,
@@ -603,8 +671,9 @@ def gate_and_project_violated_windows(
     * For each violated window ``[a, b)``, pads the solver length to a multiple of
       ``window_bucket`` (avoiding JAX recompilation) before calling ``project_fn``.
     * Applies C^2 quintic boundary blending (with root quaternion SLERP) across
-      non-edge window margins so transitions have no kinks, falling back to
-      unblended projected or pre-smooth poses on any frame that would worsen.
+      non-edge window margins so transitions have no kinks, and if any frame still
+      worsens a constraint, smoothly retracts a local envelope toward ``q_pre``
+      without introducing single-frame discontinuity spikes.
     """
     q_pre = np.asarray(joint_q_pre, dtype=np.float32)
     q_sm = np.asarray(joint_q_smooth, dtype=np.float32)
@@ -641,7 +710,6 @@ def gate_and_project_violated_windows(
 
     windows = extract_violation_windows(bad, pad_frames=pad_frames, merge_gap=merge_gap)
     out = q_sm.astype(np.float64, copy=True)
-    proj_full = q_pre.astype(np.float64, copy=True)
     bucket = max(1, int(window_bucket))
     buckets_used: list[int] = []
     projected_frames = 0
@@ -659,7 +727,6 @@ def gate_and_project_violated_windows(
                 )
         else:
             q_proj = q_pre[a:b].astype(np.float64, copy=True)
-        proj_full[a:b] = q_proj
 
         # Smooth C^2 boundary blend at interior edges where the clip continues.
         blend_w = np.ones(win_len, dtype=np.float64)
@@ -681,18 +748,20 @@ def gate_and_project_violated_windows(
         out[a:b] = blended
         projected_frames += win_len
 
-    # Verify blended windows do not worsen constraints: try unblended q_proj first, then q_pre.
+    # Verify blended windows do not worsen constraints; smoothly retract locally if needed.
     out_f32 = out.astype(np.float32)
     gap_after = np.asarray(gap_fn(out_f32), dtype=np.float64)
     still_bad = _worse_frame_mask(gap_pre, gap_after, float(violation_tol))
     if still_bad.any():
-        out_f32[still_bad] = proj_full[still_bad].astype(np.float32)
-        gap_after = np.asarray(gap_fn(out_f32), dtype=np.float64)
-        still_bad = _worse_frame_mask(gap_pre, gap_after, float(violation_tol))
-    if still_bad.any():
-        out_f32[still_bad] = q_pre[still_bad]
-        gap_after = np.asarray(gap_fn(out_f32), dtype=np.float64)
-        still_bad = _worse_frame_mask(gap_pre, gap_after, float(violation_tol))
+        out_f32, still_bad = _smooth_retract_to_pre(
+            q_pre,
+            out_f32,
+            gap_pre,
+            gap_fn,
+            tol=float(violation_tol),
+            euc_cols=euc_cols,
+            ramp_half_width=max(2, int(pad_frames)),
+        )
 
     return SmootherResult(
         joint_q=out_f32,

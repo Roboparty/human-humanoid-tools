@@ -34,6 +34,7 @@ from frax.ik import (  # noqa: E402
     DiffIKSolver,
     FloorConstraint,
     JointLimits,
+    JointTask,
     SelfCollisionConstraint,
     Task,
 )
@@ -278,7 +279,7 @@ class FraxSceneConfig:
     terrain_no_slip_weight: float = 8.0
     terrain_plant_weight: float = 0.6
     arm_rotations: bool = False
-    arm_rotation_weight: float = 0.35
+    arm_rotation_weight: float = 0.15
     object_cavity_fill: bool = False
     object_cavity_ratio_threshold: float = 1.0
     object_cavity_hand_clearance: float = 0.02
@@ -292,7 +293,7 @@ class FraxSceneConfig:
     head_clearance_points_per_slice: int = 8
     post_smoother: bool = False
     smoother_vel_weight: float = 0.0
-    smoother_acc_weight: float = 0.04
+    smoother_acc_weight: float = 0.08
     smoother_chunk_frames: int = 1024
     smoother_overlap_frames: int = 64
     smoother_cbf_project: bool = True
@@ -362,7 +363,7 @@ class FraxSceneConfig:
             base = {
                 "profile": "emr",
                 "sole_edge_points": True,
-                "sole_normal_weight": 0.5,
+                "sole_normal_weight": 0.2,
                 "foot_anti_slip_mode": "no_slip",
                 "arm_rotations": True,
                 "object_cavity_fill": True,
@@ -903,7 +904,9 @@ class _SceneSolver:
     terrain_hand_points_fn: Callable[[Any], Any] | None = None  # terrain hand/head points
     sole_points_fn: Callable[[Any], Any] | None = None  # dense stair-edge sole points
     tasks: tuple[str, ...] = ()
+    project_solve: Callable[..., Any] | None = None
     compiled: OrderedDict[tuple, Any] = field(default_factory=OrderedDict)
+    project_compiled: OrderedDict[tuple, Any] = field(default_factory=OrderedDict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def compiled_for(self, frames, static, q0) -> tuple[Any, float]:
@@ -922,6 +925,29 @@ class _SceneSolver:
             evicted = False
             while len(self.compiled) > _MAX_COMPILED_PER_SCENE_SOLVER:
                 self.compiled.popitem(last=False)
+                evicted = True
+            if evicted:
+                _release_evicted_executables()
+            return fn, elapsed
+
+    def project_compiled_for(self, frames, static, q0) -> tuple[Any, float]:
+        """Lazily compiled CBF posture-projector for violated smoother windows."""
+        if self.project_solve is None:
+            raise RuntimeError("CBF posture projector is not configured on this solver")
+        leaves, tree = jax.tree.flatten((frames, static, q0))
+        key = (tree, tuple(x.shape for x in leaves))
+        with self.lock:
+            fn = self.project_compiled.get(key)
+            if fn is not None:
+                self.project_compiled.move_to_end(key)
+                return fn, 0.0
+            start = time.perf_counter()
+            fn = self.project_solve.lower(frames, static, q0).compile()
+            elapsed = time.perf_counter() - start
+            self.project_compiled[key] = fn
+            evicted = False
+            while len(self.project_compiled) > _MAX_COMPILED_PER_SCENE_SOLVER:
+                self.project_compiled.popitem(last=False)
                 evicted = True
             if evicted:
                 _release_evicted_executables()
@@ -1247,6 +1273,65 @@ def _build_scene_solver(
         _, (q, infos) = jax.lax.scan(body, state, rest)
         return jnp.concatenate([state.q[None], q]), infos, init_iters, init_converged
 
+    # Lightweight posture-tracking CBF projector for gated smoother windows:
+    # tracks smoothed root SE(3) + actuated DOFs under the exact same barrier constraints
+    # (excluding FootStickConstraint) with NO frame-0 converge jump.
+    proj_constraints = [c for c in constraints if not isinstance(c, FootStickConstraint)]
+    proj_tasks: list[Task] = [
+        _WeightedFrameTask(
+            robot,
+            [model.nv_floating - 1],
+            gain=gain,
+            offsets=np.eye(4)[None],
+            pos_key="proj_root_pos",
+            rot_key=None,
+            w_key="proj_w_root",
+        ),
+        _WeightedFrameTask(
+            robot,
+            [model.nv_floating - 1],
+            gain=gain,
+            offsets=np.eye(4)[None],
+            pos_key=None,
+            rot_key="proj_root_rmat",
+            w_key="proj_w_root",
+        ),
+    ]
+    if model.nv > model.nv_floating:
+        proj_tasks.append(
+            JointTask(
+                robot,
+                idxs=np.arange(model.nv_floating, model.nv, dtype=int),
+                ref_key="proj_q_act",
+                gain=gain,
+                weight=2.0,
+            )
+        )
+    proj_solver = DiffIKSolver(
+        robot,
+        proj_tasks,
+        proj_constraints,
+        regularization=_regularization(model, frax_config),
+        damping=float(frax_config.damping),
+        solver_tol=float(frax_config.solver_tol),
+    )
+
+    def project_solve(proj_frames, static, q0):
+        def ref_of(frame):
+            return {**frame, **static}
+
+        state0 = proj_solver.init(q0)
+        rest = jax.tree.map(lambda x: x[1:], proj_frames)
+
+        def body(state, frame):
+            ref = ref_of(frame)
+            for _ in range(2):
+                state, _v, _info = proj_solver.step(state, ref, dt)
+            return state, state.q
+
+        _, q_rest = jax.lax.scan(body, state0, rest)
+        return jnp.concatenate([state0.q[None], q_rest])
+
     pj = np.asarray(point_joints)
     po = np.asarray(point_offsets, dtype=float)[:, :3, 3]
 
@@ -1315,6 +1400,7 @@ def _build_scene_solver(
         terrain_hand_points_fn=terrain_hand_points_fn,
         sole_points_fn=sole_points_fn,
         tasks=tuple(task_names),
+        project_solve=jax.jit(project_solve),
     )
 
 
@@ -1494,73 +1580,141 @@ class FraxScenePipeline:
         return solver
 
     def _scene_arm_rotation_targets(
-        self, motion: Motion, n_frames: int
+        self,
+        points: list[RobotMpcPoint],
+        point_joints: list[int],
+        point_offsets: NDArray[np.float64],
+        targets: NDArray[np.float64],
     ) -> tuple[list[int], NDArray[np.float64] | None]:
-        """Compute Invariant 4 elbow-plane arm rotations in the scene world frame."""
-        from hhtools.core.math import quaternion as Q
+        """Compute calibration-free elbow-plane arm rotations in the robot's URDF rest basis.
+
+        Consumes :mod:`hhtools.retarget.frax_backend.arms` directly using the robot's own
+        zero-pose upper-arm/forearm geometry and the scaled scene target positions
+        ``(shoulder, elbow, wrist)``.  Targets the actual 3-DOF upper-arm joint
+        (``parent_idxs[j_elbow]``) and forearm joint (``j_elbow``) so single-DOF
+        shoulder-pitch links are never twisted and Y-up vs Z-up calibration offsets
+        cannot misalign the scene world frame.
+        """
         from hhtools.retarget.frax_backend.arms import (
-            apply_bone_arm_rotations,
-            resolve_canonical_bone_indices,
+            _infer_torso_forward,
+            bone_arm_rotations_for_side,
+            compute_dual_arm_rest_basis,
+            orthonormal_frame,
         )
 
-        scaler_cfg = getattr(self.front.scaler, "config", None)
-        if scaler_cfg is None:
+        T = int(targets.shape[0])
+        if T == 0:
             return [], None
-        joint_offsets = getattr(scaler_cfg, "joint_offsets", None) or {}
+        sem_to_i = {str(p.semantic): i for i, p in enumerate(points)}
         ik_map = dict(self.robot.preset.ik_map or {})
-        if not joint_offsets or not ik_map:
+        model = self.frax_model
+        q_def = np.asarray(model.robot.default_configuration, dtype=np.float64)
+        tfs_def = np.asarray(model.robot.joint_to_world_transforms(jnp.asarray(q_def)))
+        parents = [int(p) for p in model.robot.parent_idxs]
+
+        def _fk_pt(idx: int) -> NDArray[np.float64]:
+            j = point_joints[idx]
+            return tfs_def[j, :3, :3] @ point_offsets[idx, :3, 3] + tfs_def[j, :3, 3]
+
+        i_ls = sem_to_i.get("left_shoulder")
+        i_rs = sem_to_i.get("right_shoulder")
+        i_hip = sem_to_i.get("hips", sem_to_i.get("pelvis"))
+        i_ch = sem_to_i.get("chest", sem_to_i.get("torso", i_hip))
+        if i_ls is None or i_rs is None or i_hip is None or i_ch is None:
             return [], None
 
-        rest_pose = getattr(scaler_cfg, "source_rest_pose", None)
-        if rest_pose is None:
-            q_all = np.asarray(motion.quaternions[:n_frames], dtype=np.float64)
-            ident = np.array([0.0, 0.0, 0.0, 1.0])
-            off = np.minimum(np.abs(q_all - ident).max(), np.abs(q_all + ident).max())
-            if off < _IDENTITY_QUAT_TOL:
-                return [], None
-        arm_motion = apply_bone_arm_rotations(motion, rest_pose=rest_pose)
-        if arm_motion is motion:
-            return [], None
-        bone_names = tuple(motion.hierarchy.bone_names)
-        canon_to_src = resolve_canonical_bone_indices(bone_names)
-        arm_canons = ("left_shoulder", "left_elbow", "right_shoulder", "right_elbow")
+        fwd0 = _infer_torso_forward(_fk_pt(i_ls), _fk_pt(i_rs), _fk_pt(i_hip), _fk_pt(i_ch))
+        up0_raw = _fk_pt(i_ch) - _fk_pt(i_hip)
+        up0_n = float(np.linalg.norm(up0_raw))
+        up0 = up0_raw / up0_n if up0_n > 1e-6 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        R_torso0 = orthonormal_frame(fwd0, up0)
+
+        fwd_t = np.empty((T, 3), dtype=np.float64)
+        R_torso_t = np.empty((T, 3, 3), dtype=np.float64)
+        for t in range(T):
+            ft = _infer_torso_forward(
+                targets[t, i_ls], targets[t, i_rs], targets[t, i_hip], targets[t, i_ch]
+            )
+            ut_raw = targets[t, i_ch] - targets[t, i_hip]
+            ut_n = float(np.linalg.norm(ut_raw))
+            ut = ut_raw / ut_n if ut_n > 1e-6 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            fwd_t[t] = ft
+            R_torso_t[t] = orthonormal_frame(ft, ut)
+        # Delta torso rotation from robot rest frame to frame t: R_torso_t @ R_torso0^T
+        dR_torso = np.einsum("tij,kj->tik", R_torso_t, R_torso0)
+
+        torso_joints = {
+            point_joints[idx] for idx in (i_hip, i_ch) if idx is not None
+        } | set(range(model.nv_floating))
+
         arm_joints: list[int] = []
         rmats_per_joint: list[NDArray[np.float64]] = []
         seen_j: set[int] = set()
-        for canon in arm_canons:
-            src_idx = canon_to_src.get(canon)
-            if src_idx is None:
+        for side in ("left", "right"):
+            ks, ke, kw = f"{side}_shoulder", f"{side}_elbow", f"{side}_wrist"
+            if not (ks in sem_to_i and ke in sem_to_i and kw in sem_to_i):
                 continue
-            src_bone = bone_names[src_idx]
-            entry = ik_map.get(canon)
-            offset_entry = joint_offsets.get(src_bone)
-            if offset_entry is None:
-                offset_entry = joint_offsets.get(canon)
-            if entry is None or offset_entry is None:
-                continue
-            if isinstance(entry, str):
-                link_name = entry
-            elif isinstance(entry, dict):
-                link_name = str(entry.get("r_body") or entry.get("body") or entry.get("link") or "")
+            elb_entry = ik_map.get(ke)
+            if isinstance(elb_entry, str):
+                elb_link = elb_entry
+            elif isinstance(elb_entry, dict):
+                elb_link = str(
+                    elb_entry.get("r_body") or elb_entry.get("body") or elb_entry.get("link") or ""
+                )
             else:
-                link_name = str(getattr(entry, "r_body", "") or getattr(entry, "body", "") or "")
-            if not link_name or link_name not in self.frax_model.link_frames:
+                elb_link = str(
+                    getattr(elb_entry, "r_body", "") or getattr(elb_entry, "body", "") or ""
+                )
+            if not elb_link or elb_link not in model.link_frames:
                 continue
-            j_idx, T_jl = self.frax_model.link_frames[link_name]
-            if j_idx in seen_j:
+            j_elb = int(model.link_frames[elb_link][0])
+            j_up = int(parents[j_elb]) if 0 <= j_elb < len(parents) else -1
+            use_up = j_up >= model.nv_floating and j_up not in torso_joints and j_up != j_elb
+            j_up_eff = j_up if use_up else j_elb
+            p_s0 = _fk_pt(sem_to_i[ks])
+            p_e0 = _fk_pt(sem_to_i[ke])
+            p_w0 = _fk_pt(sem_to_i[kw])
+            if float(np.linalg.norm(p_w0 - p_e0)) < 1e-3:
+                tip_idx = sem_to_i.get(f"{kw}:hand_tip")
+                if tip_idx is not None:
+                    p_w0 = _fk_pt(tip_idx)
+            if float(np.linalg.norm(p_w0 - p_e0)) < 1e-3:
+                w_entry = ik_map.get(kw)
+                w_link = w_entry if isinstance(w_entry, str) else ""
+                if w_link and w_link in model.link_frames:
+                    jw, T_jw = model.link_frames[w_link]
+                    p_w0 = tfs_def[jw, :3, :3] @ T_jw[:3, 3] + tfs_def[jw, :3, 3]
+            try:
+                basis = compute_dual_arm_rest_basis(
+                    p_s0,
+                    p_e0,
+                    p_w0,
+                    tfs_def[j_up_eff, :3, :3],
+                    tfs_def[j_elb, :3, :3],
+                    forward_world_0=fwd0,
+                )
+            except ValueError:
                 continue
-            if isinstance(offset_entry, tuple) and len(offset_entry) >= 2:
-                q_off_arr = np.asarray(offset_entry[1], dtype=np.float64).reshape(4)
-            else:
-                continue
-            q_src = np.asarray(arm_motion.quaternions[:n_frames, src_idx], dtype=np.float64)
-            q_link = Q.normalize(Q.multiply(q_src, np.broadcast_to(q_off_arr, q_src.shape)))
-            R_link = _rotation_matrices(q_link)  # (T, 3, 3)
-            # Frame task tracks joint frame: R_joint = R_link @ R_jl^T
-            R_joint = np.einsum("tij,kj->tik", R_link, T_jl[:3, :3])
-            arm_joints.append(int(j_idx))
-            seen_j.add(int(j_idx))
-            rmats_per_joint.append(R_joint)
+            r_up_fb = np.einsum("tij,jk->tik", dR_torso, tfs_def[j_up_eff, :3, :3])
+            r_fo_fb = np.einsum("tij,jk->tik", dR_torso, tfs_def[j_elb, :3, :3])
+            r_up, r_fo = bone_arm_rotations_for_side(
+                targets[:, sem_to_i[ks]],
+                targets[:, sem_to_i[ke]],
+                targets[:, sem_to_i[kw]],
+                r_up_fb,
+                r_fo_fb,
+                basis=basis,
+                forward_world=fwd_t,
+            )
+            if use_up and j_up not in seen_j:
+                arm_joints.append(j_up)
+                seen_j.add(j_up)
+                rmats_per_joint.append(r_up)
+            if j_elb not in seen_j:
+                arm_joints.append(j_elb)
+                seen_j.add(j_elb)
+                rmats_per_joint.append(r_fo)
+
         if not arm_joints:
             return [], None
         return arm_joints, np.stack(rmats_per_joint, axis=1)  # (T, A, 3, 3)
@@ -1943,7 +2097,9 @@ class FraxScenePipeline:
         # ---- optional scene arm rotations consuming arms.py ----
         arm_joints: list[int] = []
         if cfg.arm_rotations and cfg.arm_rotation_weight > 0.0:
-            arm_joints, arm_rmat = self._scene_arm_rotation_targets(motion, T)
+            arm_joints, arm_rmat = self._scene_arm_rotation_targets(
+                points, point_joints, point_offsets, targets
+            )
             if arm_joints and arm_rmat is not None:
                 frames["arm_rmat"] = arm_rmat
                 frames["w_arm"] = np.full(
@@ -2119,14 +2275,25 @@ class FraxScenePipeline:
                     def _project_win(
                         q_win: NDArray, a: int, b: int, win_padded_len: int
                     ) -> NDArray:
-                        win_frames = {k: v[a:b] for k, v in frames.items()}
-                        win_pad = _pad_frames(win_frames, win_padded_len)
-                        if has_stick:
-                            win_pad["foot_speed_cap"][b - a :] = _FREE_FOOT_SPEED
-                        q0_w = model.frax_q_from_joint_q(q_win[:1])[0]
-                        fn_w, _ = solver.compiled_for(win_pad, static, q0_w)
-                        q_w_all, *_ = fn_w(win_pad, static, q0_w)
-                        q_w_np = np.asarray(jax.block_until_ready(q_w_all))[: b - a]
+                        w_len = b - a
+                        q_frax_win = model.frax_q_from_joint_q(q_win)
+                        proj_frames: dict[str, NDArray] = {
+                            "proj_root_pos": q_win[:, :3].astype(np.float64)[:, None, :],
+                            "proj_root_rmat": _rotation_matrices(q_win[:, 3:7])[:, None, :, :],
+                            "proj_w_root": np.full((w_len, 1), 5.0, dtype=np.float64),
+                        }
+                        if model.nv > model.nv_floating:
+                            proj_frames["proj_q_act"] = np.asarray(
+                                q_frax_win[:, 7:], dtype=np.float64
+                            )
+                        if object_sdfs:
+                            proj_frames["object_pos"] = frames["object_pos"][a:b]
+                            proj_frames["object_rot"] = frames["object_rot"][a:b]
+                        win_pad = _pad_frames(proj_frames, win_padded_len)
+                        q0_w = np.asarray(q_frax_win[0], dtype=np.float64)
+                        fn_w, _ = solver.project_compiled_for(win_pad, static, q0_w)
+                        q_w_all = fn_w(win_pad, static, q0_w)
+                        q_w_np = np.asarray(jax.block_until_ready(q_w_all))[:w_len]
                         q_w_out = model.joint_q_from_frax_q(q_w_np)
                         q_w_out[:, 7:] = np.clip(q_w_out[:, 7:], dof_lo, dof_hi).astype(np.float32)
                         return q_w_out
