@@ -455,6 +455,44 @@ def test_two_box_partial_coverage_with_80mm_strip_keeps_exposed_face() -> None:
         assert float(d_jx[0]) == pytest.approx(-0.001, abs=1e-6)
         np.testing.assert_allclose(np.asarray(g_jx[0]), [0.0, 0.0, 1.0], atol=1e-6)
 
+    # Multi-part T-junction seam: base [-80,80]x[-80,80]x[-40,0] mm topped by two touching
+    # boxes [-50,0] and [0,50] x [-60,60] x [0,30] mm. Query at (0,0,-1 mm) sits directly
+    # beneath the shared vertical seam between the two upper boxes -> must suppress +Z seam
+    # in BOTH NumPy and JAX (exit through bottom -39 mm, -Z), while a 0.5 mm vertical slit
+    # or a single-box cliff edge at x=0 stays exposed (-1 mm, +Z).
+    base_t = trimesh.creation.box(extents=(0.160, 0.160, 0.040))
+    base_t.apply_translation([0.0, 0.0, -0.020])
+    p_base = reduce_convex_hull_planes(np.asarray(base_t.vertices, dtype=np.float64))
+
+    def _upper_box(x0: float, x1: float):
+        b = trimesh.creation.box(extents=(x1 - x0, 0.120, 0.030))
+        b.apply_translation([0.5 * (x0 + x1), 0.0, 0.015])
+        return reduce_convex_hull_planes(np.asarray(b.vertices, dtype=np.float64))
+
+    q_tj = np.array([[0.0, 0.0, -0.001]], dtype=np.float64)
+    for case_parts, expect_exposed in (
+        ([p_base, _upper_box(-0.050, 0.0), _upper_box(0.0, 0.050)], False),
+        ([p_base, _upper_box(-0.050, -0.00025), _upper_box(0.00025, 0.050)], True),
+        ([p_base, _upper_box(-0.050, 0.0)], True),
+    ):
+        marked_t, _ = mark_internal_seam_planes(case_parts, [np.zeros((1, 3))] * len(case_parts))
+        decomp_t = ConvexPartDecomposition(
+            parts=marked_t, source="coacd", max_planes_per_part=32, seam_planes_marked=0
+        )
+        d_np_t, n_np_t = decomp_t.signed_distance_and_normal(q_tj)
+        exp_d, exp_n = (-0.001, [0.0, 0.0, 1.0]) if expect_exposed else (-0.039, [0.0, 0.0, -1.0])
+        assert float(d_np_t[0]) == pytest.approx(exp_d, abs=1e-6)
+        np.testing.assert_allclose(n_np_t[0], exp_n, atol=1e-6)
+        try:
+            from hhtools.retarget.frax_backend.objects import convex_parts_distance_rows
+        except ImportError:
+            continue
+        d_jx_t, g_jx_t = convex_parts_distance_rows(
+            decomp_t.as_ref(pad_parts=4, pad_planes=8), q_tj, np.zeros(3), np.eye(3)
+        )
+        assert float(d_jx_t[0]) == pytest.approx(exp_d, abs=1e-6)
+        np.testing.assert_allclose(np.asarray(g_jx_t[0]), exp_n, atol=1e-6)
+
 
 def test_convex_parts_distance_kernel_bounded_memory_and_numpy_parity() -> None:
     """Padded 16x32 convex-part batch kernel uses < 20 MB temp memory and matches NumPy."""

@@ -970,6 +970,60 @@ def test_cli_refined_object_sidecars_isolated_and_collision_safe(
     assert res_plain.exit_code == 0, res_plain.output
     assert "object_poses_source" not in load_robot_csv(plain_out).meta
 
+    # 4. Pre-existing hard-linked sidecar files in clip_objects must be rejected BEFORE
+    #    either object track is overwritten.
+    import os
+
+    two_obj_path = tmp_path / "two_obj.npy"
+    two_obj_path.write_bytes(b"2obj")
+    left_ob = SceneObject(
+        name="left",
+        positions=np.tile([0.4, 0.2, 0.3], (8, 1)).astype(np.float32),
+        quaternions=np.tile([0.0, 0.0, 0.0, 1.0], (8, 1)).astype(np.float32),
+        extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+        mesh_path="",
+        scale=1.0,
+    )
+    right_ob = SceneObject(
+        name="right",
+        positions=np.tile([0.4, -0.2, 0.3], (8, 1)).astype(np.float32),
+        quaternions=np.tile([0.0, 0.0, 0.0, 1.0], (8, 1)).astype(np.float32),
+        extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+        mesh_path="",
+        scale=1.0,
+    )
+    clips[two_obj_path] = dataclasses.replace(
+        _walk_motion(synthetic_terrain_motion, frames=8, terrain=None, objects=[left_ob, right_ob]),
+        name="two_obj",
+    )
+    hl_dir = tmp_path / "hardlink_case"
+    hl_sidecars = hl_dir / "clip_objects"
+    hl_sidecars.mkdir(parents=True)
+    p_left = hl_sidecars / "object_0_left.csv"
+    p_right = hl_sidecars / "object_1_right.csv"
+    p_left.write_text("sentinel\n", encoding="utf-8")
+    os.link(p_left, p_right)
+    res_hl = runner.invoke(
+        cli_app,
+        [
+            "retarget",
+            "interaction-mesh",
+            "run",
+            str(two_obj_path),
+            "--robot",
+            "toy",
+            "--solver",
+            "frax",
+            "--frax-profile",
+            "emr",
+            "--use-refined-object-poses",
+            "-o",
+            str(hl_dir / "clip.csv"),
+        ],
+    )
+    assert res_hl.exit_code != 0
+    assert p_left.read_text(encoding="utf-8") == "sentinel\n"
+
 
 def test_smoother_gate_enforces_configured_margins_and_legacy_skips_sole_stance(
     toy, calibration, synthetic_terrain_motion, monkeypatch

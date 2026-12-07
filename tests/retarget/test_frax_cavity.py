@@ -555,3 +555,29 @@ def test_symmetric_open_tray_fills_centerline_when_tilted_30_deg() -> None:
         wp = R30 @ np.array([0.0, 0.0, z_loc])
         ci, cj, ck = _voxel_at(res, tuple(wp))
         assert res.filled_solid[ci, cj, ck], f"tray centerline z={z_loc} must stay filled at 30°"
+
+
+def test_revolved_tapered_cup_near_three_way_eigenvalue_tie_stays_filled() -> None:
+    """Revolved tapered cups whose normal eigenvalues nearly tie keep their symmetry axis."""
+    from scipy.spatial.transform import Rotation
+
+    R_tilt = Rotation.from_euler("xyz", [24.0, 17.0, 38.0], degrees=True).as_matrix()
+    for rt, sections in ((0.090, 64), (0.093, 64), (0.0983, 64), (0.0999, 16)):
+        profile = [
+            [0.0, 0.0],
+            [0.019, 0.0],
+            [rt, 0.12],
+            [rt - 0.003, 0.12],
+            [0.016, 0.003],
+            [0.0, 0.003],
+        ]
+        cup = trimesh.creation.revolve(profile, sections=sections)
+        for rot in (np.eye(3), R_tilt):
+            verts = np.asarray(cup.vertices, dtype=np.float64) @ rot.T
+            res = cavity_fill_mesh(
+                verts, np.asarray(cup.faces, dtype=np.int64), voxel=0.004, use_cache=False
+            )
+            assert res.applied is True, f"cup rt={rt} sec={sections} failed to apply"
+            assert res.cavity_ratio > 2.0
+            mid = _voxel_at(res, tuple(rot @ np.array([0.0, 0.0, 0.06])))
+            assert res.filled_solid[mid[0], mid[1], mid[2]]

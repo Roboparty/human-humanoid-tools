@@ -54,7 +54,7 @@ __all__ = [
     "hand_free_solid",
 ]
 
-CAVITY_SCHEMA_VERSION = 6
+CAVITY_SCHEMA_VERSION = 7
 DEFAULT_CAVITY_RATIO_THRESHOLD = 1.0
 DEFAULT_HAND_CLEARANCE_M = 0.02
 DEFAULT_MAX_GRID_DIM = 160
@@ -170,15 +170,25 @@ def _ray_escapes(
 
 
 def _dominant_normal_axes_3d(
-    n: NDArray[np.float64], w: NDArray[np.float64], vecs: NDArray[np.float64]
+    n: NDArray[np.float64],
+    w: NDArray[np.float64],
+    vecs: NDArray[np.float64],
+    tri_centroids: NDArray[np.float64],
 ) -> NDArray[np.float64]:
-    """Resolve a 3-fold degenerate covariance frame from observed 3-D face-normal clusters."""
+    """Resolve a 3-fold degenerate covariance frame from observed 3-D face-normal clusters.
+
+    Requires dominant planar face clusters (>=15% of total area) before overriding the
+    eigenspace so curved/revolved shapes at an exact 3-way normal-eigenvalue tie (e.g. a
+    magic-angle tapered cup) never snap to a single curved side facet; those fall back to
+    area-weighted triangle-centroid covariance to recover their exact symmetry axis.
+    """
+    total_w = max(float(w.sum()), 1e-12)
     flip = (n[:, 2] < -1e-9) | (
         (np.abs(n[:, 2]) <= 1e-9)
         & ((n[:, 1] < -1e-9) | ((np.abs(n[:, 1]) <= 1e-9) & (n[:, 0] < 0.0)))
     )
     nc = np.where(flip[:, None], -n, n)
-    q_keys = np.rint(nc * 20.0).astype(np.int64)
+    q_keys = np.rint(nc * 40.0).astype(np.int64)
     uniq_keys, inv = np.unique(q_keys, axis=0, return_inverse=True)
     n_bins = int(uniq_keys.shape[0])
     bin_area = np.bincount(inv, weights=w, minlength=n_bins)
@@ -187,43 +197,57 @@ def _dominant_normal_axes_3d(
         bin_vec[:, ax] = np.bincount(inv, weights=w * nc[:, ax], minlength=n_bins)
     bin_norm = np.linalg.norm(bin_vec, axis=1, keepdims=True)
     valid_b = bin_norm[:, 0] > 1e-12
-    if not valid_b.any():
-        return np.ascontiguousarray(vecs.T, dtype=np.float64)
-    bin_dirs = bin_vec[valid_b] / bin_norm[valid_b]
-    bin_w = bin_area[valid_b]
+    if valid_b.any():
+        bin_dirs = bin_vec[valid_b] / bin_norm[valid_b]
+        bin_w = bin_area[valid_b]
+        order = np.argsort(-bin_w)[:64]
+        cand_dirs = bin_dirs[order]
+        scores = (np.abs(cand_dirs @ bin_dirs.T) >= 0.999) @ bin_w
+        best1 = int(np.argmax(scores))
+        if float(scores[best1]) >= 0.15 * total_w:
+            d1 = cand_dirs[best1]
+            dot1 = nc @ d1
+            w1_mask = np.abs(dot1) >= 0.999
+            v1 = np.sum(
+                (w[w1_mask] * np.where(dot1[w1_mask] >= 0.0, 1.0, -1.0))[:, None] * nc[w1_mask], 0
+            )
+            a1 = v1 / max(float(np.linalg.norm(v1)), 1e-12)
 
-    order = np.argsort(-bin_w)[:64]
-    cand_dirs = bin_dirs[order]
-    align = np.abs(cand_dirs @ bin_dirs.T) >= 0.996
-    scores = align @ bin_w
-    d1 = cand_dirs[int(np.argmax(scores))]
-    dot1 = nc @ d1
-    w1_mask = np.abs(dot1) >= 0.996
-    v1 = np.sum((w[w1_mask] * np.where(dot1[w1_mask] >= 0.0, 1.0, -1.0))[:, None] * nc[w1_mask], 0)
-    a1 = v1 / max(float(np.linalg.norm(v1)), 1e-12)
+            orth_cand = np.flatnonzero(np.abs(cand_dirs @ a1) <= 0.15)
+            a2: NDArray[np.float64] | None = None
+            if orth_cand.size > 0:
+                best2 = int(orth_cand[int(np.argmax(scores[orth_cand]))])
+                if float(scores[best2]) >= 0.15 * total_w:
+                    d2 = cand_dirs[best2]
+                    dot2 = nc @ d2
+                    w2_mask = np.abs(dot2) >= 0.999
+                    v2 = np.sum(
+                        (w[w2_mask] * np.where(dot2[w2_mask] >= 0.0, 1.0, -1.0))[:, None]
+                        * nc[w2_mask],
+                        0,
+                    )
+                    v2 = v2 - float(np.dot(v2, a1)) * a1
+                    n2 = float(np.linalg.norm(v2))
+                    if n2 > 1e-9:
+                        a2 = v2 / n2
+            if a2 is None:
+                proj = vecs.T - (vecs.T @ a1)[:, None] * a1[None, :]
+                norms = np.linalg.norm(proj, axis=1)
+                a2 = proj[int(np.argmax(norms))]
+                a2 = a2 / max(float(np.linalg.norm(a2)), 1e-12)
 
-    orth_cand = np.flatnonzero(np.abs(cand_dirs @ a1) <= 0.15)
-    a2: NDArray[np.float64] | None = None
-    if orth_cand.size > 0:
-        d2 = cand_dirs[int(orth_cand[int(np.argmax(scores[orth_cand]))])]
-        dot2 = nc @ d2
-        w2_mask = np.abs(dot2) >= 0.996
-        v2 = np.sum(
-            (w[w2_mask] * np.where(dot2[w2_mask] >= 0.0, 1.0, -1.0))[:, None] * nc[w2_mask], 0
-        )
-        v2 = v2 - float(np.dot(v2, a1)) * a1
-        n2 = float(np.linalg.norm(v2))
-        if n2 > 1e-9:
-            a2 = v2 / n2
-    if a2 is None:
-        proj = vecs.T - (vecs.T @ a1)[:, None] * a1[None, :]
-        norms = np.linalg.norm(proj, axis=1)
-        a2 = proj[int(np.argmax(norms))]
-        a2 = a2 / max(float(np.linalg.norm(a2)), 1e-12)
+            a3 = np.cross(a1, a2)
+            a3 = a3 / max(float(np.linalg.norm(a3)), 1e-12)
+            return np.ascontiguousarray(np.vstack([a1, a2, a3]), dtype=np.float64)
 
-    a3 = np.cross(a1, a2)
-    a3 = a3 / max(float(np.linalg.norm(a3)), 1e-12)
-    return np.ascontiguousarray(np.vstack([a1, a2, a3]), dtype=np.float64)
+    # Curved/revolved 3-way tie fallback: area-weighted surface centroid covariance.
+    mean_c = np.sum(tri_centroids * w[:, None], axis=0) / total_w
+    dc = tri_centroids - mean_c[None, :]
+    c_cov = (dc * w[:, None]).T @ dc
+    c_evals, c_vecs = np.linalg.eigh(c_cov)
+    if float(c_evals[2] - c_evals[0]) > 1e-4 * max(float(c_evals.sum()), 1e-12):
+        return np.ascontiguousarray(c_vecs.T, dtype=np.float64)
+    return np.ascontiguousarray(vecs.T, dtype=np.float64)
 
 
 def _dominant_surface_normal_frame(
@@ -253,10 +277,15 @@ def _dominant_surface_normal_frame(
     evals, vecs = np.linalg.eigh(cov)
     tr = max(float(evals.sum()), 1e-12)
     deg_tol = 0.05 * tr
-    deg01 = (evals[1] - evals[0]) <= deg_tol
-    deg12 = (evals[2] - evals[1]) <= deg_tol
+    g01 = float(evals[1] - evals[0])
+    g12 = float(evals[2] - evals[1])
+    # Distinguish a sharp 2-fold tie (e.g. a revolved cup whose radial eigenvalues match to
+    # machine precision while the axial eigenvalue differs by ~1-3%) from a genuine 3-fold tie.
+    deg01 = g01 <= deg_tol and not (g12 <= deg_tol and g01 > max(1e-4 * tr, 4.0 * g12))
+    deg12 = g12 <= deg_tol and not (g01 <= deg_tol and g12 > max(1e-4 * tr, 4.0 * g01))
     if deg01 and deg12:
-        return _dominant_normal_axes_3d(n, w, vecs)
+        tri_c = (verts[faces[ok, 0]] + verts[faces[ok, 1]] + verts[faces[ok, 2]]) / 3.0
+        return _dominant_normal_axes_3d(n, w, vecs, tri_c)
     if deg01 != deg12:
         a1 = vecs[:, 0] if deg12 else vecs[:, 2]
         b1, b2 = (vecs[:, 1], vecs[:, 2]) if deg12 else (vecs[:, 0], vecs[:, 1])

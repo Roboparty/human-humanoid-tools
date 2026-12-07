@@ -559,7 +559,9 @@ def _write_object_tracks(
     use_csv = (fmt or "csv").lower() == "csv"
     protected_list = [Path(p) for p in protected_paths]
     protected = {_export_path_key(p) for p in protected_list}
-    written_keys: set[str] = set()
+    planned: list[tuple[Path, dict]] = []
+    seen_keys: set[str] = set()
+    seen_paths: list[Path] = []
     blobs = _object_track_blobs(
         retargeted,
         source_motion,
@@ -568,21 +570,33 @@ def _write_object_tracks(
         source_rate=source_rate,
         use_refined_object_poses=use_refined_object_poses,
     )
+    ext = "csv" if use_csv else "pkl"
     for idx, blob in enumerate(blobs):
         safe_name = "".join(
             (c if c.isalnum() or c in "._-" else "_" for c in str(blob["name"])),
         )
-        ext = "csv" if use_csv else "pkl"
         obj_path = clip_dir / f"{filename_prefix}object_{idx}_{safe_name}.{ext}"
         obj_key = _export_path_key(obj_path)
-        same_as_protected = obj_path.exists() and any(
-            p.exists() and os.path.samefile(obj_path, p) for p in protected_list
+        same_as_known = obj_path.exists() and any(
+            p.exists() and os.path.samefile(obj_path, p) for p in (*protected_list, *seen_paths)
         )
-        if obj_key in protected or obj_key in written_keys or same_as_protected:
+        if obj_key in protected or obj_key in seen_keys or same_as_known:
             raise ValueError(
                 f"object track destination {obj_path} collides with protected or prior output path"
             )
-        written_keys.add(obj_key)
+        seen_keys.add(obj_key)
+        seen_paths.append(obj_path)
+        planned.append((obj_path, blob))
+
+    written_paths: list[Path] = []
+    for obj_path, blob in planned:
+        if obj_path.exists() and any(
+            p.exists() and os.path.samefile(obj_path, p)
+            for p in (*protected_list, *written_paths)
+        ):
+            raise ValueError(
+                f"object track destination {obj_path} collides with protected or prior output path"
+            )
         if use_csv:
             _save_object_track_csv(
                 obj_path,
@@ -594,6 +608,7 @@ def _write_object_tracks(
             clip_dir.mkdir(parents=True, exist_ok=True)
             with open(obj_path, "wb") as f:
                 pickle.dump(blob, f)
+        written_paths.append(obj_path)
         written.append(obj_path.name)
         _log.info(
             "object track %s %s (frames=%d)",

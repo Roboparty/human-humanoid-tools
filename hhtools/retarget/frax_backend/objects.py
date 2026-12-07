@@ -816,35 +816,58 @@ def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
                 k_needed = part_active[k] & jnp.any(~outside_part[:, k])
 
                 def _check_k(__):
+                    nk = normals[k]  # (P, 3)
+                    ref_ax = jnp.where(
+                        jnp.abs(nk[:, 0:1]) < 0.9,
+                        jnp.array([[1.0, 0.0, 0.0]], dtype=nk.dtype),
+                        jnp.array([[0.0, 1.0, 0.0]], dtype=nk.dtype),
+                    )
+                    e1_k = jnp.cross(nk, ref_ax)
+                    e1_k = e1_k / jnp.maximum(jnp.linalg.norm(e1_k, axis=-1, keepdims=True), 1e-12)
+                    e2_k = jnp.cross(nk, e1_k)
+                    hex_ang = jnp.arange(6, dtype=nk.dtype) * (jnp.pi / 3.0)
+                    hex_cos = jnp.concatenate([jnp.zeros((1,), dtype=nk.dtype), jnp.cos(hex_ang)])
+                    hex_sin = jnp.concatenate([jnp.zeros((1,), dtype=nk.dtype), jnp.sin(hex_ang)])
+                    u7_k = (2.0e-4 * hex_cos[:, None, None]) * e1_k[None, :, :] + (
+                        2.0e-4 * hex_sin[:, None, None]
+                    ) * e2_k[None, :, :]  # (7, P, 3)
+
                     step_face_k = jnp.maximum(-r[:, k, :], 0.0)  # (S, P)
                     x_face_k = (
-                        local[:, None, :] + step_face_k[:, :, None] * normals[k][None, :, :]
+                        local[:, None, :] + step_face_k[:, :, None] * nk[None, :, :]
                     )  # (S, P, 3)
 
-                    def _scan_m(inside_acc, m):
+                    def _scan_m(cov7_acc, m):
                         m_needed = part_active[m] & (m != k)
 
                         def _check_m(___):
-                            # Two-plane runtime check: require contact at the face plane AND
-                            # strict interior coverage 1 mm outward (avoids jumping 0.5 mm gaps
-                            # while reusing one (S, P, P) einsum + (P, P) normal product).
+                            nm = normals[m]
+                            # 7-point tangent union check at both face plane and 1 mm outward:
+                            # handles multi-part T-junction seams while keeping 0.2+ mm gaps
+                            # and cliff edges exterior, at strictly 1x (S, P, P) peak memory.
                             r_face_km = (
-                                jnp.einsum("npi,qi->npq", x_face_k, normals[m])
-                                - offsets[m][None, None, :]
+                                jnp.einsum("npi,qi->npq", x_face_k, nm) - offsets[m][None, None, :]
                             )
                             r_exit_km = (
-                                r_face_km
-                                + 1e-3 * jnp.einsum("pi,qi->pq", normals[k], normals[m])[None, :, :]
+                                r_face_km + 1e-3 * jnp.einsum("pi,qi->pq", nk, nm)[None, :, :]
                             )
-                            hit_m = (jnp.max(r_face_km, axis=-1) < 1e-4) & (
-                                jnp.max(r_exit_km, axis=-1) < -1e-4
-                            )
-                            return inside_acc | hit_m
+                            shifts_km = jnp.einsum("spi,qi->spq", u7_k, nm)  # (7, P, P)
 
-                        return jax.lax.cond(m_needed, _check_m, lambda ___: inside_acc, None), None
+                            def _scan_s(_carry, sh_s):
+                                sh = sh_s[None, :, :]
+                                hit_s = (jnp.max(r_face_km + sh, axis=-1) < 5e-5) & (
+                                    jnp.max(r_exit_km + sh, axis=-1) < 5e-5
+                                )
+                                return None, hit_s
 
-                    init_inside = jnp.zeros(step_face_k.shape, dtype=jnp.bool_)
-                    inside_other_k, _ = jax.lax.scan(_scan_m, init_inside, ks)
+                            _, hits_m = jax.lax.scan(_scan_s, None, shifts_km)  # (7, S, P)
+                            return cov7_acc | hits_m
+
+                        return jax.lax.cond(m_needed, _check_m, lambda ___: cov7_acc, None), None
+
+                    init_cov7 = jnp.zeros((7,) + step_face_k.shape, dtype=jnp.bool_)
+                    cov7_k, _ = jax.lax.scan(_scan_m, init_cov7, ks)
+                    inside_other_k = jnp.all(cov7_k, axis=0)
                     exposed_k = base_k & (~inside_other_k)
                     has_exposed_k = jnp.any(exposed_k, axis=-1, keepdims=True)
                     return jnp.where(has_exposed_k, exposed_k, base_k)

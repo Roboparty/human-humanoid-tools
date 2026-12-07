@@ -879,7 +879,7 @@ def interaction_mesh_run(
         )
         if sidecar_dir is not None:
             smpl_scale, z_off, _ = _resolve_export_scene_params(dict(ret.meta or {}), motion)
-            _write_object_tracks(
+            written_tracks = _write_object_tracks(
                 sidecar_dir,
                 ret,
                 motion,
@@ -889,8 +889,9 @@ def interaction_mesh_run(
                 csv_header=True,
                 source_rate=float(ret.sample_rate),
                 use_refined_object_poses=True,
-                protected_paths=(out_path,),
+                protected_paths=tuple(used_paths),
             )
+            used_paths.extend(sidecar_dir / name for name in written_tracks)
         typer.echo(f"[interaction-mesh] → {out_path} ({ret.num_frames} frames)", file=sys.stderr)
 
 

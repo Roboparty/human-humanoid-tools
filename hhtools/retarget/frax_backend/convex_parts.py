@@ -582,33 +582,54 @@ def _eval_parts_distance_numpy(
     sup_n = np.where(w_ok[:, :, None], w / w_norm[:, :, None], fallback_n)
 
     # Inside: exit through nearest exposed exterior plane (excluding both fully-marked
-    # internal seams and partially-covered strips whose projected exit enters a neighbor).
+    # internal seams and partially-covered patches whose projected exit neighborhood is
+    # covered by the union of neighboring parts).
     has_ext = np.any(exterior, axis=-1)  # (K,)
     use_ext = np.where(has_ext[:, None], exterior, True)  # (K, P)
     use_ext_n = np.broadcast_to(use_ext[None, :, :], r.shape).copy()
     active_ks = np.flatnonzero(part_active)
     if active_ks.size > 1:
+        _hex_ang = np.arange(6, dtype=np.float64) * (np.pi / 3.0)
+        _hex_cos = np.concatenate([[0.0], np.cos(_hex_ang)]) * 2.0e-4  # (7,)
+        _hex_sin = np.concatenate([[0.0], np.sin(_hex_ang)]) * 2.0e-4  # (7,)
         for k in active_ks:
             in_k = np.flatnonzero(~outside_part[:, k])
             if in_k.size == 0:
                 continue
+            nk = normals[k]  # (P, 3)
+            ref_ax = np.where(
+                np.abs(nk[:, 0:1]) < 0.9,
+                np.array([[1.0, 0.0, 0.0]], dtype=np.float64),
+                np.array([[0.0, 1.0, 0.0]], dtype=np.float64),
+            )
+            e1_k = np.cross(nk, ref_ax)
+            e1_k = e1_k / np.maximum(np.linalg.norm(e1_k, axis=-1, keepdims=True), 1e-12)
+            e2_k = np.cross(nk, e1_k)
+            # 7-point tangent stencil (center + 6 hex points at 0.15 mm radius) checks union
+            # coverage across multi-part T-junctions without jumping 0.2+ mm air gaps or cliff edges
+            u7_k = (
+                _hex_cos[:, None, None] * e1_k[None, :, :]
+                + _hex_sin[:, None, None] * e2_k[None, :, :]
+            )  # (7, P, 3)
+
             step_face_k = np.maximum(-r[in_k, k, :], 0.0)  # (Nk, P)
             x_face_k = (
-                pts[in_k, None, :] + step_face_k[:, :, None] * normals[k][None, :, :]
+                pts[in_k, None, :] + step_face_k[:, :, None] * nk[None, :, :]
             )  # (Nk, P, 3)
-            inside_other_k = np.zeros(step_face_k.shape, dtype=bool)
+            covered_7 = np.zeros((7, in_k.size, nk.shape[0]), dtype=bool)
             for m in active_ks:
                 if m == k:
                     continue
-                # Two-plane runtime check (exact face contact AND 1 mm outward coverage) so
-                # narrow real air gaps (e.g. 0.5 mm) between boxes never suppress exposed faces.
-                r_face_km = (
-                    np.einsum("npi,qi->npq", x_face_k, normals[m]) - offsets[m][None, None, :]
-                )
-                r_exit_km = r_face_km + 1e-3 * (normals[k] @ normals[m].T)[None, :, :]
-                inside_other_k |= (np.max(r_face_km, axis=-1) < 1e-4) & (
-                    np.max(r_exit_km, axis=-1) < -1e-4
-                )
+                nm = normals[m]
+                r_face_km = np.einsum("npi,qi->npq", x_face_k, nm) - offsets[m][None, None, :]
+                r_exit_km = r_face_km + 1e-3 * (nk @ nm.T)[None, :, :]
+                shifts_km = np.einsum("spi,qi->spq", u7_k, nm)  # (7, P, P)
+                for s_i in range(7):
+                    sh = shifts_km[s_i][None, :, :]
+                    covered_7[s_i] |= (np.max(r_face_km + sh, axis=-1) < 5e-5) & (
+                        np.max(r_exit_km + sh, axis=-1) < 5e-5
+                    )
+            inside_other_k = np.all(covered_7, axis=0)
             exposed_k = use_ext_n[in_k, k, :] & (~inside_other_k)
             has_exposed_k = np.any(exposed_k, axis=-1, keepdims=True)
             use_ext_n[in_k, k, :] = np.where(has_exposed_k, exposed_k, use_ext_n[in_k, k, :])
