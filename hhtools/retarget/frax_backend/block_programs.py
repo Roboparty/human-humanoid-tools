@@ -51,11 +51,13 @@ def max_pmap_devices_for_sdfs(
     max_total_bytes: int = DEFAULT_MAX_SDF_PMAP_BYTES,
     available_devices: int | None = None,
 ) -> tuple[int, int]:
-    """Compute safe pmap device cap and total SDF byte footprint for a scene.
+    """Compute safe multi-device pmap device cap and total SDF byte footprint.
 
-    Prevents large ``ObjectSDF`` 3D grids from multiplying process RSS across
-    every CPU device when executing multi-device ``pmap`` / ``device_vmap``
-    batches.  Returns ``(max_devices, total_sdf_bytes)``.
+    Helper for scene batching / multi-device replication: calculates how many
+    devices can safely replicate the scene's ``ObjectSDF`` 3-D grids within
+    ``max_total_bytes`` (single-clip :class:`FraxScenePipeline` currently runs
+    on 1 device and records this budget alongside ``scene_devices_used = 1``).
+    Returns ``(max_devices, total_sdf_bytes)``.
     """
     total_bytes = 0
     for sdf in object_sdfs or ():

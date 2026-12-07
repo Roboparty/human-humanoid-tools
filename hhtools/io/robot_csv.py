@@ -119,7 +119,9 @@ def save_robot_csv(
     with target.open("w", newline="", encoding="utf-8") as fp:
         if include_header:
             for key in sorted(meta_str):
-                fp.write(f"# {key}: {meta_str[key]}\n")
+                # Collapse any embedded CR/LF so every header entry stays a single `#` comment line.
+                safe_val = " ".join(str(meta_str[key]).replace("\r", "\n").splitlines()).strip()
+                fp.write(f"# {key}: {safe_val}\n")
             fp.write(",".join(header) + "\n")
         body = np.column_stack(
             [times.reshape(-1, 1), np.asarray(joint_q, dtype=np.float64)],

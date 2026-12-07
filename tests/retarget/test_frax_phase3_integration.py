@@ -398,8 +398,238 @@ def test_emr_profile_convex_parts_force_hull_end_to_end(
     assert result.meta["object_signed_min_gap"] >= -0.01
 
 
-def test_cli_exposes_frax_profile_option() -> None:
+def test_cli_exposes_frax_profile_option(toy, tmp_path: Path) -> None:
+    from hhtools.retarget.frax_backend.config import frax_config_for_preset
+
     runner = CliRunner()
     res = runner.invoke(cli_app, ["retarget", "interaction-mesh", "run", "--help"])
     assert res.exit_code == 0
     assert "--frax-profile" in res.output
+    assert "--use-refined-object-poses" in res.output
+
+    # Passing --frax-profile with --solver osqp must fail fast with BadParameter.
+    dummy_in = tmp_path / "dummy.pkl"
+    dummy_in.write_bytes(b"")
+    res_bad = runner.invoke(
+        cli_app,
+        [
+            "retarget",
+            "interaction-mesh",
+            "run",
+            str(dummy_in),
+            "--robot",
+            "rp1",
+            "--output",
+            str(tmp_path / "out.csv"),
+            "--solver",
+            "osqp",
+            "--frax-profile",
+            "emr",
+        ],
+    )
+    assert res_bad.exit_code != 0
+    assert "--frax-profile requires --solver frax" in res_bad.output
+
+    # Preset-level overrides survive explicit profile selection via frax_config_for_preset.
+    preset = dataclasses.replace(
+        toy.preset,
+        meta={"retarget": {"frax": {"regularization": 0.25, "velocity_limits": True}}},
+    )
+    cfg_leg = frax_config_for_preset(preset, profile="legacy")
+    assert cfg_leg.regularization == pytest.approx(0.25)
+    assert cfg_leg.velocity_limits is True
+    cfg_emr = frax_config_for_preset(preset, profile="emr")
+    assert cfg_emr.profile == "emr"
+    assert cfg_emr.regularization == pytest.approx(0.25)
+    assert cfg_emr.velocity_limits is True
+
+    with pytest.raises(ValueError, match="object_convex_max_planes"):
+        FraxSceneConfig(object_convex_max_planes=64)
+
+
+def test_robot_csv_round_trip_with_emr_object_feedback_and_multiline_meta(
+    toy, calibration, synthetic_terrain_motion, tmp_path
+) -> None:
+    from hhtools.io.robot_csv import load_robot_csv, save_robot_csv
+
+    frames = 12
+    wrist_i = synthetic_terrain_motion.hierarchy.bone_names.index("right_wrist")
+    w0 = synthetic_terrain_motion.positions[0, wrist_i].copy()
+    obj_pos = np.repeat(w0[None, :], frames, axis=0)
+    obj_pos[:, 0] += 0.01 * np.arange(frames)
+    box_obj = SceneObject(
+        name="small_box",
+        positions=obj_pos.astype(np.float32),
+        quaternions=np.tile([0.0, 0.0, 0.0, 1.0], (frames, 1)).astype(np.float32),
+        extents=np.array([0.16, 0.16, 0.16], dtype=np.float32),
+        mesh_path="",
+        scale=1.0,
+    )
+    motion = _walk_motion(synthetic_terrain_motion, frames=frames, terrain=None, objects=[box_obj])
+    pipe = FraxScenePipeline.from_calibration(
+        toy,
+        motion,
+        calibration,
+        frax_config=FraxConfig.from_profile("emr"),
+        scene_config=FraxSceneConfig.from_profile("emr"),
+    )
+    res = pipe.run(motion)
+    # Even if raw meta with nested numpy arrays is passed directly to save_robot_csv,
+    # header sanitization guarantees load_robot_csv reads it back cleanly without crashing!
+    csv_path = tmp_path / "emr_obj.csv"
+    save_robot_csv(
+        csv_path,
+        robot=toy,
+        joint_q=res.joint_q,
+        sample_rate=res.sample_rate,
+        meta=dict(res.meta),
+    )
+    loaded = load_robot_csv(csv_path)
+    assert loaded.joint_q.shape == res.joint_q.shape
+    assert np.allclose(loaded.joint_q, res.joint_q, atol=1e-5)
+
+
+def test_single_foot_emr_scene_and_airborne_stance_gate(
+    toy, calibration, synthetic_terrain_motion
+) -> None:
+    from hhtools.retarget.frax_backend.scene_pipeline import _terrain_stance_mask
+
+    # 1. Vertical jump at fixed XY: airborne ascent, apex, and descent must NOT be planted.
+    T = 30
+    jump_z = np.zeros(T, dtype=np.float64)
+    jump_z[8:22] = 0.30 * np.sin(np.pi * np.linspace(0.0, 1.0, 14))
+    tpos = np.zeros((T, 2, 3), dtype=np.float64)
+    tpos[:, :, 2] = 0.02 + jump_z[:, None]
+    mask = _terrain_stance_mask(
+        tpos,
+        30.0,
+        None,
+        np.array([0.02, 0.02]),
+        velocity_threshold=0.01,
+    )
+    assert mask[:6].all()
+    assert not mask[9:21].any(), "airborne vertical jump frames must not receive plant_w"
+    assert mask[24:].all()
+
+    # 2. Single-foot scenes (left-only and right-only) must run cleanly under EMR profile.
+    motion = _walk_motion(synthetic_terrain_motion, frames=12, terrain=_stair_terrain())
+    for drop_side in ("right", "left"):
+        ik_one = {
+            k: v for k, v in toy.preset.ik_map.items() if not k.startswith(f"{drop_side}_ankle")
+        }
+        preset_one = dataclasses.replace(toy.preset, ik_map=ik_one)
+        toy_one = dataclasses.replace(toy, _preset=preset_one)
+        pipe = FraxScenePipeline.from_calibration(
+            toy_one,
+            motion,
+            calibration,
+            frax_config=FraxConfig.from_profile("emr"),
+            scene_config=FraxSceneConfig.from_profile("emr"),
+        )
+        res = pipe.run(motion)
+        assert np.isfinite(res.joint_q).all()
+        assert "no_slip" in res.meta["frax"]["tasks"]
+
+
+def test_single_pose_prop_time_window_resampled_export_matches_robot_frames(
+    toy, calibration, synthetic_terrain_motion, tmp_path
+) -> None:
+    from hhtools.io.scene_serialize import resample_joint_q
+
+    frames = 30
+    wrist_i = synthetic_terrain_motion.hierarchy.bone_names.index("right_wrist")
+    w0 = synthetic_terrain_motion.positions[0, wrist_i].copy()
+    # Single-pose static prop (len == 1 while motion has 30 frames at 30 Hz)
+    prop = SceneObject(
+        name="static_prop",
+        positions=w0[None, :].astype(np.float32),
+        quaternions=np.array([[0.0, 0.0, 0.0, 1.0]], dtype=np.float32),
+        extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+        mesh_path="",
+        scale=1.0,
+    )
+    motion = _walk_motion(synthetic_terrain_motion, frames=frames, terrain=None, objects=[prop])
+    pipe = FraxScenePipeline.from_calibration(
+        toy,
+        motion,
+        calibration,
+        frax_config=FraxConfig.from_profile("emr"),
+        scene_config=FraxSceneConfig.from_profile("emr"),
+    )
+    res = pipe.run(motion)
+
+    def _resample_60(ret, target_fps):
+        dst = float(target_fps or ret.sample_rate)
+        jq = resample_joint_q(ret.joint_q, float(ret.sample_rate), dst, root_coord_count=7)
+        return jq.astype(np.float32), dst
+
+    for refined_flag, sub in ((False, "raw60"), (True, "ref60")):
+        out_dir = write_retarget_export_bundle(
+            res,
+            toy,
+            motion,
+            tmp_path / sub,
+            stem=sub,
+            fps=60.0,
+            fmt="pkl",
+            backend="frax",
+            resample_fn=_resample_60,
+            pack_scene=False,
+            t_start=0.1,
+            t_end=0.8,
+            use_refined_object_poses=refined_flag,
+        )
+        with open(out_dir / f"{sub}.pkl", "rb") as fp:
+            pkl = pickle.load(fp)
+        n_robot = pkl["robot"]["joint_q"].shape[0]
+        n_obj = pkl["objects"][0]["positions"].shape[0]
+        assert n_robot > 30 and n_obj == n_robot
+
+
+def test_arm_rotation_fallback_tracks_yaw_without_chest_point(
+    toy, calibration, synthetic_terrain_motion
+) -> None:
+    from hhtools.retarget.interaction_mesh.mujoco_scene import MujocoScene
+
+    motion = _walk_motion(synthetic_terrain_motion, frames=10, terrain=None)
+    pipe = FraxScenePipeline.from_calibration(
+        toy, motion, calibration, scene_config=FraxSceneConfig.from_profile("emr")
+    )
+    scene = MujocoScene.from_robot(toy)
+    st = pipe.front.prepare_scene_targets(motion, mj_model=scene.model)
+    # Remove chest point and rotate targets +90 deg around Z
+    keep = [i for i, p in enumerate(st.robot_points) if p.semantic != "chest"]
+    pts_no_ch = [st.robot_points[i] for i in keep]
+    pj, poff = pipe._frames_for(scene, pts_no_ch)
+    targ0 = st.positions[:, keep, :].copy()
+    # Rotate frame 5..9 by +90 deg around Z
+    Rz90 = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    targ_rot = targ0.copy()
+    targ_rot[5:] = np.einsum("ij,tpj->tpi", Rz90, targ0[5:])
+    arm_j, arm_R = pipe._scene_arm_rotation_targets(pts_no_ch, pj, poff, targ_rot)
+    assert len(arm_j) >= 2 and arm_R is not None
+    # Straight-arm fallback at frame 5 must rotate by ~90 deg relative to frame 0!
+    dR = arm_R[0, 0].T @ arm_R[5, 0]
+    angle_deg = float(np.rad2deg(np.arccos(np.clip(0.5 * (np.trace(dR) - 1.0), -1.0, 1.0))))
+    assert angle_deg == pytest.approx(90.0, abs=5.0)
+
+
+def test_smoother_gate_enforces_velocity_limits_when_enabled(
+    toy, calibration, synthetic_terrain_motion
+) -> None:
+    motion = _walk_motion(synthetic_terrain_motion, frames=20, terrain=_stair_terrain())
+    fcfg = FraxConfig.from_profile("emr", velocity_limits=True)
+    pipe = FraxScenePipeline.from_calibration(
+        toy,
+        motion,
+        calibration,
+        frax_config=fcfg,
+        scene_config=FraxSceneConfig.from_profile("emr", smoother_acc_weight=0.15),
+    )
+    res = pipe.run(motion)
+    assert res.meta["frax"]["smoother"]["violated_frames_after"] == 0
+    v_max = np.asarray(pipe.frax_model.robot.actuated_joint_max_velocities, dtype=np.float64)[
+        pipe.frax_model.dof_to_frax
+    ]
+    dq_rate = np.abs(np.diff(res.joint_q[:, 7:].astype(np.float64), axis=0)) * res.sample_rate
+    assert np.all(dq_rate <= v_max[None, :] + 1e-2)

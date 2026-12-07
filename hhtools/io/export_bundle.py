@@ -380,24 +380,31 @@ def _object_track_blobs(
     objects = list(getattr(source_motion, "objects", []) or [])
     if not objects:
         return []
-    refined = None
-    if use_refined_object_poses:
-        meta = getattr(retargeted, "meta", None) or {}
-        fb = meta.get("object_feedback") if isinstance(meta, dict) else None
-        if isinstance(fb, dict) and isinstance(fb.get("refined_object_poses"), dict):
-            refined = fb["refined_object_poses"]
+    meta = getattr(retargeted, "meta", None) or {}
+    fb = meta.get("object_feedback") if isinstance(meta, dict) else None
+    pose_track = None
+    poses_source = "raw"
+    if isinstance(fb, dict):
+        if use_refined_object_poses and isinstance(fb.get("refined_object_poses"), dict):
+            pose_track = fb["refined_object_poses"]
+            poses_source = "refined"
+        elif isinstance(fb.get("raw_object_poses"), dict):
+            # Use the solver-aligned raw_object_poses track so raw and refined exports
+            # share the exact same timeline (including static/short-track hold extension).
+            pose_track = fb["raw_object_poses"]
+            poses_source = "raw"
 
     blobs: list[dict[str, object]] = []
     for k, ob in enumerate(objects):
         blob = _object_track_blob(
             ob, retargeted, smpl_scale=smpl_scale, z_offset=z_offset, source_rate=source_rate
         )
-        if refined is not None:
-            ref_pos = np.asarray(refined["positions"], dtype=np.float32)
-            ref_quat_xyzw = np.asarray(refined["quaternions_xyzw"], dtype=np.float32)
-            if ref_pos.ndim == 3 and k < ref_pos.shape[1]:
-                op = ref_pos[:, k].copy()
-                oq_xyzw = ref_quat_xyzw[:, k].copy()
+        if pose_track is not None:
+            trk_pos = np.asarray(pose_track["positions"], dtype=np.float32)
+            trk_quat_xyzw = np.asarray(pose_track["quaternions_xyzw"], dtype=np.float32)
+            if trk_pos.ndim == 3 and k < trk_pos.shape[1]:
+                op = trk_pos[:, k].copy()
+                oq_xyzw = trk_quat_xyzw[:, k].copy()
                 dst_rate = float(retargeted.sample_rate)
                 if (
                     source_rate is not None
@@ -423,7 +430,7 @@ def _object_track_blobs(
                 oq_wxyz[..., 1:] = oq_xyzw[..., :3]
                 blob["positions"] = op
                 blob["quaternions"] = oq_wxyz
-                blob["object_poses_source"] = "refined"
+                blob["object_poses_source"] = poses_source
             else:
                 blob["object_poses_source"] = "raw"
         else:
@@ -660,18 +667,31 @@ def resolve_export_frame_window(
 
 
 def _slice_scene_object(ob: Any, i0: int, i1: int) -> Any:
-    """Return a shallow copy of ``ob`` with per-frame arrays sliced to ``[i0, i1)``."""
+    """Return a shallow copy of ``ob`` with per-frame arrays sliced to ``[i0, i1)``.
+
+    Short or single-pose static object tracks (``len(ob.positions) < i1``) hold
+    their last pose across ``[i0, i1)`` to match ``FraxScenePipeline`` alignment.
+    """
     import dataclasses
 
-    n = int(np.asarray(ob.positions).shape[0])
-    a = max(0, min(int(i0), n))
-    b = max(a + 1 if n else a, min(int(i1), n)) if n else a
+    pos_arr = np.asarray(ob.positions, dtype=np.float32)
+    quat_arr = np.asarray(ob.quaternions, dtype=np.float32)
+    n = int(pos_arr.shape[0])
+    a = max(0, int(i0))
+    b = max(a + 1 if n else a, int(i1)) if n else a
     if a == 0 and b == n:
         return ob
+    if n == 0:
+        pos_s = pos_arr[0:0].copy()
+        quat_s = quat_arr[0:0].copy()
+    else:
+        idx = np.minimum(np.arange(a, b, dtype=np.int64), n - 1)
+        pos_s = pos_arr[idx].copy()
+        quat_s = quat_arr[np.minimum(idx, max(0, quat_arr.shape[0] - 1))].copy()
     kwargs = {
         "name": ob.name,
-        "positions": np.asarray(ob.positions, dtype=np.float32)[a:b].copy(),
-        "quaternions": np.asarray(ob.quaternions, dtype=np.float32)[a:b].copy(),
+        "positions": pos_s,
+        "quaternions": quat_s,
         "extents": np.asarray(getattr(ob, "extents", (0.3, 0.3, 0.3)), dtype=np.float32),
         "mesh_path": str(getattr(ob, "mesh_path", "") or ""),
         "scale": float(getattr(ob, "scale", 1.0)),

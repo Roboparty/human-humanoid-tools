@@ -688,6 +688,14 @@ def interaction_mesh_run(
         "--frax-profile",
         help="Optional FRAX scene profile ('legacy' or 'emr') when --solver frax is active.",
     ),
+    use_refined_object_poses: bool = typer.Option(
+        False,
+        "--use-refined-object-poses",
+        help=(
+            "Write refined object pose sidecar tracks from EMR object_feedback instead of "
+            "raw scaled object tracks (requires --solver frax)."
+        ),
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Retarget with interaction-mesh (Laplacian SQP / RTI MPC) and write robot CSV."""
@@ -711,6 +719,15 @@ def interaction_mesh_run(
             raise typer.BadParameter(
                 f"--solver frax needs {', '.join(missing)}; install the retarget-frax extra"
             )
+    if frax_profile is not None:
+        if solver != "frax":
+            raise typer.BadParameter("--frax-profile requires --solver frax")
+        if frax_profile.strip().lower() not in ("legacy", "emr"):
+            raise typer.BadParameter(
+                f"--frax-profile must be 'legacy' or 'emr', got {frax_profile!r}"
+            )
+    if use_refined_object_poses and solver != "frax":
+        raise typer.BadParameter("--use-refined-object-poses requires --solver frax")
 
     from hhtools.io.robot_csv import save_robot_csv
     from hhtools.retarget.calibration import resolve_preset_calibration_file
@@ -747,20 +764,16 @@ def interaction_mesh_run(
                     o.quaternions = o.quaternions[:limit_frames]
         if solver == "frax":
             from hhtools.retarget.frax_backend import (
-                FraxConfig,
                 FraxSceneConfig,
                 FraxScenePipeline,
             )
+            from hhtools.retarget.frax_backend.config import frax_config_for_preset
 
             frax_cfg = None
             scene_cfg = None
             if frax_profile is not None:
                 prof = frax_profile.strip().lower()
-                if prof not in ("legacy", "emr"):
-                    raise typer.BadParameter(
-                        f"--frax-profile must be 'legacy' or 'emr', got {frax_profile!r}"
-                    )
-                frax_cfg = FraxConfig.from_profile(prof)  # type: ignore[arg-type]
+                frax_cfg = frax_config_for_preset(robot_model.preset, profile=prof)
                 scene_cfg = FraxSceneConfig.from_profile(prof)  # type: ignore[arg-type]
             pipe = FraxScenePipeline.from_calibration(
                 robot_model,
@@ -777,14 +790,40 @@ def interaction_mesh_run(
         ret = pipe.run(motion, progress_callback=_scene_progress_echo(f"interaction-mesh/{solver}"))
         out_path = output if output_is_file else output / f"{motion.name or src.stem}.csv"
         from hhtools.core.grounding import serialize_meta_strings
-        from hhtools.io.export_bundle import bake_export_root_z
+        from hhtools.io.export_bundle import (
+            _resolve_export_scene_params,
+            _write_object_tracks,
+            bake_export_root_z,
+        )
 
         joint_q, lift = bake_export_root_z(robot_model, ret, source_motion=motion)
+        # Keep only scalar feedback summaries in the robot CSV header; pose arrays
+        # are written through the object-track exporter so `#` comment lines stay valid.
+        csv_raw_meta = dict(ret.meta or {})
+        fb_meta = csv_raw_meta.pop("object_feedback", None)
+        if isinstance(fb_meta, dict):
+            csv_raw_meta["object_feedback_changed"] = bool(fb_meta.get("changed", False))
+            csv_raw_meta["object_feedback_grasp_frames"] = int(
+                fb_meta.get("grasp_feedback_frames", 0)
+            )
+            csv_raw_meta["object_feedback_rest_hold_frames"] = int(
+                fb_meta.get("rest_hold_frames", 0)
+            )
+            csv_raw_meta["object_feedback_max_pos_delta_m"] = (
+                f"{float(fb_meta.get('max_pos_delta_m', 0.0)):.6f}"
+            )
+        if getattr(motion, "objects", None):
+            has_ref = isinstance(fb_meta, dict) and isinstance(
+                fb_meta.get("refined_object_poses"), dict
+            )
+            csv_raw_meta["object_poses_source"] = (
+                "refined" if (use_refined_object_poses and has_ref) else "raw"
+            )
         meta_out = {
             "source": str(src),
             # The solver that ran: "frax" for the FRAX scene solver.
             "retarget_backend": "frax" if solver == "frax" else "interaction_mesh",
-            **serialize_meta_strings(ret.meta),
+            **serialize_meta_strings(csv_raw_meta),
         }
         if abs(lift) > 1e-12:
             meta_out["playback_mesh_z_lift"] = f"{lift:.6f}"
@@ -795,6 +834,19 @@ def interaction_mesh_run(
             sample_rate=ret.sample_rate,
             meta=meta_out,
         )
+        if getattr(motion, "objects", None) and use_refined_object_poses:
+            smpl_scale, z_off, _ = _resolve_export_scene_params(dict(ret.meta or {}), motion)
+            _write_object_tracks(
+                out_path.parent,
+                ret,
+                motion,
+                smpl_scale=smpl_scale,
+                z_offset=z_off,
+                fmt="csv",
+                csv_header=True,
+                source_rate=float(ret.sample_rate),
+                use_refined_object_poses=True,
+            )
         typer.echo(f"[interaction-mesh] → {out_path} ({ret.num_frames} frames)", file=sys.stderr)
 
 
