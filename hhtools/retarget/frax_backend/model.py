@@ -19,12 +19,16 @@ import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import NDArray
 
 from hhtools.retarget.frax_backend._urdf import origin_transform, zero_pose_link_transforms
 from hhtools.robot.loader import URDFRobotModel
+
+if TYPE_CHECKING:
+    from hhtools.retarget.frax_backend.proxies import RobotGeometryProxies
 
 _log = logging.getLogger(__name__)
 
@@ -58,6 +62,12 @@ class FraxRobotModel:
     #: frax actuated-joint indices left out of ``dof_order``.  They are not
     #: exported, so the solver holds them at 0, where playback FK puts them.
     frozen_joints: tuple[int, ...] = ()
+    #: Optional automatic (or YAML-overridden) EMR floor-point & capsule proxies.
+    proxies: RobotGeometryProxies | None = None
+
+    @property
+    def has_proxies(self) -> bool:
+        return self.proxies is not None
 
     @property
     def nq(self) -> int:
@@ -227,7 +237,8 @@ def _write_temp_urdf(tree: ET.ElementTree, urdf_path: Path) -> Path:
 def build_frax_robot_model(
     robot: URDFRobotModel,
     *,
-    collision=None,
+    collision: Any = None,
+    proxies: RobotGeometryProxies | None = None,
 ) -> FraxRobotModel:
     """Build the frax model for ``robot``.
 
@@ -315,4 +326,5 @@ def build_frax_robot_model(
         sole_sphere_idxs=layout.sole_sphere_idxs if model is not kinematic else (),
         num_collision_spheres=layout.num_spheres if model is not kinematic else 0,
         num_self_collision_pairs=layout.num_self_collision_pairs if model is not kinematic else 0,
+        proxies=proxies,
     )

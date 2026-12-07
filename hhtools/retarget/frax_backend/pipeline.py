@@ -54,9 +54,36 @@ from frax.ik import (  # noqa: E402
 from frax.utils.rotation_utils import rmat_to_quat_wxyz  # noqa: E402
 
 from hhtools.core.motion import Motion  # noqa: E402
-from hhtools.retarget.frax_backend.collision import collision_spec_for_robot  # noqa: E402
+from hhtools.retarget.frax_backend.block_programs import (  # noqa: E402
+    MAP_RESERVE,
+    ProgramCache,
+    RowProgram,
+    map_count,
+    map_limit,
+)
+from hhtools.retarget.frax_backend.collision import (  # noqa: E402
+    CollisionSpec,
+    collision_spec_for_robot,
+)
 from hhtools.retarget.frax_backend.config import FraxConfig, frax_config_for_preset  # noqa: E402
+from hhtools.retarget.frax_backend.constraints import (  # noqa: E402
+    CapsuleSelfCollision,
+    LinkPairSelfCollision,
+    LinkPointFloorConstraint,
+    PointFloorConstraint,
+    compute_capsule_zero_pose_margins,
+)
 from hhtools.retarget.frax_backend.model import FraxRobotModel, build_frax_robot_model  # noqa: E402
+from hhtools.retarget.frax_backend.policies import (  # noqa: E402
+    postprocess_policy_for_profile,
+    preprocess_policy_for_profile,
+)
+from hhtools.retarget.frax_backend.proxies import (  # noqa: E402
+    CapsuleSpec,
+    RobotGeometryProxies,
+    build_robot_geometry_proxies,
+)
+from hhtools.retarget.frax_backend.solvers import make_capped_gain_constraint  # noqa: E402
 from hhtools.retarget.ik_mapping import IKMapping, IKMappingEntry, resolve_ik_map  # noqa: E402
 from hhtools.retarget.ik_pipeline import (  # noqa: E402
     IKPipelineBase,
@@ -221,11 +248,13 @@ def _release_evicted_executables() -> None:
 
 
 class _BoundedExecutableDict(OrderedDict):
-    """LRU-bounded dict that enforces eviction immediately on every insert."""
+    """LRU-bounded dict that enforces count & Linux map-budget eviction on insert."""
 
     def __init__(self, limit_fn: Callable[[], int]) -> None:
         super().__init__()
         self._limit_fn = limit_fn
+        limit = map_limit()
+        self._map_budget = max((limit if limit is not None else 65_530) - MAP_RESERVE, MAP_RESERVE)
 
     def __getitem__(self, key):
         val = super().__getitem__(key)
@@ -238,13 +267,22 @@ class _BoundedExecutableDict(OrderedDict):
         self.trim()
 
     def trim(self) -> None:
+        import gc
+
         limit = max(1, int(self._limit_fn()))
         evicted = False
         while len(self) > limit:
             self.popitem(last=False)
             evicted = True
+        mc = map_count()
+        if mc is not None and mc >= self._map_budget and len(self) > 1:
+            n_drop = max(len(self) // 3, 1)
+            for _ in range(min(n_drop, len(self) - 1)):
+                self.popitem(last=False)
+                evicted = True
         if evicted:
             _release_evicted_executables()
+            gc.collect()
 
 
 def _file_digest(path: Path | None) -> str:
@@ -256,25 +294,74 @@ def _file_digest(path: Path | None) -> str:
         return ""
 
 
+def _apply_yaml_proxy_overrides(
+    proxies: RobotGeometryProxies,
+    spec: CollisionSpec | None,
+) -> RobotGeometryProxies:
+    """Apply optional user ``frax_collision.yaml`` floor_points/capsules/exclude_pairs overrides."""
+    if spec is None or not (spec.floor_points or spec.capsules or spec.exclude_pairs):
+        return proxies
+    foot_pts = dict(proxies.foot_floor_points)
+    body_pts = dict(proxies.body_floor_points)
+    foot_set = set(proxies.foot_links) | set(spec.sole_links)
+    for link, pts in spec.floor_points.items():
+        arr = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+        if link in foot_set:
+            foot_pts[link] = arr
+            body_pts.pop(link, None)
+        else:
+            body_pts[link] = arr
+    capsules = dict(proxies.capsules)
+    for link, caps in spec.capsules.items():
+        capsules[link] = tuple(CapsuleSpec(p0=p0, p1=p1, radius=r) for p0, p1, r in caps)
+    excluded = set(proxies.exclude_pairs) | {
+        (a, b) if a < b else (b, a) for a, b in spec.exclude_pairs
+    }
+    kept = tuple(p for p in proxies.capsule_pairs if p not in excluded)
+    override_sig = hashlib.sha256(repr(spec.signature()).encode("utf-8")).hexdigest()[:12]
+    return RobotGeometryProxies(
+        robot_name=proxies.robot_name,
+        content_hash=f"{proxies.content_hash}-{override_sig}",
+        foot_links=tuple(sorted(foot_pts)),
+        foot_floor_points=foot_pts,
+        body_floor_points=body_pts,
+        capsules=capsules,
+        capsule_pairs=kept,
+        exclude_pairs=tuple(sorted(excluded)),
+        meta={**proxies.meta, "yaml_overrides": True},
+    )
+
+
+def _needs_proxies(config: FraxConfig) -> bool:
+    return (config.floor and config.floor_mode == "points") or (
+        config.self_collision and config.self_collision_mode == "capsules"
+    )
+
+
 def _frax_model_for(robot: URDFRobotModel, config: FraxConfig) -> FraxRobotModel:
-    """Build (or reuse) the frax model, with collision spheres when a constraint needs them.
+    """Build (or reuse) the frax model, with collision spheres and/or EMR proxies.
 
     The key covers everything the model depends on: the URDF content, the
-    exported DOF order (``dof_to_frax``) and the collision model.
+    exported DOF order (``dof_to_frax``), the collision model, and any
+    content-addressed EMR geometry proxies.
     """
     preset = robot.preset
     spec = collision_spec_for_robot(robot) if (config.floor or config.self_collision) else None
+    proxies: RobotGeometryProxies | None = None
+    if _needs_proxies(config):
+        proxies = _apply_yaml_proxy_overrides(build_robot_geometry_proxies(robot), spec)
     key = (
         _file_digest(preset.urdf_path),
         tuple(robot.dof_names()),
         None if spec is None else (spec.source, spec.signature()),
+        None if proxies is None else proxies.signature(),
     )
     with _CACHE_LOCK:
         model = _MODEL_CACHE.get(key)
         if model is not None:
             _MODEL_CACHE.move_to_end(key)
             return model
-        model = build_frax_robot_model(robot, collision=spec)
+        model = build_frax_robot_model(robot, collision=spec, proxies=proxies)
         model.cache_key = key
         _MODEL_CACHE[key] = model
         while len(_MODEL_CACHE) > _MAX_CACHED_MODELS:
@@ -293,9 +380,13 @@ class _Solver:
     pelvis_index: int | None
     constraints: tuple[str, ...]
     single: Callable[..., Any]
-    compiled: OrderedDict[tuple, Any] = field(default_factory=OrderedDict)
+    overflow_constraints: tuple[Any, ...] = ()
+    compiled: ProgramCache = field(
+        default_factory=lambda: ProgramCache(max_droppable=_MAX_COMPILED_PER_SOLVER)
+    )
     compile_seconds: float = 0.0
     offline: OfflineRetargeter | None = None
+    overflow_prog: RowProgram | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     offline_lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -306,20 +397,36 @@ class _Solver:
         with self.lock:
             fn = self.compiled.get(key)
             if fn is not None:
-                self.compiled.move_to_end(key)
                 return fn, 0.0
+            self.compiled.make_room()
             start = time.perf_counter()
             fn = self.single.lower(frames).compile()
             elapsed = time.perf_counter() - start
             self.compiled[key] = fn
-            evicted = False
-            while len(self.compiled) > _MAX_COMPILED_PER_SOLVER:
-                self.compiled.popitem(last=False)
-                evicted = True
-            if evicted:
-                _release_evicted_executables()
+            self.compiled.make_room()
             self.compile_seconds += elapsed
             return fn, elapsed
+
+    def count_constraint_overflows(self, q_traj: NDArray[np.float64]) -> int:
+        """Total active-constraint rows truncated by ``max_rows`` across ``q_traj``."""
+        if not self.overflow_constraints or q_traj.shape[0] == 0:
+            return 0
+        with self.lock:
+            if self.overflow_prog is None:
+                robot = self.model.robot
+                over_cs = self.overflow_constraints
+
+                def _frame_overflow(q_row):
+                    tfs = robot.joint_to_world_transforms(q_row)
+                    total = jnp.asarray(0, dtype=jnp.int32)
+                    for c in over_cs:
+                        total = total + c.overflow_count(tfs)
+                    return total
+
+                q_ex = np.zeros((self.model.nq,), dtype=np.float64)
+                self.overflow_prog = RowProgram(_frame_overflow, (q_ex,), block=64)
+            counts = self.overflow_prog(np.asarray(q_traj, dtype=np.float64))
+        return int(np.sum(counts))
 
     def _ensure_offline(self, bucket: int) -> OfflineRetargeter:
         if self.offline is None:
@@ -506,22 +613,178 @@ def _build_solver(
         # Same condition as the finalizer's rate limit, same per-frame cap.
         constraints.append(_RootAngularSpeedLimit(robot, gain))
         names.append("root_angular_speed")
-    if config.floor and model.has_collision and model.floor_sphere_idxs:
-        constraints.append(
-            FloorConstraint(
-                robot,
-                sphere_idxs=np.asarray(model.floor_sphere_idxs),
-                max_rows=_FLOOR_MAX_ROWS,
-                gain=gain,
-                margin=float(config.floor_margin),
+    dt = 1.0 / float(fps)
+    cap_eta = float(config.cbf_gain_dt_cap)
+    overflow_constraints: list[Any] = []
+
+    def _maybe_cap(c: Any) -> Any:
+        if cap_eta < 1.0:
+            return make_capped_gain_constraint(c, dt=dt, max_gain_dt=cap_eta)
+        return c
+
+    if config.floor:
+        if config.floor_mode == "points" and model.proxies is not None:
+            proxies = model.proxies
+            foot_joints: list[int] = []
+            foot_pts_list: list[NDArray[np.float64]] = []
+            covered_joints: set[int] = set()
+            for link, pts in sorted(proxies.foot_floor_points.items()):
+                frame = model.link_frames.get(link)
+                if frame is None or len(pts) == 0:
+                    continue
+                j_idx, T = frame
+                pts_j = pts @ T[:3, :3].T + T[:3, 3]
+                foot_joints.extend([j_idx] * len(pts_j))
+                foot_pts_list.append(pts_j)
+                covered_joints.add(j_idx)
+            if foot_pts_list:
+                pfloor = PointFloorConstraint(
+                    robot,
+                    joint_idx=np.asarray(foot_joints, dtype=np.int64),
+                    points=np.vstack(foot_pts_list),
+                    max_rows=_FLOOR_MAX_ROWS,
+                    gain=gain,
+                    margin=float(config.floor_margin),
+                )
+                overflow_constraints.append(pfloor)
+                constraints.append(_maybe_cap(pfloor))
+                names.append("floor_points")
+            if config.floor_body_points:
+                body_j_list: list[int] = []
+                body_p_list: list[NDArray[np.float64]] = []
+                for link, pts in sorted(proxies.body_floor_points.items()):
+                    frame = model.link_frames.get(link)
+                    if frame is None or len(pts) == 0:
+                        continue
+                    j_idx, T = frame
+                    pts_j = pts @ T[:3, :3].T + T[:3, 3]
+                    body_j_list.append(j_idx)
+                    body_p_list.append(pts_j)
+                    covered_joints.add(j_idx)
+                if body_p_list:
+                    bfloor = LinkPointFloorConstraint(
+                        robot,
+                        joint_idx=np.asarray(body_j_list, dtype=np.int64),
+                        points=body_p_list,
+                        rows_per_link=int(config.floor_body_rows_per_link),
+                        gain=gain,
+                        margin=float(config.floor_margin),
+                    )
+                    constraints.append(_maybe_cap(bfloor))
+                    names.append("floor_body_points")
+            elif model.has_collision and model.floor_sphere_idxs:
+                # Non-foot links fall back to spheres when floor_body_points is off.
+                k_pad = np.asarray(robot.padded_collision_positions).shape[1]
+                flat_idx = np.asarray(robot.collision_slice_indices)
+                owners = flat_idx // k_pad
+                rem = [i for i in model.floor_sphere_idxs if int(owners[i]) not in covered_joints]
+                if rem:
+                    constraints.append(
+                        _maybe_cap(
+                            FloorConstraint(
+                                robot,
+                                sphere_idxs=np.asarray(rem),
+                                max_rows=_FLOOR_MAX_ROWS,
+                                gain=gain,
+                                margin=float(config.floor_margin),
+                            )
+                        )
+                    )
+                    names.append("floor_spheres_remainder")
+        elif model.has_collision and model.floor_sphere_idxs:
+            constraints.append(
+                _maybe_cap(
+                    FloorConstraint(
+                        robot,
+                        sphere_idxs=np.asarray(model.floor_sphere_idxs),
+                        max_rows=_FLOOR_MAX_ROWS,
+                        gain=gain,
+                        margin=float(config.floor_margin),
+                    )
+                )
             )
-        )
-        names.append("floor")
-    if config.self_collision and model.has_self_collision:
-        constraints.append(
-            SelfCollisionConstraint(robot, max_rows=int(config.self_collision_rows), gain=gain)
-        )
-        names.append("self_collision")
+            names.append("floor")
+
+    if config.self_collision:
+        if config.self_collision_mode == "capsules" and model.proxies is not None:
+            proxies = model.proxies
+            cap_joints: list[int] = []
+            cap_p0: list[NDArray[np.float64]] = []
+            cap_p1: list[NDArray[np.float64]] = []
+            cap_r: list[float] = []
+            link_cap_ids: dict[str, list[int]] = {}
+            for link, clist in sorted(proxies.capsules.items()):
+                frame = model.link_frames.get(link)
+                if frame is None:
+                    continue
+                j_idx, T = frame
+                for cap in clist:
+                    link_cap_ids.setdefault(link, []).append(len(cap_joints))
+                    cap_joints.append(j_idx)
+                    cap_p0.append(T[:3, :3] @ np.asarray(cap.p0, dtype=np.float64) + T[:3, 3])
+                    cap_p1.append(T[:3, :3] @ np.asarray(cap.p1, dtype=np.float64) + T[:3, 3])
+                    cap_r.append(float(cap.radius))
+            pair_idxs: list[tuple[int, int]] = []
+            for la, lb in proxies.capsule_pairs:
+                if la not in link_cap_ids or lb not in link_cap_ids:
+                    continue
+                for ia in link_cap_ids[la]:
+                    for ib in link_cap_ids[lb]:
+                        if cap_joints[ia] != cap_joints[ib]:
+                            pair_idxs.append((ia, ib))
+            if pair_idxs:
+                sc_margin: Any = float(config.self_collision_margin)
+                if config.self_collision_zero_pose_clearance:
+                    sc_margin = compute_capsule_zero_pose_margins(
+                        robot,
+                        cap_joints,
+                        cap_p0,
+                        cap_p1,
+                        cap_r,
+                        pair_idxs,
+                        margin=float(config.self_collision_margin),
+                    )
+                caps_c = CapsuleSelfCollision(
+                    robot,
+                    joint_idx=cap_joints,
+                    p0=cap_p0,
+                    p1=cap_p1,
+                    radius=cap_r,
+                    pairs=pair_idxs,
+                    max_rows=int(config.self_collision_rows),
+                    gain=gain,
+                    margin=sc_margin,
+                )
+                overflow_constraints.append(caps_c)
+                constraints.append(_maybe_cap(caps_c))
+                names.append("self_collision_capsules")
+        elif config.self_collision_mode == "links" and model.has_self_collision:
+            sc_margin = float(config.self_collision_margin)
+            if config.self_collision_zero_pose_clearance:
+                q0 = jnp.asarray(robot.default_configuration, dtype=jnp.float64)
+                d0 = np.asarray(robot.self_collision_distances(q0), dtype=np.float64)
+                sc_margin = np.minimum(float(config.self_collision_margin), d0)
+            lpsc = LinkPairSelfCollision(
+                robot,
+                max_rows=int(config.self_collision_rows),
+                gain=gain,
+                margin=sc_margin,
+            )
+            overflow_constraints.append(lpsc)
+            constraints.append(_maybe_cap(lpsc))
+            names.append("self_collision_links")
+        elif model.has_self_collision:
+            constraints.append(
+                _maybe_cap(
+                    SelfCollisionConstraint(
+                        robot,
+                        max_rows=int(config.self_collision_rows),
+                        gain=gain,
+                        margin=float(config.self_collision_margin),
+                    )
+                )
+            )
+            names.append("self_collision")
 
     solver = DiffIKSolver(
         robot,
@@ -562,7 +825,6 @@ def _build_solver(
         converge_max_iters=int(config.converge_max_iters),
         global_ik_init=global_ik,
     )
-    dt = 1.0 / float(fps)
     return _Solver(
         model=model,
         retargeter=retargeter,
@@ -571,6 +833,7 @@ def _build_solver(
         pelvis_index=pelvis,
         constraints=tuple(names),
         single=jax.jit(lambda frames: retargeter.retarget_clip(frames, dt)),
+        overflow_constraints=tuple(overflow_constraints),
     )
 
 
@@ -690,6 +953,24 @@ class FraxPipeline(IKPipelineBase):
         self.frax_config = (
             frax_config if frax_config is not None else frax_config_for_preset(robot.preset)
         )
+        use_emr_constraints = (
+            self.frax_config.floor and self.frax_config.floor_mode == "points"
+        ) or (
+            self.frax_config.self_collision and self.frax_config.self_collision_mode == "capsules"
+        )
+        self._frax_preprocess_policy = None
+        self._frax_postprocess_policy = None
+        if self.frax_config.profile != "legacy" or use_emr_constraints:
+            self._frax_preprocess_policy = preprocess_policy_for_profile(
+                self.frax_config.profile,
+                is_r2r=False,
+                contact_lock_enabled=False,
+                arm_frames_enabled=False,
+            )
+            self._frax_postprocess_policy = postprocess_policy_for_profile(
+                self.frax_config.profile,
+                use_emr_constraints=use_emr_constraints,
+            )
         self._body_labels = [link.name for link in robot.links]
         mapping = resolve_ik_map(robot.preset, self._body_labels)
         if not mapping.entries:
@@ -723,6 +1004,12 @@ class FraxPipeline(IKPipelineBase):
     def _used_mjcf(self) -> bool:
         return False
 
+    def _preprocess_policy(self):
+        return self._frax_preprocess_policy
+
+    def _postprocess_policy(self):
+        return self._frax_postprocess_policy
+
     def execution_provenance(self) -> dict[str, object]:
         return _execution_provenance(self._jax_state)
 
@@ -744,9 +1031,16 @@ class FraxPipeline(IKPipelineBase):
         """Solver settings and the latest solve's timings, for ``RetargetedMotion.meta``."""
         model = self.frax_model
         cfg = self.frax_config
-        return {
+        summary: dict[str, object] = {
             "frax_version": _frax_version(),
+            "profile": cfg.profile,
             "regularization": cfg.regularization,
+            "floor_mode": cfg.floor_mode,
+            "floor_body_points": cfg.floor_body_points,
+            "self_collision_mode": cfg.self_collision_mode,
+            "self_collision_margin": cfg.self_collision_margin,
+            "self_collision_zero_pose_clearance": cfg.self_collision_zero_pose_clearance,
+            "cbf_gain_dt_cap": cfg.cbf_gain_dt_cap,
             "constraints": list(self._last_stats.get("constraints", ())),
             "collision_source": model.collision_source,
             "collision_spheres": model.num_collision_spheres,
@@ -756,6 +1050,9 @@ class FraxPipeline(IKPipelineBase):
             "cpu_devices": int(self._jax_state.get("device_count", 1)),
             **{k: v for k, v in self._last_stats.items() if k != "constraints"},
         }
+        if model.proxies is not None:
+            summary["proxy_meta"] = dict(model.proxies.meta)
+        return summary
 
     # ---- solve -----------------------------------------------------------------
 
@@ -861,8 +1158,12 @@ class FraxPipeline(IKPipelineBase):
         fn, compile_s = solver.compiled_for(padded)
         start = time.perf_counter()
         q, infos, init_iters = fn(padded)
-        q = np.asarray(jax.block_until_ready(q))[:n]
+        q = np.asarray(jax.block_until_ready(q))[:n].copy()
         solve_s = time.perf_counter() - start
+        nonfinite_frames = _sanitize_nonfinite_frames(
+            q, self.frax_model.robot.default_configuration
+        )
+        overflow_count = solver.count_constraint_overflows(q)
         converged = np.asarray(infos.qp_converged)[: max(n - 1, 0)]
         init_iters = int(init_iters)
         self._last_stats = {
@@ -875,6 +1176,8 @@ class FraxPipeline(IKPipelineBase):
             "init_converged": init_iters < int(self.frax_config.converge_max_iters),
             "qp_converged_ratio": float(converged.mean()) if converged.size else 1.0,
             "qp_max_iterations": int(np.asarray(infos.qp_iters)[: max(n - 1, 0)].max(initial=0)),
+            "constraint_overflow_count": overflow_count,
+            "nonfinite_fallback_frames": nonfinite_frames,
         }
         _notify(progress_callback, n, n)
         return self.frax_model.joint_q_from_frax_q(q)
@@ -955,12 +1258,19 @@ class FraxPipeline(IKPipelineBase):
                 int(self.frax_config.frame_bucket),
             )
             for (i, job), q in zip(members, qs, strict=True):
+                q_arr = np.asarray(q, dtype=np.float64).copy()
+                nonfinite_frames = _sanitize_nonfinite_frames(
+                    q_arr, self.frax_model.robot.default_configuration
+                )
+                overflow_count = solver.count_constraint_overflows(q_arr)
                 self._last_stats = {
                     "constraints": solver.constraints,
                     "compile_s": round(compile_s, 3),
                     "batch_solve_s": round(max(0.0, solve_s - compile_s), 4),
                     "batch_clips": len(members),
                     "solver_frames": int(job.frames["pos"].shape[0]),
+                    "constraint_overflow_count": overflow_count,
+                    "nonfinite_fallback_frames": nonfinite_frames,
                 }
                 saved_mapping, saved_format = self.ik_mapping, self._active_motion_source_format
                 self.ik_mapping, self._active_motion_source_format = (
@@ -969,7 +1279,7 @@ class FraxPipeline(IKPipelineBase):
                 )
                 try:
                     results[i] = self._finalize_solved_joint_q(
-                        self.frax_model.joint_q_from_frax_q(q), job.motion, job.prepared
+                        self.frax_model.joint_q_from_frax_q(q_arr), job.motion, job.prepared
                     )
                 finally:
                     self.ik_mapping, self._active_motion_source_format = saved_mapping, saved_format
@@ -979,6 +1289,19 @@ class FraxPipeline(IKPipelineBase):
             r if r is not None else self._empty_result(m)
             for r, m in zip(results, motions, strict=True)
         ]
+
+
+def _sanitize_nonfinite_frames(q: NDArray[np.float64], q_default: Any) -> int:
+    """Replace any non-finite solver frame in-place with the last finite frame."""
+    bad = ~np.all(np.isfinite(q), axis=1)
+    count = int(np.sum(bad))
+    if count == 0:
+        return 0
+    fallback = np.asarray(q_default, dtype=np.float64)
+    for t in np.flatnonzero(bad):
+        q[t] = q[t - 1] if t > 0 else fallback
+    _log.warning("FRAX solver produced %d non-finite frame(s); applied last-finite fallback", count)
+    return count
 
 
 def _notify(callback: Callable[[int, int], None] | None, done: int, total: int) -> None:

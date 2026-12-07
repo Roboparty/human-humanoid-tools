@@ -68,6 +68,7 @@ __all__ = [
 COLLISION_FILENAME = "frax_collision.yaml"
 
 Sphere = tuple[tuple[float, float, float], float]
+CapsuleEntry = tuple[tuple[float, float, float], tuple[float, float, float], float]
 
 _SOLE_SPHERE_RADIUS = 0.01
 #: Points within this height of a foot's lowest point count as its sole.
@@ -112,13 +113,19 @@ _SELF_COLLISION_SLOT_PAIRS: tuple[tuple[str, str], ...] = (
 
 @dataclass
 class CollisionSpec:
-    """Spheres per URDF link (link frame) and link pairs checked for self-collision."""
+    """Spheres (and optional EMR floor points/capsules) per URDF link and self-collision pairs."""
 
     spheres: dict[str, list[Sphere]] = field(default_factory=dict)
     self_collision_pairs: list[tuple[str, str]] = field(default_factory=list)
     source: str = "auto"
     #: Foot links; their lowest sphere defines the floor height at the zero pose.
     sole_links: tuple[str, ...] = ()
+    #: Optional per-link floor support points ``link -> [(x, y, z), ...]`` (EMR Eq. 3).
+    floor_points: dict[str, list[tuple[float, float, float]]] = field(default_factory=dict)
+    #: Optional per-link bounding capsules ``link -> [(p0, p1, radius), ...]`` (EMR Eq. 4).
+    capsules: dict[str, list[CapsuleEntry]] = field(default_factory=dict)
+    #: Optional excluded link pairs for capsule self-collision.
+    exclude_pairs: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def sphere_count(self) -> int:
@@ -126,7 +133,7 @@ class CollisionSpec:
 
     def signature(self) -> tuple:
         """Hashable content key, for solver caches."""
-        return (
+        base = (
             tuple(
                 (
                     link,
@@ -139,6 +146,29 @@ class CollisionSpec:
             tuple(sorted(tuple(sorted(p)) for p in self.self_collision_pairs)),
             # Sole links set the floor height and which spheres keep off the floor.
             tuple(sorted(self.sole_links)),
+        )
+        if not (self.floor_points or self.capsules or self.exclude_pairs):
+            return base
+        return base + (
+            tuple(
+                (link, tuple(tuple(round(x, 6) for x in p) for p in pts))
+                for link, pts in sorted(self.floor_points.items())
+            ),
+            tuple(
+                (
+                    link,
+                    tuple(
+                        (
+                            tuple(round(x, 6) for x in p0),
+                            tuple(round(x, 6) for x in p1),
+                            round(r, 6),
+                        )
+                        for p0, p1, r in caps
+                    ),
+                )
+                for link, caps in sorted(self.capsules.items())
+            ),
+            tuple(sorted(tuple(sorted(p)) for p in self.exclude_pairs)),
         )
 
 
@@ -183,8 +213,50 @@ def _parse_spheres(raw: Any, where: str) -> dict[str, list[Sphere]]:
     return out
 
 
+def _parse_floor_points(raw: Any, where: str) -> dict[str, list[tuple[float, float, float]]]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where}: floor_points must map link names to [x, y, z] lists")
+    out: dict[str, list[tuple[float, float, float]]] = {}
+    for link, items in raw.items():
+        pts: list[tuple[float, float, float]] = []
+        for item in items or []:
+            coords = [float(x) for x in item]
+            if len(coords) != 3 or not all(math.isfinite(c) for c in coords):
+                raise ValueError(f"{where}: {link}: invalid floor point {item!r}")
+            pts.append((coords[0], coords[1], coords[2]))
+        if pts:
+            out[str(link)] = pts
+    return out
+
+
+def _parse_capsules(raw: Any, where: str) -> dict[str, list[CapsuleEntry]]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where}: capsules must map link names to capsule lists")
+    out: dict[str, list[CapsuleEntry]] = {}
+    for link, items in raw.items():
+        caps: list[CapsuleEntry] = []
+        for item in items or []:
+            if not isinstance(item, dict) or not {"p0", "p1", "radius"} <= set(item):
+                raise ValueError(f"{where}: {link}: each capsule needs 'p0', 'p1', and 'radius'")
+            p0 = [float(x) for x in item["p0"]]
+            p1 = [float(x) for x in item["p1"]]
+            radius = float(item["radius"])
+            if len(p0) != 3 or len(p1) != 3 or not all(math.isfinite(c) for c in p0 + p1):
+                raise ValueError(f"{where}: {link}: invalid capsule endpoints {item!r}")
+            if not (math.isfinite(radius) and radius > 0.0):
+                raise ValueError(f"{where}: {link}: invalid capsule radius {item['radius']!r}")
+            caps.append(((p0[0], p0[1], p0[2]), (p1[0], p1[1], p1[2]), radius))
+        if caps:
+            out[str(link)] = caps
+    return out
+
+
 def load_collision_spec(path: Path, *, source: str | None = None) -> CollisionSpec:
-    """Read a bubblify-style collision YAML."""
+    """Read a bubblify-style collision YAML (with optional EMR floor_points/capsules)."""
     path = Path(path)
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     if not isinstance(data, dict):
@@ -198,17 +270,27 @@ def load_collision_spec(path: Path, *, source: str | None = None) -> CollisionSp
     sole_links = data.get("sole_links", []) or []
     if not isinstance(sole_links, list | tuple):
         raise ValueError(f"{path}: sole_links must be a list of link names")
+    floor_points = _parse_floor_points(data.get("floor_points"), str(path))
+    capsules = _parse_capsules(data.get("capsules"), str(path))
+    exclude_pairs: list[tuple[str, str]] = []
+    for pair in data.get("exclude_pairs", []) or []:
+        if not isinstance(pair, list | tuple) or len(pair) != 2:
+            raise ValueError(f"{path}: exclude_pairs entries must be [link_a, link_b]")
+        exclude_pairs.append((str(pair[0]), str(pair[1])))
     return CollisionSpec(
         spheres=spheres,
         self_collision_pairs=pairs,
         source=source or f"file:{path.name}",
         sole_links=tuple(str(x) for x in sole_links),
+        floor_points=floor_points,
+        capsules=capsules,
+        exclude_pairs=exclude_pairs,
     )
 
 
 def dump_collision_spec(spec: CollisionSpec) -> str:
     """Serialize ``spec`` in the ``frax_collision.yaml`` format."""
-    doc = {
+    doc: dict[str, Any] = {
         "collision_spheres": {
             link: [
                 {"center": [round(float(c), 5) for c in center], "radius": round(float(r), 5)}
@@ -219,6 +301,25 @@ def dump_collision_spec(spec: CollisionSpec) -> str:
         "self_collision_pairs": [list(p) for p in spec.self_collision_pairs],
         "sole_links": list(spec.sole_links),
     }
+    if spec.floor_points:
+        doc["floor_points"] = {
+            link: [[round(float(x), 5) for x in p] for p in pts]
+            for link, pts in sorted(spec.floor_points.items())
+        }
+    if spec.capsules:
+        doc["capsules"] = {
+            link: [
+                {
+                    "p0": [round(float(x), 5) for x in p0],
+                    "p1": [round(float(x), 5) for x in p1],
+                    "radius": round(float(r), 5),
+                }
+                for p0, p1, r in caps
+            ]
+            for link, caps in sorted(spec.capsules.items())
+        }
+    if spec.exclude_pairs:
+        doc["exclude_pairs"] = [list(p) for p in spec.exclude_pairs]
     header = (
         f"# FRAX collision model (source: {spec.source}).  Sphere centers are in each\n"
         "# link's frame.  Keep this file beside robot.yaml to replace the automatic model.\n"

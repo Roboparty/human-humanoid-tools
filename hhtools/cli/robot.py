@@ -639,8 +639,13 @@ def frax_collision(
             "folder makes the FRAX backend use it instead of the automatic model."
         ),
     ),
+    emr: bool = typer.Option(
+        False,
+        "--emr/--no-emr",
+        help="Also include automatic EMR floor_points, capsules, and exclude_pairs.",
+    ),
 ) -> None:
-    """Print (or save) the sphere collision model the FRAX backend uses for a robot."""
+    """Print (or save) the collision model the FRAX backend uses for a robot."""
     refresh()
     preset = _get_preset(name)
     if preset.urdf_path is None or not preset.urdf_path.is_file():
@@ -651,16 +656,36 @@ def frax_collision(
         dump_collision_spec,
     )
 
-    spec = collision_spec_for_robot(load_robot(preset))
+    robot = load_robot(preset)
+    spec = collision_spec_for_robot(robot)
+    if emr:
+        from hhtools.retarget.frax_backend.proxies import build_robot_geometry_proxies
+
+        proxies = build_robot_geometry_proxies(robot)
+        merged_pts: dict[str, list[tuple[float, float, float]]] = {}
+        for src in (proxies.foot_floor_points, proxies.body_floor_points):
+            for link, arr in src.items():
+                merged_pts[link] = [(float(p[0]), float(p[1]), float(p[2])) for p in arr]
+        spec.floor_points = merged_pts
+        spec.capsules = {
+            link: [(c.p0, c.p1, c.radius) for c in caps] for link, caps in proxies.capsules.items()
+        }
+        spec.exclude_pairs = list(proxies.exclude_pairs)
     text = dump_collision_spec(spec)
     if out is None:
         typer.echo(text, nl=False)
         return
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding="utf-8")
+    extra = (
+        f", {sum(len(v) for v in spec.floor_points.values())} floor points, "
+        f"{sum(len(v) for v in spec.capsules.values())} capsules"
+        if emr
+        else ""
+    )
     _console.print(
         f"[green]wrote[/] {out}  [dim](source: {spec.source}, {spec.sphere_count} spheres, "
-        f"{len(spec.self_collision_pairs)} self-collision link pairs)[/]"
+        f"{len(spec.self_collision_pairs)} self-collision link pairs{extra})[/]"
     )
 
 
