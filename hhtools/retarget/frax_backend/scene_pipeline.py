@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -616,11 +617,16 @@ def _compiled_object_dist_kernel(
         waiter.wait()
     try:
         row_fn = convex_parts_distance_rows if kind == "parts" else object_distance_rows
-        jitted = jax.jit(
-            lambda r, pts, p, rot_m: jax.vmap(lambda pt, pi, ri: row_fn(r, pt, pi, ri)[0])(
-                pts, p, rot_m
-            )
-        )
+
+        def _scan_frames(r, pts, p, rot_m):
+            def _step(_, frame_args):
+                pt, pi, ri = frame_args
+                return None, row_fn(r, pt, pi, ri)[0]
+
+            _, dists = jax.lax.scan(_step, None, (pts, p, rot_m))
+            return dists
+
+        jitted = jax.jit(_scan_frames)
         compiled = jitted.lower(*args).compile()
         with _CACHE_LOCK:
             _OBJECT_GAP_CACHE[key] = compiled
@@ -856,16 +862,29 @@ def _terrain_stance_mask(
         speed_xy[0] = speed_xy[1]
         speed_z[0] = speed_z[1]
 
+    rest_h = np.asarray(ankle_rest_heights, dtype=np.float64).reshape(1, n_feet)
+    sole_z = target_pos[:, :, 2] - rest_h
     if grid is not None:
-        surf_z = np.empty((t_len, n_feet), dtype=np.float64)
+        nx, ny = int(grid.heights.shape[0]), int(grid.heights.shape[1])
+        r_cells = max(1, min(3, int(math.ceil(0.06 / max(float(grid.dx), 1e-4)))))
+        offs = np.arange(-r_cells, r_cells + 1, dtype=np.int64)
+        near_surface = np.zeros((t_len, n_feet), dtype=bool)
         for f in range(n_feet):
             i0, j0, on_grid = grid._nodes(target_pos[:, f, :2])
-            surf_z[:, f] = np.where(on_grid, grid.heights[i0, j0], grid.floor_z)
+            center_z = np.where(on_grid, grid.heights[i0, j0], grid.floor_z)
+            # Check both the center cell (catches slightly penetrated targets) and the
+            # local sole footprint stencil (so a foot standing on an upper stair tread
+            # right next to a riser still sees the supporting upper tread).
+            ni = np.clip(i0[:, None] + offs[None, :], 0, nx - 1)  # (T, W)
+            nj = np.clip(j0[:, None] + offs[None, :], 0, ny - 1)  # (T, W)
+            patch_z = grid.heights[ni[:, :, None], nj[:, None, :]].reshape(t_len, -1)
+            min_abs_dz = np.min(np.abs(sole_z[:, f : f + 1] - patch_z), axis=1)
+            foot_on_tread = on_grid & (min_abs_dz <= float(clearance_tol_m))
+            near_surface[:, f] = ((sole_z[:, f] - center_z) <= float(clearance_tol_m)) | (
+                foot_on_tread
+            )
     else:
-        surf_z = np.zeros((t_len, n_feet), dtype=np.float64)
-
-    rest_h = np.asarray(ankle_rest_heights, dtype=np.float64).reshape(1, n_feet)
-    near_surface = (target_pos[:, :, 2] - surf_z) <= (rest_h + float(clearance_tol_m))
+        near_surface = sole_z <= float(clearance_tol_m)
     return (speed_xy <= xy_thresh_mps) & (speed_z <= float(max_vz_mps)) & near_surface
 
 
@@ -2079,7 +2098,7 @@ class FraxScenePipeline:
             sole_mpc_pts = foot_sole_edge_points(
                 scene.model,
                 foot_bodies,
-                max_spacing=min(float(grid.dx), 0.025),
+                max_spacing=max(0.015, min(float(grid.dx), 0.025)),
                 radius=float(cfg.sole_edge_radius),
                 max_points_per_foot=int(cfg.sole_edge_max_points_per_foot),
                 preserve_perimeter=True,
@@ -2128,12 +2147,18 @@ class FraxScenePipeline:
         anti_slip_mode = cfg.foot_anti_slip_mode
         has_stick = bool(anti_slip_mode == "stick" and cfg.foot_sticking and foot_idx)
         has_no_slip = bool(anti_slip_mode == "no_slip" and foot_idx)
+        need_stance = bool(
+            foot_idx and (has_no_slip or (grid is not None and float(cfg.sole_normal_weight) > 0.0))
+        )
         no_slip_feet_support: list[tuple[NDArray, NDArray]] = []
-        # Compute rest ankle heights above sole bottom for airborne-safe stance gating.
-        q_def_stance = jnp.asarray(model.robot.default_configuration, dtype=jnp.float64)
-        tfs_def_stance = np.asarray(model.robot.joint_to_world_transforms(q_def_stance))
+        # Compute rest ankle heights above sole bottom ONLY when a consumer
+        # (terrain NoSlip or SoleTerrainNormalTask) is enabled, keeping the legacy
+        # FRAX scene path free of extra preprocessing.
         ankle_rest_h = np.zeros(len(foot_idx), dtype=np.float64)
-        if foot_idx:
+        ns_by_body: dict[str, tuple[list[int], NDArray[np.float64]]] = {}
+        if need_stance:
+            q_def_stance = jnp.asarray(model.robot.default_configuration, dtype=jnp.float64)
+            tfs_def_stance = np.asarray(model.robot.joint_to_world_transforms(q_def_stance))
             ns_foot_bodies = [pt.body_name for pt in foot_pts_resolved]
             ns_spacing = min(float(grid.dx), 0.04) if grid is not None else 0.04
             ns_mpc_pts = foot_sole_edge_points(
@@ -2144,7 +2169,6 @@ class FraxScenePipeline:
                 max_points_per_foot=12,
                 preserve_perimeter=False,
             )
-            ns_by_body: dict[str, tuple[list[int], NDArray[np.float64]]] = {}
             if ns_mpc_pts:
                 ns_j, ns_off = self._frames_for(scene, ns_mpc_pts)
                 for bname in dict.fromkeys(ns_foot_bodies):
@@ -2176,8 +2200,8 @@ class FraxScenePipeline:
                 ankle_rest_h,
                 velocity_threshold=float(cfg.foot_sticking_velocity_threshold),
             )
-            if foot_idx
-            else np.zeros((T, 0), dtype=bool)
+            if need_stance
+            else np.zeros((T, len(foot_idx)), dtype=bool)
         )
         stick_frames = (
             int(planted.any(axis=1).sum())
@@ -2351,15 +2375,68 @@ class FraxScenePipeline:
             if np.any(np.isfinite(raw_v) & (raw_v > 0.0)):
                 urdf_vmax = np.where((raw_v > 0.0) & np.isfinite(raw_v), raw_v, np.inf)
 
+        # Active QP clearance offsets matching _build_scene_solver so the smoother
+        # gate enforces configured margins (while physical gaps above stay for reporting).
+        terrain_qp_margins: NDArray[np.float64] | None = None
+        if terrain_spheres:
+            t_m_parts = [np.full(len(radii), float(cfg.terrain_margin), dtype=np.float64)]
+            if solver.terrain_hand_points_fn is not None:
+                t_m_parts.append(
+                    np.full(
+                        len(terrain_hand_joints),
+                        float(cfg.terrain_margin) + float(cfg.terrain_point_margin),
+                        dtype=np.float64,
+                    )
+                )
+            if solver.sole_points_fn is not None:
+                t_m_parts.append(
+                    np.full(len(sole_point_joints), float(cfg.terrain_margin), dtype=np.float64)
+                )
+            terrain_qp_margins = np.concatenate(t_m_parts, axis=0)
+
+        obj_qp_margins: NDArray[np.float64] | None = None
+        if object_gaps is not None:
+            n_s_obj = len(model.robot.flat_collision_radii)
+            n_p_obj = len(hand_joints)
+            if n_p_obj > 0:
+                sph_m = np.where(
+                    np.isin(_sphere_joints(model.robot), hand_sphere_joints),
+                    float(cfg.object_hand_sphere_margin),
+                    float(cfg.object_margin),
+                )
+            else:
+                sph_m = np.full(n_s_obj, float(cfg.object_margin), dtype=np.float64)
+            o_m_parts = []
+            for k in range(len(object_sdfs)):
+                o_m_parts.append(sph_m)
+                if n_p_obj > 0:
+                    if k < len(object_modes) and object_modes[k] == "convex_parts":
+                        n_h = max(0, min(int(n_hand_obj_pts), n_p_obj))
+                        pts_tol = np.zeros(n_p_obj, dtype=np.float64)
+                        pts_tol[:n_h] = float(cfg.object_convex_contact_tolerance)
+                        o_m_parts.append(float(cfg.object_point_margin) - pts_tol)
+                    else:
+                        o_m_parts.append(
+                            np.full(n_p_obj, float(cfg.object_point_margin), dtype=np.float64)
+                        )
+            obj_qp_margins = np.concatenate(o_m_parts, axis=0)
+
         def guard_gaps(jq: NDArray) -> NDArray:
-            """Every active floor, terrain, object, self-collision, and velocity-limit pair."""
+            """Active QP residuals for floor, terrain, object, self-collision, and velocity."""
             parts = []
             if terrain_spheres:
-                parts.append(terrain_gaps(jq))
+                t_g = terrain_gaps(jq)
+                if terrain_qp_margins is not None:
+                    t_g = t_g - terrain_qp_margins[None, :]
+                parts.append(t_g)
             if flat_floor_spheres:
-                parts.append(_flat_floor_gaps(sphere_centres(jq), radii))
+                floor_m = float(self.frax_config.floor_margin)
+                parts.append(_flat_floor_gaps(sphere_centres(jq), radii) - floor_m)
             if object_gaps is not None:
-                parts.append(object_gaps(jq))
+                o_g = object_gaps(jq)
+                if obj_qp_margins is not None:
+                    o_g = o_g - obj_qp_margins[None, :]
+                parts.append(o_g)
             if solver.self_collision_gap_fn is not None:
                 q_sc = jnp.asarray(model.frax_q_from_joint_q(jq))
                 parts.append(np.asarray(solver.self_collision_gap_fn(q_sc), dtype=np.float64))
@@ -2596,7 +2673,9 @@ class FraxScenePipeline:
         ):
             h_groups = hand_target_groups(points)
             h_ref_indices = [ref_i for _, ref_i in sorted(h_groups.values())]
-            if h_ref_indices:
+            H_cnt = len(h_ref_indices)
+            K_cnt = len(object_sdfs)
+            if H_cnt > 0:
                 # Evaluate hand poses in the pre-snap solver frame (`q_out`), matching
                 # `object_pos`, so floor snaps never skew grasp detection or offset poses.
                 h_j_ids = [point_joints[i] for i in h_ref_indices]
@@ -2608,8 +2687,6 @@ class FraxScenePipeline:
                 )[:, h_j_ids]  # (T, H, 4, 4)
                 h_rot = tfs_h_all[:, :, :3, :3]
                 h_pos = np.einsum("thij,hj->thi", h_rot, h_off_t) + tfs_h_all[:, :, :3, 3]
-                H_cnt = len(h_ref_indices)
-                K_cnt = len(object_sdfs)
                 grasp_mask = np.zeros((T, H_cnt, K_cnt), dtype=bool)
                 for hi in range(H_cnt):
                     for ko, sdf_o in enumerate(object_sdfs):
@@ -2625,24 +2702,28 @@ class FraxScenePipeline:
                             leave=float(cfg.object_contact_release),
                             min_frames=int(cfg.object_contact_min_frames),
                         )
-                fb_res = refine_grasped_object_poses(
-                    object_pos,
-                    object_rot,
-                    h_pos,
-                    h_rot,
-                    grasp_mask,
-                    fps,
-                    config=ObjectFeedbackConfig(
-                        rest_hold=bool(cfg.object_feedback_rest_hold),
-                        max_pos_correction_m=float(cfg.object_feedback_max_pos_m),
-                        max_rot_correction_rad=float(cfg.object_feedback_max_rot_rad),
-                    ),
-                )
-                object_feedback_meta = fb_res.to_meta_dict(
-                    object_names=[
-                        str(getattr(ob, "name", f"obj_{i}")) for i, ob in enumerate(motion.objects)
-                    ]
-                )
+            else:
+                h_pos = np.zeros((T, 0, 3), dtype=np.float64)
+                h_rot = np.zeros((T, 0, 3, 3), dtype=np.float64)
+                grasp_mask = np.zeros((T, 0, K_cnt), dtype=bool)
+            fb_res = refine_grasped_object_poses(
+                object_pos,
+                object_rot,
+                h_pos,
+                h_rot,
+                grasp_mask,
+                fps,
+                config=ObjectFeedbackConfig(
+                    rest_hold=bool(cfg.object_feedback_rest_hold),
+                    max_pos_correction_m=float(cfg.object_feedback_max_pos_m),
+                    max_rot_correction_rad=float(cfg.object_feedback_max_rot_rad),
+                ),
+            )
+            object_feedback_meta = fb_res.to_meta_dict(
+                object_names=[
+                    str(getattr(ob, "name", f"obj_{i}")) for i, ob in enumerate(motion.objects)
+                ]
+            )
 
         robot_pts = np.array(solver.points_fn(q_out))
         robot_pts[..., 2] -= floor_offset  # the snaps only translate the root vertically

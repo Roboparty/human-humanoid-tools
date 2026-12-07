@@ -239,3 +239,28 @@ def test_so3_right_jacobian_inverse_remains_exact_near_pi() -> None:
         wm = _so3_log((R @ _so3_exp(-e[None, :])[0])[None, :])[0]
         J_fd[:, k] = (wp - wm) / (2.0 * eps)
     np.testing.assert_allclose(J_ana, J_fd, atol=1e-6, rtol=1e-5)
+
+
+def test_smoother_retraction_never_exceeds_saturated_velocity_limit() -> None:
+    """When pre-smooth motion saturates v_max, retraction falls back cleanly with 0 violations."""
+    T, fps, v_lim = 160, 30.0, 0.30
+    q_pre = np.zeros((T, 8), dtype=np.float32)
+    q_pre[:, 6] = 1.0
+    q_pre[:, 7] = np.arange(T, dtype=np.float32) * np.float32(v_lim / fps)
+
+    q_cand = q_pre.copy()
+    q_cand[: T // 2, 7] += np.float32(0.003)
+    q_cand[T // 2 :, 7] += np.float32(0.004)
+
+    def vel_gap_fn(jq: np.ndarray) -> np.ndarray:
+        rate = np.abs(np.diff(jq[:, 7].astype(np.float64))) * fps
+        g = np.full((len(jq), 1), np.inf, dtype=np.float64)
+        g[1:, 0] = np.minimum(g[1:, 0], v_lim - rate)
+        g[:-1, 0] = np.minimum(g[:-1, 0], v_lim - rate)
+        return g
+
+    res = gate_and_project_violated_windows(q_pre, q_cand, vel_gap_fn, project_fn=None)
+    assert res.violated_frames_before > 0
+    assert res.violated_frames_after == 0
+    max_rate = float(np.abs(np.diff(res.joint_q[:, 7].astype(np.float64))).max() * fps)
+    assert max_rate <= v_lim + 1e-4

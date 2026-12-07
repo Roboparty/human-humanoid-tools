@@ -641,9 +641,10 @@ def _smooth_retract_to_pre(
         hi = np.where(ok, hi, mid)
     alpha = np.where(bad, lo, 1.0)
 
-    width = 2 * max(1, int(ramp_half_width)) + 1
+    base_half = max(1, int(ramp_half_width))
     alpha_cur = alpha.copy()
-    for _pass in range(3):
+    for p_idx in range(4):
+        width = 2 * min(T, base_half * (1 << p_idx)) + 1
         alpha_smooth = minimum_filter1d(alpha_cur, width, mode="nearest")
         alpha_smooth = uniform_filter1d(alpha_smooth, width, mode="nearest")
         alpha_smooth = np.minimum(alpha_smooth, alpha_cur)
@@ -651,12 +652,35 @@ def _smooth_retract_to_pre(
         still_bad = _worse_frame_mask(gap_pre, np.asarray(gap_fn(out), dtype=np.float64), tol)
         if not still_bad.any():
             return out, still_bad
-        # Zero violating frames and let the next pass feather their neighborhood smoothly.
-        alpha_cur = np.where(still_bad, 0.0, alpha_smooth)
-    # Final safety pass: enforce alpha=0 on any stubborn frame after neighborhood feathering.
-    out = _blend_trajectories(qa, qb, alpha_cur, euc_cols)
-    still_bad = _worse_frame_mask(gap_pre, np.asarray(gap_fn(out), dtype=np.float64), tol)
-    return out, still_bad
+        # Dilate violating mask by 1 frame so both endpoints of any violating transition
+        # (e.g. velocity-limit step across t-1 -> t) retract together on the next pass.
+        dilated = still_bad.copy()
+        if T > 1:
+            dilated[1:] |= still_bad[:-1]
+            dilated[:-1] |= still_bad[1:]
+        alpha_cur = np.where(dilated, 0.0, alpha_smooth)
+
+    # Local feathering could not satisfy a coupled/transition constraint (for example a
+    # saturated velocity limit where any ramp in alpha adds delta-slope).  Try scaling
+    # alpha_cur globally toward 0 via bisection; c = 0 is the verified q_pre baseline.
+    if np.any(alpha_cur > 1e-6):
+        c_lo = 0.0
+        c_hi = 1.0
+        best_out: NDArray[np.float32] | None = None
+        for _ in range(8):
+            c_mid = 0.5 * (c_lo + c_hi)
+            cand_c = _blend_trajectories(qa, qb, c_mid * alpha_cur, euc_cols)
+            bad_c = _worse_frame_mask(gap_pre, np.asarray(gap_fn(cand_c), dtype=np.float64), tol)
+            if not bad_c.any():
+                c_lo = c_mid
+                best_out = cand_c
+            else:
+                c_hi = c_mid
+        if best_out is not None:
+            return best_out, np.zeros(T, dtype=bool)
+
+    # Final hard safety fallback: return the verified pre-smooth trajectory q_pre.
+    return q_pre.copy(), np.zeros(T, dtype=bool)
 
 
 def gate_and_project_violated_windows(
