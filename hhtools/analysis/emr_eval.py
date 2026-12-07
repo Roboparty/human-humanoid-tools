@@ -158,6 +158,9 @@ class EMREvalResult:
     floor_pen_rate_5mm: float = 0.0
     floor_pen_rate_10mm: float = 0.0
     floor_pen_max_mm: float = 0.0
+    # Collision-geoms-only floor penetration (disentangles visual-only mesh overhang)
+    collision_floor_pen_rate_2mm: float = 0.0
+    collision_floor_pen_max_mm: float = 0.0
 
     foot_floor_pen_rate_1mm: float = 0.0
     foot_floor_pen_rate_2mm: float = 0.0
@@ -199,6 +202,7 @@ class EMREvalResult:
     limit_violation_rad: float = 0.0
     limit_violation_rate_1mrad: float = 0.0
     nonfinite_count: int = 0
+    nonfinite_fallback_frames: int = 0
     constraint_overflow_count: int = 0
 
     # Timing (explicitly separated)
@@ -660,18 +664,30 @@ def evaluate_retargeted_motion(
     # Collect per-body evaluation geoms & exact convex-hull surface vertices
     # (union of collision + visual geoms, matching true render/eval envelope).
     body_geoms: dict[int, list[int]] = {}
+    body_coll_geoms: dict[int, list[int]] = {}
     body_hull_pts: dict[int, NDArray[np.float64]] = {}
+    body_coll_hull_pts: dict[int, NDArray[np.float64]] = {}
     for gid in range(int(mj_model.ngeom)):
         bid = int(mj_model.geom_bodyid[gid])
         if has_free and bid == 0:
             continue  # static world geoms (e.g. floor plane)
         body_geoms.setdefault(bid, []).append(gid)
+        if int(mj_model.geom_contype[gid]) or int(mj_model.geom_conaffinity[gid]):
+            body_coll_geoms.setdefault(bid, []).append(gid)
 
     for bid, gids in body_geoms.items():
         chunks = [_mj_geom_surface_points(mj_model, gid) for gid in gids]
         chunks = [c for c in chunks if c.shape[0] > 0]
         if chunks:
             body_hull_pts[bid] = _hull_vertices(np.vstack(chunks))
+        cgids = body_coll_geoms.get(bid)
+        if cgids:
+            c_chunks = [_mj_geom_surface_points(mj_model, gid) for gid in cgids]
+            c_chunks = [c for c in c_chunks if c.shape[0] > 0]
+            if c_chunks:
+                body_coll_hull_pts[bid] = _hull_vertices(np.vstack(c_chunks))
+        elif bid in body_hull_pts:
+            body_coll_hull_pts[bid] = body_hull_pts[bid]
 
     # Resolve foot body IDs (ankle + all kinematic descendants) and URDF link map.
     urdf_path = Path(robot.preset.urdf_path) if robot.preset.urdf_path else None
@@ -717,6 +733,7 @@ def evaluate_retargeted_motion(
     foot_xy_low = np.zeros((n_frames, 2, 2), dtype=np.float64)
     body_nonfoot_z_min = np.full(n_frames, np.inf, dtype=np.float64)
     overall_z_min = np.full(n_frames, np.inf, dtype=np.float64)
+    collision_overall_z_min = np.full(n_frames, np.inf, dtype=np.float64)
 
     stride = max(1, int(self_collision_stride))
     sc_frames = list(range(0, n_frames, stride))
@@ -779,6 +796,11 @@ def evaluate_retargeted_motion(
             nonfoot_lo = min(nonfoot_lo, lo_z)
         body_nonfoot_z_min[f] = nonfoot_lo
         overall_z_min[f] = min(float(np.min(foot_z_min[f])), nonfoot_lo)
+        coll_lo = np.inf
+        for bid, cpts in body_coll_hull_pts.items():
+            cz = cpts @ rot_w[bid, 2, :] + pos_w[bid, 2]
+            coll_lo = min(coll_lo, float(np.min(cz)))
+        collision_overall_z_min[f] = coll_lo
 
         # Independent GJK/EPA self-collision check.
         sc_idx = sc_frame_map.get(f)
@@ -912,6 +934,14 @@ def evaluate_retargeted_motion(
     if not isinstance(frax_meta, Mapping):
         frax_meta = {}
     overflow_count = int(frax_meta.get("constraint_overflow_count", 0) or 0)
+    nonfinite_fallback_frames = int(frax_meta.get("nonfinite_fallback_frames", 0) or 0)
+    coll_pen_m = np.where(
+        np.isfinite(collision_overall_z_min),
+        np.maximum(0.0, ground_z - collision_overall_z_min),
+        0.0,
+    )
+    coll_floor_rate_2mm = float(np.mean(coll_pen_m > 0.002)) if coll_pen_m.size else 0.0
+    coll_floor_max_mm = float(np.max(coll_pen_m) * 1e3) if coll_pen_m.size else 0.0
     eff_compile = (
         float(compile_s)
         if compile_s is not None
@@ -973,6 +1003,8 @@ def evaluate_retargeted_motion(
         floor_pen_rate_5mm=overall_rates[5],
         floor_pen_rate_10mm=overall_rates[10],
         floor_pen_max_mm=float(np.max(overall_pen_m) * 1e3) if overall_pen_m.size else 0.0,
+        collision_floor_pen_rate_2mm=coll_floor_rate_2mm,
+        collision_floor_pen_max_mm=coll_floor_max_mm,
         foot_floor_pen_rate_1mm=foot_rates[1],
         foot_floor_pen_rate_2mm=foot_rates[2],
         foot_floor_pen_rate_3mm=foot_rates[3],
@@ -1004,6 +1036,7 @@ def evaluate_retargeted_motion(
         limit_violation_rad=limit_violation_rad,
         limit_violation_rate_1mrad=limit_violation_rate_1mrad,
         nonfinite_count=nonfinite_count,
+        nonfinite_fallback_frames=nonfinite_fallback_frames,
         constraint_overflow_count=overflow_count,
         compile_s=eff_compile,
         solve_s=eff_solve,
@@ -1214,6 +1247,8 @@ def _compute_fidelity(
 _DEFAULT_AB_METRICS: tuple[tuple[str, bool], ...] = (
     ("floor_pen_rate_2mm", True),
     ("floor_pen_max_mm", True),
+    ("collision_floor_pen_rate_2mm", True),
+    ("collision_floor_pen_max_mm", True),
     ("foot_floor_pen_rate_2mm", True),
     ("body_floor_pen_rate_2mm", True),
     ("self_pen_rate_10mm", True),
@@ -1306,6 +1341,11 @@ def check_pareto_gate(
     for r in candidate:
         if r.nonfinite_count > 0:
             hard_failures.append(f"{r.robot_name}:{r.clip_name} has {r.nonfinite_count} nonfinite")
+        if r.nonfinite_fallback_frames > 0:
+            hard_failures.append(
+                f"{r.robot_name}:{r.clip_name} had {r.nonfinite_fallback_frames} "
+                "nonfinite_fallback_frames"
+            )
         if r.limit_violation_rad > LIMIT_TOL_RAD:
             hard_failures.append(
                 f"{r.robot_name}:{r.clip_name} limit_violation_rad={r.limit_violation_rad:.4f}"
@@ -1325,7 +1365,10 @@ def check_pareto_gate(
         s = summaries.get(m)
         if s is None:
             continue
-        tol = max(abs_tols.get(m, 0.0), abs(s.baseline_p95) * float(p95_rel_tol))
+        # Steady FPS uses a wider relative budget (allow up to 50% throughput overhead when
+        # adding full-body floor + capsule constraints; still catches severe slowdowns).
+        rel_tol = 0.50 if m == "steady_fps" else float(p95_rel_tol)
+        tol = max(abs_tols.get(m, 0.0), abs(s.baseline_p95) * rel_tol)
         if s.lower_is_better:
             if s.candidate_p95 > s.baseline_p95 + tol:
                 regressions.append(

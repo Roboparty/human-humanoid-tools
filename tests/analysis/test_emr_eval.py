@@ -384,3 +384,12 @@ def test_source_contact_detection_and_pareto_gate():
     gate_bad = check_pareto_gate(base, bad_cand, min_improvements=1)
     assert gate_bad.passed is False
     assert any("mpjpe_mm" in msg for msg in gate_bad.regressions)
+
+    # Candidate with nonfinite_fallback_frames > 0 must hard-fail even if joint_q was sanitized.
+    nan_fb_cand = [
+        EMREvalResult(**{**r.to_dict(), "nonfinite_fallback_frames": 2, "proxy_diagnostic": None})
+        for r in good_cand
+    ]
+    gate_fb = check_pareto_gate(base, nan_fb_cand, min_improvements=1)
+    assert gate_fb.passed is False
+    assert any("nonfinite_fallback_frames" in msg for msg in gate_fb.hard_failures)
