@@ -524,7 +524,7 @@ class LinkPairSelfCollision(SelfCollisionConstraint):
             )
         pairs = jnp.asarray(self.robot.sc_pairs)[keep]
         margin = self.margin if np.ndim(self.margin) == 0 else jnp.asarray(self.margin)[keep]
-        d_keep, _ = _safe_norm_and_unit(pos[pairs[:, 1]] - pos[pairs[:, 0]])
+        d_keep, normals = _safe_norm_and_unit(pos[pairs[:, 1]] - pos[pairs[:, 0]])
         h_keep = (
             d_keep
             - jnp.asarray(self.radii)[pairs[:, 0]]
@@ -533,7 +533,11 @@ class LinkPairSelfCollision(SelfCollisionConstraint):
             - margin
         )
         jv, jw = self.robot._joint_jacobians(joint_tfs)
-        jac = self.robot._self_collision_jacobian(joint_tfs, jv, jw, pos, keep)
+        # Use the guarded unit normal directly rather than robot._self_collision_jacobian,
+        # which divides by the unguarded center distance and yields NaN at coincident spheres.
+        ja = self.robot._link_collision_jacobians(joint_tfs, jv, jw, pairs[:, 0])
+        jb = self.robot._link_collision_jacobians(joint_tfs, jv, jw, pairs[:, 1])
+        jac = jnp.einsum("pi,pij->pj", normals, jb - ja)
         if keep_valid is not None:
             # Padded slots carry zero Jacobian and a large positive inactive barrier so they
             # never silently inject duplicated constraints for robot.sc_pairs[0].

@@ -454,6 +454,27 @@ def test_overflow_counts_and_coincident_capsule_rows_finite(tmp_path: Path):
     assert int(np.sum(padded_mask)) == 1
     np.testing.assert_allclose(Ga_np[padded_mask], 0.0, atol=1e-12)
 
+    # Coincident sphere centers in LinkPairSelfCollision must produce finite G (never NaN).
+    # Separated at q0 (d=0.4 m); coincide at (0, 0, 0) when j1=+pi/2, j2=-pi/2.
+    spec_coinc = CollisionSpec(
+        spheres={
+            "a1": [((0.0, 0.0, 0.2), 0.1)],
+            "a2": [((0.0, 0.0, 0.2), 0.1)],
+        },
+        self_collision_pairs=[("a1", "a2")],
+    )
+    fm_c = build_frax_robot_model(load_robot(preset_a), collision=spec_coinc)
+    lpsc_c = LinkPairSelfCollision(fm_c.robot, max_rows=None, gain=10.0)
+    q_coinc = jnp.asarray(fm_c.robot.default_configuration, dtype=jnp.float64)
+    q_coinc = q_coinc.at[fm_c.robot.nq_floating : fm_c.robot.nq_floating + 2].set(
+        jnp.array([np.pi / 2.0, -np.pi / 2.0])
+    )
+    Gc, hc = lpsc_c.rows(q_coinc, {})
+    assert np.all(np.isfinite(np.asarray(Gc)))
+    assert np.all(np.isfinite(np.asarray(hc)))
+    np.testing.assert_allclose(np.asarray(Gc), 0.0, atol=1e-12)
+    assert float(hc[0]) == pytest.approx(-2.0, abs=1e-9)
+
 
 def test_program_cache_lru_linux_budget_and_block_programs(monkeypatch: pytest.MonkeyPatch):
     # 1. macOS/Windows fallback (map_count -> None): evicts down to max_droppable.
