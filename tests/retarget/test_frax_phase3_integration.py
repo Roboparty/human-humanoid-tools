@@ -1024,6 +1024,37 @@ def test_cli_refined_object_sidecars_isolated_and_collision_safe(
     assert res_hl.exit_code != 0
     assert p_left.read_text(encoding="utf-8") == "sentinel\n"
 
+    # 4b. Pre-existing hard link between primary clip.csv and clip_objects/object_0_left.csv
+    #     must also be rejected BEFORE save_robot_csv opens or truncates clip.csv.
+    hl2_dir = tmp_path / "hardlink_primary_case"
+    hl2_sidecars = hl2_dir / "clip_objects"
+    hl2_sidecars.mkdir(parents=True)
+    p_primary = hl2_dir / "clip.csv"
+    p_sidecar = hl2_sidecars / "object_0_left.csv"
+    p_primary.write_text("primary-sentinel\n", encoding="utf-8")
+    os.link(p_primary, p_sidecar)
+    res_hl2 = runner.invoke(
+        cli_app,
+        [
+            "retarget",
+            "interaction-mesh",
+            "run",
+            str(two_obj_path),
+            "--robot",
+            "toy",
+            "--solver",
+            "frax",
+            "--frax-profile",
+            "emr",
+            "--use-refined-object-poses",
+            "-o",
+            str(p_primary),
+        ],
+    )
+    assert res_hl2.exit_code != 0
+    assert p_primary.read_text(encoding="utf-8") == "primary-sentinel\n"
+    assert p_sidecar.read_text(encoding="utf-8") == "primary-sentinel\n"
+
 
 def test_smoother_gate_enforces_configured_margins_and_legacy_skips_sole_stance(
     toy, calibration, synthetic_terrain_motion, monkeypatch

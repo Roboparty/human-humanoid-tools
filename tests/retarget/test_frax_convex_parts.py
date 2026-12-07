@@ -469,9 +469,28 @@ def test_two_box_partial_coverage_with_80mm_strip_keeps_exposed_face() -> None:
         b.apply_translation([0.5 * (x0 + x1), 0.0, 0.015])
         return reduce_convex_hull_planes(np.asarray(b.vertices, dtype=np.float64))
 
+    # Inclined internal partition x = z (identical occupied volume to vertical x = 0 split).
+    v_incl_l = np.array(
+        [[-0.050, y, 0.0] for y in (-0.060, 0.060)]
+        + [[0.0, y, 0.0] for y in (-0.060, 0.060)]
+        + [[-0.050, y, 0.030] for y in (-0.060, 0.060)]
+        + [[0.030, y, 0.030] for y in (-0.060, 0.060)],
+        dtype=np.float64,
+    )
+    v_incl_r = np.array(
+        [[0.0, y, 0.0] for y in (-0.060, 0.060)]
+        + [[0.050, y, 0.0] for y in (-0.060, 0.060)]
+        + [[0.030, y, 0.030] for y in (-0.060, 0.060)]
+        + [[0.050, y, 0.030] for y in (-0.060, 0.060)],
+        dtype=np.float64,
+    )
+    p_incl_l = reduce_convex_hull_planes(v_incl_l)
+    p_incl_r = reduce_convex_hull_planes(v_incl_r)
+
     q_tj = np.array([[0.0, 0.0, -0.001]], dtype=np.float64)
     for case_parts, expect_exposed in (
         ([p_base, _upper_box(-0.050, 0.0), _upper_box(0.0, 0.050)], False),
+        ([p_base, p_incl_l, p_incl_r], False),
         ([p_base, _upper_box(-0.050, -0.00025), _upper_box(0.00025, 0.050)], True),
         ([p_base, _upper_box(-0.050, 0.0)], True),
     ):

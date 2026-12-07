@@ -540,7 +540,7 @@ def _export_path_key(path: Path) -> str:
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", resolved).casefold())
 
 
-def _write_object_tracks(
+def _plan_object_tracks(
     clip_dir: Path,
     retargeted,
     source_motion,
@@ -548,14 +548,17 @@ def _write_object_tracks(
     smpl_scale: float,
     z_offset: float,
     fmt: str,
-    csv_header: bool = True,
     source_rate: float | None = None,
     use_refined_object_poses: bool = False,
     filename_prefix: str = "",
     protected_paths: tuple[Path, ...] | list[Path] | set[Path] = (),
-) -> list[str]:
-    """Write ``<prefix>object_<i>_<name>.{csv|pkl}`` sidecars in the robot frame."""
-    written: list[str] = []
+) -> list[tuple[Path, dict]]:
+    """Plan and pre-validate ``<prefix>object_<i>_<name>.{csv|pkl}`` destinations.
+
+    Checks every planned sidecar against ``protected_paths`` and prior planned sidecars
+    using both canonical normalized path keys and ``os.path.samefile`` so colliding
+    aliases, symlinks, or pre-existing hard links fail BEFORE any file is opened.
+    """
     use_csv = (fmt or "csv").lower() == "csv"
     protected_list = [Path(p) for p in protected_paths]
     protected = {_export_path_key(p) for p in protected_list}
@@ -587,12 +590,26 @@ def _write_object_tracks(
         seen_keys.add(obj_key)
         seen_paths.append(obj_path)
         planned.append((obj_path, blob))
+    return planned
 
+
+def _write_planned_object_tracks(
+    clip_dir: Path,
+    planned: list[tuple[Path, dict]],
+    *,
+    fmt: str,
+    csv_header: bool = True,
+    protected_paths: tuple[Path, ...] | list[Path] | set[Path] = (),
+) -> list[str]:
+    """Write pre-validated ``(obj_path, blob)`` sidecars with just-in-time inode re-checks."""
+    written: list[str] = []
+    use_csv = (fmt or "csv").lower() == "csv"
+    ext = "csv" if use_csv else "pkl"
+    protected_list = [Path(p) for p in protected_paths]
     written_paths: list[Path] = []
     for obj_path, blob in planned:
         if obj_path.exists() and any(
-            p.exists() and os.path.samefile(obj_path, p)
-            for p in (*protected_list, *written_paths)
+            p.exists() and os.path.samefile(obj_path, p) for p in (*protected_list, *written_paths)
         ):
             raise ValueError(
                 f"object track destination {obj_path} collides with protected or prior output path"
@@ -617,6 +634,42 @@ def _write_object_tracks(
             int(np.asarray(blob["positions"]).shape[0]),
         )
     return written
+
+
+def _write_object_tracks(
+    clip_dir: Path,
+    retargeted,
+    source_motion,
+    *,
+    smpl_scale: float,
+    z_offset: float,
+    fmt: str,
+    csv_header: bool = True,
+    source_rate: float | None = None,
+    use_refined_object_poses: bool = False,
+    filename_prefix: str = "",
+    protected_paths: tuple[Path, ...] | list[Path] | set[Path] = (),
+) -> list[str]:
+    """Write ``<prefix>object_<i>_<name>.{csv|pkl}`` sidecars in the robot frame."""
+    planned = _plan_object_tracks(
+        clip_dir,
+        retargeted,
+        source_motion,
+        smpl_scale=smpl_scale,
+        z_offset=z_offset,
+        fmt=fmt,
+        source_rate=source_rate,
+        use_refined_object_poses=use_refined_object_poses,
+        filename_prefix=filename_prefix,
+        protected_paths=protected_paths,
+    )
+    return _write_planned_object_tracks(
+        clip_dir,
+        planned,
+        fmt=fmt,
+        csv_header=csv_header,
+        protected_paths=protected_paths,
+    )
 
 
 def _export_scaled_object_mesh(ob, dst: Path, mesh_scale: float) -> bool:
@@ -1012,6 +1065,21 @@ def write_retarget_export_bundle(
                 sidecar_prefix = f"track_{suffix_n}_"
                 suffix_n += 1
 
+    planned_object_tracks: list[tuple[Path, dict]] = []
+    if raw_objects:
+        planned_object_tracks = _plan_object_tracks(
+            clip_dir,
+            ret2,
+            source_motion,
+            smpl_scale=smpl_scale,
+            z_offset=z_offset,
+            fmt=fmt,
+            source_rate=float(retargeted.sample_rate),
+            use_refined_object_poses=use_refined_object_poses,
+            filename_prefix=sidecar_prefix,
+            protected_paths=(primary_path,),
+        )
+
     if fmt == "pkl":
         blob: dict[str, object] = {
             "hhtools_export": "retarget_v1",
@@ -1047,17 +1115,11 @@ def write_retarget_export_bundle(
 
     object_tracks: list[str] = []
     if raw_objects:
-        object_tracks = _write_object_tracks(
+        object_tracks = _write_planned_object_tracks(
             clip_dir,
-            ret2,
-            source_motion,
-            smpl_scale=smpl_scale,
-            z_offset=z_offset,
+            planned_object_tracks,
             fmt=fmt,
             csv_header=csv_header,
-            source_rate=float(retargeted.sample_rate),
-            use_refined_object_poses=use_refined_object_poses,
-            filename_prefix=sidecar_prefix,
             protected_paths=(primary_path,),
         )
 

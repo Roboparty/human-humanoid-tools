@@ -794,8 +794,9 @@ def interaction_mesh_run(
         from hhtools.core.grounding import serialize_meta_strings
         from hhtools.io.export_bundle import (
             _export_path_key,
+            _plan_object_tracks,
             _resolve_export_scene_params,
-            _write_object_tracks,
+            _write_planned_object_tracks,
             bake_export_root_z,
             sanitize_export_stem,
         )
@@ -870,6 +871,20 @@ def interaction_mesh_run(
         }
         if abs(lift) > 1e-12:
             meta_out["playback_mesh_z_lift"] = f"{lift:.6f}"
+        planned_tracks: list[tuple[Path, dict]] = []
+        if sidecar_dir is not None:
+            smpl_scale, z_off, _ = _resolve_export_scene_params(dict(ret.meta or {}), motion)
+            planned_tracks = _plan_object_tracks(
+                sidecar_dir,
+                ret,
+                motion,
+                smpl_scale=smpl_scale,
+                z_offset=z_off,
+                fmt="csv",
+                source_rate=float(ret.sample_rate),
+                use_refined_object_poses=True,
+                protected_paths=tuple(used_paths),
+            )
         save_robot_csv(
             out_path,
             robot=robot_model,
@@ -878,17 +893,11 @@ def interaction_mesh_run(
             meta=meta_out,
         )
         if sidecar_dir is not None:
-            smpl_scale, z_off, _ = _resolve_export_scene_params(dict(ret.meta or {}), motion)
-            written_tracks = _write_object_tracks(
+            written_tracks = _write_planned_object_tracks(
                 sidecar_dir,
-                ret,
-                motion,
-                smpl_scale=smpl_scale,
-                z_offset=z_off,
+                planned_tracks,
                 fmt="csv",
                 csv_header=True,
-                source_rate=float(ret.sample_rate),
-                use_refined_object_poses=True,
                 protected_paths=tuple(used_paths),
             )
             used_paths.extend(sidecar_dir / name for name in written_tracks)
