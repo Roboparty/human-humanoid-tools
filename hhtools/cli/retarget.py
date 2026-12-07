@@ -262,6 +262,11 @@ def retarget(
         "--frax-self-collision/--no-frax-self-collision",
         help="FRAX only: avoid self-collision between limb spheres (default: robot.yaml).",
     ),
+    frax_profile: str | None = typer.Option(
+        None,
+        "--frax-profile",
+        help="FRAX only: solver profile ('legacy' or 'emr'; default: robot.yaml / legacy).",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Retarget one or more NPZ motion clips to ``robot`` and save CSVs."""
@@ -391,6 +396,8 @@ def retarget(
         from hhtools.retarget.frax_backend import frax_config_for_preset
 
         overrides = {}
+        if frax_profile is not None:
+            overrides["profile"] = frax_profile
         if frax_floor is not None:
             overrides["floor"] = frax_floor
         if frax_self_collision is not None:

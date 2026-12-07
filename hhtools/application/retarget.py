@@ -187,6 +187,7 @@ def _retarget_single(
     state: SessionState | None = None,
     foot_clamp_anti_penetration: bool | None = None,
     preset=None,
+    frax_profile: str | None = None,
 ):
     """Run one clip through the requested backend, returning RetargetedMotion."""
     from hhtools.retarget.calibration import resolve_preset_calibration_file
@@ -273,14 +274,20 @@ def _retarget_single(
             _set_retarget_job_clip_progress(
                 job, 0.06, "正在初始化 FRAX（首次会编译求解器，之后会复用缓存）…"
             )
-        from hhtools.retarget.frax_backend import FraxPipeline
+        from hhtools.retarget.frax_backend import FraxPipeline, frax_config_for_preset
 
+        frax_cfg = (
+            frax_config_for_preset(preset, profile=frax_profile)
+            if frax_profile is not None
+            else None
+        )
         frax_pipeline = FraxPipeline(
             model,
             scaler_config=scaler_cfg,
             pipeline_config=pipeline_cfg,
             feet_stabilizer_config=feet_cfg,
             human_height=human_height,
+            frax_config=frax_cfg,
         )
 
         def _frax_cb(done: int, total: int) -> None:

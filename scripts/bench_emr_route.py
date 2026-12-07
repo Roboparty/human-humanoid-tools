@@ -42,13 +42,26 @@ def _preset_frax_overrides(label: str) -> dict[str, Any]:
     low = label.strip().lower()
     if low == "legacy":
         return {"profile": "legacy"}
-    if low in ("phase1", "proxies", "emr-phase1", "emr"):
+    if low in ("phase1", "proxies", "emr-phase1"):
+        return {
+            "profile": "emr",
+            "steps_per_frame": 1,
+            "arm_frames": False,
+            "stance_contact": False,
+            "no_slip_weight": 0.0,
+            "plant_weight": 0.0,
+            "root_smooth_weight": 0.0,
+            "sca_smooth_weight": 0.0,
+            "scale_normalize_weights": False,
+        }
+    if low in ("phase2", "emr-phase2", "emr"):
         return {"profile": "emr"}
     try:
         parsed = json.loads(label)
     except json.JSONDecodeError as err:
         raise ValueError(
-            f"unknown benchmark profile {label!r} (expected legacy, phase1, emr, or JSON object)"
+            f"unknown benchmark profile {label!r} "
+            "(expected legacy, phase1, phase2, emr, or JSON object)"
         ) from err
     if not isinstance(parsed, dict):
         raise ValueError("JSON profile override must be an object")

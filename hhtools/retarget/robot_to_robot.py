@@ -1726,6 +1726,8 @@ def retarget_robot_to_robot(
     backend: str | None = None,
     ik_iterations: int = 24,
     progress_callback=None,
+    frax_config=None,
+    frax_profile: str | None = None,
 ) -> RetargetedMotion:
     """Retarget a canonical ``source_motion`` (from source FK) onto the target.
 
@@ -1847,7 +1849,11 @@ def retarget_robot_to_robot(
         clip_floor_snap_robust=True,
     )
     if backend == "frax":
-        from hhtools.retarget.frax_backend import FraxPipeline
+        from hhtools.retarget.frax_backend import FraxPipeline, frax_config_for_preset
+
+        eff_frax_cfg = frax_config
+        if eff_frax_cfg is None and frax_profile is not None:
+            eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=frax_profile)
 
         pipeline = FraxPipeline(
             target_model,
@@ -1856,6 +1862,8 @@ def retarget_robot_to_robot(
             feet_stabilizer_config=feet_cfg,
             human_height=float(ref.height_m),
             source_to_canonical=identity_map,
+            frax_config=eff_frax_cfg,
+            is_r2r=True,
         )
     else:
         from hhtools.retarget.newton_basic import NewtonBasicPipeline
