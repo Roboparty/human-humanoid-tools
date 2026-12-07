@@ -22,6 +22,7 @@ import numpy as np
 from hhtools.core.grounding import (
     FLIGHT_PRESERVED_META_KEY,
     SOLE_GROUNDED_META_KEY,
+    is_meta_flag_true,
     resolve_r2r_scene_scale,
     resolve_r2r_scene_z_offsets,
 )
@@ -344,7 +345,7 @@ def write_r2r_export_bundle(
         meta.get("terrain_grounded")
         or meta.get("objects_grounded")
         or meta.get(SOLE_GROUNDED_META_KEY)
-        or meta.get(FLIGHT_PRESERVED_META_KEY)
+        or is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY)
     )
     if has_scene and not grounded:
         playback_lift = 0.0

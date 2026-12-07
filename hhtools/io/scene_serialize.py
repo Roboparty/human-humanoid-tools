@@ -687,10 +687,10 @@ def constant_playback_mesh_z_lift(
     Matches playback: yellow overlay foot when available, else terrain-absolute
     ankle→sole correction, else flat sole→``z=0`` at ``frame_index``.
     """
-    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY
+    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, is_meta_flag_true
 
     ret_meta = getattr(retargeted, "meta", None)
-    if isinstance(ret_meta, dict) and ret_meta.get(FLIGHT_PRESERVED_META_KEY):
+    if is_meta_flag_true(ret_meta, FLIGHT_PRESERVED_META_KEY):
         return 0.0
     root = np.asarray(retargeted.root_trajectory, dtype=np.float32)
     dof = np.asarray(retargeted.dof_trajectory, dtype=np.float32)
@@ -827,6 +827,7 @@ def serialize_robot_trajectory(
     from hhtools.core.grounding import (
         FLIGHT_PRESERVED_META_KEY,
         SOLE_GROUNDED_META_KEY,
+        is_meta_flag_true,
     )
 
     meta = getattr(retargeted, "meta", None) or {}
@@ -834,7 +835,7 @@ def serialize_robot_trajectory(
         meta.get("terrain_grounded")
         or meta.get("objects_grounded")
         or meta.get(SOLE_GROUNDED_META_KEY)
-        or meta.get(FLIGHT_PRESERVED_META_KEY)
+        or is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY)
     )
     skip_lift = solver_grounded or not bool(allow_playback_lift)
     if skip_lift:

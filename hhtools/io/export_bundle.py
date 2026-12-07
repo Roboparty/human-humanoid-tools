@@ -204,6 +204,7 @@ def _bake_export_joint_q(
     from hhtools.core.grounding import (
         FLIGHT_PRESERVED_META_KEY,
         SOLE_GROUNDED_META_KEY,
+        is_meta_flag_true,
     )
     from hhtools.io.scene_serialize import bake_playback_mesh_z_lift_into_joint_q
 
@@ -211,7 +212,7 @@ def _bake_export_joint_q(
         meta.get("terrain_grounded")
         or meta.get("objects_grounded")
         or meta.get(SOLE_GROUNDED_META_KEY)
-        or meta.get(FLIGHT_PRESERVED_META_KEY)
+        or is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY)
     )
     if model is None or not hasattr(model, "trimesh_scene") or grounded:
         return np.asarray(joint_q, dtype=np.float32), 0.0
@@ -789,9 +790,13 @@ def write_retarget_export_bundle(
             shutil.rmtree(clip_dir, ignore_errors=True)
         clip_dir.mkdir(parents=True, exist_ok=True)
 
+    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, is_meta_flag_true
+
     csv_meta = {"retarget_backend": backend}
     if "playback_mesh_z_lift" in meta:
         csv_meta["playback_mesh_z_lift"] = meta["playback_mesh_z_lift"]
+    if is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY):
+        csv_meta[FLIGHT_PRESERVED_META_KEY] = "True"
 
     if fmt == "pkl":
         blob: dict[str, object] = {

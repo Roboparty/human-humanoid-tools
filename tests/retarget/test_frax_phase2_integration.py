@@ -364,14 +364,24 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
     assert float(res_flight_sph.meta.get("clip_floor_snap_m", 0.0)) == pytest.approx(0.0, abs=1e-6)
     assert float(np.mean(res_flight_sph.joint_q[:, 2])) > 1.35
 
-    # Astra R4 P1: export (bake_export_root_z) & playback (constant_playback_mesh_z_lift /
-    # serialize_robot_trajectory) MUST honor flight_preserved with zero downward shift!
-    from hhtools.io.export_bundle import bake_export_root_z
+    # Astra R4/R5 P1: live export/playback AND CSV export -> reload -> playback round-trip
+    # MUST preserve flight_preserved with zero downward shift!
+    from hhtools.core.grounding import is_meta_flag_true
+    from hhtools.io.export_bundle import bake_export_root_z, write_retarget_export_bundle
+    from hhtools.io.r2r_export_bundle import write_r2r_export_bundle
     from hhtools.io.scene_serialize import (
         constant_playback_mesh_z_lift,
         serialize_robot_trajectory,
     )
+    from hhtools.retarget.robot_to_robot import (
+        load_source_trajectory,
+        trajectory_to_retargeted_motion,
+    )
 
+    assert is_meta_flag_true({"flight_preserved": "True"}, "flight_preserved") is True
+    assert is_meta_flag_true({"flight_preserved": "False"}, "flight_preserved") is False
+    assert is_meta_flag_true({"flight_preserved": np.bool_(True)}, "flight_preserved") is True
+    assert is_meta_flag_true({"flight_preserved": float("nan")}, "flight_preserved") is False
     baked_q_h2r, lift_h2r = bake_export_root_z(
         toy_vis, res_flight_sph, source_motion=flight_65_motion
     )
@@ -380,6 +390,28 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
     assert constant_playback_mesh_z_lift(toy_vis, res_flight_sph) == pytest.approx(0.0, abs=1e-9)
     pb_h2r = serialize_robot_trajectory(toy_vis, res_flight_sph)
     assert all(f["mesh_z_lift"] == pytest.approx(0.0, abs=1e-9) for f in pb_h2r["frames"])
+
+    # H2R bundle CSV + PKL write -> reload -> default playback preserve exact flight altitude!
+    for exp_fmt in ("csv", "pkl"):
+        h2r_out = write_retarget_export_bundle(
+            res_flight_sph,
+            toy_vis,
+            flight_65_motion,
+            tmp_path / f"export_h2r_{exp_fmt}",
+            stem="flight_h2r",
+            fps=None,
+            fmt=exp_fmt,
+            backend="frax",
+            resample_fn=lambda ret, _fps: (ret.joint_q, ret.sample_rate),
+        )
+        h2r_traj = load_source_trajectory(h2r_out, source_model=toy_vis)
+        assert np.allclose(h2r_traj.joint_q[:, 2], res_flight_sph.joint_q[:, 2], atol=1e-5)
+        h2r_reloaded = trajectory_to_retargeted_motion(toy_vis, h2r_traj, name="flight_h2r")
+        assert h2r_reloaded.meta.get("flight_preserved") is True
+        pb_h2r_reload = serialize_robot_trajectory(toy_vis, h2r_reloaded)
+        assert all(
+            f["mesh_z_lift"] == pytest.approx(0.0, abs=1e-9) for f in pb_h2r_reload["frames"]
+        )
 
     # Underground pose with no credible stance MUST still be lifted upward (delta < 0 allowed!).
     jq_under = res_flight_sph.joint_q[:4].copy()
@@ -442,6 +474,29 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
     assert constant_playback_mesh_z_lift(toy_vis, res_tall_air) == pytest.approx(0.0, abs=1e-9)
     pb_r2r = serialize_robot_trajectory(toy_vis, res_tall_air)
     assert all(f["mesh_z_lift"] == pytest.approx(0.0, abs=1e-9) for f in pb_r2r["frames"])
+
+    # R2R bundle CSV + PKL write -> reload -> default playback preserve exact flight altitude!
+    for exp_fmt in ("csv", "pkl"):
+        r2r_out = write_r2r_export_bundle(
+            res_tall_air,
+            toy_vis,
+            tall_air,
+            scene_scale_ratio=1.0,
+            entry={"has_scene": False},
+            out_root=tmp_path / f"export_r2r_{exp_fmt}",
+            stem="r2r_air",
+            fps=None,
+            fmt=exp_fmt,
+            resample_fn=lambda ret, _fps: (ret.joint_q, ret.sample_rate),
+        )
+        r2r_traj = load_source_trajectory(r2r_out, source_model=toy_vis)
+        assert np.allclose(r2r_traj.joint_q[:, 2], res_tall_air.joint_q[:, 2], atol=1e-5)
+        r2r_reloaded = trajectory_to_retargeted_motion(toy_vis, r2r_traj, name="r2r_air")
+        assert r2r_reloaded.meta.get("flight_preserved") is True
+        pb_r2r_reload = serialize_robot_trajectory(toy_vis, r2r_reloaded)
+        assert all(
+            f["mesh_z_lift"] == pytest.approx(0.0, abs=1e-9) for f in pb_r2r_reload["frames"]
+        )
 
     # 1c. Single NaN ankle sample inside a stationary stance does not freeze clip (Astra R2 P1-1).
     nan_ank_pos = motion_walk.positions.copy()

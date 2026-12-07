@@ -15,6 +15,8 @@ See :func:`use_split_terrain_grounding`.
 from __future__ import annotations
 
 import logging
+import math
+import numbers
 import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -53,6 +55,26 @@ SOLE_GROUNDED_META_KEY = "sole_grounded"
 #: feet to ``z = 0``.  Export and playback paths honor this flag by skipping
 #: downward sole-grounding lifts.
 FLIGHT_PRESERVED_META_KEY = "flight_preserved"
+
+
+def is_meta_flag_true(meta: Mapping[str, Any] | None, key: str) -> bool:
+    """Return True when ``meta[key]`` represents an enabled boolean flag.
+
+    Handles both native booleans (in-memory / pickle metadata) and stringified
+    CSV header values (``"True"`` / ``"true"`` / ``"1"`` / ``"yes"``) without
+    treating ``"False"``, ``"0"``, or non-finite floats as truthy.
+    """
+    if not isinstance(meta, Mapping):
+        return False
+    raw = meta.get(key)
+    if isinstance(raw, (bool, np.bool_)):
+        return bool(raw)
+    if isinstance(raw, numbers.Real):
+        val = float(raw)
+        return math.isfinite(val) and val != 0.0
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("true", "1", "yes")
+    return False
 
 #: ``Motion.meta`` key storing the source robot's rest sole depth below its
 #: ankle link origin (metres) so R2R solvers share one consistent ``d_src``.
@@ -438,6 +460,7 @@ __all__ = [
     "foot_contact_bone_indices",
     "foot_floor_z_in_positions",
     "human_source_floor_z_world",
+    "is_meta_flag_true",
     "motion_has_upright_stance",
     "parc_ms_shares_human_terrain_z",
     "preferred_floor_contact_bone_indices",

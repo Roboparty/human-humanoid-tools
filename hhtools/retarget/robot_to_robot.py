@@ -842,13 +842,18 @@ def trajectory_to_retargeted_motion(
     Used purely to *visualise / play back* the uploaded source clip through the
     existing ``serialize_robot_trajectory`` path (no retarget involved).
     """
+    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, is_meta_flag_true
+
+    meta_out: dict[str, object] = {"robot": source_model.preset.name}
+    if is_meta_flag_true(getattr(traj, "meta", None), FLIGHT_PRESERVED_META_KEY):
+        meta_out[FLIGHT_PRESERVED_META_KEY] = True
     return RetargetedMotion(
         name=name,
         joint_q=np.asarray(traj.joint_q, dtype=np.float32),
         sample_rate=float(traj.framerate),
         dof_names=tuple(traj.dof_names),
         root_coord_count=7,
-        meta={"robot": source_model.preset.name},
+        meta=meta_out,
     )
 
 
@@ -1665,14 +1670,14 @@ def _mark_r2r_sole_grounded(
     ):
         return retargeted
     q_arr = np.asarray(q)
-    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY
+    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, is_meta_flag_true
 
     if (
         q_arr.ndim != 2
         or q_arr.shape[0] == 0
         or meta.get("terrain_grounded")
         or meta.get("objects_grounded")
-        or meta.get(FLIGHT_PRESERVED_META_KEY)
+        or is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY)
         or meta.get("clip_floor_snap_applied") is not True
     ):
         return retargeted
