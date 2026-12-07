@@ -123,6 +123,11 @@ retarget-frax = [
     "yourdfpy>=0.0.56; python_version < '3.14' and ((sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'x86_64')))",
     "mujoco>=3.1; python_version < '3.14' and ((sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'x86_64')))",
 ]
+# Optional convex decomposition extra for EMR HOI concave rigid objects.
+# Base installs omit coacd and automatically fall back to cavity_fill ObjectSDF / single hull.
+emr-hoi = [
+    "coacd>=1.0; python_version < '3.14' and ((sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'x86_64')))",
+]
 mcp = [
     # The stdio host assembles the transport-neutral application runtime.
     # Keep execution dependencies explicit without pulling FastAPI, Uvicorn,
