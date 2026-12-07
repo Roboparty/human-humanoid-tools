@@ -310,29 +310,66 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
         toy, scaler_config=scaler_cfg, pipeline_config=pipe_cfg, frax_config=emr_cfg
     )
 
-    # 1. Pure flight clip (whole skeleton hovering 0.65 m above floor z=0):
-    # bypass _floor_normalize_motion by checking _clip_job + _apply_clip_floor_snap directly!
-    flight_pos = motion_walk.positions.copy()
-    flight_pos[:, :, 2] += 0.65
-    flight_motion = Motion(
-        name="flight",
+    # 1. Pure flight clips via public run() with declared source_floor_z_world=0.0 (Astra R2 P1-3):
+    # (a) +0.12 m hover under default EMR (points) preserves flight with zero downward shift.
+    flight_12_pos = motion_walk.positions.copy()
+    flight_12_pos[:, :, 2] += 0.12
+    flight_12_motion = Motion(
+        name="flight_12cm",
         hierarchy=motion_walk.hierarchy,
-        positions=flight_pos,
+        positions=flight_12_pos,
+        quaternions=motion_walk.quaternions.copy(),
+        framerate=30.0,
+        meta={"source_floor_z_world": 0.0},
+    )
+    res_ground = pipe.run(motion_walk)
+    res_flight_12 = pipe.run(flight_12_motion)
+    assert res_flight_12.meta["frax"]["has_credible_foot_stance"] is False
+    assert res_flight_12.meta["frax"]["pre_solve_datum_shift_m"] == pytest.approx(0.0, abs=1e-6)
+    assert float(res_flight_12.meta.get("clip_floor_snap_m", 0.0)) >= 0.0
+    assert (
+        float(np.mean(res_flight_12.joint_q[:, 2]))
+        > float(np.mean(res_ground.joint_q[:, 2])) + 0.08
+    )
+
+    # (b) +0.65 m hover under EMR + floor_mode="spheres" ALSO preserves flight (no downward snap).
+    pipe_sph = FraxPipeline(
+        toy,
+        scaler_config=scaler_cfg,
+        pipeline_config=pipe_cfg,
+        frax_config=FraxConfig.from_profile("emr", floor_mode="spheres", frame_bucket=32),
+    )
+    flight_65_pos = motion_walk.positions.copy()
+    flight_65_pos[:, :, 2] += 0.65
+    flight_65_motion = Motion(
+        name="flight_65cm_spheres",
+        hierarchy=motion_walk.hierarchy,
+        positions=flight_65_pos,
+        quaternions=motion_walk.quaternions.copy(),
+        framerate=30.0,
+        meta={"source_floor_z_world": 0.0},
+    )
+    res_flight_sph = pipe_sph.run(flight_65_motion)
+    assert res_flight_sph.meta["frax"]["has_credible_foot_stance"] is False
+    assert float(res_flight_sph.meta.get("clip_floor_snap_m", 0.0)) >= 0.0
+    assert float(np.mean(res_flight_sph.joint_q[:, 2])) > 1.25
+
+    # 1c. Single NaN ankle sample inside a stationary stance does not freeze clip (Astra R2 P1-1).
+    nan_ank_pos = motion_walk.positions.copy()
+    nan_ank_pos[:, 11, 0] = 0.0  # hold left ankle stationary so gap-bridging covers frame 8
+    nan_ank_pos[8, 11, 0] = np.nan
+    motion_nan_ank = Motion(
+        name="walk_one_nan_ankle",
+        hierarchy=motion_walk.hierarchy,
+        positions=nan_ank_pos,
         quaternions=motion_walk.quaternions.copy(),
         framerate=30.0,
     )
-    prepared = pipe._prepare_solver_targets(flight_motion)
-    job = pipe._clip_job(flight_motion, prepared, "")
-    assert job.has_credible_foot_stance is False
-    assert job.pre_solve_datum_shift_m == pytest.approx(0.0, abs=1e-9)
-    jq = pipe._solve_clip(job)
-    pipe._active_has_credible_foot_stance = job.has_credible_foot_stance
-    try:
-        snapped, shift_m, applied = pipe._apply_clip_floor_snap(jq)
-    finally:
-        pipe._active_has_credible_foot_stance = None
-    assert shift_m >= 0.0  # NEVER shifts downward to erase genuine flight!
-    assert float(np.mean(snapped[:, 2])) > 1.25
+    res_nan_ank = pipe.run(motion_nan_ank)
+    assert np.all(np.isfinite(res_nan_ank.joint_q))
+    assert res_nan_ank.meta["frax"]["nonfinite_fallback_frames"] <= 2
+    unique_poses = np.unique(np.round(res_nan_ank.joint_q, 4), axis=0)
+    assert len(unique_poses) >= motion_walk.num_frames - 2
 
     # 2. Single-clip vs run_batch NaN fallback diagnostic parity (Astra P1-7).
     poison_pos = motion_walk.positions.copy()

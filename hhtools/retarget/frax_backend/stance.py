@@ -194,8 +194,8 @@ def detect_foot_contact_modes(
     ground_z_ankle: float | None = None,
     ground_z_toe: float | None = None,
     floor_z: float | None = None,
-    max_ankle_above_floor: float = 0.22,
-    max_toe_above_floor: float = 0.12,
+    max_ankle_above_floor: float = 0.11,
+    max_toe_above_floor: float = 0.04,
 ) -> FootContactResult:
     """Detect separated ankle-flat, toe, and combined foot stance masks.
 
@@ -229,11 +229,26 @@ def detect_foot_contact_modes(
             toe_contact=None if toe_pos is None else empty.copy(),
         )
 
+    toe: NDArray[np.float64] | None = None
+    eff_max_ankle = float(max_ankle_above_floor)
+    if toe_pos is not None:
+        toe = np.asarray(toe_pos, dtype=np.float64)
+        if toe.shape != ank.shape:
+            raise ValueError(f"toe_pos shape {toe.shape} must match ankle_pos {ank.shape}")
+        if floor_z is not None and ground_z_ankle is None:
+            foot_dz = ank[:, :, 2] - toe[:, :, 2]
+            finite_dz = foot_dz[np.isfinite(foot_dz)]
+            if finite_dz.size > 0:
+                eff_max_ankle = min(
+                    eff_max_ankle,
+                    float(max_toe_above_floor) + max(0.0, float(np.median(finite_dz))),
+                )
+
     z0_a = _resolve_ground_baseline(
         ank,
         explicit_ground_z=ground_z_ankle,
         floor_z=floor_z,
-        max_above_floor=max_ankle_above_floor,
+        max_above_floor=eff_max_ankle,
     )
     h_a = ank[:, :, 2] - z0_a
     v_a = _xy_speed(ank, safe_fps)
@@ -254,16 +269,13 @@ def detect_foot_contact_modes(
         min_stance_frames=min_stance_frames,
     )
 
-    if toe_pos is None:
+    if toe is None:
         return FootContactResult(
             any_contact=ankle_contacts,
             ankle_contact=ankle_contacts.copy(),
             toe_contact=None,
         )
 
-    toe = np.asarray(toe_pos, dtype=np.float64)
-    if toe.shape != ank.shape:
-        raise ValueError(f"toe_pos shape {toe.shape} must match ankle_pos {ank.shape}")
     z0_t = _resolve_ground_baseline(
         toe,
         explicit_ground_z=ground_z_toe,
@@ -308,8 +320,8 @@ def detect_foot_contacts(
     ground_z_ankle: float | None = None,
     ground_z_toe: float | None = None,
     floor_z: float | None = None,
-    max_ankle_above_floor: float = 0.22,
-    max_toe_above_floor: float = 0.12,
+    max_ankle_above_floor: float = 0.11,
+    max_toe_above_floor: float = 0.04,
 ) -> NDArray[np.bool_]:
     """Detect left/right foot stance intervals with enter/exit hysteresis.
 
@@ -643,7 +655,12 @@ def lock_stance_targets(
         )
 
         for a, b in _contiguous_runs(mask[:, side]):
-            anchor_xy = np.median(out[a : b + 1, fi, :2], axis=0)
+            seg_xy = out[a : b + 1, fi, :2]
+            finite_xy = np.all(np.isfinite(seg_xy), axis=1)
+            if not np.any(finite_xy):
+                reach_out[a : b + 1, side] = 0.0
+                continue
+            anchor_xy = np.median(seg_xy[finite_xy], axis=0)
             seg_len = b - a + 1
             w_env = np.ones(seg_len, dtype=np.float64)
             if ramp > 0:
@@ -663,12 +680,23 @@ def lock_stance_targets(
                 p_anchor[:, :2] = anchor_xy[None, :]
                 p_anchor[:, 2] = out[a : b + 1, fi, 2]
                 dist = np.linalg.norm(p_ref - p_anchor, axis=1)
-                t_reach = (dist - soft_r) / max(hard_r - soft_r, 1e-9)
-                w_reach = 1.0 - np.asarray(_quintic_smoothstep(t_reach), dtype=np.float64)
-                reach_out[a : b + 1, side] = w_reach
+                valid_dist = np.isfinite(dist)
+                t_reach = np.where(valid_dist, (dist - soft_r) / max(hard_r - soft_r, 1e-9), 1.0)
+                w_reach = np.where(
+                    valid_dist,
+                    1.0 - np.asarray(_quintic_smoothstep(t_reach), dtype=np.float64),
+                    0.0,
+                )
+            w_reach = np.where(finite_xy, w_reach, 0.0)
+            reach_out[a : b + 1, side] = w_reach
 
             w = np.clip(clamped_strength * w_env * w_reach, 0.0, 1.0)[:, None]
-            out[a : b + 1, fi, :2] = (1.0 - w) * out[a : b + 1, fi, :2] + w * anchor_xy[None, :]
+            # Blend finite samples only so a single NaN sample never poisons neighbors
+            # (and avoids IEEE 0.0 * NaN = NaN on invalid frames).
+            blended = (1.0 - w) * np.where(finite_xy[:, None], seg_xy, anchor_xy[None, :]) + (
+                w * anchor_xy[None, :]
+            )
+            out[a : b + 1, fi, :2] = np.where(finite_xy[:, None], blended, seg_xy)
     return (out, reach_out) if return_reach_weights else out
 
 

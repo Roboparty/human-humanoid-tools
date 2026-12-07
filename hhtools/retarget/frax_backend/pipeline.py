@@ -1562,7 +1562,18 @@ class FraxPipeline(IKPipelineBase):
             or joint_q_out.shape[0] == 0
             or self._root_coord_count < 7
         ):
-            return super()._apply_clip_floor_snap(joint_q_out)
+            snapped, shift, applied = super()._apply_clip_floor_snap(joint_q_out)
+            # Preserve genuine flight clips in spheres mode too when stance_contact
+            # explicitly determined there is no credible foot stance: never snap
+            # downward (only retain upward lifts that resolve underground penetration).
+            if (
+                applied
+                and shift < 0.0
+                and self.frax_config.stance_contact
+                and self._active_has_credible_foot_stance is False
+            ):
+                return np.asarray(joint_q_out, dtype=np.float32), 0.0, False
+            return snapped, shift, applied
 
         from hhtools.retarget.clip_ground_snap import (
             UPRIGHT_ROOT_ABOVE_SOLE_M,
@@ -1813,10 +1824,26 @@ class FraxPipeline(IKPipelineBase):
                 is_r2r=self._is_r2r,
             )
             if ankle_pos is not None and n_real > 0 and ankle_pos.shape[0] == n_real:
+                from hhtools.core.grounding import R2R_SOURCE_SOLE_THICKNESS_META_KEY
+
+                raw_d_src = (
+                    motion.meta.get(R2R_SOURCE_SOLE_THICKNESS_META_KEY)
+                    if isinstance(getattr(motion, "meta", None), dict)
+                    else None
+                )
+                ground_z_ankle_arg: float | None = None
+                if raw_d_src is not None:
+                    try:
+                        d_src_val = float(raw_d_src)
+                    except (TypeError, ValueError):
+                        d_src_val = float("nan")
+                    if np.isfinite(d_src_val) and d_src_val >= 0.0:
+                        ground_z_ankle_arg = d_src_val
                 modes = detect_foot_contact_modes(
                     ankle_pos,
                     fps=float(motion.framerate),
                     toe_pos=toe_pos,
+                    ground_z_ankle=ground_z_ankle_arg,
                     floor_z=0.0,
                 )
                 any_contacts_real = modes.any_contact

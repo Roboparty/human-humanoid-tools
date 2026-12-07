@@ -260,13 +260,46 @@ def test_no_slip_task_allows_pure_toe_rotation_suppresses_slide_and_is_scale_inv
 
 
 def test_declared_floor_datum_preserves_airborne_flight():
-    """Astra P1-3: stationary ankles at z=0.65m above declared floor_z=0 get zero stance."""
+    """Astra P1-3 (R1 & R2): airborne ankles/toes (+0.65m and +0.12m) get zero stance."""
     n = 30
     ankle = np.zeros((n, 2, 3), dtype=np.float64)
     ankle[:, :, 2] = 0.65
     modes = detect_foot_contact_modes(ankle, fps=30.0, floor_z=0.0)
     assert not modes.any_contact.any()
     assert not modes.ankle_contact.any()
+
+    # Astra R2 P1-3: grounded foot (ankle=0.06, toe=0.02) raised +0.12 m above floor_z=0.0.
+    ankle_low = np.zeros((n, 2, 3), dtype=np.float64)
+    toe_low = np.zeros((n, 2, 3), dtype=np.float64)
+    ankle_low[:, :, 2] = 0.06 + 0.12
+    toe_low[:, :, 2] = 0.02 + 0.12
+    modes_12cm = detect_foot_contact_modes(ankle_low, fps=30.0, toe_pos=toe_low, floor_z=0.0)
+    assert not modes_12cm.any_contact.any()
+    assert not modes_12cm.ankle_contact.any()
+    assert modes_12cm.toe_contact is not None and not modes_12cm.toe_contact.any()
+
+    # Astra R2 P1-1: one NaN ankle sample inside a bridged stance never poisons neighbor frames.
+    targets = np.zeros((20, 3, 7), dtype=np.float64)
+    targets[:, 0, 2] = 0.85  # pelvis
+    targets[:, 1, :3] = [0.20, 0.10, 0.06]  # left ankle
+    targets[:, 2, :3] = [0.20, -0.10, 0.06]  # right ankle
+    targets[10, 1, 0] = np.nan
+    contacts = np.ones((20, 2), dtype=bool)
+    locked, reach_w = lock_stance_targets(
+        targets,
+        foot_indices=(1, 2),
+        pelvis_index=0,
+        contacts=contacts,
+        fps=30.0,
+        max_leg_reach=(0.95, 0.95),
+        return_reach_weights=True,
+    )
+    valid_idx = [t for t in range(20) if t != 10]
+    assert np.all(np.isfinite(locked[valid_idx, 1, :2]))
+    assert np.allclose(locked[valid_idx, 1, 0], 0.20, atol=1e-12)
+    assert np.isnan(locked[10, 1, 0])
+    assert reach_w[10, 0] == pytest.approx(0.0)
+    assert np.all(reach_w[valid_idx, 0] > 0.99)
 
 
 def test_fps_invariant_gap_merge_and_min_stance_across_30_60_120_hz():
