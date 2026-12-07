@@ -299,25 +299,27 @@ def test_two_capsule_split_encloses_sparse_flat_torso_box_center():
         [(x, y, z) for x in (-0.15, 0.15) for y in (-0.10, 0.10) for z in (-0.025, 0.025)],
         dtype=np.float64,
     )
-    caps = fit_link_capsules(corners, n_capsules="auto", shrink_m=0.0)
-    assert len(caps) in (1, 2)
-
     # Dense grid over the ENTIRE box interior and faces (including center strip y=0).
     xs = np.linspace(-0.15, 0.15, 13)
     ys = np.linspace(-0.10, 0.10, 11)
     zs = np.linspace(-0.025, 0.025, 5)
     grid = np.stack(np.meshgrid(xs, ys, zs, indexing="ij"), axis=-1).reshape(-1, 3)
 
-    signed = np.full(grid.shape[0], np.inf, dtype=np.float64)
-    for c in caps:
-        d = _points_to_segment_dist(
-            grid,
-            np.asarray(c.p0, dtype=np.float64),
-            np.asarray(c.p1, dtype=np.float64),
-        ) - float(c.radius)
-        signed = np.minimum(signed, d)
-    # Every single interior and face point (especially along y=0) must lie inside the union!
-    assert float(np.max(signed)) <= 1e-4
+    # Exercise BOTH automatic split and forced 2-capsule split (guaranteeing the split path runs).
+    for mode, min_caps in (("auto", 1), (2, 2)):
+        caps = fit_link_capsules(corners, n_capsules=mode, shrink_m=0.0)
+        assert min_caps <= len(caps) <= 2
+
+        signed = np.full(grid.shape[0], np.inf, dtype=np.float64)
+        for c in caps:
+            d = _points_to_segment_dist(
+                grid,
+                np.asarray(c.p0, dtype=np.float64),
+                np.asarray(c.p1, dtype=np.float64),
+            ) - float(c.radius)
+            signed = np.minimum(signed, d)
+        # Every single interior and face point (especially along y=0) must lie inside the union!
+        assert float(np.max(signed)) <= 1e-4
 
 
 def test_fit_floor_support_points_validates_eps_and_bounds_dense_hulls():

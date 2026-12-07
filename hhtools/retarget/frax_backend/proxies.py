@@ -222,7 +222,8 @@ def fit_floor_support_points(
         s_min[start:end] = np.min(cand_hv @ dirs[start:end].T, axis=0)
 
     # Cap dense candidate sets (e.g. smooth high-poly spheres) via quantized deduplication
-    # before allocating the (C, N_dir) boolean cover matrix so memory stays < ~32 MB.
+    # before allocating the (C, N_dir) boolean cover matrix so candidate count stays <= 2048.
+    reduced = False
     if cand_hv.shape[0] > 2048:
         step = max(eps * 0.25, 1e-4)
         _, keep = np.unique(np.round(cand_hv / step).astype(np.int64), axis=0, return_index=True)
@@ -231,12 +232,22 @@ def fit_floor_support_points(
             # Deterministic stride subsample preserving spatial spread.
             pick = np.linspace(0, cand_hv.shape[0] - 1, 2048, dtype=np.int64)
             cand_hv = cand_hv[pick]
+        reduced = True
 
+    # Build cover against max(s_min + eps, s_min_cand + 1e-12): preserves the exact eps bound
+    # whenever a reduced candidate is within eps of the unreduced hull, while guaranteeing
+    # every direction stays coverable by at least one candidate if the 2048 cap clipped it.
+    s_min_cand = np.empty(n_d, dtype=np.float64) if reduced else s_min
     cover = np.empty((cand_hv.shape[0], n_d), dtype=bool)
     for start in range(0, n_d, _DIR_CHUNK_SIZE):
         end = min(start + _DIR_CHUNK_SIZE, n_d)
         proj_c = cand_hv @ dirs[start:end].T
-        cover[:, start:end] = proj_c <= (s_min[None, start:end] + eps)
+        if reduced:
+            s_min_cand[start:end] = np.min(proj_c, axis=0)
+            thresh = np.maximum(s_min[start:end] + eps, s_min_cand[start:end] + 1e-12)
+        else:
+            thresh = s_min[start:end] + eps
+        cover[:, start:end] = proj_c <= thresh[None, :]
 
     uncovered = np.ones(n_d, dtype=bool)
     counts = np.count_nonzero(cover, axis=1).astype(np.int64)
@@ -261,8 +272,11 @@ def fit_floor_support_points(
     if sel_arr.size == 0:
         sel_arr = np.array([0], dtype=np.int64)
     sel_pts = cand_hv[sel_arr]
-    sel_min = np.min(sel_pts @ dirs.T, axis=0)
-    max_err = float(np.max(sel_min - s_min))
+    max_err = 0.0
+    for start in range(0, n_d, _DIR_CHUNK_SIZE):
+        end = min(start + _DIR_CHUNK_SIZE, n_d)
+        sel_min_c = np.min(sel_pts @ dirs[start:end].T, axis=0)
+        max_err = max(max_err, float(np.max(sel_min_c - s_min[start:end])))
     return sel_pts.copy(), max(0.0, max_err)
 
 
@@ -513,14 +527,18 @@ def fit_link_capsules(
         cut = new_cut
     lo_raw = hv[u <= cut]
     hi_raw = hv[u > cut]
-    if lo_raw.shape[0] < 3 or hi_raw.shape[0] < 3:
-        return one_spec
-
     # Include exact hull cross-section at u = cut in both halves so the two half-hulls
-    # cover 100% of the full convex hull with zero interior gap.
-    section_pts, verify_pts = _hull_cut_section_and_samples(hv, u, cut)
-    lo = np.vstack([lo_raw, section_pts]) if section_pts.shape[0] > 0 else lo_raw
-    hi = np.vstack([hi_raw, section_pts]) if section_pts.shape[0] > 0 else hi_raw
+    # cover 100% of the full convex hull with zero interior gap. If either side is too small
+    # or the cut-plane intersection cannot be constructed, fall back to 1 capsule.
+    section_pts, verify_pts = (
+        _hull_cut_section_and_samples(hv, u, cut)
+        if lo_raw.shape[0] >= 3 and hi_raw.shape[0] >= 3
+        else (np.zeros((0, 3), dtype=np.float64), hv)
+    )
+    if section_pts.shape[0] == 0:
+        return one_spec
+    lo = np.vstack([lo_raw, section_pts])
+    hi = np.vstack([hi_raw, section_pts])
 
     a0, b0, r0 = _fit_single_capsule_raw(lo, is_hull=False)
     a1, b1, r1 = _fit_single_capsule_raw(hi, is_hull=False)

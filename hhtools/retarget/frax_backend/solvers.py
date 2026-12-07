@@ -303,7 +303,10 @@ def _get_capped_constraint_cls() -> Any:
         def __getattr__(self, name: str) -> Any:
             if name.startswith("__") and name.endswith("__"):
                 raise AttributeError(name)
-            return getattr(self.inner, name)
+            inner = self.__dict__.get("inner")
+            if inner is None:
+                raise AttributeError(name)
+            return getattr(inner, name)
 
         def rows(self, q: Any, ref: Any):
             g, h = self.inner.rows(q, ref)
