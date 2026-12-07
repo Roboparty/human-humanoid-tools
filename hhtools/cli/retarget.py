@@ -749,6 +749,7 @@ def interaction_mesh_run(
     if not output_is_file:
         output.mkdir(parents=True, exist_ok=True)
 
+    used_destinations: set[Path] = set()
     for src in files:
         motion = _load_motion_any(src)
         ref = _calibration_reference_for_motion(motion, calibration_reference)
@@ -788,13 +789,36 @@ def interaction_mesh_run(
                 robot_model, motion, str(cal_path), human_height=human_height,
             )
         ret = pipe.run(motion, progress_callback=_scene_progress_echo(f"interaction-mesh/{solver}"))
-        out_path = output if output_is_file else output / f"{motion.name or src.stem}.csv"
         from hhtools.core.grounding import serialize_meta_strings
         from hhtools.io.export_bundle import (
             _resolve_export_scene_params,
             _write_object_tracks,
             bake_export_root_z,
+            sanitize_export_stem,
         )
+
+        if output_is_file:
+            out_path = output
+        else:
+            base_stem = sanitize_export_stem(motion.name or src.stem)
+            cand_stem = base_stem
+
+            def _dest_taken(s: str) -> bool:
+                csv_r = (output / f"{s}.csv").resolve()
+                dir_r = (output / f"{s}_objects").resolve()
+                return csv_r in used_destinations or dir_r in used_destinations
+
+            if _dest_taken(cand_stem):
+                parent_tag = sanitize_export_stem(src.parent.name) if src.parent.name else ""
+                if parent_tag and not _dest_taken(f"{base_stem}_{parent_tag}"):
+                    cand_stem = f"{base_stem}_{parent_tag}"
+                else:
+                    n_dup = 2
+                    while _dest_taken(f"{base_stem}_{n_dup}"):
+                        n_dup += 1
+                    cand_stem = f"{base_stem}_{n_dup}"
+            out_path = output / f"{cand_stem}.csv"
+        used_destinations.add(out_path.resolve())
 
         joint_q, lift = bake_export_root_z(robot_model, ret, source_motion=motion)
         # Keep only scalar feedback summaries in the robot CSV header; pose arrays
@@ -823,6 +847,7 @@ def interaction_mesh_run(
                 raise typer.BadParameter(
                     f"object sidecar destination {sidecar_dir} exists and is not a directory"
                 )
+            used_destinations.add(sidecar_dir.resolve())
             csv_raw_meta["object_tracks_dir"] = sidecar_dir.name
         meta_out = {
             "source": str(src),

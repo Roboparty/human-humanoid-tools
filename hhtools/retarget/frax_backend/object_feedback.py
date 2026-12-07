@@ -243,54 +243,69 @@ def _episode_ramp_weights(
     return w
 
 
-def _translation_excursion(pts: NDArray[np.float64]) -> float:
-    """Maximum pairwise Euclidean excursion across a ``(L, 3)`` trajectory segment."""
+_EXACT_EXCURSION_MAX_FRAMES = 8192
+_EXCURSION_TILE = 256
+
+
+def _translation_excursion_exceeds(pts: NDArray[np.float64], limit_m: float) -> bool:
+    """Exact bounded-memory check whether max pairwise Euclidean excursion exceeds ``limit_m``.
+
+    Uses exact 3-D convex-hull vertices when ``<= 256`` hull vertices exist, otherwise
+    exact tiled pairwise checks in ``256 x 256`` blocks with early exit (up to 8,192 frames;
+    conservatively returns ``True`` above that bound so uncertain intervals are never held).
+    """
     n = int(pts.shape[0])
     if n <= 1:
-        return 0.0
-    if n <= 256:
+        return False
+    lim_sq = float(limit_m) * float(limit_m)
+    if n <= _EXCURSION_TILE:
         diffs = pts[:, None, :] - pts[None, :, :]
-        return float(np.linalg.norm(diffs, axis=-1).max())
-    # Exact diameter of a 3-D point set is achieved by vertices of its convex hull.
+        return bool(float(np.sum(diffs * diffs, axis=-1).max()) > lim_sq)
+    # Fast exact path: diameter of a 3-D point set is always attained on ConvexHull vertices.
     try:
         from scipy.spatial import ConvexHull, QhullError
 
         hull = ConvexHull(pts)
         ext = pts[hull.vertices]
-        if ext.shape[0] <= 256:
+        if ext.shape[0] <= _EXCURSION_TILE:
             diffs = ext[:, None, :] - ext[None, :, :]
-            return float(np.linalg.norm(diffs, axis=-1).max())
+            return bool(float(np.sum(diffs * diffs, axis=-1).max()) > lim_sq)
     except (QhullError, ValueError):
         pass
-    # Fallback for collinear / coplanar / huge hulls: endpoints + axis extrema + stride sample.
-    sel = {0, n - 1}
-    for ax in range(3):
-        sel.add(int(np.argmin(pts[:, ax])))
-        sel.add(int(np.argmax(pts[:, ax])))
-    stride = max(1, n // 128)
-    sel.update(range(0, n, stride))
-    sub = pts[sorted(sel)]
-    diffs = sub[:, None, :] - pts[None, :, :]
-    return float(np.linalg.norm(diffs, axis=-1).max())
+    if n > _EXACT_EXCURSION_MAX_FRAMES:
+        return True
+    # Exact tiled pairwise check in bounded ~1.5 MB blocks with early exit.
+    for i0 in range(0, n, _EXCURSION_TILE):
+        pi = pts[i0 : i0 + _EXCURSION_TILE]
+        for j0 in range(i0, n, _EXCURSION_TILE):
+            pj = pts[j0 : j0 + _EXCURSION_TILE]
+            diffs = pi[:, None, :] - pj[None, :, :]
+            if float(np.sum(diffs * diffs, axis=-1).max()) > lim_sq:
+                return True
+    return False
 
 
-def _rotation_excursion(rots: NDArray[np.float64]) -> float:
-    """Maximum pairwise SO(3) geodesic angle (rad) across a ``(L, 3, 3)`` segment."""
+def _rotation_excursion_exceeds(rots: NDArray[np.float64], limit_rad: float) -> bool:
+    """Exact bounded-memory check whether max pairwise SO(3) geodesic angle exceeds ``limit_rad``.
+
+    Compares unit quaternions in ``256 x 256`` tiles with early exit (exact up to 8,192 frames;
+    conservatively returns ``True`` above that bound so uncertain intervals are never held).
+    """
     n = int(rots.shape[0])
     if n <= 1:
-        return 0.0
+        return False
+    if n > _EXACT_EXCURSION_MAX_FRAMES:
+        return True
     quats = Rotation.from_matrix(rots).as_quat()  # (L, 4) unit quaternions
-    if n <= 512:
-        dots = np.abs(quats @ quats.T)
-        min_dot = float(np.clip(dots.min(), 0.0, 1.0))
-        return float(2.0 * np.arccos(min_dot))
-    mean_r = _chordal_mean_rotation(rots)
-    mean_q = Rotation.from_matrix(mean_r).as_quat()
-    far_idx = int(np.argmin(np.abs(quats @ mean_q)))
-    sel = sorted({0, n - 1, far_idx, *range(0, n, max(1, n // 192))})
-    dots = np.abs(quats[sel] @ quats.T)
-    min_dot = float(np.clip(dots.min(), 0.0, 1.0))
-    return float(2.0 * np.arccos(min_dot))
+    # 2 * arccos(|q_i . q_j|) > limit_rad  <=>  |q_i . q_j| < cos(limit_rad / 2)
+    min_ok_dot = float(np.cos(0.5 * min(float(limit_rad), np.pi)))
+    for i0 in range(0, n, _EXCURSION_TILE):
+        qi = quats[i0 : i0 + _EXCURSION_TILE]
+        for j0 in range(i0, n, _EXCURSION_TILE):
+            qj = quats[j0 : j0 + _EXCURSION_TILE]
+            if float(np.abs(qi @ qj.T).min()) < min_ok_dot:
+                return True
+    return False
 
 
 def refine_grasped_object_poses(
@@ -350,76 +365,40 @@ def refine_grasped_object_poses(
     rest_frames = 0
 
     for k in range(K):
-        # 1. Rigid grasp feedback episodes — split strictly on changes in active hand set
-        #    so a free hand during a left->right hand-off never drags the object.
+        # 1. Rigid grasp feedback episodes — apply grasp_min_frames to each continuous
+        #    grasp episode (at least one hand in contact), then partition moving episodes
+        #    strictly on changes in the active hand set so:
+        #    * A free/released hand never drags the object (only hands actually in contact
+        #      drive each sub-segment).
+        #    * Brief 1–2 frame bimanual overlaps or single-hand carry bridges inside a
+        #      qualifying episode are preserved so hand-off corrections stay continuous.
         grasped_mask = np.zeros(T, dtype=bool)
-        hand_segments: list[tuple[int, int, tuple[int, ...]]] = []
+        moving_segments: list[tuple[int, int, tuple[int, ...]]] = []
         if H > 0:
-            # Bridge brief 1..(grasp_min_frames-1) single-hand dropouts inside a multi-hand
-            # carry so transient sensor/IK flicker does not split a continuous grasp or break
-            # a hand-off chain.
-            cm_k = cm[:, :, k].copy()
-            any_hand_k = cm_k.any(axis=1)
-            max_dropout = max(0, int(cfg.grasp_min_frames) - 1)
-            if max_dropout > 0 and H >= 2:
-                for h in range(H):
-                    t_d = 0
-                    while t_d < T:
-                        if cm_k[t_d, h]:
-                            t_d += 1
-                            continue
-                        t_d1 = t_d + 1
-                        while t_d1 < T and not cm_k[t_d1, h]:
-                            t_d1 += 1
-                        if (
-                            t_d > 0
-                            and t_d1 < T
-                            and (t_d1 - t_d) <= max_dropout
-                            and cm_k[t_d - 1, h]
-                            and cm_k[t_d1, h]
-                            and bool(any_hand_k[t_d:t_d1].all())
-                        ):
-                            cm_k[t_d:t_d1, h] = True
-                        t_d = t_d1
-
-            t_idx = 0
-            while t_idx < T:
-                active_t = tuple(int(h) for h in range(H) if cm_k[t_idx, h])
-                if not active_t:
-                    t_idx += 1
+            any_hand_k = cm[:, :, k].any(axis=1)
+            for ea, eb in _contiguous_runs(any_hand_k, int(cfg.grasp_min_frames)):
+                ep_p = rp[ea:eb, k]
+                ep_disp = float(np.linalg.norm(ep_p - ep_p[0:1], axis=-1).max())
+                ep_drot = np.einsum("ji,tjk->tik", rr[ea, k], rr[ea:eb, k])
+                ep_ang = float(
+                    np.linalg.norm(Rotation.from_matrix(ep_drot).as_rotvec(), axis=-1).max()
+                )
+                if (
+                    ep_disp < float(cfg.min_grasp_object_motion_m)
+                    and ep_ang < float(cfg.min_grasp_object_rot_rad)
+                ):
                     continue
-                t_end = t_idx + 1
-                while t_end < T:
-                    next_active = tuple(int(h) for h in range(H) if cm_k[t_end, h])
-                    if next_active != active_t:
-                        break
-                    t_end += 1
-                if (t_end - t_idx) >= int(cfg.grasp_min_frames):
-                    hand_segments.append((t_idx, t_end, active_t))
-                t_idx = t_end
-
-        # Group contiguous hand-set segments into manipulation episodes to gate static props:
-        # a completely stationary prop (table/support surface) is never moved by leaning hands.
-        obj_any_grasp = np.zeros(T, dtype=bool)
-        for a, b, _ in hand_segments:
-            obj_any_grasp[a:b] = True
-        moving_episodes: list[tuple[int, int]] = []
-        for ea, eb in _contiguous_runs(obj_any_grasp, int(cfg.grasp_min_frames)):
-            ep_p = rp[ea:eb, k]
-            ep_disp = float(np.linalg.norm(ep_p - ep_p[0:1], axis=-1).max())
-            ep_drot = np.einsum("ji,tjk->tik", rr[ea, k], rr[ea:eb, k])
-            ep_ang = float(np.linalg.norm(Rotation.from_matrix(ep_drot).as_rotvec(), axis=-1).max())
-            if (
-                ep_disp >= float(cfg.min_grasp_object_motion_m)
-                or ep_ang >= float(cfg.min_grasp_object_rot_rad)
-            ):
-                moving_episodes.append((ea, eb))
-
-        moving_segments = [
-            (a, b, ah)
-            for a, b, ah in hand_segments
-            if any(ea <= a and b <= eb for ea, eb in moving_episodes)
-        ]
+                t_idx = ea
+                while t_idx < eb:
+                    active_t = tuple(int(h) for h in range(H) if cm[t_idx, h, k])
+                    t_end = t_idx + 1
+                    while t_end < eb:
+                        next_active = tuple(int(h) for h in range(H) if cm[t_end, h, k])
+                        if next_active != active_t:
+                            break
+                        t_end += 1
+                    moving_segments.append((t_idx, t_end, active_t))
+                    t_idx = t_end
 
         prev_seg_end = -1
         for seg_i, (a, b, active_hands) in enumerate(moving_segments):
@@ -439,8 +418,9 @@ def refine_grasped_object_poses(
 
             # Anchor rigid hand-to-object attachment at segment acquisition.
             # On a direct hand-off (prev_seg_end == a), carry the previous frame's
-            # correction forward onto the current raw pose at frame ``a`` so the
-            # hand-off stays continuous without dropping the a-1 -> a carry step.
+            # correction forward onto the current raw pose at frame ``a`` (deliberately
+            # transferring the single-frame raw carry step rp[a]-rp[a-1] so exact
+            # hand tracking incurs zero cumulative transition lag).
             if prev_seg_end == a and a > 0:
                 anchor_p = rp[a, k] + (ref_p[a - 1, k] - rp[a - 1, k])
                 anchor_r = rr[a, k] @ (rr[a - 1, k].T @ ref_r[a - 1, k])
@@ -516,13 +496,11 @@ def refine_grasped_object_poses(
             for r0, r1 in _contiguous_runs(is_rest, int(cfg.rest_min_frames)):
                 hold_p = np.median(rp[r0:r1, k], axis=0)
                 hold_r = _chordal_mean_rotation(rr[r0:r1, k])
-                # Measure full interval excursion (diameter) rather than half-span from median
-                # so monotonic drifts exceeding rest_max_disp_m / rest_max_rot_rad are preserved.
-                seg_disp_exc = _translation_excursion(rp[r0:r1, k])
-                seg_rot_exc = _rotation_excursion(rr[r0:r1, k])
-                if seg_disp_exc > float(cfg.rest_max_disp_m) or seg_rot_exc > float(
-                    cfg.rest_max_rot_rad
-                ):
+                # Exact full-interval excursion check (bounded-memory tiles) so sustained
+                # drifts exceeding rest_max_disp_m / rest_max_rot_rad are never flattened.
+                if _translation_excursion_exceeds(
+                    rp[r0:r1, k], float(cfg.rest_max_disp_m)
+                ) or _rotation_excursion_exceeds(rr[r0:r1, k], float(cfg.rest_max_rot_rad)):
                     continue
                 weights = _episode_ramp_weights(r0, r1, T, ramp_frames)
                 for i in range(r1 - r0):

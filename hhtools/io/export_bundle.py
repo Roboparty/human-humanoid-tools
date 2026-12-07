@@ -343,9 +343,9 @@ def _object_track_blob(
                 src_target = (
                     int(source_num_frames)
                     if source_num_frames is not None and int(source_num_frames) > 0
-                    else max(len(op), src_est)
+                    else max(1, src_est)
                 )
-                if len(op) < src_target:
+                if len(op) != src_target:
                     idx_src = np.minimum(np.arange(src_target), len(op) - 1)
                     op = op[idx_src]
                     oq_xyzw = oq_xyzw[idx_src]
@@ -366,7 +366,7 @@ def _object_track_blob(
                     idx_dst = np.minimum(np.arange(n_robot), len(op) - 1)
                     op = op[idx_dst]
                     oq_xyzw = oq_xyzw[idx_dst]
-        elif len(op) < n_robot:
+        elif len(op) != n_robot:
             idx_hold = np.minimum(np.arange(n_robot), len(op) - 1)
             op = op[idx_hold]
             oq_xyzw = oq_xyzw[idx_hold]
@@ -956,6 +956,35 @@ def write_retarget_export_bundle(
             "refined" if (use_refined_object_poses and has_refined) else "raw"
         )
 
+    primary_ext = "pkl" if fmt == "pkl" else "csv"
+    primary_path = ensure_export_path(out_root, clip_dir / f"{stem}.{primary_ext}")
+    primary_resolved = primary_path.resolve()
+
+    # Reserve primary artifact path before writing either output: if any object sidecar
+    # filename would collide with ``primary_path`` (e.g. stem == "object_0_box"), assign a
+    # non-colliding sidecar prefix upfront so the robot artifact is never overwritten.
+    sidecar_prefix = ""
+    raw_objects = list(getattr(source_motion, "objects", None) or [])
+    if raw_objects:
+        safe_obj_names = [
+            "".join(c if c.isalnum() or c in "._-" else "_" for c in str(getattr(ob, "name", "")))
+            for ob in raw_objects
+        ]
+
+        def _collides_primary(pfx: str) -> bool:
+            return any(
+                (clip_dir / f"{pfx}object_{idx}_{sname}.{primary_ext}").resolve()
+                == primary_resolved
+                for idx, sname in enumerate(safe_obj_names)
+            )
+
+        if _collides_primary(sidecar_prefix):
+            sidecar_prefix = "track_"
+            suffix_n = 1
+            while _collides_primary(sidecar_prefix):
+                sidecar_prefix = f"track_{suffix_n}_"
+                suffix_n += 1
+
     if fmt == "pkl":
         blob: dict[str, object] = {
             "hhtools_export": "retarget_v1",
@@ -975,15 +1004,13 @@ def write_retarget_export_bundle(
         terrain_robot = _scaled_terrain(source_motion, smpl_scale, z_terrain)
         if terrain_robot is not None:
             blob["terrain_data"] = terrain_robot.to_ms_terrain_data_dict()
-        pkl_path = ensure_export_path(out_root, clip_dir / f"{stem}.pkl")
-        with open(pkl_path, "wb") as f:
+        with open(primary_path, "wb") as f:
             pickle.dump(blob, f)
     else:
         from hhtools.io.robot_csv import save_robot_csv
 
-        trajectory_path = ensure_export_path(out_root, clip_dir / f"{stem}.csv")
         save_robot_csv(
-            trajectory_path,
+            primary_path,
             robot=model,
             joint_q=joint_q,
             sample_rate=sample_rate,
@@ -992,7 +1019,7 @@ def write_retarget_export_bundle(
         )
 
     object_tracks: list[str] = []
-    if getattr(source_motion, "objects", None):
+    if raw_objects:
         object_tracks = _write_object_tracks(
             clip_dir,
             ret2,
@@ -1003,6 +1030,8 @@ def write_retarget_export_bundle(
             csv_header=csv_header,
             source_rate=float(retargeted.sample_rate),
             use_refined_object_poses=use_refined_object_poses,
+            filename_prefix=sidecar_prefix,
+            protected_paths=(primary_path,),
         )
 
     mesh_names: list[str] = []
@@ -1012,10 +1041,7 @@ def write_retarget_export_bundle(
         )
 
     if not has_scene:
-        return ensure_export_path(
-            out_root,
-            clip_dir / (f"{stem}.pkl" if fmt == "pkl" else f"{stem}.csv"),
-        )
+        return primary_path
 
     if not pack_scene:
         _log.info(

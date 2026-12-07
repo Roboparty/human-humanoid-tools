@@ -69,6 +69,7 @@ class SmootherResult:
     window_buckets_used: tuple[int, ...]
     retracted_windows: int = 0
     retracted_frames: int = 0
+    full_retraction_fallback: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -610,12 +611,13 @@ def _smooth_retract_to_pre(
     euc_cols: list[int],
     ramp_half_width: int = 4,
     bisect_steps: int = 6,
-) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
+) -> tuple[NDArray[np.float32], NDArray[np.bool_], bool]:
     """Smoothly retract ``q_cand`` toward ``q_pre`` where constraints worsen (no 1-frame spikes).
 
     Uses per-frame bisection on ``alpha in [0, 1]`` (``alpha=1`` keeps ``q_cand``, ``alpha=0``
-    returns ``q_pre``) followed by a centered min-filter + box average so neighboring frames
-    ramp smoothly into any retracted frame rather than jumping discontinuously.
+    returns ``q_pre``) followed by widening centered min-filter + box average passes, global
+    scalar bisection if a coupled transition constraint resists localized feathering, and a
+    final verified whole-clip fallback to ``q_pre`` (returned with ``full_fallback=True``).
     """
     from scipy.ndimage import minimum_filter1d, uniform_filter1d
 
@@ -630,7 +632,7 @@ def _smooth_retract_to_pre(
     alpha = np.ones(T, dtype=np.float64)
     bad = worse(alpha)
     if not bad.any():
-        return q_cand, bad
+        return q_cand, bad, False
 
     lo = np.zeros(T, dtype=np.float64)
     hi = np.ones(T, dtype=np.float64)
@@ -651,7 +653,7 @@ def _smooth_retract_to_pre(
         out = _blend_trajectories(qa, qb, alpha_smooth, euc_cols)
         still_bad = _worse_frame_mask(gap_pre, np.asarray(gap_fn(out), dtype=np.float64), tol)
         if not still_bad.any():
-            return out, still_bad
+            return out, still_bad, bool(np.all(alpha_smooth <= 1e-9))
         # Dilate violating mask by 1 frame so both endpoints of any violating transition
         # (e.g. velocity-limit step across t-1 -> t) retract together on the next pass.
         dilated = still_bad.copy()
@@ -677,10 +679,10 @@ def _smooth_retract_to_pre(
             else:
                 c_hi = c_mid
         if best_out is not None:
-            return best_out, np.zeros(T, dtype=bool)
+            return best_out, np.zeros(T, dtype=bool), False
 
     # Final hard safety fallback: return the verified pre-smooth trajectory q_pre.
-    return q_pre.copy(), np.zeros(T, dtype=bool)
+    return q_pre.copy(), np.zeros(T, dtype=bool), True
 
 
 def gate_and_project_violated_windows(
@@ -790,6 +792,7 @@ def gate_and_project_violated_windows(
     out_f32 = out.astype(np.float32)
     gap_after = np.asarray(gap_fn(out_f32), dtype=np.float64)
     still_bad = _worse_frame_mask(gap_pre, gap_after, float(violation_tol))
+    full_fallback = False
     if still_bad.any():
         retract_wins = extract_violation_windows(
             still_bad, pad_frames=pad_frames, merge_gap=merge_gap
@@ -797,7 +800,7 @@ def gate_and_project_violated_windows(
         if project_fn is not None:
             retracted_windows += len(retract_wins)
             retracted_frames += sum(wb - wa for wa, wb in retract_wins)
-        out_f32, still_bad = _smooth_retract_to_pre(
+        out_f32, still_bad, full_fallback = _smooth_retract_to_pre(
             q_pre,
             out_f32,
             gap_pre,
@@ -806,10 +809,13 @@ def gate_and_project_violated_windows(
             euc_cols=euc_cols,
             ramp_half_width=max(2, int(pad_frames)),
         )
+        if full_fallback:
+            retracted_windows = max(retracted_windows, 1)
+            retracted_frames = T
 
     return SmootherResult(
         joint_q=out_f32,
-        applied=True,
+        applied=not full_fallback,
         chunks=chunks,
         gn_iters=gn_iters,
         violated_frames_before=viol_before,
@@ -819,4 +825,5 @@ def gate_and_project_violated_windows(
         window_buckets_used=tuple(buckets_used),
         retracted_windows=retracted_windows,
         retracted_frames=retracted_frames,
+        full_retraction_fallback=full_fallback,
     )

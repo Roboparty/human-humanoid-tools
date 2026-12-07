@@ -264,3 +264,46 @@ def test_smoother_retraction_never_exceeds_saturated_velocity_limit() -> None:
     assert res.violated_frames_after == 0
     max_rate = float(np.abs(np.diff(res.joint_q[:, 7].astype(np.float64))).max() * fps)
     assert max_rate <= v_lim + 1e-4
+
+    # When NO positive blend toward q_cand is feasible inside _smooth_retract_to_pre,
+    # the whole-clip safety fallback fires and reports full_retraction_fallback=True.
+    def strict_coupled_gap_fn(jq: np.ndarray) -> np.ndarray:
+        diff = np.abs(jq[:, 7:8].astype(np.float64) - q_pre[:, 7:8].astype(np.float64))
+        # Any non-zero deviation anywhere marks the entire clip violated.
+        return np.full((len(jq), 1), -1.0 if float(diff.max()) > 1e-9 else 0.0, dtype=np.float64)
+
+    res_fb = gate_and_project_violated_windows(
+        q_pre, q_cand, strict_coupled_gap_fn, project_fn=lambda q_win, _a, _b, _p: q_win
+    )
+    assert res_fb.violated_frames_after == 0
+    assert res_fb.full_retraction_fallback is True
+    assert res_fb.applied is False
+    assert res_fb.retracted_frames == T
+    np.testing.assert_allclose(res_fb.joint_q, q_pre, atol=0.0)
+
+
+def test_per_transition_velocity_guard_detects_middle_violation() -> None:
+    """Separate incoming/outgoing velocity columns catch a new violation flanked by old ones."""
+    fps, v_lim = 30.0, 0.30
+    # Transitions: [0.80, 0.20, 0.80] rad/s -> smoothed to [0.72, 0.32, 0.72] rad/s
+    q_pre = np.zeros((4, 8), dtype=np.float32)
+    q_pre[:, 6] = 1.0
+    q_pre[:, 7] = np.cumsum([0.0, 0.80 / fps, 0.20 / fps, 0.80 / fps]).astype(np.float32)
+    q_sm = np.zeros((4, 8), dtype=np.float32)
+    q_sm[:, 6] = 1.0
+    q_sm[:, 7] = np.cumsum([0.0, 0.72 / fps, 0.32 / fps, 0.72 / fps]).astype(np.float32)
+
+    def split_vel_gap_fn(jq: np.ndarray) -> np.ndarray:
+        rate = np.abs(np.diff(jq[:, 7].astype(np.float64))) * fps
+        margin = v_lim - rate
+        v_in = np.full((len(jq), 1), np.inf, dtype=np.float64)
+        v_out = np.full((len(jq), 1), np.inf, dtype=np.float64)
+        v_in[1:, 0] = margin
+        v_out[:-1, 0] = margin
+        return np.concatenate([v_in, v_out], axis=1)
+
+    res = gate_and_project_violated_windows(q_pre, q_sm, split_vel_gap_fn, project_fn=None)
+    assert res.violated_frames_before >= 2
+    assert res.violated_frames_after == 0
+    mid_rate = float(abs(float(res.joint_q[2, 7]) - float(res.joint_q[1, 7])) * fps)
+    assert mid_rate <= v_lim + 1e-4

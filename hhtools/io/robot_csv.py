@@ -88,7 +88,6 @@ def save_robot_csv(
         )
 
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
 
     header = header_columns(robot)
     expected_cols = len(header) - 1  # minus "time"
@@ -110,29 +109,34 @@ def save_robot_csv(
         )
 
     meta_str = serialize_meta_strings(meta)
+    header_lines: list[str] = []
     if include_header:
         meta_str.setdefault("robot", robot.preset.name)
         meta_str.setdefault("sample_rate", f"{sample_rate:.6f}")
         meta_str.setdefault("num_dofs", str(len(robot.dof_names())))
+        # Validate and materialize the complete header BEFORE opening the destination so
+        # an invalid metadata key can never truncate or corrupt an existing CSV on disk.
+        for key in sorted(meta_str):
+            raw_key = str(key)
+            if (
+                not raw_key.strip()
+                or any(ch in raw_key for ch in ("\r", "\n", ":"))
+                or raw_key.lstrip().startswith("#")
+            ):
+                raise ValueError(
+                    f"invalid CSV metadata key {key!r}: keys must be non-empty single-line "
+                    "strings without ':' or leading '#'"
+                )
+            safe_key = raw_key.strip()
+            # Collapse embedded CR/LF on values so every metadata entry stays one `#` line.
+            safe_val = " ".join(str(meta_str[key]).replace("\r", "\n").splitlines()).strip()
+            header_lines.append(f"# {safe_key}: {safe_val}\n")
+        header_lines.append(",".join(header) + "\n")
 
+    target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("w", newline="", encoding="utf-8") as fp:
-        if include_header:
-            for key in sorted(meta_str):
-                raw_key = str(key)
-                if (
-                    not raw_key.strip()
-                    or any(ch in raw_key for ch in ("\r", "\n", ":"))
-                    or raw_key.lstrip().startswith("#")
-                ):
-                    raise ValueError(
-                        f"invalid CSV metadata key {key!r}: keys must be non-empty single-line "
-                        "strings without ':' or leading '#'"
-                    )
-                safe_key = raw_key.strip()
-                # Collapse embedded CR/LF on values so every metadata entry stays one `#` line.
-                safe_val = " ".join(str(meta_str[key]).replace("\r", "\n").splitlines()).strip()
-                fp.write(f"# {safe_key}: {safe_val}\n")
-            fp.write(",".join(header) + "\n")
+        if header_lines:
+            fp.writelines(header_lines)
         body = np.column_stack(
             [times.reshape(-1, 1), np.asarray(joint_q, dtype=np.float64)],
         )

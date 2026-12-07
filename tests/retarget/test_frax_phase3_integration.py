@@ -653,6 +653,14 @@ def test_robot_csv_header_framing_quotes_and_key_validation(toy, tmp_path: Path)
                 tmp_path / "bad.csv", robot=toy, joint_q=jq, sample_rate=30.0, meta={bad_key: "v"}
             )
 
+    # Invalid key must NOT truncate or alter an existing CSV on disk!
+    before_bytes = p.read_bytes()
+    with pytest.raises(ValueError, match="invalid CSV metadata key"):
+        save_robot_csv(
+            p, robot=toy, joint_q=jq, sample_rate=30.0, meta={"aa": "ok", "zz:bad": "boom"}
+        )
+    assert p.read_bytes() == before_bytes
+
 
 def test_short_object_track_without_mapped_hand_exports_aligned_frames(
     toy, calibration, synthetic_terrain_motion, tmp_path: Path
@@ -711,6 +719,43 @@ def test_short_object_track_without_mapped_hand_exports_aligned_frames(
         with open(out_dir / f"{tag}.pkl", "rb") as fp:
             pkl = pickle.load(fp)
         assert pkl["objects"][0]["positions"].shape[0] == frames
+
+    # Long raw object track (7 frames) with 4-frame robot & no feedback must export 4 frames,
+    # AND bundle stem colliding with object sidecar ("object_0_box") must not overwrite robot!
+    long_prop = SceneObject(
+        name="box",
+        positions=np.tile([0.6, 0.0, 0.4], (7, 1)).astype(np.float32),
+        quaternions=np.tile([0.0, 0.0, 0.0, 1.0], (7, 1)).astype(np.float32),
+        extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+        mesh_path="",
+        scale=1.0,
+    )
+    motion_4 = _walk_motion(synthetic_terrain_motion, frames=4, terrain=None, objects=[long_prop])
+    ret_4 = dataclasses.replace(res_no_fb, joint_q=res_no_fb.joint_q[:4].copy())
+    for fmt_chk in ("csv", "pkl"):
+        out_col = write_retarget_export_bundle(
+            ret_4,
+            toy_no_hands,
+            motion_4,
+            tmp_path / f"collide_{fmt_chk}",
+            stem="object_0_box",
+            fps=None,
+            fmt=fmt_chk,
+            backend="frax",
+            resample_fn=_identity_resample,
+            pack_scene=False,
+        )
+        assert (out_col / f"object_0_box.{fmt_chk}").is_file()
+        assert (out_col / f"track_object_0_box.{fmt_chk}").is_file()
+        if fmt_chk == "pkl":
+            with open(out_col / "object_0_box.pkl", "rb") as fp:
+                pkl_c = pickle.load(fp)
+            assert pkl_c["robot"]["joint_q"].shape[0] == 4
+            assert pkl_c["objects"][0]["positions"].shape[0] == 4
+        else:
+            from hhtools.io.robot_csv import load_robot_csv
+
+            assert load_robot_csv(out_col / "object_0_box.csv").joint_q.shape[0] == 4
 
 
 def test_cli_refined_object_sidecars_isolated_and_collision_safe(
@@ -774,6 +819,45 @@ def test_cli_refined_object_sidecars_isolated_and_collision_safe(
     s_b = out_dir / "clip_b_objects" / "object_0_box.csv"
     assert s_a.is_file() and s_b.is_file()
     assert s_a.read_text() != s_b.read_text()
+
+    # 1b. Two batch inputs in different folders sharing identical motion.name == "take"
+    #     must NOT overwrite each other's robot CSV or object sidecars.
+    dir_a = tmp_path / "A"
+    dir_b = tmp_path / "B"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    t1_path = dir_a / "take.npy"
+    t2_path = dir_b / "take.npy"
+    t1_path.write_bytes(b"1")
+    t2_path.write_bytes(b"2")
+    clips[t1_path] = _make_clip("take", 0.0)
+    clips[t2_path] = _make_clip("take", 0.7)
+    dup_dir = tmp_path / "dup_batch"
+    res_dup = runner.invoke(
+        cli_app,
+        [
+            "retarget",
+            "interaction-mesh",
+            "run",
+            str(t1_path),
+            str(t2_path),
+            "--robot",
+            "toy",
+            "--solver",
+            "frax",
+            "--frax-profile",
+            "emr",
+            "--use-refined-object-poses",
+            "-o",
+            str(dup_dir),
+        ],
+    )
+    assert res_dup.exit_code == 0, res_dup.output
+    dup_csvs = sorted(dup_dir.glob("*.csv"))
+    assert len(dup_csvs) == 2
+    dup_obj_csvs = sorted(dup_dir.glob("*_objects/object_0_box.csv"))
+    assert len(dup_obj_csvs) == 2
+    assert dup_obj_csvs[0].read_text() != dup_obj_csvs[1].read_text()
 
     # 2. Single robot output named ``object_0_box.csv`` must NOT be overwritten by its sidecar.
     self_named = tmp_path / "single" / "object_0_box.csv"

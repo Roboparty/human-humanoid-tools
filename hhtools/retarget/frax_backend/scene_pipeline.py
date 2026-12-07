@@ -1996,21 +1996,24 @@ class FraxScenePipeline:
                 if cfg.object_convex_parts and (
                     not sdf.cavity_applied or cfg.object_convex_parts_force_hull
                 ):
-                    decomp = build_object_convex_parts(
-                        ob,
-                        st.smpl_scale,
-                        max_parts=int(cfg.object_convex_max_parts),
-                        max_planes=int(cfg.object_convex_max_planes),
-                        contact_tolerance=float(cfg.object_convex_contact_tolerance),
-                        use_coacd=True,
-                    )
-                    if decomp.source == "coacd" or cfg.object_convex_parts_force_hull:
-                        parts_ref = decomp.as_ref(
-                            pad_parts=int(cfg.object_convex_max_parts),
-                            pad_planes=int(cfg.object_convex_max_planes),
+                    from hhtools.retarget.frax_backend.convex_parts import coacd_available
+
+                    if cfg.object_convex_parts_force_hull or coacd_available():
+                        decomp = build_object_convex_parts(
+                            ob,
+                            st.smpl_scale,
+                            max_parts=int(cfg.object_convex_max_parts),
+                            max_planes=int(cfg.object_convex_max_planes),
+                            contact_tolerance=float(cfg.object_convex_contact_tolerance),
+                            use_coacd=True,
                         )
-                        static[f"object_parts_{k}"] = parts_ref
-                        use_parts = True
+                        if decomp.source == "coacd" or cfg.object_convex_parts_force_hull:
+                            parts_ref = decomp.as_ref(
+                                pad_parts=int(cfg.object_convex_max_parts),
+                                pad_planes=int(cfg.object_convex_max_planes),
+                            )
+                            static[f"object_parts_{k}"] = parts_ref
+                            use_parts = True
                 if not use_parts:
                     static[f"object_sdf_{k}"] = sdf.as_ref()
                 object_parts_refs.append(parts_ref)
@@ -2098,7 +2101,7 @@ class FraxScenePipeline:
             sole_mpc_pts = foot_sole_edge_points(
                 scene.model,
                 foot_bodies,
-                max_spacing=max(0.015, min(float(grid.dx), 0.025)),
+                max_spacing=max(0.010, min(float(grid.dx), 0.025)),
                 radius=float(cfg.sole_edge_radius),
                 max_points_per_foot=int(cfg.sole_edge_max_points_per_foot),
                 preserve_perimeter=True,
@@ -2446,10 +2449,16 @@ class FraxScenePipeline:
                 dof_f64 = jq[:, 7:].astype(np.float64)
                 dq_rate = np.abs(np.diff(dof_f64, axis=0))[:, finite_cols] * fps
                 margin_tr = lim[None, :] - dq_rate  # (T-1, D_lim); negative = exceeds v_max
-                v_gap = np.full((len(jq), int(finite_cols.sum())), np.inf, dtype=np.float64)
-                v_gap[1:] = np.minimum(v_gap[1:], margin_tr)
-                v_gap[:-1] = np.minimum(v_gap[:-1], margin_tr)
-                parts.append(v_gap)
+                n_lim = int(finite_cols.sum())
+                # Keep incoming (t-1 -> t) and outgoing (t -> t+1) transitions in separate
+                # columns so a pre-existing violation on one side cannot mask a new
+                # violation on the opposite side of frame t.
+                v_in = np.full((len(jq), n_lim), np.inf, dtype=np.float64)
+                v_out = np.full((len(jq), n_lim), np.inf, dtype=np.float64)
+                v_in[1:] = margin_tr
+                v_out[:-1] = margin_tr
+                parts.append(v_in)
+                parts.append(v_out)
             return np.concatenate(parts, axis=1)
 
         def edit_guard_gaps(jq: NDArray) -> NDArray:
@@ -2558,6 +2567,7 @@ class FraxScenePipeline:
                     "projected_frames": sm_res.projected_frames,
                     "retracted_windows": sm_res.retracted_windows,
                     "retracted_frames": sm_res.retracted_frames,
+                    "full_retraction_fallback": sm_res.full_retraction_fallback,
                     "violated_frames_after": sm_res.violated_frames_after,
                     "window_buckets_used": list(sm_res.window_buckets_used),
                 }

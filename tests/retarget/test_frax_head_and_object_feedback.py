@@ -218,18 +218,41 @@ def test_object_feedback_handoff_slow_motion_and_static_prop() -> None:
     res_carry = refine_grasped_object_poses(rp_c, rr_c, hp_c, hr_c, cm_c, fps)
     assert res_carry.max_pos_delta_m < 1e-12
 
-    # 1c. Brief 2-frame single-hand dropout inside a two-hand carry does not break continuity.
+    # 1c. Brief 2-frame single-hand dropout inside a two-hand carry does not break continuity,
+    #     AND if the released hand moves 80 mm sideways during those 2 frames it does NOT drag.
     cm_drop = np.ones((T_c, 2, 1), dtype=bool)
     cm_drop[14:16, 1, 0] = False
     hp_drop = hp_c.copy()
-    hp_drop[5:, :, 1] += 0.02
+    hp_drop[14:16, 1, 1] += 0.08  # released hand moves 80 mm sideways during dropout
     res_drop = refine_grasped_object_poses(rp_c, rr_c, hp_drop, hr_c, cm_drop, fps)
     assert res_drop.grasp_feedback_frames == T_c
-    step_14_15 = float(np.linalg.norm(res_drop.refined_pos[15, 0] - res_drop.refined_pos[14, 0]))
-    assert step_14_15 == pytest.approx(0.01, abs=1e-6)
+    assert float(np.max(np.abs(res_drop.refined_pos[:, 0, 1]))) < 1e-9
 
-    # 2. Sustained slow motion (0.04 m/s for 600 frames) AND 38 mm monotonic 30-frame slide
-    #    exceeding the default 30 mm rest_max_disp_m must NOT trigger rest_hold.
+    # 1d. 1-frame and 2-frame bimanual overlap hand-offs preserve an established 40 mm correction.
+    for ov in (1, 2):
+        cm_ov = np.zeros((T_c, 2, 1), dtype=bool)
+        cm_ov[: 12 + ov, 0, 0] = True
+        cm_ov[12:, 1, 0] = True
+        hp_ov = hp_c.copy()
+        # Start shift after the 2-frame anchor so established correction is exactly 40 mm.
+        hp_ov[2:10, :, 1] += np.linspace(0.0, 0.04, 8)[:, None]
+        hp_ov[10:, :, 1] += 0.04
+        res_ov = refine_grasped_object_poses(
+            rp_c,
+            rr_c,
+            hp_ov,
+            hr_c,
+            cm_ov,
+            fps,
+            config=ObjectFeedbackConfig(rest_hold=False, ramp_s=0.0, max_pos_correction_m=0.08),
+        )
+        assert res_ov.grasp_feedback_frames == T_c
+        # Established +40 mm correction must survive the short overlap into right-hand carry.
+        assert float(res_ov.refined_pos[11, 0, 1]) == pytest.approx(0.04, abs=1e-6)
+        assert float(res_ov.refined_pos[15, 0, 1]) == pytest.approx(0.04, abs=1e-6)
+
+    # 2. Sustained slow motion (0.04 m/s for 600 frames), 38 mm 30-frame slide, AND long
+    #    1,920-frame tracks with 31 mm translation / 0.151 rad rotation must NOT trigger rest_hold.
     slide_pos = np.zeros((30, 1, 3), dtype=np.float64)
     slide_pos[:, 0, 0] = np.linspace(0.0, 0.038, 30)
     res_slide = refine_grasped_object_poses(
@@ -243,6 +266,40 @@ def test_object_feedback_handoff_slow_motion_and_static_prop() -> None:
     )
     assert res_slide.rest_hold_frames == 0
     assert np.allclose(res_slide.refined_pos, slide_pos, atol=1e-12)
+
+    T_long = 1920
+    # Slow all-rest 1,920-frame tracks with a localized 31 mm / 0.151 rad bump peaking strictly
+    # off coarse stride indices (speed << 0.05 m/s so all 1,920 frames pass speed gate).
+    idx_l = np.arange(T_long, dtype=np.float64)
+    bump = np.exp(-0.5 * ((idx_l - 713.0) / 80.0) ** 2)
+    long_pos = np.zeros((T_long, 1, 3), dtype=np.float64)
+    long_pos[:, 0, 0] = 0.031 * bump
+    long_rot_id = np.tile(np.eye(3), (T_long, 1, 1, 1))
+    res_long_p = refine_grasped_object_poses(
+        long_pos,
+        long_rot_id,
+        np.zeros((T_long, 0, 3)),
+        np.zeros((T_long, 0, 3, 3)),
+        np.zeros((T_long, 0, 1), dtype=bool),
+        fps,
+        config=ObjectFeedbackConfig(rest_hold=True, rest_max_disp_m=0.03),
+    )
+    assert res_long_p.rest_hold_frames == 0
+
+    from scipy.spatial.transform import Rotation as _Rot
+
+    angles_long = 0.151 * bump
+    long_rot = _Rot.from_rotvec(np.column_stack([np.zeros(T_long), np.zeros(T_long), angles_long]))
+    res_long_r = refine_grasped_object_poses(
+        np.zeros((T_long, 1, 3), dtype=np.float64),
+        long_rot.as_matrix()[:, None, :, :],
+        np.zeros((T_long, 0, 3)),
+        np.zeros((T_long, 0, 3, 3)),
+        np.zeros((T_long, 0, 1), dtype=bool),
+        fps,
+        config=ObjectFeedbackConfig(rest_hold=True, rest_max_rot_rad=0.15),
+    )
+    assert res_long_r.rest_hold_frames == 0
     T_slow = 600
     slow_pos = np.zeros((T_slow, 1, 3), dtype=np.float64)
     slow_pos[:, 0, 0] = 0.04 * (np.arange(T_slow) / fps)
