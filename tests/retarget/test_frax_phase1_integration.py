@@ -40,9 +40,16 @@ def test_frax_config_profile_expansion_precedence_and_validation(tmp_path: Path)
     assert cfg_default.cbf_gain_dt_cap == 1.0
     assert frax_config_for_preset(_preset_with_yaml(tmp_path, {})) == cfg_default
 
-    # Profile expansion via from_profile and with_overrides stay 100% consistent.
+    # Profile expansion via from_profile and with_overrides stay 100% consistent in both directions.
     cfg_emr = FraxConfig.from_profile("emr")
     assert FraxConfig().with_overrides(profile="emr") == cfg_emr
+    assert cfg_emr.with_overrides(profile="legacy") == cfg_default
+    # Non-profile overrides preserve robot.yaml fields untouched.
+    preset_keep = _preset_with_yaml(tmp_path, {"regularization": 0.25, "self_collision_rows": 40})
+    cfg_keep = frax_config_for_preset(preset_keep).with_overrides(floor_margin=0.01)
+    assert cfg_keep.regularization == pytest.approx(0.25)
+    assert cfg_keep.self_collision_rows == 40
+    assert cfg_keep.floor_margin == pytest.approx(0.01)
     assert cfg_emr.profile == "emr"
     assert cfg_emr.floor_mode == "points"
     assert cfg_emr.floor_body_points is True

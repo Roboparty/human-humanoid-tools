@@ -39,7 +39,9 @@ PROFILE_EXPANSIONS: dict[str, dict[str, Any]] = {
     "legacy": {
         "floor_mode": "spheres",
         "floor_body_points": False,
+        "floor_body_rows_per_link": 4,
         "self_collision_mode": "spheres",
+        "self_collision_margin": 0.0,
         "self_collision_zero_pose_clearance": False,
         "self_collision_rows": 64,
         "cbf_gain_dt_cap": 1.0,

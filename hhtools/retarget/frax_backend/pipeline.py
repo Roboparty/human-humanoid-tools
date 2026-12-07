@@ -25,7 +25,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -1202,10 +1202,15 @@ class FraxPipeline(IKPipelineBase):
         targets = np.asarray(prepared.ik_targets, dtype=float)
         W_pos, W_rot = self._objective_weights(entries, prepared, source_format)
         pos = np.ascontiguousarray(targets[:, :, 0:3]).copy()
+        eff_prepared = prepared
         if self._foot_ground_deficit_m > 1e-3:
             # Align all target heights uniformly with the true foot-descendant sole so the
-            # floor barrier does not push feet upward against lower hip targets (leg folding).
+            # floor barrier does not push feet upward against lower hip targets (leg folding),
+            # and keep returned result.ik_targets consistent with the solved targets.
             pos[:, :, 2] += self._foot_ground_deficit_m
+            lifted = targets.copy()
+            lifted[:, :, 2] += self._foot_ground_deficit_m
+            eff_prepared = replace(prepared, ik_targets=lifted)
         frames = {
             "pos": pos,
             "rmat": _rotation_matrices(targets[:, :, 3:7]),
@@ -1215,7 +1220,7 @@ class FraxPipeline(IKPipelineBase):
         }
         return _ClipJob(
             motion=motion,
-            prepared=prepared,
+            prepared=eff_prepared,
             ik_mapping=self.ik_mapping,
             source_format=source_format,
             frames=frames,
