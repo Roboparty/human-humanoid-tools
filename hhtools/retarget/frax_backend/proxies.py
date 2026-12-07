@@ -68,6 +68,8 @@ __all__ = [
     "build_robot_geometry_proxies",
     "fit_floor_support_points",
     "fit_link_capsules",
+    "foot_sole_edge_points",
+    "sample_sole_edge_points",
 ]
 
 PROXY_SCHEMA_VERSION = 5
@@ -1579,3 +1581,200 @@ def build_robot_geometry_proxies(
                 while len(_MEMO) > _MAX_MEMO:
                     _MEMO.popitem(last=False)
         return proxies
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Dense sole perimeter/grid sampling for non-convex stair/step edges
+# ---------------------------------------------------------------------------
+
+
+def _orthonormal_plane_basis(normal: NDArray[np.float64]) -> tuple[NDArray, NDArray, NDArray]:
+    u = np.asarray(normal, dtype=np.float64).reshape(3)
+    un = float(np.linalg.norm(u))
+    u = u / un if un > 1e-12 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    ref = (
+        np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if abs(u[0]) < 0.9
+        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    )
+    e1 = ref - float(np.dot(ref, u)) * u
+    e1 = e1 / float(np.linalg.norm(e1))
+    e2 = np.cross(u, e1)
+    return e1, e2, u
+
+
+def sample_sole_edge_points(
+    vertices: NDArray[np.float64],
+    *,
+    local_up: NDArray[np.float64] = np.array([0.0, 0.0, 1.0], dtype=np.float64),
+    max_spacing: float = 0.02,
+    radius: float = 0.002,
+    sole_band_m: float = 0.015,
+    max_points: int = 32,
+) -> NDArray[np.float64]:
+    """Densely sample sole perimeter edges and interior grid with spacing ``<= max_spacing``.
+
+    Each returned point is lifted by ``radius`` along ``local_up`` from the lowest
+    sole plane so a small sphere of radius ``radius`` sits tangent to the real
+    sole surface (zero vertical offset) while preventing non-convex stair edges
+    from poking between sparse convex-hull vertices.
+    """
+    from scipy.spatial import ConvexHull, QhullError
+
+    pts = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
+    pts = pts[np.all(np.isfinite(pts), axis=1)]
+    if pts.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float64)
+    spacing = max(1e-3, float(max_spacing))
+    rad = max(0.0, float(radius))
+    cap = max(4, int(max_points))
+
+    e1, e2, up = _orthonormal_plane_basis(local_up)
+    z_proj = pts @ up
+    z_min = float(z_proj.min())
+    sole = pts[z_proj <= z_min + max(float(sole_band_m), 1e-4)]
+    if sole.shape[0] == 0:
+        sole = pts
+
+    uv = np.column_stack([sole @ e1, sole @ e2])
+    # Extract 2D perimeter polygon of the sole footprint.
+    poly_2d: NDArray[np.float64]
+    if uv.shape[0] >= 3:
+        try:
+            hull2 = ConvexHull(uv, qhull_options="QJ")
+            poly_2d = uv[hull2.vertices]
+        except QhullError:
+            lo2, hi2 = uv.min(axis=0), uv.max(axis=0)
+            poly_2d = np.array(
+                [[lo2[0], lo2[1]], [hi2[0], lo2[1]], [hi2[0], hi2[1]], [lo2[0], hi2[1]]],
+                dtype=np.float64,
+            )
+    else:
+        poly_2d = uv
+
+    # 1. Perimeter vertices first, then dense edge subdivisions (spacing <= max_spacing).
+    perimeter_pts: list[NDArray[np.float64]] = [p for p in poly_2d]
+    edge_samples: list[NDArray[np.float64]] = []
+    n_poly = len(poly_2d)
+    if n_poly >= 2:
+        for i in range(n_poly):
+            a = poly_2d[i]
+            b = poly_2d[(i + 1) % n_poly]
+            edge_len = float(np.linalg.norm(b - a))
+            n_seg = int(math.ceil(edge_len / spacing))
+            if n_seg >= 2:
+                for k in range(1, n_seg):
+                    t = float(k) / float(n_seg)
+                    edge_samples.append((1.0 - t) * a + t * b)
+
+    # 2. Interior grid points strictly inside the 2D polygon to guard middle-of-sole over risers.
+    lo2, hi2 = poly_2d.min(axis=0), poly_2d.max(axis=0)
+    span2 = hi2 - lo2
+    interior_samples: list[NDArray[np.float64]] = []
+    if n_poly >= 3 and float(span2.min()) > 0.5 * spacing:
+        nx = max(1, int(math.floor(span2[0] / spacing)))
+        ny = max(1, int(math.floor(span2[1] / spacing)))
+        xs = np.linspace(lo2[0], hi2[0], nx + 2)[1:-1]
+        ys = np.linspace(lo2[1], hi2[1], ny + 2)[1:-1]
+        # Convex polygon half-space test (CCW edges)
+        c2 = poly_2d.mean(axis=0)
+        inward_n = []
+        inward_d = []
+        for i in range(n_poly):
+            a = poly_2d[i]
+            b = poly_2d[(i + 1) % n_poly]
+            d = b - a
+            dn = float(np.linalg.norm(d))
+            if dn < 1e-9:
+                continue
+            n_edge = np.array([-d[1], d[0]], dtype=np.float64) / dn
+            if float(np.dot(n_edge, c2 - a)) < 0.0:
+                n_edge = -n_edge
+            inward_n.append(n_edge)
+            inward_d.append(float(np.dot(n_edge, a)))
+        if inward_n:
+            n_mat = np.asarray(inward_n, dtype=np.float64)
+            d_vec = np.asarray(inward_d, dtype=np.float64)
+            for gx in xs:
+                for gy in ys:
+                    p2 = np.array([gx, gy], dtype=np.float64)
+                    if np.all(n_mat @ p2 >= d_vec - 1e-6):
+                        interior_samples.append(p2)
+
+    all_2d = perimeter_pts + edge_samples + interior_samples
+    arr_2d = np.asarray(all_2d, dtype=np.float64).reshape(-1, 2)
+    _, first = np.unique(np.round(arr_2d, 6), axis=0, return_index=True)
+    arr_2d = arr_2d[np.sort(first)]
+
+    # Deterministic farthest-point cap if samples exceed max_points, keeping polygon corners first.
+    if len(arr_2d) > cap:
+        n_seed = min(len(perimeter_pts), cap)
+        chosen = list(range(n_seed))
+        rem = [i for i in range(len(arr_2d)) if i not in set(chosen)]
+        nearest = np.min(
+            np.linalg.norm(arr_2d[rem, None, :] - arr_2d[None, chosen, :], axis=-1), axis=1
+        )
+        while len(chosen) < cap and rem:
+            pick_rel = int(np.argmax(nearest))
+            pick = rem.pop(pick_rel)
+            chosen.append(pick)
+            if rem:
+                d_new = np.linalg.norm(arr_2d[rem] - arr_2d[pick], axis=-1)
+                nearest = np.minimum(np.delete(nearest, pick_rel), d_new)
+        arr_2d = arr_2d[chosen]
+
+    z_center = z_min + rad
+    return (
+        arr_2d[:, 0:1] * e1[None, :]
+        + arr_2d[:, 1:2] * e2[None, :]
+        + z_center * up[None, :]
+    )
+
+
+def foot_sole_edge_points(
+    mj_model: Any,
+    foot_links: Sequence[str],
+    *,
+    max_spacing: float = 0.02,
+    radius: float = 0.002,
+    max_points_per_foot: int = 24,
+) -> list[Any]:
+    """Sample dense sole perimeter/interior sphere points for ``foot_links`` on ``mj_model``.
+
+    Returns :class:`~hhtools.retarget.interaction_mesh.mpc_loop.RobotMpcPoint`
+    entries (semantic ``"sole_edge"``) ready for :class:`TerrainConstraint`.
+    """
+    import mujoco
+
+    from hhtools.retarget.frax_backend.collision import _body_points
+    from hhtools.retarget.interaction_mesh.mpc_loop import RobotMpcPoint
+
+    data = mujoco.MjData(mj_model)
+    mujoco.mj_forward(mj_model, data)
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    out: list[RobotMpcPoint] = []
+    seen: set[str] = set()
+    for link in foot_links:
+        bname = str(link)
+        if not bname or bname in seen:
+            continue
+        bid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, bname)
+        if bid <= 0:
+            continue
+        seen.add(bname)
+        verts = _body_points(mj_model, bname)
+        if verts.shape[0] == 0:
+            continue
+        rot = np.asarray(data.xmat[bid], dtype=np.float64).reshape(3, 3)
+        local_up = rot.T @ world_up
+        samples = sample_sole_edge_points(
+            verts,
+            local_up=local_up,
+            max_spacing=max_spacing,
+            radius=radius,
+            max_points=max_points_per_foot,
+        )
+        for pt in samples:
+            out.append(RobotMpcPoint(body_name=bname, local_offset=pt, semantic="sole_edge"))
+    return out

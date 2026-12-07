@@ -748,6 +748,8 @@ def _get_no_slip_task_cls() -> Any:
             contact_key: str = "contact_w",
             plant_key: str | None = "plant_w",
             side_indices: tuple[int, ...] | None = None,
+            terrain_key: str | None = None,
+            floor_z_key: str | None = None,
         ) -> None:
             self.robot = robot
             self.n_feet = len(feet_joint_idx)
@@ -776,6 +778,8 @@ def _get_no_slip_task_cls() -> Any:
             self.floor_z = float(floor_z)
             self.contact_key = str(contact_key)
             self.plant_key = None if plant_key is None else str(plant_key)
+            self.terrain_key = None if terrain_key is None else str(terrain_key)
+            self.floor_z_key = None if floor_z_key is None else str(floor_z_key)
             self.use_plant = self.plant_weight > 0.0
             self.num_rows = self.n_feet * (3 if self.use_plant else 2)
 
@@ -784,8 +788,40 @@ def _get_no_slip_task_cls() -> Any:
             jv, jw = self.robot._joint_jacobians(joint_tfs)
             tfs = joint_tfs[self.joint_idx]
             r = jnp.einsum("kab,kb->ka", tfs[:, :3, :3], self.points)
-            z = tfs[:, 2, 3] + r[:, 2]
+            world_pts = tfs[:, :3, 3] + r
+            z = world_pts[:, 2]
             jac = point_jacobians(jv[self.joint_idx], jw[self.joint_idx], r)
+
+            # On terrain, localize contact and soft-plant relative to local column height H(x, y).
+            use_terrain = (
+                self.terrain_key is not None
+                and isinstance(ref, Mapping)
+                and self.terrain_key in ref
+            )
+            if use_terrain:
+                terr = ref[self.terrain_key]
+                heights = jnp.asarray(terr["heights"], dtype=q.dtype)
+                origin = jnp.asarray(terr["origin"], dtype=q.dtype)
+                inv_dx = jnp.asarray(terr["inv_dx"], dtype=q.dtype)
+                base_floor = jnp.asarray(terr["floor_z"], dtype=q.dtype)
+                f_xy = (world_pts[:, :2] - origin[None, :]) * inv_dx
+                shape = jnp.asarray(heights.shape)
+                on_grid = jnp.all((f_xy >= -0.5) & (f_xy <= shape - 0.5), axis=-1)
+                idx_xy = jnp.clip(jnp.round(f_xy), 0, shape - 1).astype(jnp.int32)
+                z_support = jnp.where(on_grid, heights[idx_xy[:, 0], idx_xy[:, 1]], base_floor)
+                z_rel = z - z_support
+            else:
+                z_rel = z
+
+            use_per_foot_floor = (
+                (not use_terrain)
+                and self.floor_z_key is not None
+                and isinstance(ref, Mapping)
+                and self.floor_z_key in ref
+            )
+            floor_z_arr = (
+                jnp.asarray(ref[self.floor_z_key], dtype=q.dtype) if use_per_foot_floor else None
+            )
 
             c_xy = jnp.asarray(ref[self.contact_key], dtype=q.dtype)
             if self.plant_key is not None and isinstance(ref, Mapping) and self.plant_key in ref:
@@ -799,7 +835,7 @@ def _get_no_slip_task_cls() -> Any:
             zero2 = jnp.zeros((2,), dtype=q.dtype)
             for f, (s0, s1) in enumerate(self.slices):
                 col = self.side_indices[f]
-                z_f = z[s0:s1]
+                z_f = z_rel[s0:s1]
                 jac_f = jac[s0:s1]
                 p_k = jax.nn.softmax(-(z_f - jnp.min(z_f)) / self.sigma)
                 j_xy = jnp.einsum("k,kdv->dv", p_k, jac_f[:, :2, :])
@@ -808,18 +844,15 @@ def _get_no_slip_task_cls() -> Any:
                 v_rows.append(zero2)
                 w_rows.append(jnp.stack([w_xy, w_xy]))
                 if self.use_plant:
-                    # Use actual lowest-point clearance (z_min - floor_z) and a tight
-                    # supporting-patch Jacobian so a tilted foot already touching the
-                    # floor at z_min <= floor_z gets ZERO downward plant command and
-                    # never fights PointFloorConstraint or opposes toe-off heel lift.
+                    # Use actual lowest-point clearance above local support (H(x,y) + floor_z
+                    # on terrain, or flat floor_z) so a touching foot gets ZERO downward plant.
                     z_min_f = jnp.min(z_f)
-                    clearance = jnp.maximum(z_min_f - self.floor_z, 0.0)
+                    fz_target = floor_z_arr[col] if floor_z_arr is not None else self.floor_z
+                    clearance = jnp.maximum(z_min_f - fz_target, 0.0)
                     sigma_plant = min(self.sigma, 0.003)
                     p_plant = jax.nn.softmax(-(z_f - z_min_f) / sigma_plant)
                     j_z = jnp.einsum("k,kv->v", p_plant, jac_f[:, 2, :])[None, :]
                     v_z = jnp.array([-self.gain * clearance], dtype=q.dtype)
-                    # Smoothly turn off the plant row as clearance -> 0 so contact
-                    # release / floor CBF correction is never resisted.
                     plant_gate = jnp.clip(clearance / 0.002, 0.0, 1.0)
                     w_z = jnp.array(
                         [self.plant_weight * plant_gate * jnp.sqrt(jnp.maximum(c_z[col], 0.0))],
@@ -851,6 +884,8 @@ def make_no_slip_task(
     contact_key: str = "contact_w",
     plant_key: str | None = "plant_w",
     side_indices: tuple[int, ...] | None = None,
+    terrain_key: str | None = None,
+    floor_z_key: str | None = None,
 ) -> Any:
     """Lazily construct a ``NoSlipTask`` (contact-centroid XY + optional soft Z planting).
 
@@ -900,4 +935,6 @@ def make_no_slip_task(
         contact_key=contact_key,
         plant_key=plant_key,
         side_indices=side_indices,
+        terrain_key=terrain_key,
+        floor_z_key=floor_z_key,
     )
