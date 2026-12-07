@@ -193,10 +193,12 @@ def resolve_emr_qp_weights(
         float(abs_root_smooth) if abs_root_smooth is not None else float(rel_root_smooth) * ratio2
     )
     sca_sm = float(abs_sca_smooth) if abs_sca_smooth is not None else float(rel_sca_smooth) * ratio2
+    # Continuous-time variational scaling: integral lambda ||dv/dt||^2 dt = sum (lambda/dt)||dv||^2,
+    # referenced to 30 Hz so rel_accel_smooth gives consistent physical jerk damping across fps.
     acc_sm = (
         float(abs_accel_smooth)
         if abs_accel_smooth is not None
-        else float(rel_accel_smooth) * ratio2
+        else float(rel_accel_smooth) * ratio2 * (safe_gain / 30.0)
     )
 
     for name, val in (
