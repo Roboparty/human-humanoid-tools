@@ -278,16 +278,26 @@ def _get_capped_constraint_cls() -> Any:
     import jax.numpy as jnp
     from frax.ik import InequalityConstraint
 
-    @jax.tree_util.register_static
+    @jax.tree_util.register_pytree_node_class
     class _CappedGainConstraint(InequalityConstraint):
         def __init__(self, wrapped: Any, fixed_dt: float | None, cap_eta: float) -> None:
+            raw_gain_attr = getattr(wrapped, "gain", None)
+            if raw_gain_attr is None:
+                raise ValueError(
+                    f"make_capped_gain_constraint requires {type(wrapped).__name__} "
+                    "to expose a positive scalar .gain attribute"
+                )
+            raw_gain = float(raw_gain_attr)
+            if not math.isfinite(raw_gain) or raw_gain <= 0.0:
+                raise ValueError(
+                    f"inner constraint gain must be positive and finite, got {raw_gain_attr!r}"
+                )
             self.inner = wrapped
             self.robot = wrapped.robot
             self.num_rows = wrapped.num_rows
             self.fixed_dt = fixed_dt
             self.cap_eta = cap_eta
-            raw_gain = float(getattr(wrapped, "gain", 1.0))
-            self.inner_gain = max(raw_gain, 1e-12)
+            self.inner_gain = raw_gain
             # Informational effective static gain; frax.ik.DiffIKSolver calls rows() directly
             # and never multiplies by .gain, so scaling happens in exactly one place (rows()).
             self.gain = (
@@ -295,6 +305,14 @@ def _get_capped_constraint_cls() -> Any:
                 if fixed_dt is not None
                 else self.inner_gain
             )
+
+        def tree_flatten(self):
+            return (self.inner,), (self.fixed_dt, self.cap_eta)
+
+        @classmethod
+        def tree_unflatten(cls, aux_data, children):
+            fixed_dt, cap_eta = aux_data
+            return cls(children[0], fixed_dt, cap_eta)
 
         @property
         def penalty(self) -> Any:
@@ -324,7 +342,9 @@ def _get_capped_constraint_cls() -> Any:
                 step_dt = jnp.asarray(self.fixed_dt, dtype=h.dtype)
             if step_dt is None:
                 return g, h
-            scale = jnp.minimum(1.0, self.cap_eta / (self.inner_gain * step_dt))
+            # Clamp step_dt > 0 so noisy/negative streaming timestamps can never invert h.
+            safe_dt = jnp.maximum(step_dt, jnp.asarray(1e-12, dtype=h.dtype))
+            scale = jnp.minimum(1.0, self.cap_eta / (self.inner_gain * safe_dt))
             return g, h * scale
 
     _CAPPED_CONSTRAINT_CLS = _CappedGainConstraint

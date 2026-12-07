@@ -239,10 +239,21 @@ def test_invariant3_semantic_b_and_capped_gain_constraint(frax_two_link):
         np.asarray(h_tighter), np.asarray(h_raw) * (12.0 / 120.0), rtol=1e-12
     )
 
-    # Dynamic-only wrapper (dt=None) uses ref["dt"] directly.
+    # Dynamic-only wrapper (dt=None) uses ref["dt"] directly and clamps negative dt safely.
     capped_dyn = make_capped_gain_constraint(raw, dt=None, max_gain_dt=0.8)
     _, h_dyn = capped_dyn.rows(q, {"dt": jnp.asarray(1.0 / 60.0, dtype=jnp.float64)})
     np.testing.assert_allclose(np.asarray(h_dyn), np.asarray(h_raw) * (48.0 / 120.0), rtol=1e-12)
+    _, h_neg = capped_dyn.rows(q, {"dt": jnp.asarray(-0.05, dtype=jnp.float64)})
+    np.testing.assert_allclose(np.asarray(h_neg), np.asarray(h_raw), rtol=1e-12)
+
+    # Missing .gain attribute is rejected explicitly (never silently falls back to 1.0).
+    class _NoGain:
+        robot = frax_two_link
+        num_rows = 1
+        penalty = 1e6
+
+    with pytest.raises(ValueError, match="gain"):
+        make_capped_gain_constraint(_NoGain(), dt=1.0 / 30.0)
 
     # Consistent ratio scaling across all parameters when reference_scale != 1.0.
     w_ref = resolve_emr_qp_weights(

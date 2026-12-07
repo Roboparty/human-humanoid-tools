@@ -150,6 +150,10 @@ def _validate_profile(profile: str) -> FraxProfileName:
     return key  # type: ignore[return-value]
 
 
+#: Optional FraxConfig fields for which an explicit ``None`` override is meaningful.
+_NULLABLE_OVERRIDE_KEYS: frozenset[str] = frozenset({"midpoint_weight"})
+
+
 def resolve_profile_settings(
     *,
     yaml_block: Mapping[str, Any] | None = None,
@@ -162,12 +166,22 @@ def resolve_profile_settings(
     the ``"profile"`` key itself (it is returned explicitly) and contains every
     expanded field ready to feed into :class:`~hhtools.retarget.frax_backend.config.FraxConfig`.
     """
-    yaml_map = dict(yaml_block or {})
+    yaml_map = {
+        k: v
+        for k, v in (yaml_block or {}).items()
+        if v is not None or k in _NULLABLE_OVERRIDE_KEYS
+    }
     override_map = {
-        k: v for k, v in (overrides or {}).items() if v is not None or k == "midpoint_weight"
+        k: v
+        for k, v in (overrides or {}).items()
+        if v is not None or k in _NULLABLE_OVERRIDE_KEYS
     }
 
-    raw_profile = override_map.get("profile", yaml_map.get("profile", default_profile))
+    raw_profile = override_map.get("profile")
+    if raw_profile is None:
+        raw_profile = yaml_map.get("profile")
+    if raw_profile is None:
+        raw_profile = default_profile
     profile = _validate_profile(raw_profile)
 
     merged: dict[str, Any] = dict(PROFILE_EXPANSIONS["legacy"])

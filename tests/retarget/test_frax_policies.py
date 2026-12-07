@@ -45,6 +45,19 @@ def test_profile_precedence_cli_over_yaml_over_profile_over_legacy():
     assert vals["self_collision_rows"] == 56
     assert vals["floor_margin"] == pytest.approx(0.002)
 
+    # None values in yaml_block fall back cleanly instead of clobbering profile presets.
+    profile, vals = resolve_profile_settings(
+        yaml_block={"profile": None, "floor_mode": None, "midpoint_weight": None},
+        overrides={"profile": "emr"},
+    )
+    assert profile == "emr"
+    assert vals["floor_mode"] == "points"
+    assert vals["midpoint_weight"] is None
+
+    profile_def, vals_def = resolve_profile_settings(yaml_block={"profile": None})
+    assert profile_def == "legacy"
+    assert vals_def["floor_mode"] == "spheres"
+
     with pytest.raises(ValueError, match="unknown FRAX profile"):
         resolve_profile_settings(overrides={"profile": "nonexistent"})
 

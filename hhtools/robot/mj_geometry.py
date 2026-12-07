@@ -88,6 +88,8 @@ def mj_geom_surface_points(mj_model: Any, gid: int) -> NDArray[np.float64]:
 
     if gtype == int(mujoco.mjtGeom.mjGEOM_MESH):
         mid = int(mj_model.geom_dataid[gid])
+        if mid < 0:
+            return np.zeros((0, 3), dtype=np.float64)
         start = int(mj_model.mesh_vertadr[mid])
         count = int(mj_model.mesh_vertnum[mid])
         local = np.asarray(mj_model.mesh_vert[start : start + count], dtype=np.float64)
@@ -137,7 +139,10 @@ def urdf_link_to_mj_body(
     """Map every URDF link name to ``(mj_body_id, T_body_link)`` (handles fixed-joint merging)."""
     import mujoco
 
-    has_free = mj_model.njnt > 0 and int(mj_model.jnt_type[0]) == int(mujoco.mjtJoint.mjJNT_FREE)
+    has_free = any(
+        int(mj_model.jnt_type[j]) == int(mujoco.mjtJoint.mjJNT_FREE)
+        for j in range(int(mj_model.njnt))
+    )
     out: dict[str, tuple[int, NDArray[np.float64]]] = {}
     for bid in range(mj_model.nbody):
         name = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, bid)

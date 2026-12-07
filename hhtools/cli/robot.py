@@ -657,20 +657,37 @@ def frax_collision(
     )
 
     robot = load_robot(preset)
-    spec = collision_spec_for_robot(robot)
+    base_spec = collision_spec_for_robot(robot)
     if emr:
+        from dataclasses import replace
+
         from hhtools.retarget.frax_backend.proxies import build_robot_geometry_proxies
 
         proxies = build_robot_geometry_proxies(robot)
         merged_pts: dict[str, list[tuple[float, float, float]]] = {}
         for src in (proxies.foot_floor_points, proxies.body_floor_points):
             for link, arr in src.items():
-                merged_pts[link] = [(float(p[0]), float(p[1]), float(p[2])) for p in arr]
-        spec.floor_points = merged_pts
-        spec.capsules = {
-            link: [(c.p0, c.p1, c.radius) for c in caps] for link, caps in proxies.capsules.items()
-        }
-        spec.exclude_pairs = list(proxies.exclude_pairs)
+                pts_tuples = [(float(p[0]), float(p[1]), float(p[2])) for p in arr]
+                merged_pts.setdefault(link, []).extend(pts_tuples)
+        spec = replace(
+            base_spec,
+            floor_points=merged_pts,
+            capsules={
+                link: [
+                    (
+                        (float(c.p0[0]), float(c.p0[1]), float(c.p0[2])),
+                        (float(c.p1[0]), float(c.p1[1]), float(c.p1[2])),
+                        float(c.radius),
+                    )
+                    for c in caps
+                ]
+                for link, caps in proxies.capsules.items()
+            },
+            exclude_pairs=list(proxies.exclude_pairs),
+            source=f"{base_spec.source}+emr-proxies",
+        )
+    else:
+        spec = base_spec
     text = dump_collision_spec(spec)
     if out is None:
         typer.echo(text, nl=False)
