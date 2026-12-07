@@ -359,8 +359,27 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
     )
     res_flight_sph = pipe_sph.run(flight_65_motion)
     assert res_flight_sph.meta["frax"]["has_credible_foot_stance"] is False
+    assert res_flight_sph.meta.get("flight_preserved") is True
+    assert not res_ground.meta.get("flight_preserved")
     assert float(res_flight_sph.meta.get("clip_floor_snap_m", 0.0)) == pytest.approx(0.0, abs=1e-6)
     assert float(np.mean(res_flight_sph.joint_q[:, 2])) > 1.35
+
+    # Astra R4 P1: export (bake_export_root_z) & playback (constant_playback_mesh_z_lift /
+    # serialize_robot_trajectory) MUST honor flight_preserved with zero downward shift!
+    from hhtools.io.export_bundle import bake_export_root_z
+    from hhtools.io.scene_serialize import (
+        constant_playback_mesh_z_lift,
+        serialize_robot_trajectory,
+    )
+
+    baked_q_h2r, lift_h2r = bake_export_root_z(
+        toy_vis, res_flight_sph, source_motion=flight_65_motion
+    )
+    assert lift_h2r == pytest.approx(0.0, abs=1e-9)
+    assert np.array_equal(baked_q_h2r, res_flight_sph.joint_q)
+    assert constant_playback_mesh_z_lift(toy_vis, res_flight_sph) == pytest.approx(0.0, abs=1e-9)
+    pb_h2r = serialize_robot_trajectory(toy_vis, res_flight_sph)
+    assert all(f["mesh_z_lift"] == pytest.approx(0.0, abs=1e-9) for f in pb_h2r["frames"])
 
     # Underground pose with no credible stance MUST still be lifted upward (delta < 0 allowed!).
     jq_under = res_flight_sph.joint_q[:4].copy()
@@ -379,7 +398,7 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
 
     # (c) Tall-sole R2R source (d_src=0.16 m) detects stance grounded & rejects +0.12 m hover.
     r2r_pipe = FraxPipeline(
-        toy,
+        toy_vis,
         scaler_config=scaler_cfg,
         pipeline_config=pipe_cfg,
         frax_config=emr_cfg,
@@ -400,6 +419,7 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
     )
     res_tall_g = r2r_pipe.run(tall_grounded)
     assert res_tall_g.meta["frax"]["has_credible_foot_stance"] is True
+    assert not res_tall_g.meta.get("flight_preserved")
     tall_air_pos = tall_pos.copy()
     tall_air_pos[:, :, 2] += 0.12  # hover 12 cm above declared floor (ankles at 0.28 m)
     tall_air = Motion(
@@ -415,6 +435,13 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
     )
     res_tall_air = r2r_pipe.run(tall_air)
     assert res_tall_air.meta["frax"]["has_credible_foot_stance"] is False
+    assert res_tall_air.meta.get("flight_preserved") is True
+    baked_q_r2r, lift_r2r = bake_export_root_z(toy_vis, res_tall_air, source_motion=tall_air)
+    assert lift_r2r == pytest.approx(0.0, abs=1e-9)
+    assert np.array_equal(baked_q_r2r, res_tall_air.joint_q)
+    assert constant_playback_mesh_z_lift(toy_vis, res_tall_air) == pytest.approx(0.0, abs=1e-9)
+    pb_r2r = serialize_robot_trajectory(toy_vis, res_tall_air)
+    assert all(f["mesh_z_lift"] == pytest.approx(0.0, abs=1e-9) for f in pb_r2r["frames"])
 
     # 1c. Single NaN ankle sample inside a stationary stance does not freeze clip (Astra R2 P1-1).
     nan_ank_pos = motion_walk.positions.copy()

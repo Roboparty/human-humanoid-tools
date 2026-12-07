@@ -47,6 +47,13 @@ SOURCE_FLOOR_META_KEY = "source_floor_z_world"
 #: mesh soles were already planted on ``z = 0`` by the solver's clip-floor snap.
 SOLE_GROUNDED_META_KEY = "sole_grounded"
 
+#: ``RetargetedMotion.meta`` flag marking outputs where stance detection
+#: explicitly verified no credible foot stance (genuine airborne/flight clips)
+#: so the solver intentionally preserved absolute world Z rather than snapping
+#: feet to ``z = 0``.  Export and playback paths honor this flag by skipping
+#: downward sole-grounding lifts.
+FLIGHT_PRESERVED_META_KEY = "flight_preserved"
+
 #: ``Motion.meta`` key storing the source robot's rest sole depth below its
 #: ankle link origin (metres) so R2R solvers share one consistent ``d_src``.
 R2R_SOURCE_SOLE_THICKNESS_META_KEY = "robot_to_robot_source_sole_thickness_m"
@@ -421,6 +428,7 @@ def resolve_r2r_scene_scale(
 
 
 __all__ = [
+    "FLIGHT_PRESERVED_META_KEY",
     "R2R_SOURCE_REST_LEG_HEIGHT_META_KEY",
     "R2R_SOURCE_SOLE_THICKNESS_META_KEY",
     "SOLE_GROUNDED_META_KEY",

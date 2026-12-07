@@ -1665,11 +1665,14 @@ def _mark_r2r_sole_grounded(
     ):
         return retargeted
     q_arr = np.asarray(q)
+    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY
+
     if (
         q_arr.ndim != 2
         or q_arr.shape[0] == 0
         or meta.get("terrain_grounded")
         or meta.get("objects_grounded")
+        or meta.get(FLIGHT_PRESERVED_META_KEY)
         or meta.get("clip_floor_snap_applied") is not True
     ):
         return retargeted

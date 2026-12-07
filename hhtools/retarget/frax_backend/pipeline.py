@@ -1712,6 +1712,13 @@ class FraxPipeline(IKPipelineBase):
         )
         meta.pop("ik_iterations", None)
         meta["frax"] = self.frax_summary()
+        if (
+            self.frax_config.stance_contact
+            and self._last_stats.get("has_credible_foot_stance") is False
+        ):
+            from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY
+
+            meta[FLIGHT_PRESERVED_META_KEY] = True
         return meta
 
     def frax_summary(self) -> dict[str, object]:

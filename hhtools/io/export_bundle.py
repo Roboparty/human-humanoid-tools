@@ -201,13 +201,17 @@ def _bake_export_joint_q(
     and re-aligning against a yellow overlay joint would shift the robot off the floor,
     above the exported terrain, or away from the object it holds.
     """
-    from hhtools.core.grounding import SOLE_GROUNDED_META_KEY
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+    )
     from hhtools.io.scene_serialize import bake_playback_mesh_z_lift_into_joint_q
 
     grounded = (
         meta.get("terrain_grounded")
         or meta.get("objects_grounded")
         or meta.get(SOLE_GROUNDED_META_KEY)
+        or meta.get(FLIGHT_PRESERVED_META_KEY)
     )
     if model is None or not hasattr(model, "trimesh_scene") or grounded:
         return np.asarray(joint_q, dtype=np.float32), 0.0
