@@ -32,12 +32,12 @@ def _setup_toy(tmp_path):
 
 def test_semantic_b_multistep_enforces_net_frame_velocity_and_root_caps(tmp_path):
     """Under Semantic B (K=2), net per-frame joint delta & root angular speed stay <= caps."""
+    _toy, model = _setup_toy(tmp_path)
     import jax.numpy as jnp
     from frax.ik import FrameTask, JointLimits
 
     from hhtools.retarget.frax_backend.pipeline import _RootAngularSpeedLimit
 
-    _toy, model = _setup_toy(tmp_path)
     robot = model.robot
     fps = 30.0
     dt = 1.0 / fps
@@ -131,12 +131,12 @@ def test_semantic_b_multistep_enforces_net_frame_velocity_and_root_caps(tmp_path
 
 def test_sca_chain_locality_and_fps_invariant_decay(tmp_path):
     """SCA triggers ONLY on colliding chain DOFs (not other limbs/base) and decays at 0.85/30Hz."""
+    _toy, model = _setup_toy(tmp_path)
     import jax.numpy as jnp
     from frax.ik import FrameTask
 
     from hhtools.retarget.frax_backend.constraints import CapsuleSelfCollision
 
-    _toy, model = _setup_toy(tmp_path)
     robot = model.robot
 
     # Put one capsule on left_forearm_link (y=+0.20 at q=0) and one on torso (y=0).
@@ -219,10 +219,10 @@ def test_sca_chain_locality_and_fps_invariant_decay(tmp_path):
 
 def test_nan_injection_rolls_back_safely_and_recovers_without_poisoning_scan(tmp_path):
     """Injecting NaN into frame t rolls back cleanly (q[t]==q[t-1]) and recovers on frame t+1."""
+    _toy, model = _setup_toy(tmp_path)
     import jax.numpy as jnp
     from frax.ik import FrameTask, JointLimits
 
-    _toy, model = _setup_toy(tmp_path)
     robot = model.robot
     fps = 30.0
     dt = 1.0 / fps
@@ -282,10 +282,10 @@ def test_nan_injection_rolls_back_safely_and_recovers_without_poisoning_scan(tmp
 
 def test_accel_smooth_fps_consistency_scale_invariance_and_offline_vmap(tmp_path):
     """30/60/120 Hz consistency, alpha weight scale invariance, and OfflineRetargeter batching."""
+    _toy, model = _setup_toy(tmp_path)
     import jax.numpy as jnp
     from frax.ik import FrameTask, OfflineRetargeter
 
-    _toy, model = _setup_toy(tmp_path)
     robot = model.robot
     pelvis_j = robot.nv_floating - 1
     lhand_j, _ = model.link_frame("left_hand_link")
@@ -312,8 +312,14 @@ def test_accel_smooth_fps_consistency_scale_invariance_and_offline_vmap(tmp_path
             rel_sca_smooth=0.2,
             rel_accel_smooth=0.15,
         )
+        assert resolved.root_smooth_weight == pytest.approx(
+            0.05 * (resolved.task_scale / resolved.reference_scale) ** 2 * (fps / 30.0)
+        )
+        assert resolved.sca_smooth_weight == pytest.approx(
+            0.2 * (resolved.task_scale / resolved.reference_scale) ** 2 * (fps / 30.0) ** 2
+        )
         assert resolved.accel_weight == pytest.approx(
-            0.15 * (resolved.task_scale / resolved.reference_scale) ** 2 * (fps / 30.0)
+            0.15 * (resolved.task_scale / resolved.reference_scale) ** 2 * (fps / 30.0) ** 2
         )
         task = FrameTask(
             robot, [pelvis_j, lhand_j], gain_pos=fps, weight_pos=w_pos, pos_key="pos", rot_key=None
@@ -341,11 +347,15 @@ def test_accel_smooth_fps_consistency_scale_invariance_and_offline_vmap(tmp_path
     assert np.max(np.abs(q_lo - q_1)) < 1e-7
     assert np.max(np.abs(q_hi - q_1)) < 1e-7
 
-    # 2. 30 / 60 / 120 Hz consistency at the same physical timestamps!
+    # 2. 30 / 60 / 120 Hz physical consistency on BOTH root AND actuated joints!
     q_60, _, _ = _run_at_fps(60.0)
     q_120, _, _ = _run_at_fps(120.0)
-    assert np.max(np.abs(q_60[::2, :3] - q_1[:, :3])) < 0.015  # < 15 mm across 2x fps
-    assert np.max(np.abs(q_120[::4, :3] - q_1[:, :3])) < 0.020  # < 20 mm across 4x fps
+    assert np.max(np.abs(q_60[::2, :3] - q_1[:, :3])) < 0.008  # < 8 mm across 2x fps
+    assert np.max(np.abs(q_120[::4, :3] - q_1[:, :3])) < 0.012  # < 12 mm across 4x fps
+    # Actuated joints also stay consistent across 30 / 60 / 120 Hz!
+    act0 = robot.nq_floating
+    assert np.max(np.abs(q_60[::2, act0:] - q_1[:, act0:])) < 0.05
+    assert np.max(np.abs(q_120[::4, act0:] - q_1[:, act0:])) < 0.08
 
     # 3. OfflineRetargeter (device_vmap + bucket padding + truncation) works with SmoothState!
     clip_a = {k: np.asarray(v) for k, v in frames_30.items()}
@@ -357,3 +367,125 @@ def test_accel_smooth_fps_consistency_scale_invariance_and_offline_vmap(tmp_path
     assert qs[1].shape == (10, robot.nq)
     assert np.max(np.abs(qs[0] - q_1)) < 1e-10
     assert np.max(np.abs(qs[1] - q_1[:10])) < 1e-10
+
+
+def test_late_substep_failure_rolls_back_whole_frame_atomically_and_preserves_state(tmp_path):
+    """Astra P1-6 & Opus P2-4: NaN on substep 2 reverts whole frame & keeps v_prev/act intact."""
+    _toy, model = _setup_toy(tmp_path)
+    import jax.numpy as jnp
+    from frax.ik import FrameTask
+
+    robot = model.robot
+    pelvis_j = robot.nv_floating - 1
+    q_def = np.asarray(robot.default_configuration, dtype=np.float64)
+    tfs0 = np.asarray(robot.joint_to_world_transforms(jnp.asarray(q_def)))
+    p0 = tfs0[pelvis_j, :3, 3]
+    fps = 30.0
+    dt = 1.0 / fps
+
+    task = FrameTask(
+        robot, [pelvis_j], gain_pos=fps, weight_pos=np.array([5.0]), pos_key="pos", rot_key=None
+    )
+    base_solver = make_accel_smooth_solver(
+        robot,
+        [task],
+        regularization=0.05,
+        root_smooth_weight=0.05,
+        sca_smooth_weight=0.1,
+        accel_weight=0.1,
+    )
+
+    # Wrap solver.solve to inject NaN strictly on substep 2 (when q[0] > p0[0] + 0.01).
+    class _FailSubstep2Solver:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def solve(self, q, ref, ws):
+            v, ws_out, info = self._inner.solve(q, ref, ws)
+            poison = ref.get("poison_second", False) & (q[0] > p0[0] + 0.01)
+            v_bad = jnp.where(poison, jnp.full_like(v, jnp.nan), v)
+            return v_bad, ws_out, info
+
+    wrapped = _FailSubstep2Solver(base_solver)
+
+    for use_smooth in (False, True):
+        if use_smooth:
+            ret = make_accel_smooth_retargeter(
+                wrapped, lambda f: f, lambda _f: jnp.asarray(q_def), steps_per_frame=2
+            )
+        else:
+            ret = make_multi_step_retargeter(
+                wrapped, lambda f: f, lambda _f: jnp.asarray(q_def), steps_per_frame=2
+            )
+
+        f0 = {
+            "pos": jnp.asarray(p0[None]),
+            "root_vel_ref": jnp.zeros(3),
+            "poison_second": jnp.asarray(False),
+        }
+        st0, _ = ret.init(f0)
+        # Seed non-zero v_prev and act on smooth retargeter to verify rollback preserves them!
+        if use_smooth:
+            v_seed = jnp.full((robot.nv,), 0.42, dtype=jnp.float64)
+            act_seed = jnp.zeros((robot.nv,), dtype=jnp.float64).at[robot.nv_floating].set(0.75)
+            st0 = st0._replace(v_prev=v_seed, act=act_seed)
+
+        # Frame 1: target shifted +0.10m in X -> substep 1 advances past p0+0.01, substep 2 NaNs!
+        f1 = {
+            "pos": jnp.asarray((p0 + np.array([0.10, 0.0, 0.0]))[None]),
+            "root_vel_ref": jnp.array([3.0, 0.0, 0.0]),
+            "poison_second": jnp.asarray(True),
+        }
+        st1, info1 = ret.step(st0, f1, dt)
+        assert int(info1.nonfinite_fallback) == 1
+        # Whole frame MUST roll back atomically to st0.q (NO partial substep-1 advance!).
+        assert np.allclose(np.asarray(st1.q), np.asarray(st0.q), atol=1e-12)
+        # Warm start reset cleanly to zero.
+        for arr in st1.qp_warm_start:
+            assert np.all(np.asarray(arr) == 0.0)
+        if use_smooth:
+            # v_prev and act MUST be preserved (not zeroed or corrupted!).
+            assert np.allclose(np.asarray(st1.v_prev), np.asarray(v_seed), atol=1e-12)
+            assert np.allclose(np.asarray(st1.act), np.asarray(act_seed), atol=1e-12)
+
+        # Frame 2 (clean): advances cleanly to target!
+        f2 = {
+            "pos": jnp.asarray((p0 + np.array([0.10, 0.0, 0.0]))[None]),
+            "root_vel_ref": jnp.array([3.0, 0.0, 0.0]),
+            "poison_second": jnp.asarray(False),
+        }
+        st2, info2 = ret.step(st1, f2, dt)
+        assert int(info2.nonfinite_fallback) == 0
+        assert float(st2.q[0]) > float(st0.q[0]) + 0.05
+
+
+def test_init_fallback_diagnostics_on_single_frame_clip(tmp_path):
+    """Astra P1-7: nonfinite init guess on a 1-frame clip reports init_fb == 1."""
+    _toy, model = _setup_toy(tmp_path)
+    import jax.numpy as jnp
+    from frax.ik import FrameTask
+
+    robot = model.robot
+    pelvis_j = robot.nv_floating - 1
+    q_def = np.asarray(robot.default_configuration, dtype=np.float64)
+    p0 = np.asarray(robot.joint_to_world_transforms(jnp.asarray(q_def))[pelvis_j, :3, 3])
+
+    task = FrameTask(
+        robot, [pelvis_j], gain_pos=30.0, weight_pos=np.array([5.0]), pos_key="pos", rot_key=None
+    )
+    solver = make_accel_smooth_solver(robot, [task], regularization=0.1, accel_weight=0.1)
+    ret = make_accel_smooth_retargeter(
+        solver,
+        lambda f: f,
+        lambda _f: jnp.full_like(jnp.asarray(q_def), jnp.nan),
+        steps_per_frame=2,
+    )
+    frames = {"pos": jnp.asarray(p0[None, None]), "root_vel_ref": jnp.zeros((1, 3))}
+    q_all, infos, _iters, init_fb, _init_ov = ret.retarget_clip_with_diagnostics(frames, 1.0 / 30.0)
+    assert q_all.shape == (1, robot.nq)
+    assert np.all(np.isfinite(np.asarray(q_all)))
+    assert int(init_fb) == 1
+    assert infos.nonfinite_fallback.shape == (0,)
