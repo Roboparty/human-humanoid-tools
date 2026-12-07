@@ -220,10 +220,14 @@ def _parse_floor_points(raw: Any, where: str) -> dict[str, list[tuple[float, flo
         raise ValueError(f"{where}: floor_points must map link names to [x, y, z] lists")
     out: dict[str, list[tuple[float, float, float]]] = {}
     for link, items in raw.items():
+        if items is not None and not isinstance(items, list | tuple):
+            raise ValueError(f"{where}: {link}: floor_points entries must be a list of [x, y, z]")
         pts: list[tuple[float, float, float]] = []
         for item in items or []:
+            if not isinstance(item, list | tuple) or len(item) != 3:
+                raise ValueError(f"{where}: {link}: invalid floor point {item!r}")
             coords = [float(x) for x in item]
-            if len(coords) != 3 or not all(math.isfinite(c) for c in coords):
+            if not all(math.isfinite(c) for c in coords):
                 raise ValueError(f"{where}: {link}: invalid floor point {item!r}")
             pts.append((coords[0], coords[1], coords[2]))
         if pts:
@@ -238,10 +242,14 @@ def _parse_capsules(raw: Any, where: str) -> dict[str, list[CapsuleEntry]]:
         raise ValueError(f"{where}: capsules must map link names to capsule lists")
     out: dict[str, list[CapsuleEntry]] = {}
     for link, items in raw.items():
+        if items is not None and not isinstance(items, list | tuple):
+            raise ValueError(f"{where}: {link}: capsules entries must be a list")
         caps: list[CapsuleEntry] = []
         for item in items or []:
             if not isinstance(item, dict) or not {"p0", "p1", "radius"} <= set(item):
                 raise ValueError(f"{where}: {link}: each capsule needs 'p0', 'p1', and 'radius'")
+            if not isinstance(item["p0"], list | tuple) or not isinstance(item["p1"], list | tuple):
+                raise ValueError(f"{where}: {link}: invalid capsule endpoints {item!r}")
             p0 = [float(x) for x in item["p0"]]
             p1 = [float(x) for x in item["p1"]]
             radius = float(item["radius"])

@@ -397,3 +397,39 @@ def test_foot_descendant_ground_deficit_handles_lower_descendant_and_virtual_con
     # Case 3: legacy spheres floor mode returns 0.0.
     assert _foot_descendant_ground_deficit_m(urdf_robot, model_with_mesh, FraxConfig()) == 0.0
 
+
+def test_config_and_collision_input_validation(tmp_path: Path):
+    # Boolean values must not silently coerce to integer config counts.
+    with pytest.raises(ValueError, match="floor_body_rows_per_link"):
+        FraxConfig(floor_body_rows_per_link=True)
+    with pytest.raises(ValueError, match="self_collision_rows"):
+        frax_config_for_preset(_preset_with_yaml(tmp_path, {"self_collision_rows": True}))
+
+    # String coordinates like "123" must be rejected by collision YAML parser.
+    bad_yaml = tmp_path / "bad_coll.yaml"
+    bad_yaml.write_text('collision_spheres: {}\nfloor_points:\n  left_foot: ["123"]\n')
+    with pytest.raises(ValueError, match="invalid floor point"):
+        load_collision_spec(bad_yaml)
+
+    # Newly added YAML capsules get paired cleanly with existing links.
+    from hhtools.retarget.frax_backend.pipeline import _apply_yaml_proxy_overrides
+    from hhtools.retarget.frax_backend.proxies import CapsuleSpec, RobotGeometryProxies
+
+    base_p = RobotGeometryProxies(
+        robot_name="bot",
+        content_hash="abc",
+        foot_links=(),
+        foot_floor_points={},
+        body_floor_points={},
+        capsules={"a": (CapsuleSpec((0.0, 0.0, 0.0), (0.0, 0.0, 0.1), 0.03),)},
+        capsule_pairs=(),
+        exclude_pairs=(),
+    )
+    override_spec = CollisionSpec(
+        spheres={},
+        capsules={"b": [((0.0, 0.0, 0.0), (0.0, 0.0, 0.1), 0.03)]},
+    )
+    merged = _apply_yaml_proxy_overrides(base_p, override_spec)
+    assert ("a", "b") in merged.capsule_pairs
+
+

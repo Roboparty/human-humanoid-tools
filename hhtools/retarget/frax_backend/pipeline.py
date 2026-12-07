@@ -254,7 +254,8 @@ class _BoundedExecutableDict(OrderedDict):
         super().__init__()
         self._limit_fn = limit_fn
         limit = map_limit()
-        self._map_budget = max((limit if limit is not None else 65_530) - MAP_RESERVE, MAP_RESERVE)
+        raw_limit = limit if limit is not None else 65_530
+        self._map_budget = max(raw_limit - MAP_RESERVE, min(MAP_RESERVE, raw_limit // 2))
 
     def __getitem__(self, key):
         val = super().__getitem__(key)
@@ -311,13 +312,36 @@ def _apply_yaml_proxy_overrides(
             body_pts.pop(link, None)
         else:
             body_pts[link] = arr
+    orig_cap_links = set(proxies.capsules)
     capsules = dict(proxies.capsules)
     for link, caps in spec.capsules.items():
         capsules[link] = tuple(CapsuleSpec(p0=p0, p1=p1, radius=r) for p0, p1, r in caps)
-    excluded = set(proxies.exclude_pairs) | {
+    excluded = {(a, b) if a < b else (b, a) for a, b in proxies.exclude_pairs} | {
         (a, b) if a < b else (b, a) for a, b in spec.exclude_pairs
     }
-    kept = tuple(p for p in proxies.capsule_pairs if p not in excluded)
+    base_pairs = {
+        (a, b) if a < b else (b, a)
+        for a, b in proxies.capsule_pairs
+        if a in capsules and b in capsules
+    }
+    new_cap_links = set(capsules) - orig_cap_links
+    if new_cap_links:
+        if spec.self_collision_pairs:
+            for a, b in spec.self_collision_pairs:
+                if (
+                    a != b
+                    and a in capsules
+                    and b in capsules
+                    and (a in new_cap_links or b in new_cap_links)
+                ):
+                    base_pairs.add((a, b) if a < b else (b, a))
+        else:
+            all_cap_links = sorted(capsules)
+            for nl in sorted(new_cap_links):
+                for other in all_cap_links:
+                    if other != nl:
+                        base_pairs.add((nl, other) if nl < other else (other, nl))
+    kept = tuple(sorted(p for p in base_pairs if p not in excluded))
     override_sig = hashlib.sha256(repr(spec.signature()).encode("utf-8")).hexdigest()[:12]
     return RobotGeometryProxies(
         robot_name=proxies.robot_name,
@@ -398,7 +422,7 @@ class _Solver:
             fn = self.compiled.get(key)
             if fn is not None:
                 return fn, 0.0
-            self.compiled.make_room()
+            self.compiled.make_room(reserve=1)
             start = time.perf_counter()
             fn = self.single.lower(frames).compile()
             elapsed = time.perf_counter() - start
@@ -649,7 +673,8 @@ def _build_solver(
                     gain=gain,
                     margin=float(config.floor_margin),
                 )
-                overflow_constraints.append(pfloor)
+                if pfloor.max_rows is not None:
+                    overflow_constraints.append(pfloor)
                 constraints.append(_maybe_cap(pfloor))
                 names.append("floor_points")
             if config.floor_body_points:
@@ -675,8 +700,13 @@ def _build_solver(
                     )
                     constraints.append(_maybe_cap(bfloor))
                     names.append("floor_body_points")
-            elif model.has_collision and model.floor_sphere_idxs:
-                # Non-foot links fall back to spheres when floor_body_points is off.
+            if (
+                (not config.floor_body_points or not foot_pts_list)
+                and model.has_collision
+                and model.floor_sphere_idxs
+            ):
+                # Cover links without point proxies (e.g. non-foot links when floor_body_points
+                # is off, or feet when a URDF had no foot point proxies) with floor spheres.
                 k_pad = np.asarray(robot.padded_collision_positions).shape[1]
                 flat_idx = np.asarray(robot.collision_slice_indices)
                 owners = flat_idx // k_pad
@@ -1020,7 +1050,8 @@ class FraxPipeline(IKPipelineBase):
     def _apply_clip_floor_snap(self, joint_q_out: NDArray) -> tuple[NDArray, float, bool]:
         """Snap whole clip by a constant Z shift using exact foot-descendant proxies."""
         if (
-            self.frax_config.floor_mode != "points"
+            not self.frax_config.floor
+            or self.frax_config.floor_mode != "points"
             or self.frax_model.proxies is None
             or not self.frax_model.proxies.foot_floor_points
             or joint_q_out.shape[0] == 0
@@ -1034,34 +1065,35 @@ class FraxPipeline(IKPipelineBase):
         )
 
         model = self.frax_model
-        foot_joints: list[int] = []
-        foot_pts_list: list[NDArray[np.float64]] = []
-        for link, pts in sorted(model.proxies.foot_floor_points.items()):
-            frame = model.link_frames.get(link)
-            if frame is None or len(pts) == 0:
-                continue
-            j_idx, T = frame
-            foot_joints.extend([j_idx] * len(pts))
-            foot_pts_list.append(pts @ T[:3, :3].T + T[:3, 3])
-        if not foot_pts_list:
-            return super()._apply_clip_floor_snap(joint_q_out)
-
-        body_joints: list[int] = []
-        body_pts_list: list[NDArray[np.float64]] = []
-        if self.frax_config.floor_body_points:
-            for link, pts in sorted(model.proxies.body_floor_points.items()):
-                frame = model.link_frames.get(link)
-                if frame is None or len(pts) == 0:
-                    continue
-                j_idx, T = frame
-                body_joints.extend([j_idx] * len(pts))
-                body_pts_list.append(pts @ T[:3, :3].T + T[:3, 3])
-
         q_frax = model.frax_q_from_joint_q(joint_q_out)
-        robot = model.robot
         with self._snap_lock:
             prog = getattr(self, "_proxy_floor_snap_prog", None)
+            has_body = bool(getattr(self, "_proxy_floor_snap_has_body", False))
             if prog is None:
+                foot_joints: list[int] = []
+                foot_pts_list: list[NDArray[np.float64]] = []
+                for link, pts in sorted(model.proxies.foot_floor_points.items()):
+                    frame = model.link_frames.get(link)
+                    if frame is None or len(pts) == 0:
+                        continue
+                    j_idx, T = frame
+                    foot_joints.extend([j_idx] * len(pts))
+                    foot_pts_list.append(pts @ T[:3, :3].T + T[:3, 3])
+                if not foot_pts_list:
+                    return super()._apply_clip_floor_snap(joint_q_out)
+
+                body_joints: list[int] = []
+                body_pts_list: list[NDArray[np.float64]] = []
+                if self.frax_config.floor_body_points:
+                    for link, pts in sorted(model.proxies.body_floor_points.items()):
+                        frame = model.link_frames.get(link)
+                        if frame is None or len(pts) == 0:
+                            continue
+                        j_idx, T = frame
+                        body_joints.extend([j_idx] * len(pts))
+                        body_pts_list.append(pts @ T[:3, :3].T + T[:3, 3])
+
+                robot = model.robot
                 fj = jnp.asarray(np.asarray(foot_joints, dtype=np.int64))
                 fp = jnp.asarray(np.vstack(foot_pts_list), dtype=jnp.float64)
                 has_body = len(body_pts_list) > 0
@@ -1071,16 +1103,19 @@ class FraxPipeline(IKPipelineBase):
                 def _min_z(q_row):
                     tfs = robot.joint_to_world_transforms(q_row)
                     f_z = jnp.min(jnp.sum(tfs[fj, 2, :3] * fp, axis=1) + tfs[fj, 2, 3])
-                    if has_body:
-                        b_z = jnp.min(jnp.sum(tfs[bj, 2, :3] * bp, axis=1) + tfs[bj, 2, 3])
-                        return jnp.stack([f_z, jnp.minimum(f_z, b_z)])
-                    return jnp.stack([f_z, f_z])
+                    b_z = (
+                        jnp.min(jnp.sum(tfs[bj, 2, :3] * bp, axis=1) + tfs[bj, 2, 3])
+                        if has_body
+                        else jnp.asarray(jnp.inf, dtype=f_z.dtype)
+                    )
+                    return jnp.stack([f_z, b_z])
 
                 prog = RowProgram(_min_z, (np.zeros((model.nq,), dtype=np.float64),), block=64)
                 self._proxy_floor_snap_prog = prog
-        min_zs = np.asarray(prog(np.asarray(q_frax, dtype=np.float64)), dtype=np.float64)
+                self._proxy_floor_snap_has_body = has_body
+            min_zs = np.asarray(prog(np.asarray(q_frax, dtype=np.float64)), dtype=np.float64)
         foot_min_z = min_zs[:, 0]
-        all_min_z = min_zs[:, 1]
+        body_min_z = min_zs[:, 1]
 
         root_z = np.asarray(joint_q_out[:, 2], dtype=np.float64)
         upright = (root_z - foot_min_z) >= float(UPRIGHT_ROOT_ABOVE_SOLE_M)
@@ -1091,9 +1126,12 @@ class FraxPipeline(IKPipelineBase):
             ref_z = float(np.min(samples))
         target_z = float(self.frax_config.floor_margin)
         shift = target_z - ref_z
-        # Never allow a downward foot-only shift to push non-foot body links below floor_margin.
-        min_safe_shift = target_z - float(np.min(all_min_z))
-        shift = max(shift, min_safe_shift)
+        # Only guard downward foot shifts against pushing non-foot body links below floor_margin,
+        # without ever overriding upright filtering or clip_floor_snap_robust.
+        if has_body and shift < 0.0:
+            body_floor = float(np.min(body_min_z))
+            if np.isfinite(body_floor):
+                shift = max(shift, min(0.0, target_z - body_floor))
         out_f32 = np.asarray(joint_q_out, dtype=np.float32)
         if not np.isfinite(shift) or abs(shift) < 1e-6:
             return out_f32, 0.0, False
@@ -1292,7 +1330,7 @@ class FraxPipeline(IKPipelineBase):
         prepared = self._prepare_solver_targets(motion)
         job = self._clip_job(motion, prepared, self._active_motion_source_format)
         joint_q_all = self._solve_clip(job, progress_callback)
-        return self._finalize_solved_joint_q(joint_q_all, motion, prepared)
+        return self._finalize_solved_joint_q(joint_q_all, motion, job.prepared)
 
     def run_many(self, motions) -> list[RetargetedMotion]:
         """Retarget motions one at a time (see :meth:`run_batch` for the parallel path)."""

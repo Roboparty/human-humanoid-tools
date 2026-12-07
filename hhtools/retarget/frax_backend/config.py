@@ -121,7 +121,10 @@ class FraxConfig:
             raise ValueError(
                 f"retarget.frax.self_collision_mode must be one of {sorted(_VALID_SC_MODES)}"
             )
-        if int(self.floor_body_rows_per_link) <= 0:
+        if (
+            isinstance(self.floor_body_rows_per_link, bool)
+            or int(self.floor_body_rows_per_link) <= 0
+        ):
             raise ValueError("retarget.frax.floor_body_rows_per_link must be a positive integer")
         if not math.isfinite(float(self.self_collision_margin)) or self.self_collision_margin < 0.0:
             raise ValueError("retarget.frax.self_collision_margin must be >= 0")
@@ -223,6 +226,8 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "global_ik_samples",
     ):
         if key in block:
+            if isinstance(block[key], bool):
+                raise ValueError(f"retarget.frax.{key} must be a positive integer")
             number = int(block[key])
             if number <= 0:
                 raise ValueError(f"retarget.frax.{key} must be a positive integer")
