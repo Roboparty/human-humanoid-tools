@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -40,9 +40,12 @@ __all__ = [
     "compute_dual_arm_rest_basis",
     "estimate_dual_arm_rest_basis_from_clip",
     "orthonormal_frame",
+    "resolve_canonical_bone_indices",
 ]
 
 _EPS = 1e-9
+_DEFAULT_STRAIGHT_LO_DEG = 8.0
+_DEFAULT_STRAIGHT_LO_SIN = math.sin(math.radians(_DEFAULT_STRAIGHT_LO_DEG))
 
 
 @dataclass(frozen=True)
@@ -242,7 +245,7 @@ def compute_dual_arm_rest_basis(
     # Prefer actual rest bend plane when the rest pose itself has a clear bend;
     # otherwise use anatomical forward elbow flexion u_0 × f_world_0.
     bend_cross, bend_sin = _unit3(np.cross(u0, v0))
-    if bend_sin > 0.15:
+    if bend_sin >= _DEFAULT_STRAIGHT_LO_SIN:
         h0 = bend_cross
     else:
         h0, nh = _unit3(np.cross(u0, fwd0))
@@ -332,29 +335,42 @@ def estimate_dual_arm_rest_basis_from_clip(
             ps[f0], pe[f0], pw[f0], rs[f0], re[f0], forward_world_0=fwd0
         )
 
+    f0 = int(np.flatnonzero(valid)[0])
     cross = np.cross(u, v)
     sin_theta = np.linalg.norm(cross, axis=1)
     bent = valid & (sin_theta >= float(min_bend_sin))
 
     if np.any(bent):
-        # Use sin(theta)-weighted average of R^T (u × v), which preserves the natural
-        # anatomical flexion sign without depending on frame 0's posture.
+        # Estimate the shoulder-local hinge axis from bent frames (upper-arm
+        # orientation is unaffected by forearm pronation/supination), then map
+        # that SAME rest-pose world hinge axis into the elbow rest frame via
+        # R_{e,f0}^T (R_{s,f0} n_s) so rest-frame identity holds for both upper
+        # arm and forearm even if later frames pronate strongly.
         c_bent = cross[bent]
         ns_acc = np.sum(np.einsum("fji,fj->fi", rs[bent], c_bent), axis=0)
-        ne_acc = np.sum(np.einsum("fji,fj->fi", re[bent], c_bent), axis=0)
         n_s, nns = _project_perp(ns_acc, d_s)
-        n_e, nne = _project_perp(ne_acc, d_e)
-        if nns > 1e-4 and nne > 1e-4:
-            return DualArmRestBasis(
-                b_upper=orthonormal_frame(d_s, n_s),
-                b_fore=orthonormal_frame(d_e, n_e),
-                d_upper_local=d_s,
-                n_upper_local=n_s,
-                d_fore_local=d_e,
-                n_fore_local=n_e,
-            )
+        if nns > 1e-4:
+            if sin_theta[f0] >= _DEFAULT_STRAIGHT_LO_SIN:
+                h0, nh0 = _unit3(cross[f0])
+                if nh0 > _EPS:
+                    # Keep rest-pose identity exact when frame f0 itself is bent.
+                    n_s_f0, nns_f0 = _project_perp(rs[f0].T @ h0, d_s)
+                    if nns_f0 > 1e-4:
+                        n_s = n_s_f0
+            else:
+                h0, nh0 = _project_perp(rs[f0] @ n_s, u[f0])
+            if nh0 > 1e-4:
+                n_e, nne = _project_perp(re[f0].T @ h0, d_e)
+                if nne > 1e-4:
+                    return DualArmRestBasis(
+                        b_upper=orthonormal_frame(d_s, n_s),
+                        b_fore=orthonormal_frame(d_e, n_e),
+                        d_upper_local=d_s,
+                        n_upper_local=n_s,
+                        d_fore_local=d_e,
+                        n_fore_local=n_e,
+                    )
 
-    f0 = int(np.flatnonzero(valid)[0])
     fwd0 = fwd_arr[f0] if fwd_arr is not None else np.array([1.0, 0.0, 0.0])
     return compute_dual_arm_rest_basis(ps[f0], pe[f0], pw[f0], rs[f0], re[f0], forward_world_0=fwd0)
 
@@ -424,7 +440,9 @@ def bone_arm_rotations_for_side(
     r_fore = np.empty((n_frames, 3, 3), dtype=np.float64)
 
     h_prev: NDArray[np.float64] | None = None
+    h_kin_prev: NDArray[np.float64] | None = None
     sign_state: float = 1.0
+    phi_prev: float | None = None
 
     for t in range(n_frames):
         u, lu = _unit3(pe[t] - ps[t])
@@ -443,40 +461,58 @@ def bone_arm_rotations_for_side(
         if nh_fb < 1e-4:
             h_fb = _arbitrary_perp(u)
 
-        # Reference axis for temporal continuity in the plane u^perp.
-        if h_prev is not None:
-            h_ref, nh_ref = _project_perp(h_prev, u)
-            if nh_ref < 1e-4:
-                h_ref = h_fb
-        else:
-            h_ref = h_fb
-
         cross = np.cross(u, v)
         s = float(np.linalg.norm(cross))
         alpha = _quintic_smoothstep((s - sin_lo) / (sin_hi - sin_lo))
 
-        if s > 1e-6 and alpha > 0.0:
+        if s > 1e-6:
             h_bend = cross / s
-            # Temporal sign hysteresis: prevent 180° flips on slight hyperextension or
-            # passing through a straight arm while avoiding chatter in [-hyst, +hyst].
-            aligned_dot = float(np.dot(sign_state * h_bend, h_ref))
-            if aligned_dot < -hyst and (s < sin_flip_guard or sign_state < 0.0):
-                sign_state = -sign_state
+            # Determine kinematic hinge sign strictly from kinematic history
+            # (never from noisy raw shoulder twist ``h_fb``):
+            # * Any deep bend (``s >= sin_flip_guard``) is unambiguously flexion (+1).
+            # * Near straightness / mild hyperextension (``s < sin_flip_guard``),
+            #   keep continuity against the previous kinematic hinge axis ``h_kin_prev``
+            #   with cosine deadband ``hyst``.
+            if s >= sin_flip_guard:
+                sign_state = 1.0
+            elif h_kin_prev is not None:
+                h_kin_ref, nh_kr = _project_perp(h_kin_prev, u)
+                if nh_kr >= 1e-4 and float(np.dot(sign_state * h_bend, h_kin_ref)) < -hyst:
+                    sign_state = -sign_state
+            else:
+                sign_state = 1.0
             h_bend_eff = sign_state * h_bend
+            if s >= sin_lo:
+                h_kin_prev = h_bend_eff
 
-            # Exact geodesic (angular) interpolation on the unit circle orthogonal to u:
-            # basis (e_a, e_b) = (h_fb, u × h_fb), h = cos(alpha * phi) e_a + sin(alpha * phi) e_b.
             e_a = h_fb
             e_b = np.cross(u, e_a)
-            phi = math.atan2(float(np.dot(h_bend_eff, e_b)), float(np.dot(h_bend_eff, e_a)))
-            h_out = math.cos(alpha * phi) * e_a + math.sin(alpha * phi) * e_b
-            h_out, nh_out = _unit3(h_out)
-            if nh_out < _EPS:
+            phi_raw = math.atan2(float(np.dot(h_bend_eff, e_b)), float(np.dot(h_bend_eff, e_a)))
+
+            if alpha <= 0.0:
                 h_out = h_fb
+                phi_prev = None
+            elif alpha >= 1.0:
+                h_out = h_bend_eff
+                # Reset to the shortest representative in (-pi, pi]; at alpha == 1,
+                # 2*pi shifts leave h_out unchanged and prevent unbounded winding.
+                phi_prev = phi_raw
+            else:
+                # Exact geodesic interpolation on S^1 ⊂ u^perp with unwrapped angle
+                # across the antipode (-h_fb) so no 180° branch discontinuity occurs.
+                if phi_prev is not None:
+                    phi = phi_raw + 2.0 * math.pi * round((phi_prev - phi_raw) / (2.0 * math.pi))
+                else:
+                    phi = phi_raw
+                phi_prev = phi
+                h_out = math.cos(alpha * phi) * e_a + math.sin(alpha * phi) * e_b
+                h_out, nh_out = _unit3(h_out)
+                if nh_out < _EPS:
+                    h_out = h_fb
         else:
             h_out = h_fb
-            if s <= 1e-6:
-                sign_state = 1.0
+            sign_state = 1.0
+            phi_prev = None
 
         h_prev = h_out
         r_upper[t] = orthonormal_frame(u, h_out) @ b_s_t
@@ -506,27 +542,94 @@ _FALLBACK_ARM_ALIASES: Mapping[str, str] = {
 }
 
 
+_FALLBACK_EXTRA_ALIASES: Mapping[str, str] = {
+    **_FALLBACK_ARM_ALIASES,
+    "leftankle": "left_ankle",
+    "leftfoot": "left_ankle",
+    "l_ankle": "left_ankle",
+    "l_foot": "left_ankle",
+    "rightankle": "right_ankle",
+    "rightfoot": "right_ankle",
+    "r_ankle": "right_ankle",
+    "r_foot": "right_ankle",
+    "lefttoe": "left_foot",
+    "lefttoebase": "left_foot",
+    "lefttoeend": "left_foot",
+    "l_toe": "left_foot",
+    "ltoe": "left_foot",
+    "righttoe": "right_foot",
+    "righttoebase": "right_foot",
+    "righttoeend": "right_foot",
+    "r_toe": "right_foot",
+    "rtoe": "right_foot",
+}
+
+
+def resolve_canonical_bone_indices(
+    bone_names: tuple[str, ...],
+    source_to_canonical: Mapping[str, str] | None = None,
+    *,
+    allow_fallback_aliases: bool = True,
+) -> dict[str, int]:
+    """Resolve ``canonical_name -> bone_index`` with exact scaler alias precedence.
+
+    Mirrors :func:`hhtools.retarget.newton_basic.human_aliases.effectors_to_canonical_table`:
+    1. When explicit ``source_to_canonical`` is supplied, it is authoritative
+       (bones absent from the override map keep their own name; no auto/fallback
+       re-aliasing).
+    2. Otherwise :func:`auto_source_to_canonical` fills the map, with optional
+       minimal lowercase fallback aliases only for still-missing canonicals on
+       partial/upper-body rigs.
+    3. Exact canonical name matches (``bone == canon``) win first; for
+       ``left_foot`` / ``right_foot`` the last matching row wins (toe after toe
+       base); all other canonicals take first-seen.
+    """
+    from hhtools.retarget.newton_basic.human_aliases import auto_source_to_canonical
+
+    if source_to_canonical is not None:
+        ovr = {str(k): str(v) for k, v in source_to_canonical.items()}
+        rename = {b: ovr.get(b, b) for b in bone_names}
+    else:
+        rename = dict(auto_source_to_canonical(bone_names))
+
+    canon_to_idx: dict[str, int] = {}
+    # Pass 1: exact canonical names win.
+    for idx, bname in enumerate(bone_names):
+        cname = rename.get(bname, bname)
+        if bname == cname:
+            canon_to_idx[cname] = idx
+    # Pass 2: aliases (last-row wins for toes, first-seen for everything else).
+    for idx, bname in enumerate(bone_names):
+        cname = rename.get(bname, bname)
+        if cname in ("left_foot", "right_foot"):
+            canon_to_idx[cname] = idx
+        elif cname not in canon_to_idx:
+            canon_to_idx[cname] = idx
+
+    # Pass 3: partial/custom rig fallback only when no explicit override was provided.
+    if source_to_canonical is None and allow_fallback_aliases:
+        resolved_primary = set(canon_to_idx.keys())
+        for idx, bname in enumerate(bone_names):
+            fb = _FALLBACK_EXTRA_ALIASES.get(bname.lower())
+            if fb is None:
+                continue
+            if fb in ("left_foot", "right_foot"):
+                # Don't overwrite an explicit toe bone already resolved in passes 1–2,
+                # and don't alias the ankle bone onto the toe canonical; within fallback
+                # aliases, last matching toe row wins (toe after toe base).
+                ankle_key = "left_ankle" if fb == "left_foot" else "right_ankle"
+                if canon_to_idx.get(ankle_key) != idx and fb not in resolved_primary:
+                    canon_to_idx[fb] = idx
+            elif fb not in canon_to_idx:
+                canon_to_idx[fb] = idx
+    return canon_to_idx
+
+
 def _resolve_canonical_indices(
     bone_names: tuple[str, ...],
     source_to_canonical: Mapping[str, str] | None = None,
 ) -> dict[str, int]:
-    from hhtools.retarget.newton_basic.human_aliases import auto_source_to_canonical
-
-    s2c = dict(auto_source_to_canonical(bone_names))
-    if source_to_canonical:
-        s2c.update({str(k): str(v) for k, v in source_to_canonical.items()})
-
-    canon_to_idx: dict[str, int] = {}
-    for idx, bname in enumerate(bone_names):
-        cname = s2c.get(bname, bname)
-        if cname not in canon_to_idx:
-            canon_to_idx[cname] = idx
-    # Fallback for partial/upper-body rigs where leg-based rig detection returns identity names.
-    for idx, bname in enumerate(bone_names):
-        fb = _FALLBACK_ARM_ALIASES.get(bname.lower())
-        if fb is not None and fb not in canon_to_idx:
-            canon_to_idx[fb] = idx
-    return canon_to_idx
+    return resolve_canonical_bone_indices(bone_names, source_to_canonical)
 
 
 def _is_position_only_quats(quats: NDArray) -> bool:
@@ -542,6 +645,7 @@ def apply_bone_arm_rotations(
     *,
     source_to_canonical: Mapping[str, str] | None = None,
     rest_motion: Motion | None = None,
+    rest_pose: object | None = None,
     straight_blend_lo_deg: float = 8.0,
     straight_blend_hi_deg: float = 22.0,
     hysteresis_cos: float = 0.25,
@@ -552,6 +656,11 @@ def apply_bone_arm_rotations(
     Operates strictly in source skeleton space (before ``HumanToRobotScaler``
     and ``q_offset``). Skips cleanly and returns ``motion`` unchanged when
     ``motion`` is empty, position-only, or lacks shoulder/elbow/wrist chains.
+
+    When ``rest_motion`` or ``rest_pose`` (a ``SourceRestPose`` snapshot from
+    calibration) is provided, the dual shoulder/elbow rest basis is derived from
+    that exact calibrated rest pose so ``R_upper(rest) == R_{s,rest}`` and
+    ``R_fore(rest) == R_{e,rest}`` match ``q_offset`` to machine precision.
     """
     if motion.num_frames == 0 or _is_position_only_quats(motion.quaternions):
         return motion
@@ -595,6 +704,15 @@ def apply_bone_arm_rotations(
         )
         rest_pos0 = np.asarray(rest_motion.positions[0], dtype=np.float64)
         rest_q0 = np.asarray(rest_motion.quaternions[0], dtype=np.float64)
+    elif rest_pose is not None:
+        rp_bones = getattr(rest_pose, "bone_names", None)
+        rp_pos = getattr(rest_pose, "positions", None)
+        rp_q = getattr(rest_pose, "quaternions", None)
+        if rp_bones is not None and rp_pos is not None and rp_q is not None:
+            rest_c2i = _resolve_canonical_indices(tuple(rp_bones), source_to_canonical)
+            rest_pos0 = np.asarray(rp_pos, dtype=np.float64)
+            rest_q0 = np.asarray(rp_q, dtype=np.float64)
+    if rest_c2i is not None and rest_pos0 is not None:
         rest_fwd0 = _infer_torso_forward(
             rest_pos0[rest_c2i["left_shoulder"]] if "left_shoulder" in rest_c2i else None,
             rest_pos0[rest_c2i["right_shoulder"]] if "right_shoulder" in rest_c2i else None,
@@ -674,14 +792,9 @@ def apply_bone_arm_rotations(
     if not changed:
         return motion
 
-    return Motion(
-        name=motion.name,
-        hierarchy=motion.hierarchy,
+    return replace(
+        motion,
         positions=motion.positions.copy(),
         quaternions=quats_out,
-        framerate=motion.framerate,
-        source_format=motion.source_format,
         meta=dict(motion.meta),
-        terrain=motion.terrain,
-        objects=motion.objects,
     )

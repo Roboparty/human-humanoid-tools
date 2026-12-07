@@ -155,6 +155,11 @@ class ScalerConfig:
     # ``False`` / ``None`` (unset) leave the foot quaternion unchanged — same
     # default as upstream ``foot_mod_use_toe_orientation=False``.
     lafan_foot_mod_use_toe_orientation: bool | None = None
+    # Optional runtime-only calibrated source rest snapshot (SourceRestPose)
+    # attached by :func:`build_scaler_config_soma_style` so downstream
+    # preprocessors (e.g. EMR dual rest-frame ``arms.py``) share the exact rest
+    # pose used to derive ``joint_offsets``. Excluded from equality/repr/YAML.
+    source_rest_pose: Any | None = field(default=None, repr=False, compare=False)
 
     # --------------------------------------------------------------- helpers
 

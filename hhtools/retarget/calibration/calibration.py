@@ -805,6 +805,21 @@ class _DerivedParams:
     robot_root_link: str | None = None
 
 
+def _ik_map_rot_links(model: URDFRobotModel) -> dict[str, str]:
+    """Return ``{canonical: r_body_link}`` for ``robot.yaml:ik_map`` entries."""
+    from hhtools.robot.kinematics import effective_ik_map
+
+    rot_links: dict[str, str] = {}
+    for canonical, spec in effective_ik_map(model.preset).items():
+        if isinstance(spec, dict):
+            t_link = str(spec.get("t_body") or spec.get("link") or canonical)
+            r_link = str(spec.get("r_body") or t_link)
+        else:
+            r_link = str(spec)
+        rot_links[str(canonical)] = r_link
+    return rot_links
+
+
 def _ik_map_pairs(model: URDFRobotModel) -> list[tuple[str, str]]:
     """Flatten ``robot.yaml:ik_map`` into ``(canonical, link_name)`` pairs.
 
@@ -988,6 +1003,7 @@ def derive_calibration_params(
         return ref_names.get(canonical_name)
 
     pairs = _ik_map_pairs(model)
+    rot_links = _ik_map_rot_links(model)
     link_for_canonical = {c: ln for c, ln in pairs}
 
     saved_q = model.zero_configuration()
@@ -1064,7 +1080,9 @@ def derive_calibration_params(
             continue
 
         link_pos = link_T[:3, 3]
-        link_R = link_T[:3, :3]
+        rot_link_name = rot_links.get(canonical, link_name)
+        rot_link_T = link_transforms.get(rot_link_name, link_T)
+        link_R = rot_link_T[:3, :3]
         link_q = _rotmat_to_xyzw(link_R)  # xyzw world quaternion
         robot_disp = link_pos - robot_root_pos
 
@@ -1630,6 +1648,7 @@ def build_scaler_config_soma_style(
             motion=reference_motion,
         )
     pairs = _ik_map_pairs(model)
+    rot_links = _ik_map_rot_links(model)
 
     # Robot-side rest FK at the calibrated joint configuration.
     saved_q = model.zero_configuration()
@@ -1856,7 +1875,9 @@ def build_scaler_config_soma_style(
         if link_T is None:
             continue
         p_rbt_j = link_T[:3, 3].astype(np.float32)
-        q_rbt_j = _rotmat_to_xyzw(link_T[:3, :3]).astype(np.float32)
+        rot_link_name = rot_links.get(canonical, link_name)
+        rot_link_T = link_transforms.get(rot_link_name, link_T)
+        q_rbt_j = _rotmat_to_xyzw(rot_link_T[:3, :3]).astype(np.float32)
 
         # ---------- scale[j] ----------
         if canonical == src_root_canonical or src_name == src_root_name:
@@ -2132,6 +2153,7 @@ def build_scaler_config_soma_style(
         robot_pelvis_height=robot_pelvis_height,
         source_body_quat=source_body_quat,
         lafan_foot_mod_use_toe_orientation=_lafan_toe,
+        source_rest_pose=rest_pose,
     )
 
 

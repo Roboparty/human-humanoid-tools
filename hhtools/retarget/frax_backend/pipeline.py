@@ -1346,6 +1346,7 @@ class FraxPipeline(IKPipelineBase):
             return apply_bone_arm_rotations(
                 motion,
                 source_to_canonical=self._source_to_canonical_override,
+                rest_pose=getattr(self.scaler_config, "source_rest_pose", None),
             )
         return motion
 

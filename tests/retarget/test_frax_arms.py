@@ -18,6 +18,7 @@ from hhtools.retarget.frax_backend.arms import (
     compute_dual_arm_rest_basis,
     estimate_dual_arm_rest_basis_from_clip,
     orthonormal_frame,
+    resolve_canonical_bone_indices,
 )
 
 
@@ -231,3 +232,195 @@ def test_clip_basis_estimation_and_apply_bone_arm_rotations_on_motion():
     f_deg = orthonormal_frame([0.0, 1.0, 0.0], [0.0, 2.0, 0.0])
     assert np.allclose(f_deg.T @ f_deg, np.eye(3), atol=1e-12)
     assert np.linalg.det(f_deg) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_forearm_pronation_does_not_corrupt_rest_frame_identity():
+    """Astra P1-1: straight rest frame + bent pronated frame preserves frame-0 identity."""
+    p_s0 = np.array([0.0, 0.2, 1.4])
+    p_e0 = np.array([0.0, 0.5, 1.4])
+    p_w0 = np.array([0.0, 0.8, 1.4])
+    r_s0 = _rot_axis(np.array([0.3, -0.7, 0.5]), 0.8)
+    r_e0 = _rot_axis(np.array([-0.6, 0.4, 0.9]), -1.2)
+
+    hinge = np.array([0.0, 0.0, -1.0])
+    r_bend = _rot_axis(hinge, math.radians(60.0))
+    v_bent = r_bend @ np.array([0.0, 1.0, 0.0])
+    r_pronate = _rot_axis(v_bent, math.radians(90.0))
+
+    ps = np.stack([p_s0, p_s0], axis=0)
+    pe = np.stack([p_e0, p_e0], axis=0)
+    pw = np.stack([p_w0, p_e0 + r_bend @ (p_w0 - p_e0)], axis=0)
+    rs = np.stack([r_s0, r_s0], axis=0)
+    re = np.stack([r_e0, r_pronate @ r_bend @ r_e0], axis=0)
+
+    basis = estimate_dual_arm_rest_basis_from_clip(ps, pe, pw, rs, re)
+    r_up, r_fo = bone_arm_rotations_for_side(ps, pe, pw, rs, re, basis=basis)
+
+    assert _geodesic_angle_rad(r_up[0], r_s0) < 1e-10
+    assert _geodesic_angle_rad(r_fo[0], r_e0) < 1e-10
+    # Frame 1 pronation is stripped cleanly while tracking the 60° hinge bend.
+    assert _geodesic_angle_rad(r_fo[1], r_bend @ r_e0) < 1e-10
+
+
+def test_geodesic_blend_has_no_180_antipodal_branch_discontinuity():
+    """Astra P1-2: sweeping raw shoulder twist across 180° at alpha=0.5 stays continuous."""
+    p_s0 = np.array([0.0, 0.2, 1.4])
+    p_e0 = np.array([0.0, 0.5, 1.4])
+    p_w0 = np.array([0.0, 0.8, 1.4])
+    r_s0 = np.eye(3)
+    r_e0 = np.eye(3)
+    basis = compute_dual_arm_rest_basis(p_s0, p_e0, p_w0, r_s0, r_e0)
+
+    # Pick bend angle right in the middle of [8°, 22°] so alpha ≈ 0.5.
+    bend_rad = math.radians(15.0)
+    hinge = np.array([0.0, 0.0, -1.0])
+    r_bend = _rot_axis(hinge, bend_rad)
+    pw_bent = p_e0 + r_bend @ (p_w0 - p_e0)
+
+    # Sweep raw shoulder twist smoothly across the antipode 180° (179.5° -> 180.5°).
+    twist_degs = [179.5, 179.7, 179.9, 180.1, 180.3, 180.5]
+    n = len(twist_degs)
+    ps = np.tile(p_s0, (n, 1))
+    pe = np.tile(p_e0, (n, 1))
+    pw = np.tile(pw_bent, (n, 1))
+    rs = np.stack(
+        [_rot_axis(np.array([0.0, 1.0, 0.0]), math.radians(d)) @ r_s0 for d in twist_degs],
+        axis=0,
+    )
+    re = np.tile(r_bend @ r_e0, (n, 1, 1))
+
+    r_up, r_fo = bone_arm_rotations_for_side(ps, pe, pw, rs, re, basis=basis)
+    max_step_up = max(_geodesic_angle_rad(r_up[t], r_up[t - 1]) for t in range(1, n))
+    max_step_fo = max(_geodesic_angle_rad(r_fo[t], r_fo[t - 1]) for t in range(1, n))
+    assert max_step_up < math.radians(2.0)
+    assert max_step_fo < math.radians(2.0)
+
+
+def test_hyperextension_entering_blend_band_stays_continuous():
+    """Astra P1-2: hyperextension sweep entering -15° (inside [8°, 22°]) has no 180° jump."""
+    p_s0 = np.array([0.0, 0.2, 1.4])
+    p_e0 = np.array([0.0, 0.5, 1.4])
+    p_w0 = np.array([0.0, 0.8, 1.4])
+    r_s0 = np.eye(3)
+    r_e0 = _rot_axis(np.array([0.0, 1.0, 0.0]), 0.4)
+    basis = compute_dual_arm_rest_basis(p_s0, p_e0, p_w0, r_s0, r_e0)
+
+    angles_deg = np.concatenate([np.linspace(35.0, -18.0, 107), np.linspace(-18.0, 35.0, 107)])
+    hinge = np.array([0.0, 0.0, -1.0])
+    n = len(angles_deg)
+    ps = np.tile(p_s0, (n, 1))
+    pe = np.tile(p_e0, (n, 1))
+    pw = np.empty((n, 3))
+    rs = np.empty((n, 3, 3))
+    re = np.empty((n, 3, 3))
+    r_twist = _rot_axis(np.array([0.0, 1.0, 0.0]), math.radians(35.0))
+    for t, deg in enumerate(angles_deg):
+        rb = _rot_axis(hinge, math.radians(float(deg)))
+        pw[t] = p_e0 + rb @ (p_w0 - p_e0)
+        rs[t] = r_twist @ r_s0
+        re[t] = rb @ r_e0
+
+    r_up, r_fo = bone_arm_rotations_for_side(ps, pe, pw, rs, re, basis=basis)
+    max_step_up = max(_geodesic_angle_rad(r_up[t], r_up[t - 1]) for t in range(1, n))
+    max_step_fo = max(_geodesic_angle_rad(r_fo[t], r_fo[t - 1]) for t in range(1, n))
+    assert max_step_up < math.radians(6.0)
+    assert max_step_fo < math.radians(6.0)
+
+
+@pytest.mark.parametrize("raw_err_deg", [110.0, 150.0])
+def test_noisy_raw_twist_in_blend_band_never_latches_180_sign(raw_err_deg: float):
+    """Opus P1-1: 110°/150° raw shoulder error at 15° bend cannot latch -1 sign at 90° bend."""
+    p_s0 = np.array([0.0, 0.2, 1.4])
+    p_e0 = np.array([0.0, 0.5, 1.4])
+    p_w0 = np.array([0.0, 0.8, 1.4])
+    r_s0 = np.eye(3)
+    r_e0 = _rot_axis(np.array([1.0, 0.2, -0.3]), 0.7)
+    basis = compute_dual_arm_rest_basis(p_s0, p_e0, p_w0, r_s0, r_e0)
+
+    hinge = np.array([0.0, 0.0, -1.0])
+    angles_deg = [0.0, 15.0, 18.0, 25.0, 45.0, 70.0, 90.0]
+    n = len(angles_deg)
+    ps = np.tile(p_s0, (n, 1))
+    pe = np.tile(p_e0, (n, 1))
+    pw = np.empty((n, 3))
+    rs = np.empty((n, 3, 3))
+    re = np.empty((n, 3, 3))
+    for t, deg in enumerate(angles_deg):
+        rb = _rot_axis(hinge, math.radians(deg))
+        pw[t] = p_e0 + rb @ (p_w0 - p_e0)
+        # Inject large raw twist error on early frames (0°–18°), then clean raw data.
+        err = raw_err_deg if deg <= 18.0 else 0.0
+        rs[t] = _rot_axis(np.array([0.0, 1.0, 0.0]), math.radians(err)) @ r_s0
+        re[t] = rb @ r_e0
+
+    r_up, r_fo = bone_arm_rotations_for_side(ps, pe, pw, rs, re, basis=basis)
+    rb_final = _rot_axis(hinge, math.radians(90.0))
+    assert _geodesic_angle_rad(r_up[-1], r_s0) < 1e-10
+    assert _geodesic_angle_rad(r_fo[-1], rb_final @ r_e0) < 1e-10
+
+
+def test_apply_bone_arm_rotations_preserves_up_axis_and_accepts_rest_pose():
+    """up_axis is preserved and calibrated SourceRestPose enforces rest identity."""
+    from types import SimpleNamespace
+
+    bones = ["Hips", "Spine2", "LeftArm", "LeftForeArm", "LeftHand"]
+    parents = [None, "Hips", "Spine2", "LeftArm", "LeftForeArm"]
+    hier = Hierarchy.from_parent_names(bones, parents)
+
+    r_ls0 = _rot_axis(np.array([0.4, 0.9, -0.2]), 0.7)
+    r_le0 = _rot_axis(np.array([-0.5, 0.3, 0.8]), -1.1)
+    rest_pos = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.4],
+            [0.0, 0.2, 1.4],
+            [0.0, 0.5, 1.4],
+            [0.0, 0.8, 1.4],
+        ],
+        dtype=np.float32,
+    )
+    rest_q = Q.identity(len(bones), dtype=np.float32)
+    rest_q[2] = Q.from_matrix(r_ls0)
+    rest_q[3] = Q.from_matrix(r_le0)
+    rest_pose = SimpleNamespace(bone_names=tuple(bones), positions=rest_pos, quaternions=rest_q)
+
+    # Frame 0 is already bent & pronated; frame 1 returns to rest_pose.
+    hinge = np.array([0.0, 0.0, -1.0])
+    rb = _rot_axis(hinge, math.radians(65.0))
+    v_bent = rb @ np.array([0.0, 1.0, 0.0])
+    r_pron = _rot_axis(v_bent, math.radians(90.0))
+
+    pos = np.stack([rest_pos.copy(), rest_pos.copy()], axis=0)
+    pos[0, 4] = pos[0, 3] + (rb @ np.array([0.0, 0.3, 0.0])).astype(np.float32)
+    quats = np.stack([rest_q.copy(), rest_q.copy()], axis=0)
+    quats[0, 3] = Q.from_matrix(r_pron @ rb @ r_le0)
+
+    motion = Motion(
+        name="yup_test",
+        hierarchy=hier,
+        positions=pos,
+        quaternions=quats,
+        framerate=30.0,
+        up_axis="Y",
+    )
+    out = apply_bone_arm_rotations(motion, rest_pose=rest_pose)
+    assert out.up_axis == "Y"
+    # Frame 1 equals calibrated rest_pose -> exact rest identity despite frame 0 pronation.
+    assert abs(float(np.dot(out.quaternions[1, 2], rest_q[2]))) > 1.0 - 1e-6
+    assert abs(float(np.dot(out.quaternions[1, 3], rest_q[3]))) > 1.0 - 1e-6
+
+
+def test_resolve_canonical_bone_indices_matches_scaler_precedence():
+    """Exact canonical wins over alias; explicit override authoritative; toe takes last."""
+    bones = ("LeftArm", "left_shoulder", "LeftToeBase", "LeftToe")
+    resolved = resolve_canonical_bone_indices(bones)
+    assert resolved["left_shoulder"] == 1  # exact canonical wins over alias
+    assert resolved["left_foot"] == 3  # last toe row wins
+
+    # Explicit partial override is authoritative (does not silently re-alias unmapped bones).
+    explicit = resolve_canonical_bone_indices(
+        ("LeftArm", "CustomShoulder"),
+        source_to_canonical={"CustomShoulder": "left_shoulder"},
+    )
+    assert explicit["left_shoulder"] == 1
+    assert "LeftArm" in explicit and explicit["LeftArm"] == 0
