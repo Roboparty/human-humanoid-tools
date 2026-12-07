@@ -58,7 +58,7 @@ __all__ = [
     "reduce_convex_hull_planes",
 ]
 
-CONVEX_PARTS_SCHEMA_VERSION = 4
+CONVEX_PARTS_SCHEMA_VERSION = 5
 DEFAULT_MAX_PARTS = 16
 DEFAULT_MAX_PLANES = 32
 MAX_PLANES_PER_PART = 32
@@ -468,13 +468,12 @@ def mark_internal_seam_planes(
                 continue
 
             p_probe = p0 + probe_dist * ni
-            verts_3d = (
-                p_probe[None, :]
-                + face_poly[:, 0:1] * e1[None, :]
-                + face_poly[:, 1:2] * e2[None, :]
+            verts_face = (
+                p0[None, :] + face_poly[:, 0:1] * e1[None, :] + face_poly[:, 1:2] * e2[None, :]
             )
-            f_lo = verts_3d.min(axis=0)
-            f_hi = verts_3d.max(axis=0)
+            verts_probe = verts_face + probe_dist * ni[None, :]
+            f_lo = np.minimum(verts_face.min(axis=0), verts_probe.min(axis=0))
+            f_hi = np.maximum(verts_face.max(axis=0), verts_probe.max(axis=0))
 
             remaining: list[NDArray[np.float64]] = [face_poly]
             bailed = False
@@ -485,14 +484,16 @@ def mark_internal_seam_planes(
                     f_lo - slice_tol > other.bounds_max
                 ):
                     continue
-                # Project part m's half-spaces onto the strictly outward-probed plane.
+                # Require part m to cover BOTH the original face plane p0 AND the strictly
+                # outward probe plane p_probe (via convexity, taking max(nmq.p0, nmq.p_probe)):
+                # prevents jumping across real air gaps (e.g. 1.5 mm) as well as inner boxes.
                 halfplanes: list[tuple[NDArray[np.float64], float]] = []
                 empty_slice = False
                 for q in range(other.num_planes):
                     nmq = other.normals[q]
                     dmq = float(other.offsets[q]) + slice_tol
                     aq = np.array([float(nmq @ e1), float(nmq @ e2)], dtype=np.float64)
-                    bq = dmq - float(nmq @ p_probe)
+                    bq = dmq - max(float(nmq @ p0), float(nmq @ p_probe))
                     an = float(np.linalg.norm(aq))
                     if an <= 1e-12:
                         if bq < -1e-12:

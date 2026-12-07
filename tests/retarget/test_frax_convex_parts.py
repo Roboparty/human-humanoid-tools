@@ -427,6 +427,22 @@ def test_two_box_partial_coverage_with_80mm_strip_keeps_exposed_face() -> None:
     assert float(d_in[0]) == pytest.approx(-0.001, abs=1e-6)
     np.testing.assert_allclose(n_in[0], [0.0, 0.0, 1.0], atol=1e-6)
 
+    # Two aligned boxes separated by a real 1.5 mm air gap must NOT mark facing planes internal.
+    gap_top = trimesh.creation.box(extents=(1.0, 1.0, 0.3))
+    gap_top.apply_translation([0.5, 0.5, 1.1515])  # bottom face at z = 1.0015 (1.5 mm air gap)
+    marked_gap, _ = mark_internal_seam_planes(
+        [p_big, reduce_convex_hull_planes(np.asarray(gap_top.vertices, dtype=np.float64))],
+        [np.zeros((1, 3))] * 2,
+    )
+    top_idx_gap = int(np.argmax(marked_gap[0].normals[:, 2]))
+    assert bool(marked_gap[0].exterior_mask[top_idx_gap]) is True
+    decomp_gap = ConvexPartDecomposition(
+        parts=marked_gap, source="coacd", max_planes_per_part=32, seam_planes_marked=0
+    )
+    d_gap, n_gap = decomp_gap.signed_distance_and_normal(np.array([[0.50, 0.50, 0.999]]))
+    assert float(d_gap[0]) == pytest.approx(-0.001, abs=1e-6)
+    np.testing.assert_allclose(n_gap[0], [0.0, 0.0, 1.0], atol=1e-6)
+
 
 def test_convex_parts_distance_kernel_bounded_memory_and_numpy_parity() -> None:
     """Padded 16x32 convex-part batch kernel uses < 20 MB temp memory and matches NumPy."""

@@ -408,12 +408,13 @@ def test_tapered_tilted_open_tube_is_never_filled_while_closed_tapered_cup_fills
         ci, cj, ck = _voxel_at(res_tube, (0.0, 0.0, 0.0))
         assert not res_tube.filled_solid[ci, cj, ck]
 
-    v_cup, f_cup = _make_tapered_cone(0.014, 0.055, 0.140, 0.004, 15.0, True)
-    res_cup = cavity_fill_mesh(v_cup, f_cup, voxel=0.004, use_cache=False)
-    assert res_cup.applied is True
-    assert res_cup.cavity_ratio >= 1.0
-    ci, cj, ck = _voxel_at(res_cup, (0.0, 0.0, 0.0))
-    assert res_cup.filled_solid[ci, cj, ck]
+    for cup_tilt in (15.0, 45.0):
+        v_cup, f_cup = _make_tapered_cone(0.014, 0.055, 0.140, 0.004, cup_tilt, True)
+        res_cup = cavity_fill_mesh(v_cup, f_cup, voxel=0.004, use_cache=False)
+        assert res_cup.applied is True
+        assert res_cup.cavity_ratio >= 1.0
+        ci, cj, ck = _voxel_at(res_cup, (0.0, 0.0, 0.0))
+        assert res_cup.filled_solid[ci, cj, ck]
 
 
 def test_open_crate_with_arch_handle_still_fills_upright_and_tilted() -> None:
@@ -449,7 +450,7 @@ def test_open_crate_with_arch_handle_still_fills_upright_and_tilted() -> None:
             )
         return mesh
 
-    for arch_h, tilt_deg in ((0.006, 0.0), (0.040, 0.0), (0.040, 30.0)):
+    for arch_h, tilt_deg in ((0.006, 0.0), (0.040, 0.0), (0.006, 30.0), (0.040, 30.0)):
         crate = _make_crate(arch_h, tilt_deg)
         res = cavity_fill_mesh(
             np.asarray(crate.vertices, dtype=np.float64),
@@ -459,9 +460,71 @@ def test_open_crate_with_arch_handle_still_fills_upright_and_tilted() -> None:
         )
         assert res.applied is True, f"crate (arch_h={arch_h}, tilt={tilt_deg}) must fill"
         assert res.cavity_ratio >= 1.5
-        ci, cj, ck = _voxel_at(res, (0.0, 0.0, 0.0))
-        assert res.filled_solid[ci, cj, ck]
+        R_tilt = Rotation.from_euler("x", tilt_deg, degrees=True).as_matrix()
+        for local_pt in ((0.0, 0.0, 0.0), (0.0, 0.0, 0.025)):
+            wp = R_tilt @ np.asarray(local_pt, dtype=np.float64)
+            ci, cj, ck = _voxel_at(res, tuple(wp))
+            assert res.filled_solid[ci, cj, ck]
         if arch_h >= 0.03 and tilt_deg == 0.0:
             # Air directly beneath the tall handle arch stays open for grasping.
             hi, hj, hk = _voxel_at(res, (0.0, 0.0, 0.07))
             assert not res.filled_solid[hi, hj, hk]
+
+
+def test_u_shaped_tube_with_two_upward_openings_is_never_filled() -> None:
+    """A U-shaped open tube with two co-directional upward openings must stay completely open."""
+    r_in, wall, bend_r, leg_h, n_u, n_circ = 0.032, 0.004, 0.055, 0.09, 32, 24
+    r_out = r_in + wall
+    pts_c, tangs = [], []
+    for z in np.linspace(leg_h, 0.0, 10, endpoint=False):
+        pts_c.append([-bend_r, 0.0, z])
+        tangs.append([0.0, 0.0, -1.0])
+    for th in np.linspace(np.pi, 2.0 * np.pi, n_u, endpoint=False):
+        pts_c.append([bend_r * np.cos(th), 0.0, bend_r * np.sin(th)])
+        tangs.append([-np.sin(th), 0.0, np.cos(th)])
+    for z in np.linspace(0.0, leg_h, 11):
+        pts_c.append([bend_r, 0.0, z])
+        tangs.append([0.0, 0.0, 1.0])
+    pts_c_arr = np.asarray(pts_c, dtype=np.float64)
+    tangs_arr = np.asarray(tangs, dtype=np.float64)
+    tangs_arr /= np.linalg.norm(tangs_arr, axis=1, keepdims=True)
+    phi = np.linspace(0.0, 2.0 * np.pi, n_circ, endpoint=False)
+    n_r = len(pts_c_arr)
+    in_rings, out_rings = [], []
+    for c, t in zip(pts_c_arr, tangs_arr, strict=True):
+        b1 = np.array([0.0, 1.0, 0.0])
+        b2 = np.cross(t, b1)
+        b2 /= np.linalg.norm(b2)
+        ring_dir = np.cos(phi)[:, None] * b1 + np.sin(phi)[:, None] * b2
+        in_rings.append(c + r_in * ring_dir)
+        out_rings.append(c + r_out * ring_dir)
+    verts = np.vstack([*in_rings, *out_rings])
+    faces = []
+    for k in range(n_r - 1):
+        for i in range(n_circ):
+            j = (i + 1) % n_circ
+            a0, a1 = k * n_circ, (k + 1) * n_circ
+            b0, b1 = (n_r + k) * n_circ, (n_r + k + 1) * n_circ
+            faces.extend(
+                [
+                    (a0 + i, a1 + j, a0 + j),
+                    (a0 + i, a1 + i, a1 + j),
+                    (b0 + i, b0 + j, b1 + j),
+                    (b0 + i, b1 + j, b1 + i),
+                ]
+            )
+    for k, flip in ((0, False), (n_r - 1, True)):
+        a0, b0 = k * n_circ, (n_r + k) * n_circ
+        for i in range(n_circ):
+            j = (i + 1) % n_circ
+            if flip:
+                faces.extend([(a0 + i, b0 + j, a0 + j), (a0 + i, b0 + i, b0 + j)])
+            else:
+                faces.extend([(a0 + i, a0 + j, b0 + j), (a0 + i, b0 + j, b0 + i)])
+
+    res = cavity_fill_mesh(verts, np.asarray(faces, dtype=np.int64), voxel=0.004, use_cache=False)
+    assert res.applied is False
+    assert res.cavity_ratio == 0.0
+    for probe in ((-bend_r, 0.0, 0.04), (0.0, 0.0, -bend_r), (bend_r, 0.0, 0.04)):
+        pi, pj, pk = _voxel_at(res, probe)
+        assert not res.filled_solid[pi, pj, pk]

@@ -54,7 +54,7 @@ __all__ = [
     "hand_free_solid",
 ]
 
-CAVITY_SCHEMA_VERSION = 4
+CAVITY_SCHEMA_VERSION = 5
 DEFAULT_CAVITY_RATIO_THRESHOLD = 1.0
 DEFAULT_HAND_CLEARANCE_M = 0.02
 DEFAULT_MAX_GRID_DIM = 160
@@ -169,10 +169,79 @@ def _ray_escapes(
     return esc
 
 
-def _mouth_centroids_and_normals(
+def _dominant_surface_normal_frame(
+    verts: NDArray[np.float64], faces: NDArray[np.int64]
+) -> NDArray[np.float64]:
+    """Orthonormal 3x3 row-frame from eigenvectors of area-weighted face normal covariance.
+
+    Because ``sum(A_f * n_f n_f^T)`` depends solely on triangle orientations (not L-shape
+    vertex positions), it recovers the exact local wall axes of arbitrary 3-D rotated crates,
+    chairs, and symmetric cups/tubes without the 45° diagonal bias of vertex PCA on L-shapes.
+    """
+    if faces.size == 0 or verts.size == 0:
+        return np.eye(3, dtype=np.float64)
+    e1 = verts[faces[:, 1]] - verts[faces[:, 0]]
+    e2 = verts[faces[:, 2]] - verts[faces[:, 0]]
+    cr = np.cross(e1, e2)
+    area = 0.5 * np.linalg.norm(cr, axis=1)
+    ok = area > 1e-12
+    if not ok.any():
+        return np.eye(3, dtype=np.float64)
+    n = cr[ok] / (2.0 * area[ok, None])
+    cov = (n * area[ok, None]).T @ n
+    _, vecs = np.linalg.eigh(cov)
+    return np.ascontiguousarray(vecs.T, dtype=np.float64)
+
+
+def _minimax_bridge_depth_ratio(
+    sub: NDArray[np.bool_],
+    mouth_a: NDArray[np.bool_],
+    mouth_b: NDArray[np.bool_],
+    outward_dir: NDArray[np.float64],
+) -> float:
+    """Minimum inward depth fraction required to connect ``mouth_a`` and ``mouth_b`` in ``sub``.
+
+    A rim-bridging handle splits a single container mouth into two co-directional patches that
+    reconnect immediately beneath the handle bar (ratio <= 0.25).  A U-shaped tube separates
+    its two co-directional openings with a full solid wall all the way to the bottom bend
+    (ratio >= 0.55).
+    """
+    from scipy.ndimage import binary_dilation, label
+
+    pts_sub = np.argwhere(sub).astype(np.float64)
+    if pts_sub.size == 0:
+        return 1.0
+    proj_sub = pts_sub @ outward_dir
+    pts_m = np.argwhere(mouth_a | mouth_b).astype(np.float64)
+    h_mouth = float((pts_m @ outward_dir).max())
+    total_depth = max(h_mouth - float(proj_sub.min()), 1.0)
+    depth_arr = np.full(sub.shape, np.inf, dtype=np.float64)
+    depth_arr[sub] = h_mouth - proj_sub
+    s6 = np.zeros((3, 3, 3), dtype=bool)
+    s6[1, 1, 1] = True
+    s6[0, 1, 1] = s6[2, 1, 1] = s6[1, 0, 1] = s6[1, 2, 1] = s6[1, 1, 0] = s6[1, 1, 2] = True
+    seed_a = binary_dilation(mouth_a, structure=s6) & sub
+    seed_b = binary_dilation(mouth_b, structure=s6) & sub
+    if not (seed_a.any() and seed_b.any()):
+        return 1.0
+    lo, hi = 0.0, total_depth
+    for _ in range(7):
+        mid = 0.5 * (lo + hi)
+        allowed = sub & (depth_arr <= mid + 1e-6)
+        lbl, _ = label(allowed, structure=s6)
+        la = set(lbl[seed_a & allowed].tolist()) - {0}
+        lb = set(lbl[seed_b & allowed].tolist()) - {0}
+        if la & lb:
+            hi = mid
+        else:
+            lo = mid
+    return float(hi / total_depth)
+
+
+def _mouth_patches(
     sub: NDArray[np.bool_], ext_air: NDArray[np.bool_]
-) -> tuple[list[NDArray[np.float64]], list[NDArray[np.float64]]]:
-    """Centroids and outward unit normals of 26-connected exterior mouth patches of ``sub``."""
+) -> tuple[list[NDArray[np.bool_]], list[NDArray[np.float64]], list[NDArray[np.float64]]]:
+    """Masks, centroids, and outward unit normals of 26-connected mouth patches of ``sub``."""
     from scipy.ndimage import binary_dilation, label
 
     s6 = np.zeros((3, 3, 3), dtype=bool)
@@ -182,6 +251,7 @@ def _mouth_centroids_and_normals(
 
     mouth = binary_dilation(sub, structure=s6) & ext_air
     ml, nm = label(mouth, structure=s26)
+    masks: list[NDArray[np.bool_]] = []
     centroids: list[NDArray[np.float64]] = []
     normals: list[NDArray[np.float64]] = []
     for mid in range(1, int(nm) + 1):
@@ -195,45 +265,59 @@ def _mouth_centroids_and_normals(
         nn = float(np.linalg.norm(n_sum))
         if nn < 1e-9:
             continue
+        masks.append(m_mask)
         centroids.append(m_pts.mean(axis=0))
         normals.append(n_sum / nn)
-    return centroids, normals
+    return masks, centroids, normals
 
 
-def _has_opposing_mouths(normals: list[NDArray[np.float64]], max_same_cos: float = 0.25) -> bool:
-    """True iff at least one pair of mouth patches points in non-coplanar / opposing directions."""
-    for a in range(len(normals)):
-        for b in range(a + 1, len(normals)):
+def _has_opposing_or_deep_split_mouths(
+    sub: NDArray[np.bool_],
+    masks: list[NDArray[np.bool_]],
+    normals: list[NDArray[np.float64]],
+    *,
+    max_same_cos: float = 0.25,
+    max_bridge_depth_ratio: float = 0.35,
+) -> tuple[bool, bool]:
+    """Return ``(has_deep_u_split, has_opposing)`` for mouth patches of ``sub``."""
+    has_deep = False
+    has_opp = False
+    for a in range(len(masks)):
+        for b in range(a + 1, len(masks)):
             if float(np.dot(normals[a], normals[b])) <= max_same_cos:
-                return True
-    return False
+                has_opp = True
+            else:
+                u_avg = normals[a] + normals[b]
+                u_avg = u_avg / max(float(np.linalg.norm(u_avg)), 1e-12)
+                if _minimax_bridge_depth_ratio(sub, masks[a], masks[b], u_avg) > (
+                    max_bridge_depth_ratio
+                ):
+                    has_deep = True
+                    return has_deep, has_opp
+    return has_deep, has_opp
 
 
-def _through_hole_mask_from_hull(solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
-    """Identify through-hole voxels lying between opposing exterior mouths of ``hull \\ solid``.
+def _hull_air_and_through_holes(
+    solid: NDArray[np.bool_],
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
+    """Return ``(hull_air, through_holes)`` inside ``convex_hull(solid) \\ solid``.
 
-    Unlike blanket component rejection (which can erase an open container whose top mouth
-    is bridged by an arch handle), this marks ONLY voxels that have unobstructed opposing
-    sightlines (``cos < -0.25``) to two non-coplanar / opposing exterior mouth patches
-    (``dot(u_a, u_b) <= 0.25``):
-
-    * Straight and tapered open tubes (at any tilt angle 0°–90°) have opposing top/bottom
-      mouths whose bore voxels see both openings along opposing sightlines → excluded.
-    * Open crates / baskets with low or tall arch handles keep their interior below the
-      rim (same-face mouth patches have ``dot > 0.25``; under-arch gable air above the rim
-      has opposing front/back sightlines and is excluded while the enclosed crate interior
-      below the rim stays filled).
+    * Co-directional mouth pairs whose shallowest internal connection dips past 35% of the
+      cavity depth (U-shaped tubes with two upward openings) exclude the entire component.
+    * Opposing/non-coplanar mouth pairs (``dot <= 0.25``) exclude voxels with clear opposing
+      sightlines (straight/tapered tubes at any angle and air underneath tall arch handles),
+      preserving open-container interiors below the rim.
     """
     from scipy.ndimage import find_objects, label
     from scipy.spatial import ConvexHull, QhullError
 
-    # Every vertex of ConvexHull(solid) lies at min_z or max_z of its (x, y) column.
+    empty = np.zeros_like(solid, dtype=bool)
     any_xy = solid.any(axis=2)
     if int(any_xy.sum()) < 3:
-        return np.zeros_like(solid, dtype=bool)
+        return empty, empty
     nz = int(solid.shape[2])
     xs, ys = np.nonzero(any_xy)
-    cols = solid[xs, ys]  # (M, nz)
+    cols = solid[xs, ys]
     z_min = np.argmax(cols, axis=1)
     z_max = (nz - 1) - np.argmax(cols[:, ::-1], axis=1)
     pts_lo = np.column_stack([xs, ys, z_min])
@@ -245,21 +329,20 @@ def _through_hole_mask_from_hull(solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
         else pts_lo.astype(np.float64)
     )
     if extreme_pts.shape[0] < 4:
-        return np.zeros_like(solid, dtype=bool)
+        return empty, empty
     span = extreme_pts.max(axis=0) - extreme_pts.min(axis=0)
     if float(span.min()) < 1.0:
-        return np.zeros_like(solid, dtype=bool)
+        return empty, empty
     try:
         hull = ConvexHull(extreme_pts)
     except QhullError:
-        return np.zeros_like(solid, dtype=bool)
+        return empty, empty
 
     lo = extreme_pts.min(axis=0).astype(int)
     hi = extreme_pts.max(axis=0).astype(int)
     sub_shape = (hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1)
     gx, gy, gz = np.mgrid[lo[0] : hi[0] + 1, lo[1] : hi[1] + 1, lo[2] : hi[2] + 1]
     coords = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()]).astype(np.float64)
-    # Only test air voxels inside the solid AABB with active-index pruning for speed.
     sub_solid_flat = solid[lo[0] : hi[0] + 1, lo[1] : hi[1] + 1, lo[2] : hi[2] + 1].ravel()
     active = np.flatnonzero(~sub_solid_flat)
     eqs = np.asarray(hull.equations, dtype=np.float64)
@@ -269,7 +352,7 @@ def _through_hole_mask_from_hull(solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
         keep = (coords[active] @ eq[:3] + eq[3]) <= 1e-6
         active = active[keep]
     if active.size == 0:
-        return np.zeros_like(solid, dtype=bool)
+        return empty, empty
 
     hull_air = np.zeros_like(solid, dtype=bool)
     sub_air_flat = np.zeros(sub_solid_flat.shape, dtype=bool)
@@ -295,8 +378,14 @@ def _through_hole_mask_from_hull(solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
             for ax, s in enumerate(slc)
         )
         sub_comp = comp_labels[exp] == cid
-        m_centroids, m_normals = _mouth_centroids_and_normals(sub_comp, ext_air_pad[exp])
-        if not _has_opposing_mouths(m_normals):
+        m_masks, m_centroids, m_normals = _mouth_patches(sub_comp, ext_air_pad[exp])
+        if len(m_masks) < 2:
+            continue
+        is_u_tube, has_opp = _has_opposing_or_deep_split_mouths(sub_comp, m_masks, m_normals)
+        if is_u_tube:
+            through_pad[exp] |= sub_comp
+            continue
+        if not has_opp:
             continue
         sub_pts = np.argwhere(sub_comp).astype(np.float64)
         sub_solid_exp = solid_pad[exp]
@@ -322,26 +411,27 @@ def _through_hole_mask_from_hull(solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
             sub_thr = np.zeros_like(sub_comp, dtype=bool)
             sub_thr[tp[:, 0], tp[:, 1], tp[:, 2]] = True
             through_pad[exp] |= sub_thr
-    return through_pad[1:-1, 1:-1, 1:-1]
+    return hull_air, through_pad[1:-1, 1:-1, 1:-1]
 
 
-def detect_open_cavity_voxels(raw_solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
+def detect_open_cavity_voxels(
+    raw_solid: NDArray[np.bool_],
+    *,
+    ray_axes: NDArray[np.float64] | None = None,
+) -> NDArray[np.bool_]:
     """Detect one-sided open cavity voxels outside ``raw_solid``.
 
-    Combines a fast 6-direction axial ray pass-through filter (requiring
-    ``>= 5`` blocked axial rays) with two rotation-invariant topological
-    single-mouth checks:
+    Combines 6-direction ray enclosure (requiring ``>= 5`` blocked rays along
+    ``ray_axes``, defaulting to world axes and set to the mesh's dominant
+    surface-normal covariance frame by :func:`cavity_fill_mesh` for full
+    rotation invariance) with topological through-hole exclusion:
 
-    * **Open corner / chair-seat preservation**: an open corner has 3 blocked
-      rays, and an armchair seat with back + two armrests has at most 4 blocked
-      rays, so neither enters the candidate mask.
-    * **Arbitrary-angle / tapered through-hole preservation**: voxels of
-      ``convex_hull(raw_solid) \\ raw_solid`` with unobstructed opposing
-      sightlines to two non-coplanar / opposing exterior mouth patches are
-      excluded as through-holes (catching tilted straight and tapered tubes as
-      well as air under an arch handle while preserving open-container interiors
-      beneath rim-bridging handles).  Remaining candidate components with
-      opposing exterior mouths are likewise rejected.
+    * **Open corner / chair-seat preservation**: in the wall-normal frame,
+      an open corner has 3 blocked rays and an armchair seat has at most 4.
+    * **Through-hole preservation (straight, tapered, bent, and U-shaped)**:
+      opposing-mouth bore voxels and U-shaped tubes whose co-directional mouths
+      only reconnect deep inside the cavity (``bridge_depth > 0.35``) are
+      excluded while open containers with rim-bridging arch handles stay filled.
     """
     from scipy.ndimage import find_objects, label
 
@@ -349,35 +439,46 @@ def detect_open_cavity_voxels(raw_solid: NDArray[np.bool_]) -> NDArray[np.bool_]
     if solid.ndim != 3 or solid.size == 0 or not solid.any():
         return np.zeros_like(solid, dtype=bool)
 
-    hit_neg_x = np.maximum.accumulate(solid, axis=0)
-    hit_pos_x = np.maximum.accumulate(solid[::-1, :, :], axis=0)[::-1, :, :]
-    hit_neg_y = np.maximum.accumulate(solid, axis=1)
-    hit_pos_y = np.maximum.accumulate(solid[:, ::-1, :], axis=1)[:, ::-1, :]
-    hit_neg_z = np.maximum.accumulate(solid, axis=2)
-    hit_pos_z = np.maximum.accumulate(solid[:, :, ::-1], axis=2)[:, :, ::-1]
-
-    hits = (
-        hit_neg_x.astype(np.uint8)
-        + hit_pos_x.astype(np.uint8)
-        + hit_neg_y.astype(np.uint8)
-        + hit_pos_y.astype(np.uint8)
-        + hit_neg_z.astype(np.uint8)
-        + hit_pos_z.astype(np.uint8)
+    hull_air, through_holes = _hull_air_and_through_holes(solid)
+    use_rotated = (
+        ray_axes is not None
+        and hull_air.any()
+        and not np.allclose(np.max(np.abs(ray_axes), axis=1), 1.0, atol=1e-3)
     )
-    cand = (~solid) & (hits >= 5)
+    if use_rotated:
+        cand_pts = np.argwhere(hull_air & (~through_holes)).astype(np.float64)
+        cand = np.zeros_like(solid, dtype=bool)
+        if cand_pts.shape[0] > 0:
+            hits_n = np.zeros(cand_pts.shape[0], dtype=np.uint8)
+            for ax in range(3):
+                hits_n += (~_ray_escapes(solid, cand_pts, ray_axes[ax])).astype(np.uint8)
+                hits_n += (~_ray_escapes(solid, cand_pts, -ray_axes[ax])).astype(np.uint8)
+            kept = hits_n >= 5
+            if kept.any():
+                kc = cand_pts[kept].astype(int)
+                cand[kc[:, 0], kc[:, 1], kc[:, 2]] = True
+    else:
+        hit_neg_x = np.maximum.accumulate(solid, axis=0)
+        hit_pos_x = np.maximum.accumulate(solid[::-1, :, :], axis=0)[::-1, :, :]
+        hit_neg_y = np.maximum.accumulate(solid, axis=1)
+        hit_pos_y = np.maximum.accumulate(solid[:, ::-1, :], axis=1)[:, ::-1, :]
+        hit_neg_z = np.maximum.accumulate(solid, axis=2)
+        hit_pos_z = np.maximum.accumulate(solid[:, :, ::-1], axis=2)[:, :, ::-1]
+
+        hits = (
+            hit_neg_x.astype(np.uint8)
+            + hit_pos_x.astype(np.uint8)
+            + hit_neg_y.astype(np.uint8)
+            + hit_pos_y.astype(np.uint8)
+            + hit_neg_z.astype(np.uint8)
+            + hit_pos_z.astype(np.uint8)
+        )
+        cand = (~solid) & (hits >= 5) & (~through_holes)
+
     if not cand.any():
         return cand
 
-    # Exclude complete through-hole / tunnel regions identified from the 3-D convex hull.
-    through_holes = _through_hole_mask_from_hull(solid)
-    if through_holes.any():
-        cand = cand & (~through_holes)
-        if not cand.any():
-            return cand
-
-    # Topological mouth check: reject any remaining connected cavity component with
-    # opposing/non-coplanar exterior openings (bent tubes, handle loops), while preserving
-    # single-face mouths split into co-directional patches by a rim-bridging handle.
+    # Final topological mouth check on remaining candidate components.
     s6 = np.zeros((3, 3, 3), dtype=bool)
     s6[1, 1, 1] = True
     s6[0, 1, 1] = s6[2, 1, 1] = s6[1, 0, 1] = s6[1, 2, 1] = s6[1, 1, 0] = s6[1, 1, 2] = True
@@ -397,8 +498,12 @@ def detect_open_cavity_voxels(raw_solid: NDArray[np.bool_]) -> NDArray[np.bool_]
             for ax, s in enumerate(slc)
         )
         sub_comp = comp_labels[exp] == cid
-        _, m_normals = _mouth_centroids_and_normals(sub_comp, air_pad[exp])
-        if not _has_opposing_mouths(m_normals):
+        m_masks, _, m_normals = _mouth_patches(sub_comp, air_pad[exp])
+        if len(m_masks) < 2:
+            out_pad[exp] |= sub_comp
+            continue
+        is_u_tube, has_opp = _has_opposing_or_deep_split_mouths(sub_comp, m_masks, m_normals)
+        if not is_u_tube and not has_opp:
             out_pad[exp] |= sub_comp
 
     return out_pad[1:-1, 1:-1, 1:-1]
@@ -615,7 +720,8 @@ def cavity_fill_mesh(
         shell = np.pad(mat, margin, mode="constant", constant_values=False)
         origin = np.asarray(surface.translation, dtype=np.float64) - margin * eff_voxel
         raw_solid = np.asarray(binary_fill_holes(shell), dtype=bool)
-        cavity_mask = detect_open_cavity_voxels(raw_solid)
+        ray_axes = _dominant_surface_normal_frame(verts, tris)
+        cavity_mask = detect_open_cavity_voxels(raw_solid, ray_axes=ray_axes)
         if cdir is not None:
             _save_cached_geometry(cdir, content_hash, raw_solid, cavity_mask, origin, eff_voxel)
 
