@@ -690,8 +690,10 @@ def terrain_support_normal_at(
         if not (np.isfinite(ax) and np.isfinite(ay)):
             continue
         slope = float(np.hypot(ax, ay))
-        if slope > max_slope:
-            continue
+        if slope > max_slope and slope > 1e-12:
+            scale = max_slope / slope
+            ax *= scale
+            ay *= scale
         n = np.array([-ax, -ay, 1.0], dtype=np.float64)
         out[k] = n / float(np.linalg.norm(n))
 

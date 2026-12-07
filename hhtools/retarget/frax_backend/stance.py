@@ -382,15 +382,15 @@ def contact_weights(
     if not math.isfinite(safe_fps) or safe_fps <= 0.0:
         raise ValueError(f"fps must be positive and finite, got {fps!r}")
     mask = np.asarray(contacts, dtype=bool)
-    if mask.ndim != 2 or mask.shape[1] != 2:
-        raise ValueError(f"contacts must have shape (F, 2), got {mask.shape}")
-    n = mask.shape[0]
-    weights = np.zeros((n, 2), dtype=np.float64)
+    if mask.ndim != 2 or mask.shape[1] < 1:
+        raise ValueError(f"contacts must have shape (F, N_feet) with N_feet >= 1, got {mask.shape}")
+    n, n_feet = int(mask.shape[0]), int(mask.shape[1])
+    weights = np.zeros((n, n_feet), dtype=np.float64)
     if n == 0:
         return weights
 
     ramp = max(1, int(round(max(0.0, float(fade_s)) * safe_fps))) if fade_s > 0.0 else 0
-    for side in range(2):
+    for side in range(n_feet):
         for a, b in _contiguous_runs(mask[:, side]):
             weights[a : b + 1, side] = 1.0
             if ramp <= 0:

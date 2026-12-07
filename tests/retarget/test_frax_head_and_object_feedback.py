@@ -130,3 +130,30 @@ def test_rigid_grasp_feedback_bimanual_carry_and_rest_hold_provenance() -> None:
     assert not np.allclose(
         meta["raw_object_poses"]["positions"], meta["refined_object_poses"]["positions"]
     )
+
+
+def test_head_clearance_covers_visual_visor_and_uses_rest_world_up() -> None:
+    mujoco = pytest.importorskip("mujoco")
+
+    # Head with a 50 mm collision sphere AND a non-colliding visual visor reaching +105 mm forward,
+    # mounted on a body rotated 90 deg around X so body-local Y is world-up (not local Z!).
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body name="head_link" pos="0 0 1.5" quat="0.7071068 0.7071068 0 0">
+          <geom name="head_col" type="sphere" size="0.05" contype="1" conaffinity="1"/>
+          <geom name="head_visor" type="box" pos="0.085 0 0" size="0.02 0.03 0.04"
+                contype="0" conaffinity="0"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mj_model = mujoco.MjModel.from_xml_string(xml)
+    pts = head_clearance_points(mj_model, n_slices=3, points_per_slice=8)
+    assert len(pts) >= 10
+    offsets = np.stack([p.local_offset for p in pts], axis=0)
+    # Visual visor reaches x = 0.085 + 0.02 = 0.105 m; must be captured (not truncated at 0.05 m).
+    assert float(offsets[:, 0].max()) >= 0.100
+    # Body rotated +90 deg around X -> rest world-up is local +Y (crown/chin at y ~ +-0.05).
+    assert float(offsets[:, 1].max()) >= 0.045
+    assert float(offsets[:, 1].min()) <= -0.045

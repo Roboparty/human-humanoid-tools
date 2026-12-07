@@ -46,13 +46,15 @@ def head_slice_points_from_vertices(
     n_slices: int = 3,
     points_per_slice: int = 8,
     include_crown: bool = True,
+    local_up: NDArray[np.float64] | Sequence[float] = (0.0, 0.0, 1.0),
 ) -> NDArray[np.float64]:
-    """Sample multi-slice horizontal perimeter rings + crown apex from ``vertices``.
+    """Sample multi-slice horizontal perimeter rings + crown/chin apex from ``vertices``.
 
-    Partitions the vertex Z-span into ``n_slices`` vertical bands; inside each
-    band divides azimuth around the band XY centroid into ``points_per_slice``
-    angular sectors and retains the radially outermost point per non-empty
-    sector.  Deterministic and duplicate-free.
+    Partitions the vertex span along ``local_up`` (rest world-up expressed in the
+    head body frame) into ``n_slices`` vertical bands; inside each band divides
+    azimuth around the band centroid into ``points_per_slice`` angular sectors
+    and retains the radially outermost point per non-empty sector.  Deterministic
+    and duplicate-free.
     """
     pts = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
     if pts.shape[0] == 0:
@@ -62,10 +64,19 @@ def head_slice_points_from_vertices(
     if pts.shape[0] == 0:
         return np.zeros((0, 3), dtype=np.float64)
 
+    up = np.asarray(local_up, dtype=np.float64).reshape(3)
+    up_n = float(np.linalg.norm(up))
+    up = up / up_n if up_n > 1e-12 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    ref = np.array([1.0, 0.0, 0.0]) if abs(up[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    e1 = ref - float(np.dot(ref, up)) * up
+    e1 /= float(np.linalg.norm(e1))
+    e2 = np.cross(up, e1)
+
     slices = max(1, int(n_slices))
     sectors = max(3, int(points_per_slice))
-    z_min = float(pts[:, 2].min())
-    z_max = float(pts[:, 2].max())
+    z = pts @ up
+    z_min = float(z.min())
+    z_max = float(z.max())
     z_span = z_max - z_min
 
     picked: list[NDArray[np.float64]] = []
@@ -76,13 +87,14 @@ def head_slice_points_from_vertices(
         bands = []
         for s in range(slices):
             lo, hi = edges[s], edges[s + 1]
-            mask = (pts[:, 2] >= lo) & (pts[:, 2] <= hi if s == slices - 1 else pts[:, 2] < hi)
+            mask = (z >= lo) & (z <= hi if s == slices - 1 else z < hi)
             if mask.any():
                 bands.append(pts[mask])
 
     for band in bands:
-        center_xy = band[:, :2].mean(axis=0)
-        rel = band[:, :2] - center_xy[None, :]
+        uv = np.column_stack([band @ e1, band @ e2])
+        center_uv = uv.mean(axis=0)
+        rel = uv - center_uv[None, :]
         r2 = np.sum(rel * rel, axis=1)
         angles = np.arctan2(rel[:, 1], rel[:, 0])  # [-pi, pi]
         sec_idx = np.floor((angles + np.pi) / (2.0 * np.pi) * sectors).astype(int)
@@ -95,8 +107,8 @@ def head_slice_points_from_vertices(
             picked.append(band[best])
 
     if include_crown:
-        picked.append(pts[int(np.argmax(pts[:, 2]))])
-        picked.append(pts[int(np.argmin(pts[:, 2]))])
+        picked.append(pts[int(np.argmax(z))])
+        picked.append(pts[int(np.argmin(z))])
 
     if not picked:
         return np.zeros((0, 3), dtype=np.float64)
@@ -106,11 +118,31 @@ def head_slice_points_from_vertices(
 
 
 def _collect_body_mesh_and_prim_points(mj_model: Any, body_name: str) -> NDArray[np.float64]:
-    """Collect local geometry points of ``body_name`` (colliding or visual fallback)."""
-    from hhtools.retarget.frax_backend.collision import _body_points
+    """Collect local geometry points of ``body_name`` across ALL collision and visual geoms.
 
-    pts = _body_points(mj_model, body_name)
-    return np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    Including visual geoms alongside collision geoms ensures protruding visors,
+    cameras, and head shells extending past a simplified collision sphere are
+    protected by head-clearance sampling.
+    """
+    import mujoco
+
+    from hhtools.retarget.frax_backend.collision import _geom_points
+
+    bid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, body_name)
+    if bid < 0:
+        return np.zeros((0, 3), dtype=np.float64)
+    pts: list[NDArray[np.float64]] = []
+    for gid in range(int(mj_model.ngeom)):
+        if int(mj_model.geom_bodyid[gid]) != bid:
+            continue
+        if int(mj_model.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_PLANE):
+            continue
+        gpts = _geom_points(mj_model, gid)
+        if gpts.size:
+            pts.append(np.asarray(gpts, dtype=np.float64).reshape(-1, 3))
+    if not pts:
+        return np.zeros((0, 3), dtype=np.float64)
+    return np.vstack(pts)
 
 
 _TORSO_TAGS: tuple[str, ...] = ("torso", "chest", "waist", "trunk", "upper_body", "spine")
@@ -122,7 +154,8 @@ def _fused_head_crown_points(
     """Fallback for robots whose head is fused into the upper torso body (e.g. rp1, toy).
 
     Locates the highest-Z torso/chest/waist body in zero pose and samples multi-slice
-    rings across its upper head/crown cap (top 35% of body height, capped at 0.28 m).
+    rings across its upper head/crown cap (top 35% of body height, capped at 0.28 m)
+    along rest world-up expressed in the body frame.
     """
     import mujoco
 
@@ -130,10 +163,12 @@ def _fused_head_crown_points(
 
     data = mujoco.MjData(mj_model)
     mujoco.mj_forward(mj_model, data)
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     best_body: str | None = None
     best_top_z = -np.inf
     best_pts: NDArray[np.float64] | None = None
     best_world_z: NDArray[np.float64] | None = None
+    best_local_up: NDArray[np.float64] = world_up
 
     for bid in range(1, int(mj_model.nbody)):
         name = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, bid) or ""
@@ -152,6 +187,7 @@ def _fused_head_crown_points(
             best_body = name
             best_pts = pts
             best_world_z = world_z
+            best_local_up = rot.T @ world_up
 
     if best_body is None or best_pts is None or best_world_z is None:
         return []
@@ -161,7 +197,10 @@ def _fused_head_crown_points(
     if cap_pts.shape[0] == 0:
         cap_pts = best_pts
     ring_pts = head_slice_points_from_vertices(
-        cap_pts, n_slices=n_slices, points_per_slice=points_per_slice
+        cap_pts,
+        n_slices=n_slices,
+        points_per_slice=points_per_slice,
+        local_up=best_local_up,
     )
     return [
         RobotMpcPoint(body_name=best_body, local_offset=pt, semantic="head_clearance")
@@ -181,33 +220,43 @@ def head_clearance_points(
     Prefers explicit ``head_links`` (e.g. from ``preset.ik_map``) and bodies
     matching :data:`HEAD_PRIMARY_TAGS`; falls back to :data:`HEAD_FALLBACK_TAGS`,
     then to the crown cap of the highest torso body when the head is fixed-joint
-    fused into the torso.
+    fused into the torso.  Slices are aligned to rest world-up expressed in each
+    body's frame and cover both collision and visual geoms.
     """
     import mujoco
 
     from hhtools.retarget.interaction_mesh.mpc_loop import RobotMpcPoint
 
+    data = mujoco.MjData(mj_model)
+    mujoco.mj_forward(mj_model, data)
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
     explicit = {str(n).strip() for n in head_links if str(n).strip()}
-    primary_names: list[str] = []
-    fallback_names: list[str] = []
+    primary_names: list[tuple[int, str]] = []
+    fallback_names: list[tuple[int, str]] = []
     for bid in range(1, int(mj_model.nbody)):
         name = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, bid) or ""
         if not name:
             continue
         low = name.lower()
         if name in explicit or any(tag in low for tag in HEAD_PRIMARY_TAGS):
-            primary_names.append(name)
+            primary_names.append((bid, name))
         elif any(tag in low for tag in HEAD_FALLBACK_TAGS):
-            fallback_names.append(name)
+            fallback_names.append((bid, name))
 
-    def _sample_bodies(names: list[str]) -> list[RobotMpcPoint]:
+    def _sample_bodies(entries: list[tuple[int, str]]) -> list[RobotMpcPoint]:
         result: list[RobotMpcPoint] = []
-        for bname in names:
+        for bid, bname in entries:
             verts = _collect_body_mesh_and_prim_points(mj_model, bname)
             if verts.shape[0] == 0:
                 continue
+            rot = np.asarray(data.xmat[bid], dtype=np.float64).reshape(3, 3)
+            local_up = rot.T @ world_up
             ring_pts = head_slice_points_from_vertices(
-                verts, n_slices=n_slices, points_per_slice=points_per_slice
+                verts,
+                n_slices=n_slices,
+                points_per_slice=points_per_slice,
+                local_up=local_up,
             )
             for pt in ring_pts:
                 result.append(

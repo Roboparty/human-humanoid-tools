@@ -250,3 +250,68 @@ def test_terrain_no_slip_localizes_contact_above_step_height(tmp_path: Path) -> 
     _, v_hi, ws_hi = ns.linearize(q_hi, ref)
     assert float(ws_hi[2]) > 0.5
     assert float(v_hi[2]) < -0.5
+
+
+def test_sole_edge_sampler_covers_rounded_outline_and_respects_dx_spacing() -> None:
+    # 1) 64-vertex rounded elliptical sole capped at 12 and 24 (preserve_perimeter=False)
+    #    must cover toe (+x), heel (-x), medial (+y), and lateral (-y) extremes.
+    ang = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)
+    rx, ry = 0.12, 0.055
+    verts_round = np.column_stack([rx * np.cos(ang), ry * np.sin(ang), np.zeros(64)])
+    for cap in (12, 24):
+        pts = sample_sole_edge_points(
+            verts_round, max_spacing=0.015, radius=0.0, max_points=cap, preserve_perimeter=False
+        )
+        assert len(pts) <= cap
+        assert float(pts[:, 0].max()) > 0.11  # toe covered
+        assert float(pts[:, 0].min()) < -0.11  # heel covered
+        assert float(pts[:, 1].max()) > 0.05  # +y covered
+        assert float(pts[:, 1].min()) < -0.05  # -y covered
+
+    # 2) 240 x 100 mm sole with dx = 10 mm and default cap 24 (preserve_perimeter=True)
+    #    must preserve every perimeter edge subdivision so consecutive gaps <= 10 mm.
+    rect = np.array(
+        [[-0.12, -0.05, 0.0], [0.12, -0.05, 0.0], [0.12, 0.05, 0.0], [-0.12, 0.05, 0.0]],
+        dtype=np.float64,
+    )
+    pts_dx = sample_sole_edge_points(
+        rect, max_spacing=0.01, radius=0.002, max_points=24, preserve_perimeter=True
+    )
+    # Order perimeter points (those on boundary) by azimuth around centroid and verify <= 10 mm gap.
+    on_edge = (np.abs(np.abs(pts_dx[:, 0]) - 0.12) < 1e-6) | (
+        np.abs(np.abs(pts_dx[:, 1]) - 0.05) < 1e-6
+    )
+    perim = pts_dx[on_edge, :2]
+    order = np.argsort(np.arctan2(perim[:, 1], perim[:, 0]))
+    perim_ord = perim[order]
+    gaps = np.linalg.norm(np.roll(perim_ord, -1, axis=0) - perim_ord, axis=1)
+    assert float(gaps.max()) <= 0.0101
+
+
+def test_terrain_support_normal_saturates_above_max_tilt_and_single_foot_contact_weights() -> None:
+    pytest.importorskip("frax")
+    from hhtools.retarget.frax_backend.stance import contact_weights
+    from hhtools.retarget.frax_backend.terrain import (
+        build_terrain_grid,
+        terrain_support_normal_at,
+    )
+
+    # 45 deg ramp along +x with max_tilt_deg = 35 deg must saturate at 35 deg, NOT (0, 0, 1).
+    nx, ny, dx = 60, 40, 0.02
+    xs = -0.6 + dx * np.arange(nx)
+    hf = np.repeat(np.tan(np.deg2rad(45.0)) * xs[:, None], ny, axis=1)
+    grid = build_terrain_grid(hf, (-0.6, -0.4), dx, shape_bucket=1)
+    n45 = terrain_support_normal_at(
+        grid, np.array([[0.0, 0.0]]), radius_m=0.06, height_band_m=0.20, max_tilt_deg=35.0
+    )[0]
+    tilt_deg = float(np.rad2deg(np.arccos(np.clip(n45[2], -1.0, 1.0))))
+    assert tilt_deg == pytest.approx(35.0, abs=0.5)
+    assert n45[0] < -0.5
+
+    # Single-foot (F, 1) contact mask must work cleanly in contact_weights.
+    mask1 = np.zeros((20, 1), dtype=bool)
+    mask1[4:15, 0] = True
+    w1 = contact_weights(mask1, fps=30.0)
+    assert w1.shape == (20, 1)
+    assert float(w1[8, 0]) == pytest.approx(1.0)
+    assert float(w1[0, 0]) == 0.0
