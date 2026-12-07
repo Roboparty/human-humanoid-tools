@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -24,13 +25,33 @@ from numpy.typing import ArrayLike, NDArray
 from hhtools.core.motion import Motion
 
 __all__ = [
+    "FootContactResult",
     "contact_weights",
+    "detect_foot_contact_modes",
     "detect_foot_contacts",
+    "estimate_robot_hip_leg_reach",
     "estimate_robot_max_leg_reach",
     "extract_source_foot_positions",
     "lock_stance_targets",
     "make_no_slip_task",
 ]
+
+
+@dataclass(frozen=True)
+class FootContactResult:
+    """Separated foot contact masks preserving ankle-flat vs toe-only support.
+
+    Attributes:
+        any_contact: ``(F, 2)`` bool — ankle OR toe in stance (drives ``NoSlipTask``).
+        ankle_contact: ``(F, 2)`` bool — ankle itself low and slow (drives ankle XY
+            target locking so toe-off pivots never fight a locked ankle target).
+        toe_contact: Optional ``(F, 2)`` bool — toe in stance (``None`` on R2R /
+            ankle-only inputs).
+    """
+
+    any_contact: NDArray[np.bool_]
+    ankle_contact: NDArray[np.bool_]
+    toe_contact: NDArray[np.bool_] | None = None
 
 
 def _quintic_smoothstep(u: NDArray[np.float64] | float) -> NDArray[np.float64] | float:
@@ -72,11 +93,18 @@ def _bridge_short_gaps(mask: NDArray[np.bool_], max_gap_frames: int) -> NDArray[
     return out
 
 
-def _drop_short_stances(mask: NDArray[np.bool_], min_stance_frames: int) -> NDArray[np.bool_]:
-    """Drop True runs shorter than ``min_stance_frames``."""
+def _drop_short_stances(
+    mask: NDArray[np.bool_],
+    min_stance_frames: int,
+    *,
+    allow_full_clip_stance: bool = True,
+) -> NDArray[np.bool_]:
+    """Drop True runs shorter than ``min_stance_frames`` (preserving full-clip slices)."""
     out = mask.copy()
     n = len(out)
     if min_stance_frames <= 1 or n == 0:
+        return out
+    if allow_full_clip_stance and n < min_stance_frames and bool(np.all(out)):
         return out
     i = 0
     while i < n:
@@ -103,7 +131,56 @@ def _pooled_ground_z(pos: NDArray[np.float64]) -> float:
     return float(np.percentile(finite, 5))
 
 
-def detect_foot_contacts(
+def _resolve_ground_baseline(
+    pos: NDArray[np.float64],
+    *,
+    explicit_ground_z: float | None,
+    floor_z: float | None,
+    max_above_floor: float,
+) -> float:
+    """Resolve foot baseline Z while respecting a declared world floor datum.
+
+    When ``floor_z`` is declared (e.g. ``0.0`` after source floor normalization)
+    and ``explicit_ground_z`` is omitted, caps the estimated baseline at
+    ``floor_z + max_above_floor`` so genuine airborne/flight clips never self-ground.
+    """
+    if explicit_ground_z is not None:
+        return float(explicit_ground_z)
+    z_est = _pooled_ground_z(pos)
+    if floor_z is not None:
+        return min(z_est, float(floor_z) + float(max_above_floor))
+    return z_est
+
+
+def _hysteresis_filter(
+    enter_cond: NDArray[np.bool_],
+    stay_cond: NDArray[np.bool_],
+    *,
+    max_gap_frames: int,
+    min_stance_frames: int,
+) -> NDArray[np.bool_]:
+    n = enter_cond.shape[0]
+    contacts = np.zeros((n, 2), dtype=bool)
+    for side in range(2):
+        raw = np.zeros(n, dtype=bool)
+        active = False
+        for t in range(n):
+            active = bool(stay_cond[t, side]) if active else bool(enter_cond[t, side])
+            raw[t] = active
+        bridged = _bridge_short_gaps(raw, max_gap_frames)
+        # Single-frame static poses (n == 1) rely strictly on the height check
+        # (velocity is zero); multi-frame clips strictly enforce min_stance_s
+        # except when the entire cropped slice stays continuously in stance.
+        if n == 1:
+            contacts[:, side] = bridged
+        else:
+            contacts[:, side] = _drop_short_stances(
+                bridged, min_stance_frames, allow_full_clip_stance=True
+            )
+    return contacts
+
+
+def detect_foot_contact_modes(
     ankle_pos: ArrayLike,
     *,
     fps: float,
@@ -116,28 +193,21 @@ def detect_foot_contacts(
     max_gap_s: float = 0.05,
     ground_z_ankle: float | None = None,
     ground_z_toe: float | None = None,
-) -> NDArray[np.bool_]:
-    """Detect left/right foot stance intervals with enter/exit hysteresis.
+    floor_z: float | None = None,
+    max_ankle_above_floor: float = 0.22,
+    max_toe_above_floor: float = 0.12,
+) -> FootContactResult:
+    """Detect separated ankle-flat, toe, and combined foot stance masks.
 
-    Supports both H2R (``ankle_pos`` + ``toe_pos``) and R2R (ankle-only,
-    ``toe_pos=None``). When ``toe_pos`` is provided, a foot enters stance if
-    *either* ankle or toe satisfies ``(height <= enter_height and speed <= enter_vel)``,
-    and remains in stance while *either* satisfies the looser exit thresholds
-    (capturing heel-strike through toe-off cleanly).
+    Duration thresholds compare physical durations ``frames / fps`` consistently
+    across frame rates:
 
-    Args:
-        ankle_pos: ``(F, 2, 3)`` left/right ankle world positions (m).
-        fps: Motion framerate (Hz, positive finite).
-        toe_pos: Optional ``(F, 2, 3)`` left/right toe world positions (m).
-        enter_vel, exit_vel: Horizontal speed enter/exit hysteresis (m/s).
-        enter_height, exit_height: Ground-relative height enter/exit hysteresis (m).
-        min_stance_s: Drop stance intervals shorter than this duration (s).
-        max_gap_s: Merge swing gaps shorter than or equal to this duration (s).
-        ground_z_ankle, ground_z_toe: Optional explicit baseline heights (m);
-            when ``None``, estimated as the pooled 5th percentile across both feet.
-
-    Returns:
-        Boolean contact mask of shape ``(F, 2)`` (columns: ``[left, right]``).
+    * Swing gaps of ``g`` frames are bridged iff ``g / fps <= max_gap_s``
+      (``max_gap_frames = floor(max_gap_s * fps + 1e-9)``).
+    * Stance runs of ``m`` frames are kept iff ``m / fps >= min_stance_s``
+      (``min_stance_frames = ceil(min_stance_s * fps - 1e-9)``), except for an
+      explicit single-frame pose (``F == 1``) or a cropped slice that remains
+      continuously in stance on every frame.
     """
     safe_fps = float(fps)
     if not math.isfinite(safe_fps) or safe_fps <= 0.0:
@@ -152,42 +222,118 @@ def detect_foot_contacts(
         raise ValueError(f"ankle_pos must have shape (F, 2, 3), got {ank.shape}")
     n = ank.shape[0]
     if n == 0:
-        return np.zeros((0, 2), dtype=bool)
+        empty = np.zeros((0, 2), dtype=bool)
+        return FootContactResult(
+            any_contact=empty,
+            ankle_contact=empty.copy(),
+            toe_contact=None if toe_pos is None else empty.copy(),
+        )
 
-    z0_a = _pooled_ground_z(ank) if ground_z_ankle is None else float(ground_z_ankle)
+    z0_a = _resolve_ground_baseline(
+        ank,
+        explicit_ground_z=ground_z_ankle,
+        floor_z=floor_z,
+        max_above_floor=max_ankle_above_floor,
+    )
     h_a = ank[:, :, 2] - z0_a
     v_a = _xy_speed(ank, safe_fps)
-    enter_cond = (h_a <= enter_height) & (v_a <= enter_vel)
-    stay_cond = (h_a <= exit_height) & (v_a <= exit_vel)
+    enter_a = (h_a <= enter_height) & (v_a <= enter_vel)
+    stay_a = (h_a <= exit_height) & (v_a <= exit_vel)
 
-    if toe_pos is not None:
-        toe = np.asarray(toe_pos, dtype=np.float64)
-        if toe.shape != ank.shape:
-            raise ValueError(f"toe_pos shape {toe.shape} must match ankle_pos {ank.shape}")
-        z0_t = _pooled_ground_z(toe) if ground_z_toe is None else float(ground_z_toe)
-        h_t = toe[:, :, 2] - z0_t
-        v_t = _xy_speed(toe, safe_fps)
-        enter_cond = enter_cond | ((h_t <= enter_height) & (v_t <= enter_vel))
-        stay_cond = stay_cond | ((h_t <= exit_height) & (v_t <= exit_vel))
+    max_gap_frames = max(0, int(math.floor(max(0.0, float(max_gap_s)) * safe_fps + 1e-9)))
+    min_stance_frames = (
+        max(1, int(math.ceil(max(0.0, float(min_stance_s)) * safe_fps - 1e-9)))
+        if min_stance_s > 0.0
+        else 1
+    )
 
-    max_gap_frames = max(0, int(round(max(0.0, float(max_gap_s)) * safe_fps)))
-    min_stance_frames = max(1, int(round(max(0.0, float(min_stance_s)) * safe_fps)))
-    if n < min_stance_frames:
-        min_stance_frames = 1
+    ankle_contacts = _hysteresis_filter(
+        enter_a,
+        stay_a,
+        max_gap_frames=max_gap_frames,
+        min_stance_frames=min_stance_frames,
+    )
 
-    contacts = np.zeros((n, 2), dtype=bool)
-    for side in range(2):
-        raw = np.zeros(n, dtype=bool)
-        active = False
-        for t in range(n):
-            if active:
-                active = bool(stay_cond[t, side])
-            else:
-                active = bool(enter_cond[t, side])
-            raw[t] = active
-        bridged = _bridge_short_gaps(raw, max_gap_frames)
-        contacts[:, side] = _drop_short_stances(bridged, min_stance_frames)
-    return contacts
+    if toe_pos is None:
+        return FootContactResult(
+            any_contact=ankle_contacts,
+            ankle_contact=ankle_contacts.copy(),
+            toe_contact=None,
+        )
+
+    toe = np.asarray(toe_pos, dtype=np.float64)
+    if toe.shape != ank.shape:
+        raise ValueError(f"toe_pos shape {toe.shape} must match ankle_pos {ank.shape}")
+    z0_t = _resolve_ground_baseline(
+        toe,
+        explicit_ground_z=ground_z_toe,
+        floor_z=floor_z,
+        max_above_floor=max_toe_above_floor,
+    )
+    h_t = toe[:, :, 2] - z0_t
+    v_t = _xy_speed(toe, safe_fps)
+    enter_t = (h_t <= enter_height) & (v_t <= enter_vel)
+    stay_t = (h_t <= exit_height) & (v_t <= exit_vel)
+
+    toe_contacts = _hysteresis_filter(
+        enter_t,
+        stay_t,
+        max_gap_frames=max_gap_frames,
+        min_stance_frames=min_stance_frames,
+    )
+    any_contacts = _hysteresis_filter(
+        enter_a | enter_t,
+        stay_a | stay_t,
+        max_gap_frames=max_gap_frames,
+        min_stance_frames=min_stance_frames,
+    )
+    return FootContactResult(
+        any_contact=any_contacts,
+        ankle_contact=ankle_contacts,
+        toe_contact=toe_contacts,
+    )
+
+
+def detect_foot_contacts(
+    ankle_pos: ArrayLike,
+    *,
+    fps: float,
+    toe_pos: ArrayLike | None = None,
+    enter_vel: float = 0.15,
+    exit_vel: float = 0.25,
+    enter_height: float = 0.04,
+    exit_height: float = 0.07,
+    min_stance_s: float = 0.06,
+    max_gap_s: float = 0.05,
+    ground_z_ankle: float | None = None,
+    ground_z_toe: float | None = None,
+    floor_z: float | None = None,
+    max_ankle_above_floor: float = 0.22,
+    max_toe_above_floor: float = 0.12,
+) -> NDArray[np.bool_]:
+    """Detect left/right foot stance intervals with enter/exit hysteresis.
+
+    Supports both H2R (``ankle_pos`` + ``toe_pos``) and R2R (ankle-only,
+    ``toe_pos=None``). Returns the combined ``any_contact`` mask ``(F, 2)``;
+    call :func:`detect_foot_contact_modes` when separated ankle-flat and
+    toe-only support masks are needed.
+    """
+    return detect_foot_contact_modes(
+        ankle_pos,
+        fps=fps,
+        toe_pos=toe_pos,
+        enter_vel=enter_vel,
+        exit_vel=exit_vel,
+        enter_height=enter_height,
+        exit_height=exit_height,
+        min_stance_s=min_stance_s,
+        max_gap_s=max_gap_s,
+        ground_z_ankle=ground_z_ankle,
+        ground_z_toe=ground_z_toe,
+        floor_z=floor_z,
+        max_ankle_above_floor=max_ankle_above_floor,
+        max_toe_above_floor=max_toe_above_floor,
+    ).any_contact
 
 
 def _contiguous_runs(mask: NDArray[np.bool_]) -> list[tuple[int, int]]:
@@ -242,15 +388,13 @@ def contact_weights(
                 idx = np.arange(end_in - a, dtype=np.float64)
                 u = (idx + 0.5) / float(ramp)
                 w_in = 0.5 * (1.0 - np.cos(math.pi * np.clip(u, 0.0, 1.0)))
-                weights[a:end_in, side] = np.minimum(weights[a:end_in, side], w_in)
+                weights[a:end_in, side] *= w_in
             if b < n - 1:
                 start_out = max(a, b - ramp + 1)
                 idx = np.arange(b - start_out + 1, dtype=np.float64)
                 u = (idx[::-1] + 0.5) / float(ramp)
                 w_out = 0.5 * (1.0 - np.cos(math.pi * np.clip(u, 0.0, 1.0)))
-                weights[start_out : b + 1, side] = np.minimum(
-                    weights[start_out : b + 1, side], w_out
-                )
+                weights[start_out : b + 1, side] *= w_out
     return weights
 
 
@@ -262,38 +406,20 @@ def extract_source_foot_positions(
 ) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None]:
     """Extract ``(ankle_pos, toe_pos)`` each ``(F, 2, 3)`` from a source :class:`Motion`.
 
-    Returns ``(None, None)`` if left/right ankles cannot be resolved. When
-    ``is_r2r=True``, ``toe_pos`` is always ``None`` (source robots typically have
-    rigid foot bodies without articulated human toes).
+    Uses :func:`~hhtools.retarget.frax_backend.arms.resolve_canonical_bone_indices`
+    so alias precedence matches ``HumanToRobotScaler`` identically. Returns
+    ``(None, None)`` if left/right ankles cannot be resolved. When ``is_r2r=True``,
+    ``toe_pos`` is always ``None`` (source robots typically have rigid foot bodies
+    without articulated human toes).
     """
     if motion.num_frames == 0:
         return None, None
-    from hhtools.retarget.newton_basic.human_aliases import auto_source_to_canonical
+    from hhtools.retarget.frax_backend.arms import resolve_canonical_bone_indices
 
     bones = tuple(motion.hierarchy.bone_names)
-    s2c = dict(auto_source_to_canonical(bones))
-    if source_to_canonical:
-        s2c.update({str(k): str(v) for k, v in source_to_canonical.items()})
-
-    canon_to_idx: dict[str, int] = {}
-    for idx, bname in enumerate(bones):
-        cname = s2c.get(bname, bname)
-        if cname not in canon_to_idx:
-            canon_to_idx[cname] = idx
-
-    # Fallback aliases for minimal/custom rigs.
-    lower_to_idx = {b.lower(): i for i, b in enumerate(bones)}
-
-    def _find(canon: str, aliases: tuple[str, ...]) -> int | None:
-        if canon in canon_to_idx:
-            return canon_to_idx[canon]
-        for a in aliases:
-            if a in lower_to_idx:
-                return lower_to_idx[a]
-        return None
-
-    la = _find("left_ankle", ("leftankle", "leftfoot", "l_ankle", "l_foot"))
-    ra = _find("right_ankle", ("rightankle", "rightfoot", "r_ankle", "r_foot"))
+    canon_to_idx = resolve_canonical_bone_indices(bones, source_to_canonical)
+    la = canon_to_idx.get("left_ankle")
+    ra = canon_to_idx.get("right_ankle")
     if la is None or ra is None:
         return None, None
 
@@ -302,21 +428,35 @@ def extract_source_foot_positions(
     if is_r2r:
         return ankle_pos, None
 
-    lt = _find("left_foot", ("lefttoe", "lefttoebase", "lefttoeend", "l_toe", "ltoe"))
-    rt = _find("right_foot", ("righttoe", "righttoebase", "righttoeend", "r_toe", "rtoe"))
+    lt = canon_to_idx.get("left_foot")
+    rt = canon_to_idx.get("right_foot")
     if lt is not None and rt is not None and lt != la and rt != ra:
         toe_pos = np.stack([pos[:, lt, :], pos[:, rt, :]], axis=1)
         return ankle_pos, toe_pos
     return ankle_pos, None
 
 
-def estimate_robot_max_leg_reach(robot: Any) -> tuple[float | None, float | None]:
-    """Kinematic upper bound on pelvis-to-ankle reach ``(left, right)`` in metres.
+def _resolve_link_and_offset(spec: Any) -> tuple[str | None, NDArray[np.float64]]:
+    zero = np.zeros(3, dtype=np.float64)
+    if isinstance(spec, str):
+        return spec, zero
+    if isinstance(spec, Mapping):
+        val = spec.get("t_body") or spec.get("link") or spec.get("body")
+        off_raw = spec.get("t_offset")
+        off = zero
+        if off_raw is not None:
+            arr = np.asarray(off_raw, dtype=np.float64).reshape(-1)
+            if arr.size == 3 and np.all(np.isfinite(arr)):
+                off = arr
+        return (str(val) if val else None), off
+    return None, zero
 
-    Walks each ankle link up to the URDF root at zero pose and sums link-to-link
-    Euclidean segment lengths (exact triangle-inequality upper bound on straight-leg
-    reach for any arbitrary URDF without hardcoded joint names).
-    """
+
+def _estimate_chain_leg_reach(
+    robot: Any,
+    *,
+    stop_at_hip: bool,
+) -> tuple[float | None, float | None]:
     import xml.etree.ElementTree as ET
     from pathlib import Path
 
@@ -331,15 +471,7 @@ def estimate_robot_max_leg_reach(robot: Any) -> tuple[float | None, float | None
     feet = getattr(preset, "feet", None)
     feet_dict = feet if isinstance(feet, dict) else {}
 
-    def _resolve_link(spec: Any) -> str | None:
-        if isinstance(spec, str):
-            return spec
-        if isinstance(spec, Mapping):
-            val = spec.get("t_body") or spec.get("link") or spec.get("body")
-            return str(val) if val else None
-        return None
-
-    pelvis_link = _resolve_link(ik_map.get("hips") or ik_map.get("pelvis"))
+    pelvis_link, _ = _resolve_link_and_offset(ik_map.get("hips") or ik_map.get("pelvis"))
     tree = ET.parse(urdf_path)
     urdf_root = tree.getroot()
     parent_of: dict[str, str] = {}
@@ -353,16 +485,25 @@ def estimate_robot_max_leg_reach(robot: Any) -> tuple[float | None, float | None
 
     reaches: list[float | None] = []
     for side in ("left", "right"):
-        ankle_link = _resolve_link(ik_map.get(f"{side}_ankle")) or _resolve_link(
-            feet_dict.get(f"{side}_contact_link")
-        )
+        ankle_link, ankle_t_offset = _resolve_link_and_offset(ik_map.get(f"{side}_ankle"))
+        if not ankle_link:
+            ankle_link, ankle_t_offset = _resolve_link_and_offset(
+                feet_dict.get(f"{side}_contact_link")
+            )
         if not ankle_link or ankle_link not in zero_tfs:
             reaches.append(None)
             continue
+
+        stop_link = pelvis_link
+        if stop_at_hip:
+            hip_link, _ = _resolve_link_and_offset(ik_map.get(f"{side}_hip"))
+            if hip_link and hip_link in zero_tfs:
+                stop_link = hip_link
+
         chain = [ankle_link]
         cur = ankle_link
         for _ in range(128):
-            if pelvis_link and cur == pelvis_link:
+            if stop_link and cur == stop_link:
                 break
             par = parent_of.get(cur)
             if par is None or par in chain:
@@ -372,12 +513,32 @@ def estimate_robot_max_leg_reach(robot: Any) -> tuple[float | None, float | None
         if len(chain) < 2:
             reaches.append(None)
             continue
+        # If stop_at_hip was requested but the hip link was not an ancestor of ankle,
+        # avoid silently returning a pelvis-rooted reach as a hip reach.
+        if stop_at_hip and stop_link != pelvis_link and chain[-1] != stop_link:
+            reaches.append(None)
+            continue
         total = 0.0
         for child, parent in zip(chain[:-1], chain[1:], strict=True):
             if child in zero_tfs and parent in zero_tfs:
                 total += float(np.linalg.norm(zero_tfs[child][:3, 3] - zero_tfs[parent][:3, 3]))
+        total += float(np.linalg.norm(ankle_t_offset))
         reaches.append(total if math.isfinite(total) and total > 0.05 else None)
     return reaches[0], reaches[1]
+
+
+def estimate_robot_max_leg_reach(robot: Any) -> tuple[float | None, float | None]:
+    """Kinematic upper bound on pelvis-to-ankle-target reach ``(left, right)`` in metres."""
+    return _estimate_chain_leg_reach(robot, stop_at_hip=False)
+
+
+def estimate_robot_hip_leg_reach(robot: Any) -> tuple[float | None, float | None]:
+    """Kinematic upper bound on hip-to-ankle-target reach ``(left, right)`` in metres.
+
+    Excludes the rigid lateral pelvis-to-hip offset so reach attenuation checks
+    the true hip-centered spherical leg workspace (including any ankle ``t_offset``).
+    """
+    return _estimate_chain_leg_reach(robot, stop_at_hip=True)
 
 
 def lock_stance_targets(
@@ -388,19 +549,27 @@ def lock_stance_targets(
     contacts: ArrayLike,
     fps: float,
     max_leg_reach: float | tuple[float | None, float | None] | None = None,
-    blend_s: float = 0.06,
+    hip_indices: tuple[int | None, int | None] | None = None,
+    hip_leg_reach: float | tuple[float | None, float | None] | None = None,
+    blend_s: float = 0.12,
     strength: float = 1.0,
     reach_soft_ratio: float = 0.92,
     reach_hard_ratio: float = 1.00,
-) -> NDArray[np.float64]:
+    return_reach_weights: bool = False,
+) -> NDArray[np.float64] | tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Anchor stance-foot target XY with C^2 quintic blending and leg-reach attenuation.
 
     For each contiguous stance interval ``[a, b]``, blends the foot target's XY
-    toward the interval median XY using a C^2 quintic smoothstep envelope.
-    Whenever anchoring would place the foot farther from the pelvis than
-    ``reach_soft_ratio * max_leg_reach``, the lock weight decays smoothly to
-    ``0`` at ``reach_hard_ratio * max_leg_reach`` so long strides or tall/short
-    R2R transfers never over-stretch the leg or drag the pelvis.
+    toward the interval median XY using a product of C^2 quintic smoothsteps
+    (strictly C^2 even on short internal windows where fade-in and fade-out
+    overlap). Whenever anchoring would place the foot beyond the leg's kinematic
+    workspace (preferring the hip-centered reach when ``hip_indices`` and
+    ``hip_leg_reach`` are available, falling back to ``pelvis_index`` +
+    ``max_leg_reach``), the lock weight decays smoothly to ``0``.
+
+    When ``return_reach_weights=True``, returns ``(locked_targets, reach_weights)``
+    where ``reach_weights`` has shape ``(F, 2)`` in ``[0, 1]`` so ``NoSlipTask``
+    releases over-stretched feet in lockstep with target locking.
 
     Never mutates ``targets``.
     """
@@ -417,13 +586,19 @@ def lock_stance_targets(
     mask = np.asarray(contacts, dtype=bool)
     if mask.shape != (n, 2):
         raise ValueError(f"contacts shape {mask.shape} must be ({n}, 2)")
+    reach_out = np.ones((n, 2), dtype=np.float64)
     if n == 0 or strength <= 0.0:
-        return out
+        return (out, reach_out) if return_reach_weights else out
 
     if isinstance(max_leg_reach, tuple):
-        reach_pair: tuple[float | None, float | None] = max_leg_reach
+        pelvis_reach_pair: tuple[float | None, float | None] = max_leg_reach
     else:
-        reach_pair = (max_leg_reach, max_leg_reach)
+        pelvis_reach_pair = (max_leg_reach, max_leg_reach)
+
+    if isinstance(hip_leg_reach, tuple):
+        hip_reach_pair: tuple[float | None, float | None] = hip_leg_reach
+    else:
+        hip_reach_pair = (hip_leg_reach, hip_leg_reach)
 
     ramp = max(1, int(round(max(0.0, float(blend_s)) * safe_fps))) if blend_s > 0.0 else 0
     clamped_strength = min(max(float(strength), 0.0), 1.0)
@@ -432,16 +607,40 @@ def lock_stance_targets(
         fi = foot_indices[side]
         if fi is None or not (0 <= fi < out.shape[1]):
             continue
-        max_r = reach_pair[side]
-        check_reach = (
+
+        # Prefer side's hip-centered kinematic workspace when both hip target and reach exist.
+        hi = hip_indices[side] if hip_indices is not None else None
+        h_r = hip_reach_pair[side]
+        p_r = pelvis_reach_pair[side]
+        if (
+            hi is not None
+            and 0 <= hi < out.shape[1]
+            and h_r is not None
+            and math.isfinite(float(h_r))
+            and float(h_r) > 0.0
+        ):
+            anchor_ref_idx: int | None = hi
+            max_r: float | None = float(h_r)
+        elif (
             pelvis_index is not None
             and 0 <= pelvis_index < out.shape[1]
-            and max_r is not None
-            and math.isfinite(float(max_r))
-            and float(max_r) > 0.0
+            and p_r is not None
+            and math.isfinite(float(p_r))
+            and float(p_r) > 0.0
+        ):
+            anchor_ref_idx = pelvis_index
+            max_r = float(p_r)
+        else:
+            anchor_ref_idx = None
+            max_r = None
+
+        check_reach = anchor_ref_idx is not None and max_r is not None
+        soft_r = (
+            float(reach_soft_ratio) * float(max_r) if check_reach and max_r is not None else 0.0
         )
-        soft_r = float(reach_soft_ratio) * float(max_r) if check_reach else 0.0
-        hard_r = float(reach_hard_ratio) * float(max_r) if check_reach else 0.0
+        hard_r = (
+            float(reach_hard_ratio) * float(max_r) if check_reach and max_r is not None else 0.0
+        )
 
         for a, b in _contiguous_runs(mask[:, side]):
             anchor_xy = np.median(out[a : b + 1, fi, :2], axis=0)
@@ -451,27 +650,26 @@ def lock_stance_targets(
                 if a > 0:
                     k = min(seg_len, ramp)
                     u_in = (np.arange(k, dtype=np.float64) + 1.0) / float(ramp + 1)
-                    w_env[:k] = np.minimum(w_env[:k], _quintic_smoothstep(u_in))
+                    w_env[:k] *= np.asarray(_quintic_smoothstep(u_in), dtype=np.float64)
                 if b < n - 1:
                     k = min(seg_len, ramp)
                     u_out = (np.arange(k, dtype=np.float64)[::-1] + 1.0) / float(ramp + 1)
-                    w_env[seg_len - k :] = np.minimum(
-                        w_env[seg_len - k :], _quintic_smoothstep(u_out)
-                    )
+                    w_env[seg_len - k :] *= np.asarray(_quintic_smoothstep(u_out), dtype=np.float64)
 
             w_reach = np.ones(seg_len, dtype=np.float64)
-            if check_reach and pelvis_index is not None:
-                p_pelvis = out[a : b + 1, pelvis_index, :3]
+            if check_reach and anchor_ref_idx is not None:
+                p_ref = out[a : b + 1, anchor_ref_idx, :3]
                 p_anchor = np.empty((seg_len, 3), dtype=np.float64)
                 p_anchor[:, :2] = anchor_xy[None, :]
                 p_anchor[:, 2] = out[a : b + 1, fi, 2]
-                dist = np.linalg.norm(p_pelvis - p_anchor, axis=1)
+                dist = np.linalg.norm(p_ref - p_anchor, axis=1)
                 t_reach = (dist - soft_r) / max(hard_r - soft_r, 1e-9)
                 w_reach = 1.0 - np.asarray(_quintic_smoothstep(t_reach), dtype=np.float64)
+                reach_out[a : b + 1, side] = w_reach
 
             w = np.clip(clamped_strength * w_env * w_reach, 0.0, 1.0)[:, None]
             out[a : b + 1, fi, :2] = (1.0 - w) * out[a : b + 1, fi, :2] + w * anchor_xy[None, :]
-    return out
+    return (out, reach_out) if return_reach_weights else out
 
 
 _NO_SLIP_TASK_CLS: Any = None
@@ -573,15 +771,21 @@ def _get_no_slip_task_cls() -> Any:
                 v_rows.append(zero2)
                 w_rows.append(jnp.stack([w_xy, w_xy]))
                 if self.use_plant:
-                    z_bar = jnp.sum(p_k * z_f)
-                    j_z = jnp.einsum("k,kv->v", p_k, jac_f[:, 2, :])[None, :]
-                    # Pull floating stance foot down to floor_z without pushing underground.
-                    v_z = jnp.array(
-                        [-self.gain * jnp.maximum(z_bar - self.floor_z, 0.0)],
-                        dtype=q.dtype,
-                    )
+                    # Use actual lowest-point clearance (z_min - floor_z) and a tight
+                    # supporting-patch Jacobian so a tilted foot already touching the
+                    # floor at z_min <= floor_z gets ZERO downward plant command and
+                    # never fights PointFloorConstraint or opposes toe-off heel lift.
+                    z_min_f = jnp.min(z_f)
+                    clearance = jnp.maximum(z_min_f - self.floor_z, 0.0)
+                    sigma_plant = min(self.sigma, 0.003)
+                    p_plant = jax.nn.softmax(-(z_f - z_min_f) / sigma_plant)
+                    j_z = jnp.einsum("k,kv->v", p_plant, jac_f[:, 2, :])[None, :]
+                    v_z = jnp.array([-self.gain * clearance], dtype=q.dtype)
+                    # Smoothly turn off the plant row as clearance -> 0 so contact
+                    # release / floor CBF correction is never resisted.
+                    plant_gate = jnp.clip(clearance / 0.002, 0.0, 1.0)
                     w_z = jnp.array(
-                        [self.plant_weight * jnp.sqrt(jnp.maximum(c_z[f], 0.0))],
+                        [self.plant_weight * plant_gate * jnp.sqrt(jnp.maximum(c_z[f], 0.0))],
                         dtype=q.dtype,
                     )
                     j_rows.append(j_z)
