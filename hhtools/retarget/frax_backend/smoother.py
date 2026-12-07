@@ -67,6 +67,8 @@ class SmootherResult:
     projected_frames: int
     violated_frames_after: int
     window_buckets_used: tuple[int, ...]
+    retracted_windows: int = 0
+    retracted_frames: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -169,8 +171,9 @@ def _so3_jr_inv(phi: NDArray[np.float64]) -> NDArray[np.float64]:
     """Exact right-Jacobian inverse ``J_r^{-1}(phi)`` for batch ``phi (..., 3)``."""
     theta = np.linalg.norm(phi, axis=-1)
     small = theta < 1e-4
-    # Clamp near pi to avoid singular tan(pi/2) blow-up in extreme flips.
-    safe_th = np.clip(np.where(small, 1.0, theta), 1e-4, math.pi - 1e-3)
+    # Near theta = pi, sin(theta / 2) -> 1 and cos(theta / 2) -> 0, so the
+    # half-angle formula is completely nonsingular without any upper angle clip.
+    safe_th = np.where(small, 1.0, theta)
     half_th = 0.5 * safe_th
     cot_half = np.cos(half_th) / np.sin(half_th)
     coeff_large = (1.0 - half_th * cot_half) / (safe_th * safe_th)
@@ -639,15 +642,20 @@ def _smooth_retract_to_pre(
     alpha = np.where(bad, lo, 1.0)
 
     width = 2 * max(1, int(ramp_half_width)) + 1
-    alpha_smooth = minimum_filter1d(alpha, width, mode="nearest")
-    alpha_smooth = uniform_filter1d(alpha_smooth, width, mode="nearest")
-    alpha_smooth = np.minimum(alpha_smooth, alpha)
-    out = _blend_trajectories(qa, qb, alpha_smooth, euc_cols)
-    still_bad = _worse_frame_mask(gap_pre, np.asarray(gap_fn(out), dtype=np.float64), tol)
-    if still_bad.any():
-        alpha_final = np.where(still_bad, 0.0, alpha_smooth)
-        out = _blend_trajectories(qa, qb, alpha_final, euc_cols)
+    alpha_cur = alpha.copy()
+    for _pass in range(3):
+        alpha_smooth = minimum_filter1d(alpha_cur, width, mode="nearest")
+        alpha_smooth = uniform_filter1d(alpha_smooth, width, mode="nearest")
+        alpha_smooth = np.minimum(alpha_smooth, alpha_cur)
+        out = _blend_trajectories(qa, qb, alpha_smooth, euc_cols)
         still_bad = _worse_frame_mask(gap_pre, np.asarray(gap_fn(out), dtype=np.float64), tol)
+        if not still_bad.any():
+            return out, still_bad
+        # Zero violating frames and let the next pass feather their neighborhood smoothly.
+        alpha_cur = np.where(still_bad, 0.0, alpha_smooth)
+    # Final safety pass: enforce alpha=0 on any stubborn frame after neighborhood feathering.
+    out = _blend_trajectories(qa, qb, alpha_cur, euc_cols)
+    still_bad = _worse_frame_mask(gap_pre, np.asarray(gap_fn(out), dtype=np.float64), tol)
     return out, still_bad
 
 
@@ -712,21 +720,28 @@ def gate_and_project_violated_windows(
     out = q_sm.astype(np.float64, copy=True)
     bucket = max(1, int(window_bucket))
     buckets_used: list[int] = []
+    projected_windows = 0
     projected_frames = 0
+    retracted_windows = 0
+    retracted_frames = 0
     euc_cols = list(range(3)) + list(range(7, q_sm.shape[1]))
 
     for a, b in windows:
         win_len = b - a
-        padded_len = max(bucket, -(-win_len // bucket) * bucket)
-        buckets_used.append(padded_len)
         if project_fn is not None:
+            padded_len = max(bucket, -(-win_len // bucket) * bucket)
+            buckets_used.append(padded_len)
             q_proj = np.asarray(project_fn(q_sm[a:b], a, b, padded_len), dtype=np.float64)
             if q_proj.shape != (win_len, q_sm.shape[1]):
                 raise ValueError(
                     f"project_fn returned shape {q_proj.shape}, expected {(win_len, q_sm.shape[1])}"
                 )
+            projected_windows += 1
+            projected_frames += win_len
         else:
             q_proj = q_pre[a:b].astype(np.float64, copy=True)
+            retracted_windows += 1
+            retracted_frames += win_len
 
         # Smooth C^2 boundary blend at interior edges where the clip continues.
         blend_w = np.ones(win_len, dtype=np.float64)
@@ -746,13 +761,18 @@ def gate_and_project_violated_windows(
         blended[:, 3:7] = _slerp_quats_xyzw(base_win[:, 3:7], q_proj[:, 3:7], blend_w)
 
         out[a:b] = blended
-        projected_frames += win_len
 
     # Verify blended windows do not worsen constraints; smoothly retract locally if needed.
     out_f32 = out.astype(np.float32)
     gap_after = np.asarray(gap_fn(out_f32), dtype=np.float64)
     still_bad = _worse_frame_mask(gap_pre, gap_after, float(violation_tol))
     if still_bad.any():
+        retract_wins = extract_violation_windows(
+            still_bad, pad_frames=pad_frames, merge_gap=merge_gap
+        )
+        if project_fn is not None:
+            retracted_windows += len(retract_wins)
+            retracted_frames += sum(wb - wa for wa, wb in retract_wins)
         out_f32, still_bad = _smooth_retract_to_pre(
             q_pre,
             out_f32,
@@ -769,8 +789,10 @@ def gate_and_project_violated_windows(
         chunks=chunks,
         gn_iters=gn_iters,
         violated_frames_before=viol_before,
-        projected_windows=len(windows),
+        projected_windows=projected_windows,
         projected_frames=projected_frames,
         violated_frames_after=int(still_bad.sum()),
         window_buckets_used=tuple(buckets_used),
+        retracted_windows=retracted_windows,
+        retracted_frames=retracted_frames,
     )

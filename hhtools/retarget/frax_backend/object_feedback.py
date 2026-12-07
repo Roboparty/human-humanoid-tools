@@ -52,8 +52,12 @@ class ObjectFeedbackConfig:
     rest_hold: bool = True
     rest_speed_thresh_mps: float = 0.05
     rest_ang_speed_thresh_rps: float = 0.20
+    rest_max_disp_m: float = 0.03
+    rest_max_rot_rad: float = 0.15
     rest_min_frames: int = 4
     grasp_min_frames: int = 3
+    min_grasp_object_motion_m: float = 0.005
+    min_grasp_object_rot_rad: float = 0.03
     ramp_s: float = 0.12
     max_pos_correction_m: float = 0.08
     max_rot_correction_rad: float = 0.35
@@ -62,6 +66,10 @@ class ObjectFeedbackConfig:
         for fname in (
             "rest_speed_thresh_mps",
             "rest_ang_speed_thresh_rps",
+            "rest_max_disp_m",
+            "rest_max_rot_rad",
+            "min_grasp_object_motion_m",
+            "min_grasp_object_rot_rad",
             "ramp_s",
             "max_pos_correction_m",
             "max_rot_correction_rad",
@@ -292,18 +300,53 @@ def refine_grasped_object_poses(
     rest_frames = 0
 
     for k in range(K):
-        # 1. Rigid grasp feedback episodes
-        obj_grasp = cm[:, :, k].any(axis=1) if H > 0 else np.zeros(T, dtype=bool)
-        grasp_runs = _contiguous_runs(obj_grasp, int(cfg.grasp_min_frames))
+        # 1. Rigid grasp feedback episodes — split strictly on changes in active hand set
+        #    so a free hand during a left->right hand-off never drags the object.
         grasped_mask = np.zeros(T, dtype=bool)
+        hand_segments: list[tuple[int, int, tuple[int, ...]]] = []
+        if H > 0:
+            t_idx = 0
+            while t_idx < T:
+                active_t = tuple(int(h) for h in range(H) if cm[t_idx, h, k])
+                if not active_t:
+                    t_idx += 1
+                    continue
+                t_end = t_idx + 1
+                while t_end < T:
+                    next_active = tuple(int(h) for h in range(H) if cm[t_end, h, k])
+                    if next_active != active_t:
+                        break
+                    t_end += 1
+                if (t_end - t_idx) >= int(cfg.grasp_min_frames):
+                    hand_segments.append((t_idx, t_end, active_t))
+                t_idx = t_end
 
-        for a, b in grasp_runs:
+        # Group contiguous hand-set segments into manipulation episodes to gate static props:
+        # a completely stationary prop (table/support surface) is never moved by leaning hands.
+        obj_any_grasp = np.zeros(T, dtype=bool)
+        for a, b, _ in hand_segments:
+            obj_any_grasp[a:b] = True
+        moving_episodes: list[tuple[int, int]] = []
+        for ea, eb in _contiguous_runs(obj_any_grasp, int(cfg.grasp_min_frames)):
+            ep_p = rp[ea:eb, k]
+            ep_disp = float(np.linalg.norm(ep_p - ep_p[0:1], axis=-1).max())
+            ep_drot = np.einsum("ji,tjk->tik", rr[ea, k], rr[ea:eb, k])
+            ep_ang = float(np.linalg.norm(Rotation.from_matrix(ep_drot).as_rotvec(), axis=-1).max())
+            if (
+                ep_disp >= float(cfg.min_grasp_object_motion_m)
+                or ep_ang >= float(cfg.min_grasp_object_rot_rad)
+            ):
+                moving_episodes.append((ea, eb))
+
+        moving_segments = [
+            (a, b, ah)
+            for a, b, ah in hand_segments
+            if any(ea <= a and b <= eb for ea, eb in moving_episodes)
+        ]
+
+        prev_seg_end = -1
+        for seg_i, (a, b, active_hands) in enumerate(moving_segments):
             grasped_mask[a:b] = True
-            # Determine dominant grasp signature (single hand vs bimanual) across episode.
-            counts = cm[a:b, :, k].sum(axis=0)
-            active_hands = [h for h in range(H) if int(counts[h]) >= max(1, (b - a) // 3)]
-            if not active_hands:
-                active_hands = [int(np.argmax(counts))]
 
             frame_o: list[NDArray[np.float64]] = []
             frame_r: list[NDArray[np.float64]] = []
@@ -317,17 +360,38 @@ def refine_grasped_object_poses(
                 frame_o.append(fo)
                 frame_r.append(fr)
 
-            # Anchor rigid hand-to-object attachment at grasp acquisition (first 1-2 frames)
-            # so subsequent robot hand motion carries the object rigidly without slip.
-            anchor_n = min(2, b - a)
-            rel_ps = np.stack(
-                [frame_r[i].T @ (rp[a + i, k] - frame_o[i]) for i in range(anchor_n)], axis=0
-            )
-            rel_rs = np.stack([frame_r[i].T @ rr[a + i, k] for i in range(anchor_n)], axis=0)
-            p_rel = np.mean(rel_ps, axis=0)
-            r_rel = _chordal_mean_rotation(rel_rs)
+            # Anchor rigid hand-to-object attachment at segment acquisition.
+            # On a direct hand-off (prev_seg_end == a), anchor to the refined hand-off
+            # pose at a - 1 so the transition is seamless without snapping to raw.
+            if prev_seg_end == a and a > 0:
+                anchor_p = ref_p[a - 1, k]
+                anchor_r = ref_r[a - 1, k]
+                p_rel = frame_r[0].T @ (anchor_p - frame_o[0])
+                r_rel = frame_r[0].T @ anchor_r
+                handoff_in = True
+            else:
+                anchor_n = min(2, b - a)
+                rel_ps = np.stack(
+                    [frame_r[i].T @ (rp[a + i, k] - frame_o[i]) for i in range(anchor_n)], axis=0
+                )
+                rel_rs = np.stack([frame_r[i].T @ rr[a + i, k] for i in range(anchor_n)], axis=0)
+                p_rel = np.mean(rel_ps, axis=0)
+                r_rel = _chordal_mean_rotation(rel_rs)
+                handoff_in = False
 
             weights = _episode_ramp_weights(a, b, T, ramp_frames)
+            if handoff_in and ramp_frames > 0:
+                # Keep full weight across hand-off entry (already anchored continuously).
+                m_in = min(ramp_frames, b - a)
+                weights[:m_in] = 1.0
+            # Keep full weight across hand-off exit if another moving segment immediately follows.
+            next_starts_at_b = (
+                seg_i + 1 < len(moving_segments) and moving_segments[seg_i + 1][0] == b
+            )
+            if next_starts_at_b and ramp_frames > 0:
+                m_out = min(ramp_frames, b - a)
+                weights[-m_out:] = 1.0
+
             for i in range(b - a):
                 t = a + i
                 pred_p = frame_o[i] + frame_r[i] @ p_rel
@@ -344,10 +408,12 @@ def refine_grasped_object_poses(
                 ref_p[t, k] = (1.0 - w) * rp[t, k] + w * clamped_p
                 ref_r[t, k] = _blend_rotation(rr[t, k], clamped_r, w)
             grasp_frames += b - a
+            prev_seg_end = b
 
         # 2. rest_hold stabilization on ungrasped stationary intervals
         # Evaluate speed within each contiguous ungrasped segment over a ~0.15 s
-        # window so neither 1-3 mm mocap jitter nor adjacent carry frames mask rest.
+        # window AND require bounded total displacement/rotation so slow sustained
+        # motion is never erased and clamps are strictly honored.
         if cfg.rest_hold and T >= 2:
             half_w = max(1, int(round(0.075 * safe_fps)))
             is_rest = np.zeros(T, dtype=bool)
@@ -372,12 +438,29 @@ def refine_grasped_object_poses(
             for r0, r1 in _contiguous_runs(is_rest, int(cfg.rest_min_frames)):
                 hold_p = np.median(rp[r0:r1, k], axis=0)
                 hold_r = _chordal_mean_rotation(rr[r0:r1, k])
+                seg_max_disp = float(np.linalg.norm(rp[r0:r1, k] - hold_p[None, :], axis=-1).max())
+                seg_drot = np.einsum("tji,jk->tik", rr[r0:r1, k], hold_r)
+                seg_max_rot = float(
+                    np.linalg.norm(Rotation.from_matrix(seg_drot).as_rotvec(), axis=-1).max()
+                )
+                if seg_max_disp > float(cfg.rest_max_disp_m) or seg_max_rot > float(
+                    cfg.rest_max_rot_rad
+                ):
+                    continue
                 weights = _episode_ramp_weights(r0, r1, T, ramp_frames)
                 for i in range(r1 - r0):
                     t = r0 + i
+                    clamped_p, clamped_r = _clamp_pose_delta(
+                        rp[t, k],
+                        rr[t, k],
+                        hold_p,
+                        hold_r,
+                        cfg.max_pos_correction_m,
+                        cfg.max_rot_correction_rad,
+                    )
                     w = float(weights[i])
-                    ref_p[t, k] = (1.0 - w) * rp[t, k] + w * hold_p
-                    ref_r[t, k] = _blend_rotation(rr[t, k], hold_r, w)
+                    ref_p[t, k] = (1.0 - w) * rp[t, k] + w * clamped_p
+                    ref_r[t, k] = _blend_rotation(rr[t, k], clamped_r, w)
                 rest_frames += r1 - r0
 
     pos_delta = np.linalg.norm(ref_p - rp, axis=-1)

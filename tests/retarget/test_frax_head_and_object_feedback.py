@@ -157,3 +157,79 @@ def test_head_clearance_covers_visual_visor_and_uses_rest_world_up() -> None:
     # Body rotated +90 deg around X -> rest world-up is local +Y (crown/chin at y ~ +-0.05).
     assert float(offsets[:, 1].max()) >= 0.045
     assert float(offsets[:, 1].min()) <= -0.045
+
+
+def test_object_feedback_handoff_slow_motion_and_static_prop() -> None:
+    fps = 30.0
+    # 1. Left-only -> right-only hand-off with zero bimanual overlap:
+    #    moving the free hand 120 mm while the grasping hand stands still must not move the object.
+    T = 40
+    raw_pos = np.zeros((T, 1, 3), dtype=np.float64)
+    raw_pos[:, 0, 0] = np.linspace(0.0, 0.04, T)  # object moves gently during hand-off
+    raw_rot = np.tile(np.eye(3), (T, 1, 1, 1))
+    hand_pos = np.zeros((T, 2, 3), dtype=np.float64)
+    hand_rot = np.tile(np.eye(3), (T, 2, 1, 1))
+    # Left hand grasps [0..20) and stays at raw_pos[0]; right hand is FREE and moves 120 mm!
+    hand_pos[:20, 0] = raw_pos[0, 0]
+    hand_pos[:20, 1] = raw_pos[0, 0] + np.column_stack(
+        [np.linspace(0.0, 0.12, 20), np.zeros(20), np.zeros(20)]
+    )
+    # Right hand grasps [20..40) and stays fixed; left hand is FREE and moves 120 mm!
+    hand_pos[20:, 1] = raw_pos[20, 0]
+    hand_pos[20:, 0] = raw_pos[20, 0] + np.column_stack(
+        [np.linspace(0.0, 0.12, 20), np.zeros(20), np.zeros(20)]
+    )
+    contact = np.zeros((T, 2, 1), dtype=bool)
+    contact[:20, 0, 0] = True
+    contact[20:, 1, 0] = True
+    res_ho = refine_grasped_object_poses(
+        raw_pos,
+        raw_rot,
+        hand_pos,
+        hand_rot,
+        contact,
+        fps,
+        config=ObjectFeedbackConfig(rest_hold=False, ramp_s=0.0, max_pos_correction_m=0.08),
+    )
+    # During [0..20) and [20..40), the grasping hand is stationary, so refined object stays
+    # strictly stationary (0.0 mm drag from the free hand's 120 mm sweep) and seamless.
+    assert float(np.ptp(res_ho.refined_pos[:20, 0], axis=0).max()) < 1e-12
+    assert float(np.ptp(res_ho.refined_pos[20:, 0], axis=0).max()) < 1e-12
+    assert float(np.linalg.norm(res_ho.refined_pos[20, 0] - res_ho.refined_pos[19, 0])) < 1e-12
+
+    # 2. Sustained slow motion (0.04 m/s for 600 frames at 30 Hz) must NOT trigger rest_hold.
+    T_slow = 600
+    slow_pos = np.zeros((T_slow, 1, 3), dtype=np.float64)
+    slow_pos[:, 0, 0] = 0.04 * (np.arange(T_slow) / fps)
+    slow_rot = np.tile(np.eye(3), (T_slow, 1, 1, 1))
+    res_slow = refine_grasped_object_poses(
+        slow_pos,
+        slow_rot,
+        np.zeros((T_slow, 2, 3)),
+        np.tile(np.eye(3), (T_slow, 2, 1, 1)),
+        np.zeros((T_slow, 2, 1), dtype=bool),
+        fps,
+        config=ObjectFeedbackConfig(rest_hold=True, max_pos_correction_m=0.08),
+    )
+    assert res_slow.rest_hold_frames == 0
+    assert np.allclose(res_slow.refined_pos, slow_pos, atol=1e-12)
+
+    # 3. Static prop (zero raw object motion) touched by a moving hand must NOT be dragged.
+    T_st = 20
+    st_pos = np.zeros((T_st, 1, 3), dtype=np.float64)
+    st_rot = np.tile(np.eye(3), (T_st, 1, 1, 1))
+    st_hand = np.zeros((T_st, 2, 3), dtype=np.float64)
+    st_hand[:, 0, 0] = np.linspace(0.0, 0.06, T_st)
+    st_contact = np.zeros((T_st, 2, 1), dtype=bool)
+    st_contact[:, 0, 0] = True
+    res_st = refine_grasped_object_poses(
+        st_pos,
+        st_rot,
+        st_hand,
+        np.tile(np.eye(3), (T_st, 2, 1, 1)),
+        st_contact,
+        fps,
+        config=ObjectFeedbackConfig(rest_hold=False),
+    )
+    assert res_st.grasp_feedback_frames == 0
+    assert np.allclose(res_st.refined_pos, st_pos, atol=1e-12)

@@ -210,3 +210,32 @@ def test_gated_cbf_projection_skips_clean_clips_and_projects_only_violated_windo
     # Frames far outside window [26, 39) remain untouched.
     assert np.allclose(res_proj.joint_q[:20], q_bad[:20])
     assert np.allclose(res_proj.joint_q[45:], q_bad[45:])
+
+    # 3. Retraction without projector (project_fn=None) counts retracted, NOT projected.
+    res_ret = gate_and_project_violated_windows(
+        q_pre, q_bad, gap_fn, None, pad_frames=4, window_bucket=32
+    )
+    assert res_ret.projected_windows == 0
+    assert res_ret.projected_frames == 0
+    assert res_ret.retracted_windows == 1
+    assert res_ret.retracted_frames > 0
+    assert res_ret.violated_frames_after == 0
+
+
+def test_so3_right_jacobian_inverse_remains_exact_near_pi() -> None:
+    import math
+
+    axis = np.array([1.0, -2.0, 0.5], dtype=np.float64)
+    axis /= np.linalg.norm(axis)
+    phi = (math.pi - 1e-4) * axis
+    J_ana = _so3_jr_inv(phi[None, :])[0]
+    R = _so3_exp(phi[None, :])[0]
+    eps = 1e-7
+    J_fd = np.zeros((3, 3), dtype=np.float64)
+    for k in range(3):
+        e = np.zeros(3)
+        e[k] = eps
+        wp = _so3_log((R @ _so3_exp(e[None, :])[0])[None, :])[0]
+        wm = _so3_log((R @ _so3_exp(-e[None, :])[0])[None, :])[0]
+        J_fd[:, k] = (wp - wm) / (2.0 * eps)
+    np.testing.assert_allclose(J_ana, J_fd, atol=1e-6, rtol=1e-5)
