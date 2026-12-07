@@ -1,0 +1,409 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 hhtools contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Open-container cavity filling and hand-free grasp pocket carving adapted from
+# EMR (Apache-2.0): https://github.com/Beat-in-our-hearts/EMR
+"""Open-container ``cavity_fill`` and ``hand_free_solid`` for FRAX object SDFs.
+
+Thin-walled open containers (cups, bowls, mugs, buckets) trap collision spheres
+and hand surface points inside their hollow interiors when represented solely as
+thin surface shells.  This module provides:
+
+1. :func:`cavity_fill_mesh` — voxelizes a scaled object mesh, fills closed
+   voids (``raw_solid``), and detects one-sided open cavities via 6-direction
+   axial ray casting (``>= 5`` blocked axial directions).  Requiring at least 5
+   blocked directions mathematically guarantees that any through-hole or handle
+   loop with a 2-ray pass-through along an axis has ``<= 4`` blocked directions
+   and remains strictly open.  Filling is gated by ``cavity_ratio >= threshold``
+   (default ``1.0``: open cavity volume at least as large as raw solid volume)
+   so solid objects, chairs, and dented blocks are never altered.  Results are
+   persisted in a content-addressed ``.npz`` + ``.json`` disk cache (no pickle).
+2. :func:`hand_free_solid` — when the source human hand legitimately reaches
+   into a filled cavity (e.g. pinching a rim or scooping), carves a clearance
+   pocket exclusively out of ``cavity_mask`` while keeping ``raw_solid`` walls
+   strictly untouched.
+
+This module has zero top-level ``jax``, ``frax``, ``mujoco``, ``torch``, or
+``coacd`` imports.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import os
+import tempfile
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import numpy as np
+from numpy.typing import NDArray
+
+_log = logging.getLogger(__name__)
+
+__all__ = [
+    "CAVITY_SCHEMA_VERSION",
+    "DEFAULT_CAVITY_RATIO_THRESHOLD",
+    "DEFAULT_HAND_CLEARANCE_M",
+    "CavityFillResult",
+    "cavity_fill_mesh",
+    "detect_open_cavity_voxels",
+    "hand_free_solid",
+]
+
+CAVITY_SCHEMA_VERSION = 1
+DEFAULT_CAVITY_RATIO_THRESHOLD = 1.0
+DEFAULT_HAND_CLEARANCE_M = 0.02
+DEFAULT_MAX_GRID_DIM = 160
+
+
+@dataclass(frozen=True)
+class CavityFillResult:
+    """Voxelized cavity-fill result for one scaled object mesh."""
+
+    #: True iff ``cavity_ratio >= threshold`` and at least one cavity voxel exists.
+    applied: bool
+    #: ``cavity_voxels / max(raw_solid_voxels, 1)``.
+    cavity_ratio: float
+    #: Original surface shell with closed interior holes filled, shape ``(nx, ny, nz)``.
+    raw_solid: NDArray[np.bool_]
+    #: Open-cavity voxels strictly disjoint from ``raw_solid``, shape ``(nx, ny, nz)``.
+    cavity_mask: NDArray[np.bool_]
+    #: Effective solid occupancy after cavity fill and optional hand-pocket carving.
+    filled_solid: NDArray[np.bool_]
+    #: Number of ``cavity_mask`` voxels carved by :func:`hand_free_solid`.
+    pocket_carved_voxels: int
+    #: Object-local coordinates of voxel ``(0, 0, 0)`` center, shape ``(3,)``.
+    origin: NDArray[np.float64]
+    #: Effective voxel pitch in metres.
+    voxel: float
+    #: Content-addressed SHA-256 prefix for geometry cache lookup.
+    content_hash: str
+
+
+def detect_open_cavity_voxels(raw_solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
+    """Detect one-sided open cavity voxels outside ``raw_solid`` via 6 axial rays.
+
+    A free voxel ``(i, j, k)`` is classified as an open cavity iff at least 5 of
+    the 6 axial directions (``+x, -x, +y, -y, +z, -z``) intersect ``raw_solid``.
+
+    This criterion has two key geometric invariants:
+
+    * **Handle / ring-hole preservation (2-ray pass-through)**: any void with an
+      unobstructed axis (both ``+a`` and ``-a`` escape) has at most 4 blocked
+      rays and is never filled.
+    * **Open corner / chair-seat preservation**: an open corner has 3 blocked
+      rays, and a chair seat with back + two armrests has at most 4 blocked rays,
+      so neither is filled.
+    """
+    solid = np.asarray(raw_solid, dtype=bool)
+    if solid.ndim != 3 or solid.size == 0 or not solid.any():
+        return np.zeros_like(solid, dtype=bool)
+
+    hit_neg_x = np.maximum.accumulate(solid, axis=0)
+    hit_pos_x = np.maximum.accumulate(solid[::-1, :, :], axis=0)[::-1, :, :]
+    hit_neg_y = np.maximum.accumulate(solid, axis=1)
+    hit_pos_y = np.maximum.accumulate(solid[:, ::-1, :], axis=1)[:, ::-1, :]
+    hit_neg_z = np.maximum.accumulate(solid, axis=2)
+    hit_pos_z = np.maximum.accumulate(solid[:, :, ::-1], axis=2)[:, :, ::-1]
+
+    hits = (
+        hit_neg_x.astype(np.uint8)
+        + hit_pos_x.astype(np.uint8)
+        + hit_neg_y.astype(np.uint8)
+        + hit_pos_y.astype(np.uint8)
+        + hit_neg_z.astype(np.uint8)
+        + hit_pos_z.astype(np.uint8)
+    )
+    return (~solid) & (hits >= 5)
+
+
+def _cavity_cache_dir(cache_dir: Path | None) -> Path | None:
+    if cache_dir is not None:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            return cache_dir
+        except OSError:
+            return None
+    raw = os.environ.get("HHTOOLS_FRAX_PROXY_CACHE", "").strip()
+    if raw.lower() in {"0", "false", "off", "no"}:
+        return None
+    if raw:
+        path = Path(raw) / "cavity"
+    else:
+        try:
+            from hhtools.utils.paths import hhtools_cache_dir
+
+            path = hhtools_cache_dir() / "frax-cavity"
+        except Exception:
+            return None
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    except OSError:
+        return None
+
+
+def _atomic_write_bytes(target: Path, payload: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, target)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _compute_mesh_hash(
+    verts: NDArray[np.float64],
+    faces: NDArray[np.int64],
+    *,
+    voxel: float,
+    pad: float,
+    max_grid_dim: int,
+) -> str:
+    h = hashlib.sha256()
+    header = {
+        "schema": CAVITY_SCHEMA_VERSION,
+        "voxel": round(float(voxel), 9),
+        "pad": round(float(pad), 9),
+        "max_grid_dim": int(max_grid_dim),
+        "n_verts": int(verts.shape[0]),
+        "n_faces": int(faces.shape[0]),
+    }
+    h.update(json.dumps(header, sort_keys=True).encode("utf-8"))
+    h.update(np.ascontiguousarray(verts, dtype=np.float64).tobytes())
+    h.update(np.ascontiguousarray(faces, dtype=np.int64).tobytes())
+    return h.hexdigest()[:32]
+
+
+def _load_cached_geometry(
+    cdir: Path,
+    content_hash: str,
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_], NDArray[np.float64], float] | None:
+    npz_path = cdir / f"{content_hash}.npz"
+    meta_path = cdir / f"{content_hash}.json"
+    if not (npz_path.is_file() and meta_path.is_file()):
+        return None
+    try:
+        manifest = json.loads(meta_path.read_text(encoding="utf-8"))
+        if (
+            int(manifest.get("schema", -1)) != CAVITY_SCHEMA_VERSION
+            or str(manifest.get("content_hash", "")) != content_hash
+        ):
+            return None
+        with np.load(npz_path, allow_pickle=False) as data:
+            raw_solid = np.asarray(data["raw_solid"], dtype=bool)
+            cavity_mask = np.asarray(data["cavity_mask"], dtype=bool)
+            origin = np.asarray(data["origin"], dtype=np.float64).reshape(3)
+            eff_voxel = float(np.asarray(data["voxel"], dtype=np.float64).reshape(-1)[0])
+        if (
+            raw_solid.ndim != 3
+            or cavity_mask.shape != raw_solid.shape
+            or not math.isfinite(eff_voxel)
+            or eff_voxel <= 0.0
+        ):
+            return None
+        return raw_solid, cavity_mask, origin, eff_voxel
+    except Exception:
+        _log.debug("ignoring corrupt cavity cache entry %s", content_hash, exc_info=True)
+        return None
+
+
+def _save_cached_geometry(
+    cdir: Path,
+    content_hash: str,
+    raw_solid: NDArray[np.bool_],
+    cavity_mask: NDArray[np.bool_],
+    origin: NDArray[np.float64],
+    eff_voxel: float,
+) -> None:
+    import io
+
+    buf = io.BytesIO()
+    np.savez_compressed(
+        buf,
+        raw_solid=np.asarray(raw_solid, dtype=np.bool_),
+        cavity_mask=np.asarray(cavity_mask, dtype=np.bool_),
+        origin=np.asarray(origin, dtype=np.float64),
+        voxel=np.asarray([eff_voxel], dtype=np.float64),
+    )
+    meta = {
+        "schema": CAVITY_SCHEMA_VERSION,
+        "content_hash": content_hash,
+        "shape": [int(s) for s in raw_solid.shape],
+        "voxel": float(eff_voxel),
+    }
+    try:
+        _atomic_write_bytes(cdir / f"{content_hash}.npz", buf.getvalue())
+        _atomic_write_bytes(
+            cdir / f"{content_hash}.json",
+            json.dumps(meta, sort_keys=True).encode("utf-8"),
+        )
+    except OSError:
+        _log.debug("could not write cavity cache %s", content_hash, exc_info=True)
+
+
+def cavity_fill_mesh(
+    vertices: NDArray[np.float64],
+    faces: NDArray[np.int64],
+    *,
+    voxel: float = 0.004,
+    pad: float = 0.08,
+    cavity_ratio_threshold: float = DEFAULT_CAVITY_RATIO_THRESHOLD,
+    max_grid_dim: int = DEFAULT_MAX_GRID_DIM,
+    cache_dir: Path | None = None,
+    use_cache: bool = True,
+) -> CavityFillResult:
+    """Compute open-container cavity fill on a scaled object mesh.
+
+    Args:
+        vertices: ``(V, 3)`` mesh vertices in the scaled object-local frame.
+        faces: ``(F, 3)`` triangle vertex indices.
+        voxel: Target voxel pitch in metres (adaptively coarsened if the padded
+            grid would exceed ``max_grid_dim`` along any axis).
+        pad: Exterior padding (m) around mesh bounds.
+        cavity_ratio_threshold: Minimum ``cavity_voxels / raw_solid_voxels``
+            ratio required to enable cavity filling (default ``1.0``).
+        max_grid_dim: Hard upper bound per voxel grid axis to prevent OOM on
+            large props.
+        cache_dir: Optional explicit cache directory (defaults to
+            ``<hhtools_cache_dir>/frax-cavity``).
+        use_cache: Set ``False`` to bypass disk caching.
+    """
+    verts = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
+    tris = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    if verts.shape[0] == 0 or tris.shape[0] == 0:
+        raise ValueError("cavity_fill_mesh requires a non-empty mesh")
+    if not math.isfinite(float(voxel)) or float(voxel) <= 0.0:
+        raise ValueError(f"voxel must be finite and > 0, got {voxel!r}")
+    if not math.isfinite(float(pad)) or float(pad) < 0.0:
+        raise ValueError(f"pad must be finite and >= 0, got {pad!r}")
+    if not math.isfinite(float(cavity_ratio_threshold)) or float(cavity_ratio_threshold) < 0.0:
+        raise ValueError(
+            f"cavity_ratio_threshold must be finite and >= 0, got {cavity_ratio_threshold!r}"
+        )
+    if int(max_grid_dim) < 8:
+        raise ValueError(f"max_grid_dim must be >= 8, got {max_grid_dim!r}")
+
+    content_hash = _compute_mesh_hash(
+        verts, tris, voxel=float(voxel), pad=float(pad), max_grid_dim=int(max_grid_dim)
+    )
+    cdir = _cavity_cache_dir(cache_dir) if use_cache else None
+    cached = _load_cached_geometry(cdir, content_hash) if cdir is not None else None
+    if cached is not None:
+        raw_solid, cavity_mask, origin, eff_voxel = cached
+    else:
+        import trimesh
+        from scipy.ndimage import binary_fill_holes
+
+        mesh = trimesh.Trimesh(vertices=verts, faces=tris, process=True)
+        lo, hi = np.asarray(mesh.bounds, dtype=np.float64)
+        span = np.maximum(hi - lo, 1e-4)
+        eff_voxel = float(voxel)
+        # Ensure padded grid stays within max_grid_dim per axis (leaving >= 2 margin voxels).
+        max_span_padded = float(np.max(span)) + 2.0 * float(pad)
+        if max_span_padded / eff_voxel + 4.0 > float(max_grid_dim):
+            eff_voxel = max_span_padded / max(float(max_grid_dim) - 4.0, 4.0)
+
+        surface = mesh.voxelized(eff_voxel)
+        mat = np.asarray(surface.matrix, dtype=bool)
+        margin = max(2, int(math.ceil(float(pad) / eff_voxel)) + 1)
+        shell = np.pad(mat, margin, mode="constant", constant_values=False)
+        origin = np.asarray(surface.translation, dtype=np.float64) - margin * eff_voxel
+        raw_solid = np.asarray(binary_fill_holes(shell), dtype=bool)
+        cavity_mask = detect_open_cavity_voxels(raw_solid)
+        if cdir is not None:
+            _save_cached_geometry(cdir, content_hash, raw_solid, cavity_mask, origin, eff_voxel)
+
+    raw_count = int(raw_solid.sum())
+    cav_count = int(cavity_mask.sum())
+    ratio = float(cav_count) / float(max(raw_count, 1))
+    applied = bool(cav_count > 0 and ratio >= float(cavity_ratio_threshold))
+    filled_solid = (raw_solid | cavity_mask) if applied else raw_solid.copy()
+    return CavityFillResult(
+        applied=applied,
+        cavity_ratio=ratio,
+        raw_solid=raw_solid,
+        cavity_mask=cavity_mask,
+        filled_solid=filled_solid,
+        pocket_carved_voxels=0,
+        origin=origin,
+        voxel=float(eff_voxel),
+        content_hash=content_hash,
+    )
+
+
+def hand_free_solid(
+    cavity_result: CavityFillResult,
+    hand_local_points: NDArray[np.float64] | None,
+    *,
+    hand_clearance: float = DEFAULT_HAND_CLEARANCE_M,
+) -> CavityFillResult:
+    """Carve a legal grasp pocket out of ``cavity_mask`` where the source hand enters.
+
+    Only voxels belonging to ``cavity_result.cavity_mask`` within
+    ``hand_clearance`` (m) of any finite point in ``hand_local_points`` are
+    cleared.  ``cavity_result.raw_solid`` (the container's physical walls) is
+    **never** carved.
+    """
+    if not cavity_result.applied or hand_local_points is None:
+        return cavity_result
+    clearance = float(hand_clearance)
+    if not math.isfinite(clearance) or clearance < 0.0:
+        raise ValueError(f"hand_clearance must be finite and >= 0, got {hand_clearance!r}")
+
+    pts = np.asarray(hand_local_points, dtype=np.float64).reshape(-1, 3)
+    pts = pts[np.all(np.isfinite(pts), axis=1)] if pts.shape[0] > 0 else pts
+    cav_idx = np.argwhere(cavity_result.cavity_mask) if pts.shape[0] > 0 else np.empty((0, 3), int)
+    if cav_idx.shape[0] == 0:
+        return cavity_result
+
+    cav_centers = cavity_result.origin[None, :] + cav_idx.astype(np.float64) * cavity_result.voxel
+    # Fast AABB pre-filter before KD-tree lookup.
+    lo = cav_centers.min(axis=0) - clearance
+    hi = cav_centers.max(axis=0) + clearance
+    pts = pts[np.all((pts >= lo) & (pts <= hi), axis=1)]
+    if pts.shape[0] == 0:
+        return cavity_result
+
+    from scipy.spatial import cKDTree
+
+    tree = cKDTree(pts)
+    dists, _ = tree.query(cav_centers, distance_upper_bound=clearance)
+    carve = np.isfinite(dists) & (dists <= clearance)
+    carved_count = int(carve.sum())
+    if carved_count == 0:
+        return cavity_result
+
+    new_filled = cavity_result.filled_solid.copy()
+    carved_idx = cav_idx[carve]
+    new_filled[carved_idx[:, 0], carved_idx[:, 1], carved_idx[:, 2]] = False
+    # Guarantee physical wall voxels are strictly preserved.
+    new_filled |= cavity_result.raw_solid
+    total_carved = int((cavity_result.cavity_mask & ~new_filled).sum())
+    return replace(
+        cavity_result,
+        filled_solid=new_filled,
+        pocket_carved_voxels=total_carved,
+    )

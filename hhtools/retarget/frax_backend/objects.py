@@ -83,6 +83,9 @@ class ObjectSDF:
     lo: NDArray[np.float64] | None = None  # (3,) lower corner of the object's local bounding box
     hi: NDArray[np.float64] | None = None  # (3,) upper corner (both default to the grid's)
     valid_shape: tuple[int, int, int] | None = None  # unpadded shape when shape-bucketed
+    cavity_applied: bool = False  # True when open-container cavity_fill modified occupancy
+    cavity_ratio: float = 0.0  # open cavity volume / raw solid volume
+    pocket_carved_voxels: int = 0  # cavity voxels carved by hand_free_solid
 
     def __post_init__(self) -> None:
         vshape = (
@@ -179,6 +182,19 @@ def _file_identity(path: str) -> tuple:
     return (st.st_mtime_ns, st.st_ino, st.st_size, st.st_ctime_ns)
 
 
+def _hand_points_digest(hand_local_points: NDArray | None) -> str:
+    if hand_local_points is None:
+        return ""
+    pts = np.asarray(hand_local_points, dtype=np.float64).reshape(-1, 3)
+    if pts.size == 0:
+        return ""
+    import hashlib
+
+    h = hashlib.sha256()
+    h.update(np.ascontiguousarray(np.round(pts, 5)).tobytes())
+    return h.hexdigest()[:24]
+
+
 def build_object_sdf(
     obj,
     smpl_scale: float,
@@ -187,6 +203,11 @@ def build_object_sdf(
     pad: float = _MIN_PAD,
     voxel: float = 0.004,
     shape_bucket: int = 16,
+    cavity_fill: bool = False,
+    cavity_ratio_threshold: float = 1.0,
+    hand_local_points: NDArray | None = None,
+    hand_clearance: float = 0.02,
+    cavity_cache_dir: Path | None = None,
 ) -> ObjectSDF:
     """Signed distance field of ``obj`` in its scaled local frame.
 
@@ -198,7 +219,10 @@ def build_object_sdf(
     ray-parity containment per connected component, weighted by nesting (a component inside an
     odd number of others is a cavity, -1; else a solid, +1) and summed, so cavities, nested
     cavities, overlapping closed parts (a union) and disjoint parts of any winding are right;
-    otherwise (the bundled chairs and the like) from the filled voxelisation.  The grid covers
+    otherwise (the bundled chairs and the like) from the filled voxelisation.  When
+    ``cavity_fill=True``, open thin-walled containers (``cavity_ratio >= cavity_ratio_threshold``)
+    have their one-sided hollow interior filled (preserving 2-ray handle/ring holes) with optional
+    ``hand_free_solid`` grasp pocket carving around ``hand_local_points``.  The grid covers
     the mesh bounds plus ``pad`` (see :func:`object_grid_pad`); outside it the lookup returns the
     distance to the bounding box (see :class:`ObjectSDF`).  Grid dimensions are rounded up to
     multiples of ``shape_bucket`` (``<= 1`` disables bucketing) so compiled solvers are reused
@@ -213,6 +237,8 @@ def build_object_sdf(
     identity = _file_identity(path)
     ext = tuple(float(x) for x in np.ravel(obj.extents))
     bucket = int(shape_bucket)
+    use_cavity = bool(cavity_fill)
+    hand_digest = _hand_points_digest(hand_local_points) if use_cavity else ""
     key = (
         path,
         identity,
@@ -223,6 +249,11 @@ def build_object_sdf(
         pad,
         voxel,
         bucket,
+        use_cavity,
+        round(float(cavity_ratio_threshold), 6) if use_cavity else 0.0,
+        round(float(hand_clearance), 6) if (use_cavity and hand_digest) else 0.0,
+        hand_digest,
+        str(cavity_cache_dir) if (use_cavity and cavity_cache_dir is not None) else "",
     )
     while True:
         with _CACHE_LOCK:
@@ -242,7 +273,19 @@ def build_object_sdf(
         if mesh_data is None:
             sdf = _build_box(np.asarray(ext) * float(smpl_scale) / 2.0, dx, pad, bucket)
         else:
-            sdf = _build_mesh(mesh_data, scale, dx, pad, voxel, bucket)
+            sdf = _build_mesh(
+                mesh_data,
+                scale,
+                dx,
+                pad,
+                voxel,
+                bucket,
+                cavity_fill=use_cavity,
+                cavity_ratio_threshold=float(cavity_ratio_threshold),
+                hand_local_points=hand_local_points,
+                hand_clearance=float(hand_clearance),
+                cavity_cache_dir=cavity_cache_dir,
+            )
         with _CACHE_LOCK:
             _CACHE[key] = sdf
             while len(_CACHE) > _MAX_CACHED_SDFS:
@@ -312,7 +355,18 @@ def _solid_mask(mesh, pts: NDArray, chunk: int = 20000) -> NDArray:
 
 
 def _build_mesh(
-    mesh_data, scale: float, dx: float, pad: float, voxel: float, shape_bucket: int = 16
+    mesh_data,
+    scale: float,
+    dx: float,
+    pad: float,
+    voxel: float,
+    shape_bucket: int = 16,
+    *,
+    cavity_fill: bool = False,
+    cavity_ratio_threshold: float = 1.0,
+    hand_local_points: NDArray | None = None,
+    hand_clearance: float = 0.02,
+    cavity_cache_dir: Path | None = None,
 ) -> ObjectSDF:
     import trimesh
     from scipy.ndimage import binary_fill_holes, distance_transform_edt, map_coordinates
@@ -322,6 +376,67 @@ def _build_mesh(
     mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
     lo, hi = mesh.bounds
     origin, raw_shape, axes = _grid_for(lo, hi, dx, pad)
+    grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+
+    cavity_applied = False
+    cavity_ratio = 0.0
+    pocket_carved = 0
+    if cavity_fill:
+        from hhtools.retarget.frax_backend.cavity import cavity_fill_mesh, hand_free_solid
+
+        cf = cavity_fill_mesh(
+            np.asarray(mesh.vertices, dtype=np.float64),
+            np.asarray(mesh.faces, dtype=np.int64),
+            voxel=float(voxel),
+            pad=float(pad),
+            cavity_ratio_threshold=float(cavity_ratio_threshold),
+            cache_dir=cavity_cache_dir,
+        )
+        if hand_local_points is not None:
+            cf = hand_free_solid(cf, hand_local_points, hand_clearance=float(hand_clearance))
+        cavity_applied = cf.applied
+        cavity_ratio = cf.cavity_ratio
+        pocket_carved = cf.pocket_carved_voxels
+        if cf.applied:
+            v_eff = cf.voxel
+            occ = cf.filled_solid
+            filled = np.where(
+                occ,
+                -(distance_transform_edt(occ) * v_eff - 0.5 * v_eff),
+                distance_transform_edt(~occ) * v_eff - 0.5 * v_eff,
+            )
+            coords = ((grid - cf.origin) / v_eff).T
+            sdf_at = map_coordinates(filled, coords, order=1, mode="nearest")
+            # Refine exterior nodes near the physical mesh (away from the filled cavity cap)
+            # with exact triangle distance so outside wall accuracy matches legacy SDFs.
+            active_cap = cf.cavity_mask & occ
+            if active_cap.any():
+                cap_dist_vox = distance_transform_edt(~active_cap) * v_eff
+                cap_dist = map_coordinates(cap_dist_vox, coords, order=1, mode="nearest")
+                away_from_cap = cap_dist > sdf_at + 1.5 * v_eff
+            else:
+                away_from_cap = np.ones(len(grid), dtype=bool)
+            refine = (sdf_at >= 0.0) & (sdf_at < _EXACT_BAND + 2.0 * v_eff) & away_from_cap
+            if refine.any():
+                _, dist, _ = trimesh.proximity.closest_point(mesh, grid[refine])
+                exact = dist < _EXACT_BAND
+                sdf_at[refine] = np.where(exact, dist, sdf_at[refine])
+            values = sdf_at.reshape(tuple(raw_shape)).astype(np.float32)
+            shape = _bucketed_shape(raw_shape, shape_bucket)
+            if tuple(shape) != tuple(raw_shape):
+                pad_width = [(0, int(shape[a] - raw_shape[a])) for a in range(3)]
+                values = np.pad(values, pad_width, mode="edge")
+            return ObjectSDF(
+                values=np.ascontiguousarray(values),
+                origin=origin,
+                dx=float(dx),
+                lo=np.asarray(lo, dtype=np.float64),
+                hi=np.asarray(hi, dtype=np.float64),
+                valid_shape=tuple(int(x) for x in raw_shape),
+                cavity_applied=True,
+                cavity_ratio=float(cavity_ratio),
+                pocket_carved_voxels=int(pocket_carved),
+            )
 
     # Surface voxels on the voxel grid of the voxelisation, padded by ``pad``.
     surface = mesh.voxelized(voxel)
@@ -337,7 +452,6 @@ def _build_mesh(
     )
     to_surface = distance_transform_edt(~shell) * voxel
 
-    grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
     coords = ((grid - vo) / voxel).T
     filled_at = map_coordinates(filled, coords, order=1, mode="nearest")
     surface_dist = map_coordinates(to_surface, coords, order=1, mode="nearest")
@@ -366,6 +480,9 @@ def _build_mesh(
         lo=np.asarray(lo, dtype=np.float64),
         hi=np.asarray(hi, dtype=np.float64),
         valid_shape=tuple(int(x) for x in raw_shape),
+        cavity_applied=cavity_applied,
+        cavity_ratio=float(cavity_ratio),
+        pocket_carved_voxels=int(pocket_carved),
     )
 
 
