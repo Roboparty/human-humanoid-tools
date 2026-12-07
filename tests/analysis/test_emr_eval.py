@@ -493,9 +493,7 @@ def test_source_contact_detection_and_pareto_gate():
     assert len(gate_datum_ok.datum_adjusted_clips) == len(base)
 
     lifted_float = [
-        EMREvalResult(
-            **{**r.to_dict(), "g_mpjpe_z_shift_mm": 120.0, "proxy_diagnostic": None}
-        )
+        EMREvalResult(**{**r.to_dict(), "g_mpjpe_z_shift_mm": 120.0, "proxy_diagnostic": None})
         for r in lifted_ok
     ]
     gate_datum_bad = check_pareto_gate(
@@ -503,6 +501,58 @@ def test_source_contact_detection_and_pareto_gate():
     )
     assert gate_datum_bad.passed is False
     assert any("vertical datum shift" in msg for msg in gate_datum_bad.hard_failures)
+
+    # NaN g_mpjpe_z_aligned_mm on a sunken clip MUST hard-fail, never mask another clip's 500 mm
+    # regression via NaN percentile!
+    mixed_base = [base[0], sunken_base[1]]
+    mixed_cand = [
+        EMREvalResult(**{**good_cand[0].to_dict(), "g_mpjpe_mm": 500.0, "proxy_diagnostic": None}),
+        EMREvalResult(
+            **{
+                **lifted_ok[1].to_dict(),
+                "g_mpjpe_z_aligned_mm": float("nan"),
+                "proxy_diagnostic": None,
+            }
+        ),
+    ]
+    gate_nan_datum = check_pareto_gate(
+        mixed_base, mixed_cand, min_improvements=1, allow_underground_baseline_datum=True
+    )
+    assert gate_nan_datum.passed is False
+    assert any("g_mpjpe_z_aligned_mm" in msg for msg in gate_nan_datum.hard_failures)
+
+    # Dropping foot_slide_mm on one clip must NOT earn improvement credit from the remaining clip.
+    base_slide_only = [
+        EMREvalResult(
+            **{
+                **r.to_dict(),
+                "floor_pen_rate_2mm": 0.0,
+                "self_pen_rate_10mm": 0.0,
+                "float_rate": 0.0,
+                "proxy_diagnostic": None,
+            }
+        )
+        for r in base[:2]
+    ]
+    cand_drop_slide = [
+        EMREvalResult(
+            **{
+                **base_slide_only[0].to_dict(),
+                "foot_slide_mm": 1.0,
+                "proxy_diagnostic": None,
+            }
+        ),
+        EMREvalResult(
+            **{
+                **base_slide_only[1].to_dict(),
+                "foot_slide_mm": float("nan"),
+                "proxy_diagnostic": None,
+            }
+        ),
+    ]
+    gate_drop_slide = check_pareto_gate(base_slide_only, cand_drop_slide, min_improvements=1)
+    assert gate_drop_slide.passed is False
+    assert not any("foot_slide_mm" in msg for msg in gate_drop_slide.improvements)
 
 
 def test_analytic_sphere_floor_rest_overlap_differential_and_lafan_toes(tmp_path: Path):
@@ -589,6 +639,64 @@ def test_analytic_sphere_floor_rest_overlap_differential_and_lafan_toes(tmp_path
     assert ev.eval_self_pair_count >= 1
     assert ev.self_pen_max_mm == pytest.approx(40.0, abs=0.5)
 
+    # 2b. 3-body prismatic chain (base -> slider -> tool, 300 mm rest clearance -> 50 mm overlap)
+    # MUST NOT be excluded as a rotary gimbal housing; must report 50 mm penetration.
+    urdf_chain = tmp_path / "prismatic_chain.urdf"
+    urdf_chain.write_text(
+        """<robot name="pchain">
+  <link name="base">
+    <inertial><mass value="1.0"/>
+      <inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><sphere radius="0.05"/></geometry></collision>
+  </link>
+  <link name="slider">
+    <inertial><mass value="0.5"/>
+      <inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.02 0.02 0.02"/></geometry></collision>
+  </link>
+  <link name="tool">
+    <inertial><mass value="0.5"/>
+      <inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><sphere radius="0.05"/></geometry></collision>
+  </link>
+  <joint name="j1" type="prismatic">
+    <parent link="base"/><child link="slider"/><origin xyz="0.2 0 0"/><axis xyz="1 0 0"/>
+    <limit lower="-0.5" upper="0.5" effort="10" velocity="5"/>
+  </joint>
+  <joint name="j2" type="prismatic">
+    <parent link="slider"/><child link="tool"/><origin xyz="0.2 0 0"/><axis xyz="1 0 0"/>
+    <limit lower="-0.5" upper="0.5" effort="10" velocity="5"/>
+  </joint>
+</robot>""",
+        encoding="utf-8",
+    )
+    preset_c = RobotPreset(
+        name="pchain",
+        display_name="PChain",
+        root_dir=tmp_path,
+        urdf_path=urdf_chain,
+        dof_order=["j1", "j2"],
+        ik_map={"hips": "base"},
+    )
+    rob_c = load_robot(preset_c)
+    # At q=0: tool at x=0.40 -> 300 mm clearance from base sphere (r=0.05 each).
+    # Set j1=0, j2=-0.35 -> tool at x=0.05 -> 50 mm penetration with base sphere!
+    qc = np.zeros((4, 9), dtype=np.float32)
+    qc[:, 6] = 1.0
+    qc[:, 8] = -0.35
+    ev_c = evaluate_retargeted_motion(
+        rob_c,
+        RetargetedMotion(
+            name="pchain_hit",
+            joint_q=qc,
+            sample_rate=30.0,
+            dof_names=("j1", "j2"),
+            root_coord_count=7,
+        ),
+    )
+    assert ev_c.eval_self_pair_count >= 1
+    assert ev_c.self_pen_max_mm == pytest.approx(50.0, abs=0.5)
+
     # 3. LAFAN LeftToe / RightToe bone names resolve as source_h2r (ankle+toe).
     hier = Hierarchy.from_parent_names(
         ["Hips", "LeftFoot", "LeftToe", "RightFoot", "RightToe"],
@@ -607,4 +715,3 @@ def test_analytic_sphere_floor_rest_overlap_differential_and_lafan_toes(tmp_path
         is_r2r=False,
     )
     assert src_kind == "source_h2r"
-

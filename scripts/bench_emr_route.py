@@ -283,9 +283,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Explicit relative p95 tolerance for steady_fps in check_pareto_gate (default 0.50).",
     )
     parser.add_argument(
-        "--strict-raw-datum",
+        "--allow-underground-baseline-datum",
         action="store_true",
-        help="Disable underground-baseline datum alignment for g_mpjpe_mm in check_pareto_gate.",
+        help=(
+            "Opt-in: for clips whose baseline sinks >5 mm underground, gate global tracking via "
+            "Z-aligned gMPJPE plus a strict |dZ*| <= base_floor_pen + 5 mm cap."
+        ),
     )
     parser.add_argument(
         "--fail-on-gate",
@@ -329,7 +332,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             baseline_rows,
             candidate_rows,
             p95_rel_tols={"steady_fps": float(args.steady_fps_rel_tol)},
-            allow_underground_baseline_datum=not bool(args.strict_raw_datum),
+            allow_underground_baseline_datum=bool(args.allow_underground_baseline_datum),
         )
         if candidate_rows
         else None

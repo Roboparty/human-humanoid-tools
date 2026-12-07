@@ -411,19 +411,21 @@ def _resolve_ik_link_name(spec: Any) -> str | None:
 
 def _independent_body_pairs(
     mj_model: Any, body_geoms: Mapping[int, list[int]]
-) -> list[tuple[int, int]]:
+) -> tuple[list[tuple[int, int]], set[tuple[int, int]]]:
     """Build non-adjacent body pairs strictly from MuJoCo kinematics (solver-independent).
 
     Collapses geometry-less intermediate bodies (e.g., 3-DoF gimbal carriers) to
-    exclude directly adjacent active bodies (``d_col < 2``), and enforces EMR's
-    uncollapsed ``tree_distance >= 3`` on same-chain ancestor-descendant pairs
-    so 2-DoF universal-joint housings (e.g. ``knee <-> ankle`` or
-    ``wrist_roll <-> wrist_pitch``) are excluded without dropping cross-branch
-    sibling pairs (``d == 2``) or arbitrary rest-overlapping non-housing pairs.
+    exclude directly adjacent active bodies (``d_col < 2``). Also returns the
+    subset ``rotary_two_hop_same_chain`` of pairs that lie exactly 2 hops apart
+    on the same kinematic chain across two revolute (hinge) joints, so
+    ``evaluate_retargeted_motion`` can distinguish verified rest-overlapping
+    rotary gimbal housings from prismatic chains or non-housing collisions.
     """
+    import mujoco
+
     active = sorted(bid for bid, gids in body_geoms.items() if gids)
     if len(active) < 2:
-        return []
+        return [], set()
     active_set = set(active)
 
     # 1. Collapsed active-body graph (virtual root -1 links root-level active bodies).
@@ -449,25 +451,13 @@ def _independent_body_pairs(
             adj_col[b].add(virtual_root)
             adj_col[virtual_root].add(b)
 
-    # 2. Full uncollapsed MuJoCo body tree for same-chain distance >= 3 check.
-    nbody = int(mj_model.nbody)
-    adj_full: dict[int, set[int]] = {b: set() for b in range(nbody)}
-    for b in range(1, nbody):
-        p = int(mj_model.body_parentid[b])
-        if 0 <= p < nbody and p != b:
-            adj_full[b].add(p)
-            adj_full[p].add(b)
-
-    ancestors: dict[int, set[int]] = {}
-    for b in active:
-        anc: set[int] = set()
-        cur_p = parent_active[b]
-        for _ in range(64):
-            if cur_p is None:
-                break
-            anc.add(cur_p)
-            cur_p = parent_active[cur_p]
-        ancestors[b] = anc
+    def _is_hinge_only_body(bid: int) -> bool:
+        jadr = int(mj_model.body_jntadr[bid])
+        jnum = int(mj_model.body_jntnum[bid])
+        return jnum > 0 and all(
+            int(mj_model.jnt_type[j]) == int(mujoco.mjtJoint.mjJNT_HINGE)
+            for j in range(jadr, jadr + jnum)
+        )
 
     def _bfs(adj_map: dict[int, set[int]], start: int, max_d: int) -> dict[int, int]:
         dist = {start: 0}
@@ -483,17 +473,30 @@ def _independent_body_pairs(
         return dist
 
     pairs: list[tuple[int, int]] = []
+    rotary_two_hop_same_chain: set[tuple[int, int]] = set()
     for i, a in enumerate(active):
         d_col = _bfs(adj_col, a, 2)
-        d_full = _bfs(adj_full, a, 3)
         for b in active[i + 1 :]:
             if d_col.get(b, 999) < 2:
                 continue
-            same_chain = (a in ancestors[b]) or (b in ancestors[a])
-            if same_chain and d_full.get(b, 999) < 3:
-                continue
             pairs.append((a, b))
-    return pairs
+            # Check if a and b are exact 2-hop rotary ancestor/descendant (grandparent-grandchild
+            # in the real MuJoCo tree across two hinge joints, i.e. a 2-DoF rotary gimbal housing).
+            pb = int(mj_model.body_parentid[b])
+            pa = int(mj_model.body_parentid[a])
+            if (
+                pb != b
+                and int(mj_model.body_parentid[pb]) == a
+                and _is_hinge_only_body(pb)
+                and _is_hinge_only_body(b)
+            ) or (
+                pa != a
+                and int(mj_model.body_parentid[pa]) == b
+                and _is_hinge_only_body(pa)
+                and _is_hinge_only_body(a)
+            ):
+                rotary_two_hop_same_chain.add((a, b))
+    return pairs, rotary_two_hop_same_chain
 
 
 def _prim_lowest_world_point(
@@ -846,9 +849,11 @@ def evaluate_retargeted_motion(
     body_nonfoot_bids = {bid for bid in all_geom_bids if bid not in foot_bids}
 
     # Independent non-adjacent self-collision pairs & zero-pose differential baseline d0.
-    # Every non-housing pair is retained and scored differentially against min(d0, 0) so a
-    # rest-pose overlap never hides worsening penetration (e.g. 10 mm -> 50 mm).
-    sc_pairs = _independent_body_pairs(mj_model, body_geoms)
+    # Only verified rest-overlapping 2-hop rotary gimbal housings (2 consecutive hinge joints
+    # whose CAD meshes already overlap by > 5 mm at zero pose) are excluded; all other pairs —
+    # including clear 2-hop chains, prismatic chains, and rest-overlapping sibling links — are
+    # retained and scored differentially against min(d0, 0).
+    raw_sc_pairs, rotary_two_hop = _independent_body_pairs(mj_model, body_geoms)
     zero_dof = np.zeros(len(dof_names), dtype=np.float64)
     _set_mj_pose(
         mj_model,
@@ -858,13 +863,22 @@ def evaluate_retargeted_motion(
         dof_row=zero_dof,
         dof_qpos_adrs=dof_qpos_adrs,
     )
-    pair_d0 = np.array(
+    raw_pair_d0 = np.array(
         [
             _pair_min_geom_distance(mj_model, mj_data, body_geoms[a], body_geoms[b])
-            for a, b in sc_pairs
+            for a, b in raw_sc_pairs
         ],
         dtype=np.float64,
     )
+    keep_mask = np.array(
+        [
+            not (pair in rotary_two_hop and d0 < -0.005)
+            for pair, d0 in zip(raw_sc_pairs, raw_pair_d0, strict=True)
+        ],
+        dtype=bool,
+    )
+    sc_pairs = [pair for pair, keep in zip(raw_sc_pairs, keep_mask, strict=True) if keep]
+    pair_d0 = raw_pair_d0[keep_mask]
     pair_baseline = np.minimum(pair_d0, 0.0)
 
     # Per-frame FK pass: body poses, exact floor envelopes, foot contact points, self-collision.
@@ -1618,24 +1632,45 @@ def check_pareto_gate(
         if m == "g_mpjpe_mm" and allow_underground_baseline_datum and matched_keys:
             b_vals: list[float] = []
             c_vals: list[float] = []
+            datum_valid = True
             for k in matched_keys:
                 br, cr = base_by_key[k], cand_by_key[k]
-                if br.g_mpjpe_mm is None or cr.g_mpjpe_mm is None:
+                if br.g_mpjpe_mm is None or not math.isfinite(float(br.g_mpjpe_mm)):
                     continue
-                if br.floor_pen_max_mm > 5.0 and cr.g_mpjpe_z_aligned_mm is not None:
+                if cr.g_mpjpe_mm is None or not math.isfinite(float(cr.g_mpjpe_mm)):
+                    datum_valid = False
+                    continue
+                if br.floor_pen_max_mm > 5.0:
+                    if cr.g_mpjpe_z_aligned_mm is None or not math.isfinite(
+                        float(cr.g_mpjpe_z_aligned_mm)
+                    ):
+                        hard_failures.append(
+                            f"{k[0]}:{k[1]} missing/nonfinite candidate g_mpjpe_z_aligned_mm "
+                            "required for underground-baseline datum check"
+                        )
+                        datum_valid = False
+                        continue
+                    if cr.g_mpjpe_z_shift_mm is None or not math.isfinite(
+                        float(cr.g_mpjpe_z_shift_mm)
+                    ):
+                        hard_failures.append(
+                            f"{k[0]}:{k[1]} missing/nonfinite candidate g_mpjpe_z_shift_mm "
+                            "required for underground-baseline datum cap"
+                        )
+                        datum_valid = False
+                        continue
                     b_eff = (
                         float(br.g_mpjpe_z_aligned_mm)
-                        if br.g_mpjpe_z_aligned_mm is not None
+                        if (
+                            br.g_mpjpe_z_aligned_mm is not None
+                            and math.isfinite(float(br.g_mpjpe_z_aligned_mm))
+                        )
                         else float(br.g_mpjpe_mm)
                     )
                     c_eff = float(cr.g_mpjpe_z_aligned_mm)
                     max_shift = float(br.floor_pen_max_mm) + 5.0
-                    dz = (
-                        float(cr.g_mpjpe_z_shift_mm)
-                        if cr.g_mpjpe_z_shift_mm is not None
-                        else math.inf
-                    )
-                    if not math.isfinite(dz) or abs(dz) > max_shift:
+                    dz = float(cr.g_mpjpe_z_shift_mm)
+                    if abs(dz) > max_shift:
                         hard_failures.append(
                             f"{k[0]}:{k[1]} vertical datum shift |dZ*|={abs(dz):.1f} mm "
                             f"exceeds underground baseline cap {max_shift:.1f} mm"
@@ -1649,17 +1684,19 @@ def check_pareto_gate(
                 else:
                     b_vals.append(float(br.g_mpjpe_mm))
                     c_vals.append(float(cr.g_mpjpe_mm))
-            if b_vals:
+            if b_vals and datum_valid:
                 applied_rel_tols[m] = rel_tol
                 applied_abs_tols[m] = abs_tol
                 b_p95 = float(np.percentile(np.asarray(b_vals, dtype=np.float64), 95))
                 c_p95 = float(np.percentile(np.asarray(c_vals, dtype=np.float64), 95))
                 tol = max(abs_tol, abs(b_p95) * rel_tol)
-                if c_p95 > b_p95 + tol:
+                if not (math.isfinite(b_p95) and math.isfinite(c_p95)):
+                    hard_failures.append(f"{m} (datum-adjusted) produced non-finite p95")
+                elif c_p95 > b_p95 + tol:
                     regressions.append(
                         f"{m} (datum-adjusted) p95 regressed: {b_p95:.4g} -> {c_p95:.4g}"
                     )
-                continue
+            continue
 
         s = summaries.get(m)
         if s is None:
@@ -1690,6 +1727,17 @@ def check_pareto_gate(
     )
     improvements: list[str] = []
     for metric, stat, frac in improvement_rules:
+        # Require finite candidate values on every clip where baseline is finite so
+        # dropping a clip's metric can never manufacture improvement credit.
+        complete = all(
+            (getattr(cand_by_key[k], metric) is not None)
+            and math.isfinite(float(getattr(cand_by_key[k], metric)))
+            for k in matched_keys
+            if (getattr(base_by_key[k], metric) is not None)
+            and math.isfinite(float(getattr(base_by_key[k], metric)))
+        )
+        if not complete:
+            continue
         s = summaries.get(metric)
         if s is None:
             continue
