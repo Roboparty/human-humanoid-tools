@@ -72,7 +72,7 @@ PROFILE_EXPANSIONS: dict[str, dict[str, Any]] = {
         "plant_weight": 0.8,
         "root_smooth_weight": 0.05,
         "sca_smooth_weight": 0.5,
-        "accel_weight": 0.15,
+        "accel_weight": 0.25,
         "sca_decay": 0.85,
         "scale_normalize_weights": True,
     },
