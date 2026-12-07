@@ -1412,6 +1412,18 @@ class IKPipelineBase:
         """Optional back-half policy object (``None`` = use ``PipelineConfig`` as-is)."""
         return None
 
+    def _apply_clip_floor_snap(self, joint_q_out: NDArray) -> tuple[NDArray, float, bool]:
+        """Apply clip-wide constant Z floor snap (overrideable by geometry-aware backends)."""
+        from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor_with_status
+
+        return snap_joint_q_clip_floor_with_status(
+            self.robot,
+            joint_q_out,
+            root_coord_count=self._root_coord_count,
+            ground_z=0.0,
+            robust=bool(getattr(self.config, "clip_floor_snap_robust", False)),
+        )
+
     # ---------------------------------------------------------------- shared run stages
 
     def _prepare_solver_targets(self, motion: Motion) -> PreparedIKTargets:
@@ -1659,16 +1671,8 @@ class IKPipelineBase:
         if bool(getattr(self.config, "clip_floor_snap", True)) and (
             post_policy is None or bool(post_policy.enable_clip_floor_snap)
         ):
-            from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor_with_status
-
-            joint_q_out, clip_floor_snap_m, clip_floor_snap_applied = (
-                snap_joint_q_clip_floor_with_status(
-                    self.robot,
-                    joint_q_out,
-                    root_coord_count=self._root_coord_count,
-                    ground_z=0.0,
-                    robust=bool(getattr(self.config, "clip_floor_snap_robust", False)),
-                )
+            joint_q_out, clip_floor_snap_m, clip_floor_snap_applied = self._apply_clip_floor_snap(
+                joint_q_out
             )
 
         if post_policy is None or bool(post_policy.enable_post_ik_roll_narrowing):

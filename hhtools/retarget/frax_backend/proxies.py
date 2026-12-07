@@ -67,7 +67,7 @@ __all__ = [
     "fit_link_capsules",
 ]
 
-PROXY_SCHEMA_VERSION = 1
+PROXY_SCHEMA_VERSION = 3
 
 DEFAULT_FLOOR_EPS_M = 1e-3
 DEFAULT_BODY_FLOOR_EPS_M = 2e-3
@@ -551,12 +551,19 @@ def _collapsed_candidate_pairs(
     mj_model: Any,
     link_to_bid: Mapping[str, int],
 ) -> tuple[list[tuple[str, str]], dict[tuple[str, str], int]]:
-    """Non-adjacent link pairs at distance >= 2 on the collapsed active-body tree.
+    """Candidate self-collision link pairs on the collapsed active-body tree.
 
     Zero-length / geometry-less intermediate bodies (such as 3-DoF hip or
-    shoulder gimbal carriers) are collapsed first so adjacent limbs across a
-    gimbal are treated as kinematic neighbors (distance 1) rather than false
-    self-collision pairs. Returns ``(sorted_pairs, pair_distances)``.
+    shoulder gimbal carriers) are collapsed first. Then:
+
+    * **Same-chain (ancestor-descendant) pairs** require graph distance >= 3
+      (matching EMR's ``tree_distance >= 3`` on humanoid chains so single-link
+      universal-joint sockets such as ``torso <-> shoulder_roll`` or
+      ``knee <-> ankle_pitch`` are never treated as self-collision pairs).
+    * **Cross-branch pairs** (two separate limbs sharing a common ancestor,
+      e.g. ``left_thigh <-> right_thigh``) require graph distance >= 2.
+
+    Returns ``(sorted_pairs, pair_distances)``.
     """
     bid_to_link = {bid: lname for lname, bid in link_to_bid.items()}
     active_bids = sorted(bid_to_link)
@@ -565,6 +572,7 @@ def _collapsed_candidate_pairs(
     active_set = set(active_bids)
 
     adj: dict[int, set[int]] = {b: set() for b in active_bids}
+    parent_active: dict[int, int | None] = {b: None for b in active_bids}
     for b in active_bids:
         cur = int(mj_model.body_parentid[b])
         hops = 0
@@ -572,12 +580,25 @@ def _collapsed_candidate_pairs(
             if cur in active_set:
                 adj[b].add(cur)
                 adj[cur].add(b)
+                parent_active[b] = cur
                 break
             nxt = int(mj_model.body_parentid[cur])
             if nxt == cur:
                 break
             cur = nxt
             hops += 1
+
+    # Precompute ancestor sets on the collapsed active-body tree.
+    ancestors: dict[int, set[int]] = {}
+    for b in active_bids:
+        anc: set[int] = set()
+        cur_p = parent_active[b]
+        for _ in range(64):
+            if cur_p is None:
+                break
+            anc.add(cur_p)
+            cur_p = parent_active[cur_p]
+        ancestors[b] = anc
 
     pairs: list[tuple[str, str]] = []
     pair_dist: dict[tuple[str, str], int] = {}
@@ -592,7 +613,9 @@ def _collapsed_candidate_pairs(
                     queue.append(v)
         for bb in active_bids[i + 1 :]:
             d = dist.get(bb, 999)
-            if d >= 2:
+            same_chain = (ba in ancestors[bb]) or (bb in ancestors[ba])
+            min_dist = 3 if same_chain else 2
+            if d >= min_dist:
                 la, lb = bid_to_link[ba], bid_to_link[bb]
                 pair = (la, lb) if la < lb else (lb, la)
                 pairs.append(pair)
@@ -628,6 +651,37 @@ def _np_segment_distance_batch(
     return np.sqrt(np.maximum(np.sum(diff * diff, axis=-1), 0.0))
 
 
+def _path_actuated_joints(mj_model: Any, ba: int, bb: int) -> list[int]:
+    """Actuated joint IDs along the shortest kinematic tree path between ``ba`` and ``bb``."""
+    import mujoco
+
+    def _ancestors(bid: int) -> list[int]:
+        chain = [bid]
+        cur = bid
+        for _ in range(128):
+            nxt = int(mj_model.body_parentid[cur])
+            if nxt == cur:
+                break
+            chain.append(nxt)
+            cur = nxt
+        return chain
+
+    pa = _ancestors(ba)
+    pb = _ancestors(bb)
+    pb_set = set(pb)
+    common = next((x for x in pa if x in pb_set), 0)
+    path_bodies = pa[: pa.index(common)] + pb[: pb.index(common)]
+    joints: list[int] = []
+    for b in path_bodies:
+        jadr = int(mj_model.body_jntadr[b])
+        jnum = int(mj_model.body_jntnum[b])
+        for j in range(jadr, jadr + jnum):
+            jtype = int(mj_model.jnt_type[j])
+            if jtype in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
+                joints.append(j)
+    return joints
+
+
 def _filter_exclude_pairs(
     mj_model: Any,
     link_to_bid: Mapping[str, int],
@@ -642,16 +696,20 @@ def _filter_exclude_pairs(
 ) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
     """Filter permanent CAD seam overlaps and capsule-only cutout false contacts.
 
-    Per Opus P1-5 & EMR ``fit_collision_capsules.py``:
+    Combines Opus P1-5 and EMR ``fit_collision_capsules.py``:
     * Only nearby link pairs (``tree_distance <= max_tree_distance``) can suffer
-      CAD seam overlaps or capsule-only cutout false contacts; far limb pairs
-      are always kept without running expensive GJK sweeps.
-    * Exclude a nearby pair only when (a) actual link meshes intersect at zero
-      pose AND in > 50% of sampled poses (permanent CAD seam overlap), OR (b)
-      capsules overlap in > 20% of sampled poses while real meshes stay clear
-      (> 2 mm) in *every* sampled pose (cutout housing false contact).
-    * Pairs where capsules merely slightly exceed the mesh at zero pose but
-      real meshes can collide are **kept** and handled via per-pair
+      CAD seam overlaps or capsule-only cutout false contacts; distant limb
+      pairs are unconditionally kept.
+    * For nearby pairs whose capsules overlap at zero pose or in global samples,
+      samples the exact actuated joints on the shortest kinematic path between
+      the two links.
+    * Excludes a nearby pair iff:
+      (a) permanent CAD seam: real meshes intersect at zero pose (``< -2 mm``)
+          and in ``> 50%`` of sampled poses, OR
+      (b) capsule-only false contact (EMR rule): capsules overlap at zero pose
+          or along the path-joint sweep while real evaluation geoms **never**
+          penetrate (``min_mesh_d >= -1 mm``).
+    * Pairs where real meshes CAN collide are **kept** and handled via per-pair
       ``zero_pose_clearance``.
     """
     import mujoco
@@ -667,8 +725,6 @@ def _filter_exclude_pairs(
     if not valid_pairs:
         return (), ()
 
-    # Only check nearby pairs for permanent CAD seams / cutout false contacts;
-    # distant limb pairs are unconditionally kept.
     check_indices = [
         idx
         for idx, pair in enumerate(valid_pairs)
@@ -679,7 +735,6 @@ def _filter_exclude_pairs(
 
     check_pairs = [valid_pairs[idx] for idx in check_indices]
 
-    # Prefer colliding geoms over redundant high-poly visual geoms when present.
     eval_geoms: dict[int, list[int]] = {}
     for bid, gids in body_geoms.items():
         coll = [
@@ -690,10 +745,10 @@ def _filter_exclude_pairs(
         eval_geoms[bid] = coll if coll else [int(g) for g in gids]
 
     mj_data = mujoco.MjData(mj_model)
-    # Identify scalar actuated joints and their sampling ranges.
     jnt_qpos_adrs: list[int] = []
     jnt_lo: list[float] = []
     jnt_hi: list[float] = []
+    jnt_range_by_id: dict[int, tuple[int, float, float]] = {}
     for jid in range(int(mj_model.njnt)):
         jtype = int(mj_model.jnt_type[jid])
         if jtype not in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
@@ -707,6 +762,7 @@ def _filter_exclude_pairs(
             jnt_qpos_adrs.append(adr)
             jnt_lo.append(lo)
             jnt_hi.append(hi)
+            jnt_range_by_id[jid] = (adr, lo, hi)
 
     has_free = mj_model.njnt > 0 and int(mj_model.jnt_type[0]) == int(mujoco.mjtJoint.mjJNT_FREE)
     rng = np.random.default_rng(int(seed))
@@ -721,7 +777,6 @@ def _filter_exclude_pairs(
     else:
         samples = np.zeros((0, n_act), dtype=np.float64)
 
-    # Pre-pack capsule pair indices for fast vectorized evaluation per sample.
     cap_owner_bid: list[int] = []
     cap_p0: list[tuple[float, float, float]] = []
     cap_p1: list[tuple[float, float, float]] = []
@@ -758,8 +813,8 @@ def _filter_exclude_pairs(
     cp_rad_sum = cap_r_arr[cp_a_arr] + cap_r_arr[cp_b_arr]
 
     n_pairs = len(check_pairs)
+    zero_cap_d = np.full(n_pairs, np.inf, dtype=np.float64)
     zero_mesh_d = np.full(n_pairs, np.inf, dtype=np.float64)
-    min_mesh_d = np.full(n_pairs, np.inf, dtype=np.float64)
     mesh_overlap_hits = np.zeros(n_pairs, dtype=np.int64)
     cap_overlap_hits = np.zeros(n_pairs, dtype=np.int64)
     fromto = np.zeros(6, dtype=np.float64)
@@ -775,7 +830,27 @@ def _filter_exclude_pairs(
                 best = min(best, d)
         return best
 
-    # Pose 0 = zero pose; poses 1..n_rand = random joint samples.
+    def _cap_dist_pair(la: str, lb: str) -> float:
+        ba, bb = link_to_bid[la], link_to_bid[lb]
+        ra = np.asarray(mj_data.xmat[ba], dtype=np.float64).reshape(3, 3)
+        rb = np.asarray(mj_data.xmat[bb], dtype=np.float64).reshape(3, 3)
+        pa = np.asarray(mj_data.xpos[ba], dtype=np.float64)
+        pb = np.asarray(mj_data.xpos[bb], dtype=np.float64)
+        best = float("inf")
+        for ca in capsules[la]:
+            a0 = pa + ra @ np.asarray(ca.p0, dtype=np.float64)
+            a1 = pa + ra @ np.asarray(ca.p1, dtype=np.float64)
+            for cb in capsules[lb]:
+                b0 = pb + rb @ np.asarray(cb.p0, dtype=np.float64)
+                b1 = pb + rb @ np.asarray(cb.p1, dtype=np.float64)
+                d = float(
+                    _np_segment_distance_batch(a0[None, :], a1[None, :], b0[None, :], b1[None, :])[
+                        0
+                    ]
+                )
+                best = min(best, d - ca.radius - cb.radius)
+        return best
+
     total_poses = 1 + len(samples)
     for step in range(total_poses):
         mj_data.qpos[:] = 0.0
@@ -798,31 +873,60 @@ def _filter_exclude_pairs(
         pair_cap_min = np.full(n_pairs, np.inf, dtype=np.float64)
         np.minimum.at(pair_cap_min, cp_pair_arr, cap_gaps)
 
-        # Only run exact GJK mesh check on pairs whose capsules are close (< 1 cm) or at pose 0.
-        need_mesh = np.arange(n_pairs) if step == 0 else np.flatnonzero(pair_cap_min < 0.01)
-        if step > 0:
+        if step == 0:
+            zero_cap_d[:] = pair_cap_min
+        else:
             cap_overlap_hits += (pair_cap_min < -1e-4).astype(np.int64)
+
+        need_mesh = np.arange(n_pairs) if step == 0 else np.flatnonzero(pair_cap_min < 0.01)
         for p_idx in need_mesh:
             la, lb = check_pairs[int(p_idx)]
             dm = _mesh_dist_pair(la, lb)
             if step == 0:
                 zero_mesh_d[p_idx] = dm
-            min_mesh_d[p_idx] = min(min_mesh_d[p_idx], dm)
             if step > 0 and dm < -1e-3:
                 mesh_overlap_hits[p_idx] += 1
 
+    # Focused path-joint sweep (EMR rule) for nearby pairs that showed capsule overlap
+    # without any mesh penetration so far: exercises their exact relative workspace.
+    n_path_samples = min(max(n_rand, 64), 192) if n_rand > 0 else 0
     excluded_set: set[tuple[str, str]] = set()
     denom_rand = max(1, len(samples))
     for p_idx, pair in enumerate(check_pairs):
+        la, lb = pair
         mesh_frac = float(mesh_overlap_hits[p_idx]) / denom_rand
-        cap_frac = float(cap_overlap_hits[p_idx]) / denom_rand
         permanent_cad_seam = (zero_mesh_d[p_idx] < -2e-3) and (
             len(samples) == 0 or mesh_frac > 0.50
         )
-        capsule_only_cutout = (
-            (len(samples) > 0) and (cap_frac > 0.20) and (min_mesh_d[p_idx] > 2e-3)
-        )
-        if permanent_cad_seam or capsule_only_cutout:
+        if permanent_cad_seam:
+            excluded_set.add(pair)
+            continue
+
+        cap_overlapped = (zero_cap_d[p_idx] < -1e-4) or (cap_overlap_hits[p_idx] > 0)
+        if not cap_overlapped or mesh_overlap_hits[p_idx] > 0 or zero_mesh_d[p_idx] < -1e-3:
+            continue
+
+        path_jids = [
+            j
+            for j in _path_actuated_joints(mj_model, link_to_bid[la], link_to_bid[lb])
+            if j in jnt_range_by_id
+        ]
+        path_mesh_hit = False
+        if path_jids and n_path_samples > 0:
+            p_adrs = np.array([jnt_range_by_id[j][0] for j in path_jids], dtype=np.int64)
+            p_lo = np.array([jnt_range_by_id[j][1] for j in path_jids], dtype=np.float64)
+            p_hi = np.array([jnt_range_by_id[j][2] for j in path_jids], dtype=np.float64)
+            p_samples = rng.uniform(p_lo, p_hi, size=(n_path_samples, len(path_jids)))
+            for s_row in p_samples:
+                mj_data.qpos[:] = 0.0
+                if has_free:
+                    mj_data.qpos[3] = 1.0
+                mj_data.qpos[p_adrs] = s_row
+                mujoco.mj_kinematics(mj_model, mj_data)
+                if _cap_dist_pair(la, lb) < 0.01 and _mesh_dist_pair(la, lb) < -1e-3:
+                    path_mesh_hit = True
+                    break
+        if not path_mesh_hit:
             excluded_set.add(pair)
 
     kept = tuple(p for p in valid_pairs if p not in excluded_set)

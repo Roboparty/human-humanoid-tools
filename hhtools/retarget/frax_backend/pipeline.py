@@ -638,11 +638,14 @@ def _build_solver(
                 foot_pts_list.append(pts_j)
                 covered_joints.add(j_idx)
             if foot_pts_list:
+                # Keep all foot hull support points (EMR point_max_rows=None): truncating
+                # a flat sole to only its lowest subset lets unconstrained toe/heel corners
+                # pitch underground and causes heel-toe seesaw chatter.
                 pfloor = PointFloorConstraint(
                     robot,
                     joint_idx=np.asarray(foot_joints, dtype=np.int64),
                     points=np.vstack(foot_pts_list),
-                    max_rows=_FLOOR_MAX_ROWS,
+                    max_rows=None,
                     gain=gain,
                     margin=float(config.floor_margin),
                 )
@@ -1009,6 +1012,68 @@ class FraxPipeline(IKPipelineBase):
 
     def _postprocess_policy(self):
         return self._frax_postprocess_policy
+
+    def _apply_clip_floor_snap(self, joint_q_out: NDArray) -> tuple[NDArray, float, bool]:
+        """Snap whole clip by a constant Z shift using exact foot-descendant proxies."""
+        if (
+            self.frax_config.floor_mode != "points"
+            or self.frax_model.proxies is None
+            or not self.frax_model.proxies.foot_floor_points
+            or joint_q_out.shape[0] == 0
+        ):
+            return super()._apply_clip_floor_snap(joint_q_out)
+
+        from hhtools.retarget.clip_ground_snap import (
+            UPRIGHT_ROOT_ABOVE_SOLE_M,
+            robust_floor_z_from_samples,
+        )
+
+        model = self.frax_model
+        foot_joints: list[int] = []
+        foot_pts_list: list[NDArray[np.float64]] = []
+        for link, pts in sorted(model.proxies.foot_floor_points.items()):
+            frame = model.link_frames.get(link)
+            if frame is None or len(pts) == 0:
+                continue
+            j_idx, T = frame
+            foot_joints.extend([j_idx] * len(pts))
+            foot_pts_list.append(pts @ T[:3, :3].T + T[:3, 3])
+        if not foot_pts_list:
+            return super()._apply_clip_floor_snap(joint_q_out)
+
+        j_arr = np.asarray(foot_joints, dtype=np.int64)
+        p_arr = np.vstack(foot_pts_list)
+        q_frax = model.frax_q_from_joint_q(joint_q_out)
+        robot = model.robot
+        prog = getattr(self, "_proxy_floor_snap_prog", None)
+        if prog is None:
+            j_jnp = jnp.asarray(j_arr, dtype=jnp.int64)
+            p_jnp = jnp.asarray(p_arr, dtype=jnp.float64)
+
+            def _min_z(q_row):
+                tfs = robot.joint_to_world_transforms(q_row)
+                rot = tfs[j_jnp, 2, :3]
+                tz = tfs[j_jnp, 2, 3]
+                return jnp.min(jnp.sum(rot * p_jnp, axis=1) + tz)
+
+            prog = RowProgram(_min_z, (np.zeros((model.nq,), dtype=np.float64),), block=64)
+            self._proxy_floor_snap_prog = prog
+        foot_min_z = np.asarray(prog(np.asarray(q_frax, dtype=np.float64)), dtype=np.float64)
+
+        root_z = np.asarray(joint_q_out[:, 2], dtype=np.float64)
+        upright = (root_z - foot_min_z) >= float(UPRIGHT_ROOT_ABOVE_SOLE_M)
+        samples = foot_min_z[upright] if np.any(upright) else foot_min_z
+        if bool(getattr(self.config, "clip_floor_snap_robust", False)):
+            ref_z = float(robust_floor_z_from_samples(samples))
+        else:
+            ref_z = float(np.min(samples))
+        target_z = float(self.frax_config.floor_margin)
+        shift = target_z - ref_z
+        if not np.isfinite(shift) or abs(shift) < 1e-6:
+            return joint_q_out, 0.0, False
+        snapped = np.asarray(joint_q_out, dtype=np.float32).copy()
+        snapped[:, 2] = (np.asarray(joint_q_out[:, 2], dtype=np.float64) + shift).astype(np.float32)
+        return snapped, float(shift), True
 
     def execution_provenance(self) -> dict[str, object]:
         return _execution_provenance(self._jax_state)
