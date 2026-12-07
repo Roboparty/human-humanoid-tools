@@ -21,7 +21,9 @@ Example::
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
+import subprocess
 import sys
 import time
 from collections.abc import Sequence
@@ -120,6 +122,44 @@ def _load_clip(path: Path, max_frames: int | None, reference: str = "auto"):
     return motion, ref
 
 
+def _git_fingerprint() -> dict[str, Any]:
+    """Return pinned git revision and dirty status for benchmark provenance."""
+    repo_dir = Path(__file__).resolve().parent.parent
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=repo_dir, text=True
+        ).strip()
+        full_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True
+        ).strip()
+        dirty = bool(
+            subprocess.check_output(
+                ["git", "status", "--porcelain"], cwd=repo_dir, text=True
+            ).strip()
+        )
+        return {"commit": sha, "commit_full": full_sha, "dirty": dirty}
+    except Exception:  # noqa: BLE001
+        return {"commit": "unknown", "commit_full": "unknown", "dirty": None}
+
+
+def _resolve_robot_preset(robot_name: str, extra_robot_dirs: Sequence[Path] = ()):
+    """Resolve a robot preset by registry name or by scanning ``extra_robot_dirs``."""
+    from hhtools.robot.registry import get as get_preset
+    from hhtools.robot.registry import preset_from_dir
+
+    try:
+        return get_preset(robot_name)
+    except KeyError:
+        pass
+    for root in extra_robot_dirs:
+        cand = root / robot_name
+        if cand.is_dir() and (cand / "robot.yaml").is_file():
+            return preset_from_dir(cand)
+        if root.is_dir() and root.name == robot_name and (root / "robot.yaml").is_file():
+            return preset_from_dir(root)
+    raise KeyError(f"unknown robot preset {robot_name!r}")
+
+
 def _run_one(
     robot_name: str,
     clip_path: Path,
@@ -129,25 +169,36 @@ def _run_one(
     self_collision_stride: int,
     reference: str = "auto",
     raw_ik_targets=None,
-) -> tuple[EMREvalResult, Any]:
-    from hhtools.retarget.calibration import load_calibration, resolve_preset_calibration_file
+    extra_robot_dirs: Sequence[Path] = (),
+) -> tuple[EMREvalResult, Any, dict[str, Any]]:
+    from hhtools.retarget.calibration import (
+        RobotRetargetCalibration,
+        load_calibration,
+        resolve_preset_calibration_file,
+    )
     from hhtools.retarget.frax_backend import FraxPipeline
     from hhtools.retarget.frax_backend.config import frax_config_for_preset
     from hhtools.robot.loader import load_robot
-    from hhtools.robot.registry import get as get_preset
     from hhtools.robot.retarget_profile import (
         build_feet_stabilizer_config,
         build_pipeline_config_for_preset,
+        bundled_scaler_path,
         default_human_height,
         resolve_retarget_scaler_config,
     )
 
-    preset = get_preset(robot_name)
+    preset = _resolve_robot_preset(robot_name, extra_robot_dirs)
     robot = load_robot(preset)
     motion, ref = _load_clip(clip_path, max_frames, reference=reference)
     human_height = default_human_height(preset, ref)
     cal_path = resolve_preset_calibration_file(preset, ref)
     calibration = load_calibration(cal_path) if cal_path is not None else None
+    if calibration is None and bundled_scaler_path(preset, ref) is None:
+        calibration = RobotRetargetCalibration(
+            robot=preset.name,
+            reference=ref,
+            calibrated_joint_q=robot.zero_configuration(),
+        )
     scaler_cfg = resolve_retarget_scaler_config(
         preset,
         ref,
@@ -189,7 +240,12 @@ def _run_one(
         solve_s=steady_s,
         self_collision_stride=self_collision_stride,
     )
-    return ev, result.ik_targets
+    cfg_dict = {
+        f.name: getattr(frax_cfg, f.name)
+        for f in dataclasses.fields(frax_cfg)
+        if not f.name.startswith("_")
+    }
+    return ev, result.ik_targets, cfg_dict
 
 
 def _format_markdown(
@@ -198,6 +254,9 @@ def _format_markdown(
     candidate_label: str | None = None,
     candidate: Sequence[EMREvalResult] | None = None,
     gate: ParetoGateResult | None = None,
+    *,
+    git_info: dict[str, Any] | None = None,
+    resolved_configs: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     title = (
         f"# EMR Route A/B Benchmark (`{baseline_label}` vs `{candidate_label}`)"
@@ -205,6 +264,35 @@ def _format_markdown(
         else f"# EMR Route Baseline (`{baseline_label}`)"
     )
     lines: list[str] = [title, ""]
+    if git_info:
+        dirty_tag = " (dirty)" if git_info.get("dirty") else ""
+        lines.append(f"- **Commit**: `{git_info.get('commit', 'unknown')}`{dirty_tag}")
+    if resolved_configs:
+        for cfg_label, per_robot in resolved_configs.items():
+            sample_cfg = next(iter(per_robot.values()), None)
+            if sample_cfg is not None:
+                key_subset = {
+                    k: sample_cfg[k]
+                    for k in (
+                        "profile",
+                        "steps_per_frame",
+                        "floor_mode",
+                        "self_collision_mode",
+                        "self_collision_rows",
+                        "arm_frames",
+                        "stance_contact",
+                        "no_slip_weight",
+                        "plant_weight",
+                        "root_smooth_weight",
+                        "sca_smooth_weight",
+                        "accel_weight",
+                        "scale_normalize_weights",
+                    )
+                    if k in sample_cfg
+                }
+                lines.append(f"- **Resolved `{cfg_label}` config**: `{json.dumps(key_subset)}`")
+    if git_info or resolved_configs:
+        lines.append("")
 
     def _table(label: str, rows: Sequence[EMREvalResult]) -> None:
         lines.append(f"## Per-Clip Results: `{label}`")
@@ -249,6 +337,29 @@ def _format_markdown(
                 f"{s.delta_median:+.4g} | {s.baseline_p95:.4g} | {s.candidate_p95:.4g} | "
                 f"{s.delta_p95:+.4g} |"
             )
+        lines.append("")
+        lines.append("## Worst-3 Paired Regressions (per gated metric)")
+        lines.append("")
+        lines.append("| Metric | Worst-3 Pairs (delta) |")
+        lines.append("|---|---|")
+        for m in (
+            "floor_pen_rate_2mm",
+            "self_pen_rate_10mm",
+            "foot_slide_mm",
+            "mpjpe_mm",
+            "g_mpjpe_mm",
+            "g_mpjpe_z_aligned_mm",
+            "joint_jerk",
+            "steady_fps",
+        ):
+            s = summaries.get(m)
+            if s is None or not s.worst_clips:
+                continue
+            desc = "; ".join(
+                f"{label} ({bv:.4g}->{cv:.4g}, {delta:+.4g})"
+                for label, bv, cv, delta in s.worst_clips[:3]
+            )
+            lines.append(f"| `{m}` | {desc} |")
         lines.append("")
         if gate is not None:
             status = "PASS" if gate.passed else "FAIL"
@@ -310,6 +421,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--extra-robots-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help=(
+            "Optional extra directory containing <robot>/robot.yaml presets "
+            "(e.g. desktop/.builtin/robots)."
+        ),
+    )
+    parser.add_argument(
+        "--min-improvements",
+        type=int,
+        default=1,
+        help=(
+            "Minimum significant improvements required by check_pareto_gate "
+            "(default 1; §2.3 default switch is 3)."
+        ),
+    )
+    parser.add_argument(
         "--fail-on-gate",
         action="store_true",
         help="Return non-zero exit code when the Pareto gate fails.",
@@ -320,22 +450,29 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     robots = [r.strip() for r in args.robots.split(",") if r.strip()]
     clips = [Path(c).expanduser().resolve() for c in args.clips]
+    extra_dirs = [p.expanduser().resolve() for p in args.extra_robots_dir]
+    git_info = _git_fingerprint()
 
     baseline_rows: list[EMREvalResult] = []
     candidate_rows: list[EMREvalResult] = []
+    resolved_configs: dict[str, dict[str, Any]] = {args.baseline: {}}
+    if args.candidate:
+        resolved_configs[args.candidate] = {}
     for rname in robots:
         for clip in clips:
-            base_ev, base_raw_targets = _run_one(
+            base_ev, base_raw_targets, base_cfg = _run_one(
                 rname,
                 clip,
                 args.baseline,
                 max_frames=args.max_frames,
                 self_collision_stride=args.sc_stride,
                 reference=args.reference,
+                extra_robot_dirs=extra_dirs,
             )
             baseline_rows.append(base_ev)
+            resolved_configs[args.baseline][rname] = base_cfg
             if args.candidate:
-                cand_ev, _ = _run_one(
+                cand_ev, _, cand_cfg = _run_one(
                     rname,
                     clip,
                     args.candidate,
@@ -343,14 +480,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     self_collision_stride=args.sc_stride,
                     reference=args.reference,
                     raw_ik_targets=base_raw_targets,
+                    extra_robot_dirs=extra_dirs,
                 )
                 candidate_rows.append(cand_ev)
+                resolved_configs[args.candidate][rname] = cand_cfg
 
     gate = (
         check_pareto_gate(
             baseline_rows,
             candidate_rows,
             p95_rel_tols={"steady_fps": float(args.steady_fps_rel_tol)},
+            min_improvements=int(args.min_improvements),
             allow_underground_baseline_datum=bool(args.allow_underground_baseline_datum),
         )
         if candidate_rows
@@ -362,6 +502,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         candidate_label=args.candidate,
         candidate=candidate_rows or None,
         gate=gate,
+        git_info=git_info,
+        resolved_configs=resolved_configs,
     )
     print(md)
 
@@ -370,6 +512,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.out_md.write_text(md, encoding="utf-8")
     if args.out_json is not None:
         payload: dict[str, Any] = {
+            "git": git_info,
+            "resolved_configs": resolved_configs,
             "baseline_label": args.baseline,
             "baseline": [r.to_dict() for r in baseline_rows],
         }
@@ -385,6 +529,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "datum_adjusted_clips": list(gate.datum_adjusted_clips),
                 "applied_rel_tols": dict(gate.applied_rel_tols),
                 "applied_abs_tols": dict(gate.applied_abs_tols),
+                "worst_regressions": {
+                    m: [
+                        {"pair": label, "base": float(bv), "cand": float(cv), "delta": float(delta)}
+                        for label, bv, cv, delta in s.worst_clips[:3]
+                    ]
+                    for m, s in gate.summaries.items()
+                    if s.worst_clips
+                },
             }
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(
