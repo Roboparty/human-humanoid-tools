@@ -1398,18 +1398,39 @@ class IKPipelineBase:
             out[frame, 7:] = prev[7:] + dq
         return out
 
+    # ---------------------------------------------------------------- policy hooks
+
+    def _preprocess_source_motion(self, motion: Motion) -> Motion:
+        """Optional backend hook applied to source motion before scaling."""
+        return motion
+
+    def _preprocess_policy(self):
+        """Optional front-half policy object (``None`` = use ``PipelineConfig`` as-is)."""
+        return None
+
+    def _postprocess_policy(self):
+        """Optional back-half policy object (``None`` = use ``PipelineConfig`` as-is)."""
+        return None
+
     # ---------------------------------------------------------------- shared run stages
 
     def _prepare_solver_targets(self, motion: Motion) -> PreparedIKTargets:
         """Front half of a single-clip solve: scaled, padded IK targets."""
+        motion_for_scaler = self._preprocess_source_motion(motion)
         # 1. Scale source motion into effector targets.
-        scaler = self._build_scaler(motion)
-        scaled = scaler.apply(motion)
+        scaler = self._build_scaler(motion_for_scaler)
+        scaled = scaler.apply(motion_for_scaler)
 
         # 2. Optional feet stabilizer.
         targets = scaled.transforms  # (F, M, 7)
         hand_ground_drop: np.ndarray | None = None
-        if self.config.apply_feet_stabilizer and self.feet_stabilizer_config is not None:
+        pre_policy = self._preprocess_policy()
+        allow_feet_stab = True if pre_policy is None else bool(pre_policy.enable_feet_stabilizer)
+        if (
+            allow_feet_stab
+            and self.config.apply_feet_stabilizer
+            and self.feet_stabilizer_config is not None
+        ):
             stab = self._build_feet_stabilizer(scaler.joint_names)
             targets = stab.apply(targets)
             if stab.hand_ground_drop_per_frame.size:
@@ -1597,12 +1618,17 @@ class IKPipelineBase:
         # Newton may add extra coords past the declared actuated count for
         # mimic / constrained joints; we only clamp the first N columns
         # that correspond to the robot's actuated joints.
+        post_policy = self._postprocess_policy()
         n_clamp = min(dof.shape[1], self._ndof_actuated)
-        if n_clamp > 0:
+        if n_clamp > 0 and (
+            post_policy is None or bool(post_policy.enable_joint_limit_clamp)
+        ):
             dof[:, :n_clamp] = self.clamper.apply(dof[:, :n_clamp])
 
         # 6. Optional per-frame velocity rate limiter.
-        if self.config.max_joint_velocity > 0.0:
+        if self.config.max_joint_velocity > 0.0 and (
+            post_policy is None or bool(post_policy.enable_rate_limit)
+        ):
             joint_q_all = self._rate_limit(
                 root7=root7, dof=dof, framerate=motion.framerate,
                 source_root_quat=prepared.source_root_quat,
@@ -1616,18 +1642,23 @@ class IKPipelineBase:
 
         # 8. Align output heading with source: inverse-rotate the root so
         #    the robot moves in the same direction as the source skeleton.
-        joint_q_out = self._align_root_to_source_heading(joint_q_out)
+        if post_policy is None or bool(post_policy.enable_root_heading_align):
+            joint_q_out = self._align_root_to_source_heading(joint_q_out)
 
         # 9. Root displacement is already scaled inside HumanToRobotScaler so
         #    IK targets and final floating-base motion stay consistent.
         joint_q_out = self._rescale_root_displacement(joint_q_out)
         if self.config.post_ik_foot_clamps:
-            joint_q_out = self._clamp_solved_foot_heights(joint_q_out)
-            joint_q_out = self._clamp_solved_foot_lateral(joint_q_out)
+            if post_policy is None or bool(post_policy.enable_per_frame_foot_height_clamp):
+                joint_q_out = self._clamp_solved_foot_heights(joint_q_out)
+            if post_policy is None or bool(post_policy.enable_per_frame_foot_lateral_clamp):
+                joint_q_out = self._clamp_solved_foot_lateral(joint_q_out)
 
         clip_floor_snap_m = 0.0
         clip_floor_snap_applied = False
-        if bool(getattr(self.config, "clip_floor_snap", True)):
+        if bool(getattr(self.config, "clip_floor_snap", True)) and (
+            post_policy is None or bool(post_policy.enable_clip_floor_snap)
+        ):
             from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor_with_status
 
             joint_q_out, clip_floor_snap_m, clip_floor_snap_applied = (
@@ -1640,15 +1671,16 @@ class IKPipelineBase:
                 )
             )
 
-        from hhtools.robot.retarget_profile import apply_upper_body_roll_narrowing_post_ik
+        if post_policy is None or bool(post_policy.enable_post_ik_roll_narrowing):
+            from hhtools.robot.retarget_profile import apply_upper_body_roll_narrowing_post_ik
 
-        joint_q_out = apply_upper_body_roll_narrowing_post_ik(
-            joint_q_out,
-            self.robot.dof_names(),
-            self.robot.preset,
-            root_coord_count=self._root_coord_count,
-            robot_model=self.robot,
-        )
+            joint_q_out = apply_upper_body_roll_narrowing_post_ik(
+                joint_q_out,
+                self.robot.dof_names(),
+                self.robot.preset,
+                root_coord_count=self._root_coord_count,
+                robot_model=self.robot,
+            )
 
         return RetargetedMotion(
             name=motion.name,

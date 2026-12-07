@@ -1,0 +1,187 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 hhtools contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for FRAX/EMR preprocess/postprocess policies and profile precedence."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from hhtools.retarget.frax_backend.policies import (
+    PostprocessPolicy,
+    PreprocessPolicy,
+    postprocess_policy_for_profile,
+    preprocess_policy_for_profile,
+    resolve_profile_settings,
+)
+from hhtools.retarget.ik_pipeline import IKPipelineBase
+
+
+def test_profile_precedence_cli_over_yaml_over_profile_over_legacy():
+    # Default -> legacy expansion.
+    profile, vals = resolve_profile_settings()
+    assert profile == "legacy"
+    assert vals["floor_mode"] == "spheres"
+    assert vals["self_collision_mode"] == "spheres"
+    assert vals["self_collision_rows"] == 64
+
+    # Profile="emr" in yaml expands EMR defaults, while explicit yaml key overrides it.
+    profile, vals = resolve_profile_settings(
+        yaml_block={"profile": "emr", "self_collision_rows": 40},
+    )
+    assert profile == "emr"
+    assert vals["floor_mode"] == "points"
+    assert vals["self_collision_mode"] == "capsules"
+    assert vals["self_collision_rows"] == 40
+    assert vals["cbf_gain_dt_cap"] == pytest.approx(0.8)
+
+    # CLI/API overrides win over both yaml and profile.
+    profile, vals = resolve_profile_settings(
+        yaml_block={"profile": "legacy", "self_collision_rows": 32, "floor_margin": 0.002},
+        overrides={"profile": "emr", "self_collision_rows": 56},
+    )
+    assert profile == "emr"
+    assert vals["floor_mode"] == "points"
+    assert vals["self_collision_rows"] == 56
+    assert vals["floor_margin"] == pytest.approx(0.002)
+
+    with pytest.raises(ValueError, match="unknown FRAX profile"):
+        resolve_profile_settings(overrides={"profile": "nonexistent"})
+
+
+def test_preprocess_and_postprocess_policy_factories():
+    pre_leg = preprocess_policy_for_profile("legacy", arm_frames_enabled=True)
+    assert pre_leg == PreprocessPolicy(
+        enable_feet_stabilizer=True,
+        enable_arm_frames=False,
+        enable_stance_target_lock=False,
+    )
+
+    pre_emr_h2r = preprocess_policy_for_profile(
+        "emr", is_r2r=False, contact_lock_enabled=True, arm_frames_enabled=True
+    )
+    assert pre_emr_h2r.enable_feet_stabilizer is False
+    assert pre_emr_h2r.enable_arm_frames is True
+    assert pre_emr_h2r.enable_stance_target_lock is True
+
+    # R2R must keep arm_frames OFF (robot source already has 1-DoF hinge elbows).
+    pre_emr_r2r = preprocess_policy_for_profile(
+        "emr", is_r2r=True, contact_lock_enabled=True, arm_frames_enabled=True
+    )
+    assert pre_emr_r2r.enable_arm_frames is False
+
+    post_leg = postprocess_policy_for_profile("legacy")
+    assert post_leg == PostprocessPolicy()
+
+    post_emr = postprocess_policy_for_profile("emr")
+    assert post_emr.enable_per_frame_foot_height_clamp is False
+    assert post_emr.enable_per_frame_foot_lateral_clamp is False
+    assert post_emr.enable_post_ik_roll_narrowing is False
+    # Constant whole-clip rigid transforms remain enabled.
+    assert post_emr.enable_root_heading_align is True
+    assert post_emr.enable_clip_floor_snap is True
+
+
+def test_ik_pipeline_base_hooks_default_noop_and_respect_policy(tmp_path, monkeypatch):
+    """IKPipelineBase default hooks are no-ops; EMR policy skips per-frame edits."""
+    calls: list[str] = []
+
+    def _fake_roll_narrow(q, *args, **kwargs):
+        calls.append("roll_narrow")
+        return q
+
+    monkeypatch.setattr(
+        "hhtools.robot.retarget_profile.apply_upper_body_roll_narrowing_post_ik",
+        _fake_roll_narrow,
+    )
+
+    class _DummyClamper:
+        def apply(self, dof):
+            calls.append("clamp")
+            return dof
+
+    class _DummyRobot:
+        preset = type(
+            "P",
+            (),
+            {"name": "dummy", "ik_map": {}, "retarget": {}, "root_dir": tmp_path},
+        )()
+
+        def dof_names(self):
+            return ("j0",)
+
+    class _DummyPipe(IKPipelineBase):
+        _root_coord_count = 7
+        _joint_coord_count = 8
+        _ik_body_labels = ["pelvis"]
+        _used_mjcf = False
+
+        def __init__(self, policy: PostprocessPolicy | None):
+            self._policy = policy
+            self._ndof_actuated = 1
+            self.robot = _DummyRobot()
+            self.clamper = _DummyClamper()
+            self.config = type(
+                "C",
+                (),
+                {
+                    "max_joint_velocity": 0.0,
+                    "post_ik_foot_clamps": True,
+                    "clip_floor_snap": False,
+                    "clip_floor_snap_robust": False,
+                },
+            )()
+
+        def _postprocess_policy(self):
+            return self._policy
+
+        def _align_root_to_source_heading(self, q):
+            calls.append("heading")
+            return q
+
+        def _rescale_root_displacement(self, q):
+            return q
+
+        def _clamp_solved_foot_heights(self, q):
+            calls.append("foot_height")
+            return q
+
+        def _clamp_solved_foot_lateral(self, q):
+            calls.append("foot_lateral")
+            return q
+
+        def _result_meta(self, **kwargs):
+            return dict(kwargs)
+
+        def _ik_target_trace(self, pos):
+            return None
+
+    raw_q = np.array([[0, 0, 1, 0, 0, 0, 1, 0.2]], dtype=np.float32)
+    motion = type("M", (), {"name": "c", "framerate": 30.0})()
+    prep = type(
+        "Prep",
+        (),
+        {
+            "n_init": 0,
+            "n_stab": 0,
+            "solved_target_positions": np.zeros((1, 1, 3), dtype=np.float32),
+        },
+    )()
+
+    # Default None policy executes full legacy chain.
+    calls.clear()
+    res_none = _DummyPipe(None)._finalize_solved_joint_q(raw_q.copy(), motion, prep)
+    assert calls == ["clamp", "heading", "foot_height", "foot_lateral", "roll_narrow"]
+
+    # Explicit legacy PostprocessPolicy produces bit-identical output & calls.
+    calls.clear()
+    res_leg = _DummyPipe(PostprocessPolicy())._finalize_solved_joint_q(raw_q.copy(), motion, prep)
+    assert calls == ["clamp", "heading", "foot_height", "foot_lateral", "roll_narrow"]
+    assert np.array_equal(res_none.joint_q, res_leg.joint_q)
+
+    # EMR PostprocessPolicy skips per-frame clamps/narrowing while keeping heading + limit clamp.
+    calls.clear()
+    _DummyPipe(postprocess_policy_for_profile("emr"))._finalize_solved_joint_q(
+        raw_q.copy(), motion, prep
+    )
+    assert calls == ["clamp", "heading"]

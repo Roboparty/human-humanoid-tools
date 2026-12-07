@@ -1,0 +1,179 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 hhtools contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Preprocess/postprocess policies and profile precedence resolution for FRAX/EMR.
+
+Design rules:
+
+* ``profile`` (``"legacy"`` | ``"emr"``) is a thin preset expansion into
+  explicit scalar/enum switches — never an opaque branch scattered through
+  solvers.
+* Strict override precedence:
+  ``CLI / explicit overrides > robot.yaml (retarget.frax) > profile preset > legacy defaults``.
+* :class:`PreprocessPolicy` and :class:`PostprocessPolicy` are injected into
+  :class:`~hhtools.retarget.ik_pipeline.IKPipelineBase` via lightweight hooks so
+  the Newton and Interaction-Mesh pipelines stay bit-for-bit untouched.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from typing import Any, Literal
+
+__all__ = [
+    "FraxProfileName",
+    "PostprocessPolicy",
+    "PreprocessPolicy",
+    "PROFILE_EXPANSIONS",
+    "postprocess_policy_for_profile",
+    "preprocess_policy_for_profile",
+    "resolve_profile_settings",
+]
+
+FraxProfileName = Literal["legacy", "emr"]
+
+#: Explicit expansion of each named FRAX profile into concrete FraxConfig fields.
+#: Phase 1 populates geometry/collision switches; Phase 2 will add multi-step,
+#: stance no-slip, arm frames, and SCA-local smoothing switches here.
+PROFILE_EXPANSIONS: dict[str, dict[str, Any]] = {
+    "legacy": {
+        "floor_mode": "spheres",
+        "floor_body_points": False,
+        "self_collision_mode": "spheres",
+        "self_collision_zero_pose_clearance": False,
+        "self_collision_rows": 64,
+        "cbf_gain_dt_cap": 1.0,
+    },
+    "emr": {
+        "floor_mode": "points",
+        "floor_body_points": True,
+        "floor_body_rows_per_link": 4,
+        "self_collision_mode": "capsules",
+        "self_collision_margin": 0.002,
+        "self_collision_zero_pose_clearance": True,
+        "self_collision_rows": 48,
+        "cbf_gain_dt_cap": 0.8,
+    },
+}
+
+
+@dataclass(frozen=True)
+class PreprocessPolicy:
+    """Front-half target preprocessing switches for ``IKPipelineBase``."""
+
+    enable_feet_stabilizer: bool = True
+    enable_arm_frames: bool = False
+    enable_stance_target_lock: bool = False
+
+    def to_dict(self) -> dict[str, bool]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PostprocessPolicy:
+    """Back-half post-IK switches for ``IKPipelineBase``.
+
+    Under the EMR profile, per-frame edits that would break QP-enforced floor,
+    no-slip, or self-collision invariants (per-frame foot height/lateral clamps
+    and post-IK shoulder roll narrowing) are disabled, while whole-clip constant
+    rigid transforms (heading undo and global clip floor snap) stay intact.
+    """
+
+    enable_joint_limit_clamp: bool = True
+    enable_rate_limit: bool = True
+    enable_root_heading_align: bool = True
+    enable_per_frame_foot_height_clamp: bool = True
+    enable_per_frame_foot_lateral_clamp: bool = True
+    enable_clip_floor_snap: bool = True
+    enable_post_ik_roll_narrowing: bool = True
+
+    def to_dict(self) -> dict[str, bool]:
+        return asdict(self)
+
+
+def preprocess_policy_for_profile(
+    profile: str,
+    *,
+    is_r2r: bool = False,
+    contact_lock_enabled: bool = False,
+    arm_frames_enabled: bool = False,
+) -> PreprocessPolicy:
+    """Build the front-half :class:`PreprocessPolicy` for a profile."""
+    name = _validate_profile(profile)
+    if name == "legacy":
+        return PreprocessPolicy(
+            enable_feet_stabilizer=True,
+            enable_arm_frames=False,
+            enable_stance_target_lock=False,
+        )
+    # EMR profile: disable FeetStabilizer only when QP stance control owns foot stability;
+    # never run arm_frames on R2R (robot sources already have 1-DoF hinge elbows).
+    return PreprocessPolicy(
+        enable_feet_stabilizer=not contact_lock_enabled,
+        enable_arm_frames=bool(arm_frames_enabled) and not is_r2r,
+        enable_stance_target_lock=bool(contact_lock_enabled),
+    )
+
+
+def postprocess_policy_for_profile(
+    profile: str,
+    *,
+    use_emr_constraints: bool = False,
+) -> PostprocessPolicy:
+    """Build the back-half :class:`PostprocessPolicy` for a profile.
+
+    When ``profile == "emr"`` or ``use_emr_constraints`` is True (Phase 1+ floor
+    points + capsule self-collision active), per-frame clamps that fight the QP
+    are turned off while whole-clip constant rigid transforms remain enabled.
+    """
+    name = _validate_profile(profile)
+    if name == "legacy" and not use_emr_constraints:
+        return PostprocessPolicy()
+    return PostprocessPolicy(
+        enable_joint_limit_clamp=True,
+        enable_rate_limit=True,
+        enable_root_heading_align=True,
+        enable_per_frame_foot_height_clamp=False,
+        enable_per_frame_foot_lateral_clamp=False,
+        enable_clip_floor_snap=True,
+        enable_post_ik_roll_narrowing=False,
+    )
+
+
+def _validate_profile(profile: str) -> FraxProfileName:
+    key = str(profile).strip().lower()
+    if key not in PROFILE_EXPANSIONS:
+        allowed = ", ".join(sorted(PROFILE_EXPANSIONS))
+        raise ValueError(f"unknown FRAX profile {profile!r} (expected one of: {allowed})")
+    return key  # type: ignore[return-value]
+
+
+def resolve_profile_settings(
+    *,
+    yaml_block: Mapping[str, Any] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+    default_profile: FraxProfileName = "legacy",
+) -> tuple[FraxProfileName, dict[str, Any]]:
+    """Expand profile presets with strict precedence: ``overrides > yaml_block > profile > legacy``.
+
+    Returns ``(resolved_profile, merged_values)`` where ``merged_values`` omits
+    the ``"profile"`` key itself (it is returned explicitly) and contains every
+    expanded field ready to feed into :class:`~hhtools.retarget.frax_backend.config.FraxConfig`.
+    """
+    yaml_map = dict(yaml_block or {})
+    override_map = {
+        k: v for k, v in (overrides or {}).items() if v is not None or k == "midpoint_weight"
+    }
+
+    raw_profile = override_map.get("profile", yaml_map.get("profile", default_profile))
+    profile = _validate_profile(raw_profile)
+
+    merged: dict[str, Any] = dict(PROFILE_EXPANSIONS["legacy"])
+    merged.update(PROFILE_EXPANSIONS[profile])
+    for key, val in yaml_map.items():
+        if key != "profile":
+            merged[key] = val
+    for key, val in override_map.items():
+        if key != "profile":
+            merged[key] = val
+    return profile, merged
