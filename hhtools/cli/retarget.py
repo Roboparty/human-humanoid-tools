@@ -812,13 +812,18 @@ def interaction_mesh_run(
             csv_raw_meta["object_feedback_max_pos_delta_m"] = (
                 f"{float(fb_meta.get('max_pos_delta_m', 0.0)):.6f}"
             )
-        if getattr(motion, "objects", None):
+        sidecar_dir: Path | None = None
+        if getattr(motion, "objects", None) and use_refined_object_poses:
             has_ref = isinstance(fb_meta, dict) and isinstance(
                 fb_meta.get("refined_object_poses"), dict
             )
-            csv_raw_meta["object_poses_source"] = (
-                "refined" if (use_refined_object_poses and has_ref) else "raw"
-            )
+            csv_raw_meta["object_poses_source"] = "refined" if has_ref else "raw"
+            sidecar_dir = out_path.parent / f"{out_path.stem}_objects"
+            if sidecar_dir.exists() and not sidecar_dir.is_dir():
+                raise typer.BadParameter(
+                    f"object sidecar destination {sidecar_dir} exists and is not a directory"
+                )
+            csv_raw_meta["object_tracks_dir"] = sidecar_dir.name
         meta_out = {
             "source": str(src),
             # The solver that ran: "frax" for the FRAX scene solver.
@@ -834,10 +839,10 @@ def interaction_mesh_run(
             sample_rate=ret.sample_rate,
             meta=meta_out,
         )
-        if getattr(motion, "objects", None) and use_refined_object_poses:
+        if sidecar_dir is not None:
             smpl_scale, z_off, _ = _resolve_export_scene_params(dict(ret.meta or {}), motion)
             _write_object_tracks(
-                out_path.parent,
+                sidecar_dir,
                 ret,
                 motion,
                 smpl_scale=smpl_scale,
@@ -846,6 +851,7 @@ def interaction_mesh_run(
                 csv_header=True,
                 source_rate=float(ret.sample_rate),
                 use_refined_object_poses=True,
+                protected_paths=(out_path,),
             )
         typer.echo(f"[interaction-mesh] → {out_path} ({ret.num_frames} frames)", file=sys.stderr)
 

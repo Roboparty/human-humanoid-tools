@@ -25,7 +25,6 @@ from numpy.typing import NDArray
 from hhtools.robot.base import RobotModel
 from hhtools.robot.dof_schema import header_columns
 
-
 __all__ = ["RobotCSV", "load_robot_csv", "save_robot_csv"]
 
 
@@ -119,9 +118,20 @@ def save_robot_csv(
     with target.open("w", newline="", encoding="utf-8") as fp:
         if include_header:
             for key in sorted(meta_str):
-                # Collapse any embedded CR/LF so every header entry stays a single `#` comment line.
+                raw_key = str(key)
+                if (
+                    not raw_key.strip()
+                    or any(ch in raw_key for ch in ("\r", "\n", ":"))
+                    or raw_key.lstrip().startswith("#")
+                ):
+                    raise ValueError(
+                        f"invalid CSV metadata key {key!r}: keys must be non-empty single-line "
+                        "strings without ':' or leading '#'"
+                    )
+                safe_key = raw_key.strip()
+                # Collapse embedded CR/LF on values so every metadata entry stays one `#` line.
                 safe_val = " ".join(str(meta_str[key]).replace("\r", "\n").splitlines()).strip()
-                fp.write(f"# {key}: {safe_val}\n")
+                fp.write(f"# {safe_key}: {safe_val}\n")
             fp.write(",".join(header) + "\n")
         body = np.column_stack(
             [times.reshape(-1, 1), np.asarray(joint_q, dtype=np.float64)],
@@ -149,22 +159,29 @@ def load_robot_csv(path: str | Path) -> RobotCSV:
     header: list[str] | None = None
     meta: dict = {}
     rows: list[list[str]] = []
-    with path.open("r", encoding="utf-8") as fp:
-        reader = csv.reader(fp)
-        for raw in reader:
-            if not raw:
+    # Parse physical `#` comment lines before passing trajectory rows to csv.reader
+    # so arbitrary quotes or commas inside metadata values never swallow data lines.
+    data_lines: list[str] = []
+    with path.open("r", encoding="utf-8", newline="") as fp:
+        for line in fp:
+            stripped = line.lstrip()
+            if not stripped:
                 continue
-            first = raw[0]
-            if first.startswith("#"):
-                body = ",".join(raw).lstrip("#").strip()
+            if stripped.startswith("#"):
+                body = stripped.lstrip("#").strip()
                 if ":" in body:
                     k, _, v = body.partition(":")
                     meta[k.strip()] = v.strip()
                 continue
-            if header is None:
-                header = list(raw)
-                continue
-            rows.append(list(raw))
+            data_lines.append(line)
+
+    for raw in csv.reader(data_lines):
+        if not raw:
+            continue
+        if header is None:
+            header = list(raw)
+            continue
+        rows.append(list(raw))
 
     if header is None:
         raise ValueError(f"{path}: no header row found")

@@ -633,3 +633,297 @@ def test_smoother_gate_enforces_velocity_limits_when_enabled(
     ]
     dq_rate = np.abs(np.diff(res.joint_q[:, 7:].astype(np.float64), axis=0)) * res.sample_rate
     assert np.all(dq_rate <= v_max[None, :] + 1e-2)
+
+
+def test_robot_csv_header_framing_quotes_and_key_validation(toy, tmp_path: Path) -> None:
+    """Quotes/commas in metadata values round-trip cleanly; newline/colon keys fail fast."""
+    from hhtools.io.robot_csv import load_robot_csv, save_robot_csv
+
+    jq = np.zeros((4, 7 + len(toy.dof_names())), dtype=np.float32)
+    jq[:, 6] = 1.0
+    p = tmp_path / "quoted_meta.csv"
+    save_robot_csv(p, robot=toy, joint_q=jq, sample_rate=30.0, meta={"note": 'part,"A'})
+    loaded = load_robot_csv(p)
+    assert loaded.joint_q.shape == jq.shape
+    assert loaded.meta["note"] == 'part,"A'
+
+    for bad_key in ("bad\nkey", "bad\rkey", "bad:key", "#bad", "   "):
+        with pytest.raises(ValueError, match="invalid CSV metadata key"):
+            save_robot_csv(
+                tmp_path / "bad.csv", robot=toy, joint_q=jq, sample_rate=30.0, meta={bad_key: "v"}
+            )
+
+
+def test_short_object_track_without_mapped_hand_exports_aligned_frames(
+    toy, calibration, synthetic_terrain_motion, tmp_path: Path
+) -> None:
+    """Even with no mapped hands and no time window, a 1-pose prop exports aligned frames."""
+    frames = 24
+    ik_no_hands = {
+        k: v for k, v in toy.preset.ik_map.items() if "wrist" not in k and "hand" not in k
+    }
+    toy_no_hands = dataclasses.replace(
+        toy, _preset=dataclasses.replace(toy.preset, ik_map=ik_no_hands)
+    )
+    prop = SceneObject(
+        name="static_box",
+        positions=np.array([[0.6, 0.0, 0.4]], dtype=np.float32),
+        quaternions=np.array([[0.0, 0.0, 0.0, 1.0]], dtype=np.float32),
+        extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+        mesh_path="",
+        scale=1.0,
+    )
+    motion = _walk_motion(synthetic_terrain_motion, frames=frames, terrain=None, objects=[prop])
+    pipe = FraxScenePipeline.from_calibration(
+        toy_no_hands,
+        motion,
+        calibration,
+        frax_config=FraxConfig.from_profile("emr"),
+        scene_config=FraxSceneConfig.from_profile("emr"),
+    )
+    res = pipe.run(motion)
+
+    def _identity_resample(ret, _fps):
+        return np.asarray(ret.joint_q, dtype=np.float32), float(ret.sample_rate)
+
+    # Test both WITH object_feedback metadata AND raw fallback WITHOUT object_feedback metadata!
+    res_no_fb = dataclasses.replace(
+        res, meta={k: v for k, v in res.meta.items() if k != "object_feedback"}
+    )
+    for tag, ret_obj, refined in (
+        ("emr_ref", res, True),
+        ("no_fb_raw", res_no_fb, False),
+        ("no_fb_ref", res_no_fb, True),
+    ):
+        out_dir = write_retarget_export_bundle(
+            ret_obj,
+            toy_no_hands,
+            motion,
+            tmp_path / tag,
+            stem=tag,
+            fps=None,
+            fmt="pkl",
+            backend="frax",
+            resample_fn=_identity_resample,
+            pack_scene=False,
+            use_refined_object_poses=refined,
+        )
+        with open(out_dir / f"{tag}.pkl", "rb") as fp:
+            pkl = pickle.load(fp)
+        assert pkl["objects"][0]["positions"].shape[0] == frames
+
+
+def test_cli_refined_object_sidecars_isolated_and_collision_safe(
+    toy, calibration, synthetic_terrain_motion, tmp_path: Path, monkeypatch
+) -> None:
+    """Batch CLI clips do not overwrite each other's sidecars, nor overwrite the robot CSV."""
+    from hhtools.cli import retarget as retarget_cli
+    from hhtools.io.robot_csv import load_robot_csv
+    from hhtools.retarget import frax_backend
+    from hhtools.robot import loader, registry
+
+    monkeypatch.setattr(registry, "get", lambda _name: toy.preset)
+    monkeypatch.setattr(loader, "load_robot", lambda _preset, **_kw: toy)
+    monkeypatch.setattr(frax_backend, "missing_frax_dependencies", lambda: [])
+
+    def _make_clip(name: str, x_shift: float):
+        box = SceneObject(
+            name="box",
+            positions=np.tile([0.5 + x_shift, 0.0, 0.3], (8, 1)).astype(np.float32),
+            quaternions=np.tile([0.0, 0.0, 0.0, 1.0], (8, 1)).astype(np.float32),
+            extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+            mesh_path="",
+            scale=1.0,
+        )
+        return dataclasses.replace(
+            _walk_motion(synthetic_terrain_motion, frames=8, terrain=None, objects=[box]),
+            name=name,
+        )
+
+    c1_path = tmp_path / "clip_a.npy"
+    c2_path = tmp_path / "clip_b.npy"
+    c1_path.write_bytes(b"a")
+    c2_path.write_bytes(b"b")
+    clips = {c1_path: _make_clip("clip_a", 0.0), c2_path: _make_clip("clip_b", 0.5)}
+    monkeypatch.setattr(retarget_cli, "_load_motion_any", lambda p: clips[Path(p)])
+
+    runner = CliRunner()
+    # 1. Batch run into one output folder -> separate per-clip sidecar folders, no overwrite.
+    out_dir = tmp_path / "batch_out"
+    res_batch = runner.invoke(
+        cli_app,
+        [
+            "retarget",
+            "interaction-mesh",
+            "run",
+            str(c1_path),
+            str(c2_path),
+            "--robot",
+            "toy",
+            "--solver",
+            "frax",
+            "--frax-profile",
+            "emr",
+            "--use-refined-object-poses",
+            "-o",
+            str(out_dir),
+        ],
+    )
+    assert res_batch.exit_code == 0, res_batch.output
+    s_a = out_dir / "clip_a_objects" / "object_0_box.csv"
+    s_b = out_dir / "clip_b_objects" / "object_0_box.csv"
+    assert s_a.is_file() and s_b.is_file()
+    assert s_a.read_text() != s_b.read_text()
+
+    # 2. Single robot output named ``object_0_box.csv`` must NOT be overwritten by its sidecar.
+    self_named = tmp_path / "single" / "object_0_box.csv"
+    res_self = runner.invoke(
+        cli_app,
+        [
+            "retarget",
+            "interaction-mesh",
+            "run",
+            str(c1_path),
+            "--robot",
+            "toy",
+            "--solver",
+            "frax",
+            "--frax-profile",
+            "emr",
+            "--use-refined-object-poses",
+            "-o",
+            str(self_named),
+        ],
+    )
+    assert res_self.exit_code == 0, res_self.output
+    loaded_robot = load_robot_csv(self_named)
+    assert loaded_robot.joint_q.shape[0] == 8
+    assert loaded_robot.meta["object_tracks_dir"] == "object_0_box_objects"
+    assert (self_named.parent / "object_0_box_objects" / "object_0_box.csv").is_file()
+
+    # 3. Without --use-refined-object-poses, no sidecars are written and CSV omits the key.
+    plain_out = tmp_path / "plain.csv"
+    res_plain = runner.invoke(
+        cli_app,
+        [
+            "retarget",
+            "interaction-mesh",
+            "run",
+            str(c1_path),
+            "--robot",
+            "toy",
+            "--solver",
+            "frax",
+            "-o",
+            str(plain_out),
+        ],
+    )
+    assert res_plain.exit_code == 0, res_plain.output
+    assert "object_poses_source" not in load_robot_csv(plain_out).meta
+
+
+def test_smoother_gate_enforces_configured_margins_and_legacy_skips_sole_stance(
+    toy, calibration, synthetic_terrain_motion, monkeypatch
+) -> None:
+    """1) Legacy scene path skips sole-stance preprocessing; 2) stair-edge stance works;
+    3) smoother gate enforces configured object/floor QP margins instead of raw physical gaps."""
+    from hhtools.retarget.frax_backend import scene_pipeline as sp
+    from hhtools.retarget.frax_backend.terrain import build_terrain_grid
+
+    # 1. Legacy FRAX scene path must NOT call foot_sole_edge_points.
+    called = []
+    orig_sole = sp.foot_sole_edge_points
+
+    def _spy_sole(*args, **kwargs):
+        called.append(True)
+        return orig_sole(*args, **kwargs)
+
+    monkeypatch.setattr(sp, "foot_sole_edge_points", _spy_sole)
+    motion_leg = _walk_motion(synthetic_terrain_motion, frames=8, terrain=_stair_terrain())
+    pipe_leg = FraxScenePipeline.from_calibration(
+        toy, motion_leg, calibration, scene_config=FraxSceneConfig.from_profile("legacy")
+    )
+    pipe_leg.run(motion_leg)
+    assert not called, "legacy FRAX scene path must not run sole-edge stance preprocessing"
+    monkeypatch.setattr(sp, "foot_sole_edge_points", orig_sole)
+
+    # 2. Foot standing on an upper stair edge whose center cell (-0.02 m) is the 0.0 m
+    #    lower floor stays stance (sees adjacent 0.25 m upper tread), while an airborne
+    #    foot hovering at sole_z=0.10 next to the 0.25 m riser stays airborne.
+    dx = 0.02
+    hf = np.zeros((40, 40), dtype=np.float64)
+    xs = -0.4 + dx * np.arange(40)
+    hf[xs >= 0.0, :] = 0.25
+    grid = build_terrain_grid(hf, np.array([-0.4, -0.4]), dx, shape_bucket=1)
+    # Foot target above lower cell x=-0.02 (z=0.0) at upper tread altitude (0.25 + 0.04)
+    t_edge = np.tile([[[-0.02, 0.0, 0.29]]], (10, 1, 1))
+    m_edge = sp._terrain_stance_mask(
+        t_edge, 30.0, grid, np.array([0.04]), velocity_threshold=0.01
+    )
+    assert m_edge.all()
+    # Airborne foot hovering at z=0.14 (sole_z=0.10) at x=-0.02 next to 0.25 m wall
+    t_air = np.tile([[[-0.02, 0.0, 0.14]]], (10, 1, 1))
+    m_air = sp._terrain_stance_mask(
+        t_air, 30.0, grid, np.array([0.04]), velocity_threshold=0.01
+    )
+    assert not m_air.any()
+
+    # 3. Smoother guard checks active QP margins (floor_margin AND object_margin):
+    #    a synthetic candidate that stays physically clear (+10 mm / +1 mm) yet consumes
+    #    configured clearance must trigger violated_frames_before > 0 and restore clearance.
+    motion_fl = _walk_motion(synthetic_terrain_motion, frames=12, terrain=None)
+
+    def _dip_into_floor_margin(pre_sm, fps, **kwargs):
+        cand = np.array(pre_sm, dtype=np.float32, copy=True)
+        cand[4:8, 2] -= np.float32(0.04)  # consumes floor_margin while staying above z=0
+        return cand, 1, 1
+
+    monkeypatch.setattr(sp, "smooth_trajectory_banded", _dip_into_floor_margin)
+    pipe_fl = FraxScenePipeline.from_calibration(
+        toy,
+        motion_fl,
+        calibration,
+        frax_config=FraxConfig.from_profile("emr", floor=True, floor_margin=0.05),
+        scene_config=FraxSceneConfig.from_profile(
+            "emr", smoother_acc_weight=0.2, smoother_cbf_project=True
+        ),
+    )
+    res_fl = pipe_fl.run(motion_fl)
+    assert res_fl.meta["frax"]["smoother"]["violated_frames_before"] >= 4
+    assert res_fl.meta["frax"]["smoother"]["violated_frames_after"] == 0
+
+    # Object margin check: place a large box close to the robot torso and nudge candidate
+    # 9 mm toward the box (still physically outside, yet consuming 10 mm object_margin).
+    hips_i = synthetic_terrain_motion.hierarchy.bone_names.index("hips")
+    h0 = synthetic_terrain_motion.positions[0, hips_i].copy()
+    box_pos = np.repeat((h0 + np.array([0.36, 0.0, 0.0]))[None, :], 12, axis=0)
+    box_obj = SceneObject(
+        name="margin_box",
+        positions=box_pos.astype(np.float32),
+        quaternions=np.tile([0.0, 0.0, 0.0, 1.0], (12, 1)).astype(np.float32),
+        extents=np.array([0.30, 0.50, 0.50], dtype=np.float32),
+        mesh_path="",
+        scale=1.0,
+    )
+    motion_ob = _walk_motion(
+        synthetic_terrain_motion, frames=12, step=0.0, terrain=None, objects=[box_obj]
+    )
+
+    def _nudge_into_object_margin(pre_sm, fps, **kwargs):
+        cand = np.array(pre_sm, dtype=np.float32, copy=True)
+        cand[4:8, 0] += np.float32(0.04)  # consumes object_margin along +X toward box
+        return cand, 1, 1
+
+    monkeypatch.setattr(sp, "smooth_trajectory_banded", _nudge_into_object_margin)
+    pipe_ob = FraxScenePipeline.from_calibration(
+        toy,
+        motion_ob,
+        calibration,
+        frax_config=FraxConfig.from_profile("emr"),
+        scene_config=FraxSceneConfig.from_profile(
+            "emr", object_margin=0.05, object_hand_sphere_margin=0.05, smoother_cbf_project=True
+        ),
+    )
+    res_ob = pipe_ob.run(motion_ob)
+    assert res_ob.meta["frax"]["smoother"]["violated_frames_before"] >= 4
+    assert res_ob.meta["frax"]["smoother"]["violated_frames_after"] == 0

@@ -315,34 +315,61 @@ def _object_track_blob(
     smpl_scale: float,
     z_offset: float,
     source_rate: float | None = None,
+    source_num_frames: int | None = None,
 ) -> dict[str, object]:
     """One interaction object's trajectory in the retarget / robot frame.
 
-    ``retargeted`` is the exported (possibly resampled) result.  When ``source_rate``, the rate
-    of the object's own frames, differs from its ``sample_rate``, the track is resampled onto
-    the same timeline as the robot (:func:`~hhtools.io.scene_serialize.resample_joint_q`:
-    linear positions, normalised-lerp rotations on the short arc); otherwise the native
-    frames would be labelled with the robot's rate and drift against it.
+    ``retargeted`` is the exported (possibly resampled) result.  Short or single-pose
+    tracks are hold-extended to match the robot timeline before any rate conversion,
+    matching the solver's hold-last alignment rule.  When ``source_rate``, the rate
+    of the object's own frames, differs from ``retargeted.sample_rate``, the track is
+    resampled onto the same timeline as the robot
+    (:func:`~hhtools.io.scene_serialize.resample_joint_q`: linear positions,
+    normalised-lerp rotations on the short arc).
     """
     op = np.asarray(ob.positions, dtype=np.float32).copy()
     op[:, 2] -= float(z_offset)
     op *= float(smpl_scale)
     oq_xyzw = np.asarray(ob.quaternions, dtype=np.float32)
     dst_rate = float(retargeted.sample_rate)
-    if source_rate is not None and abs(float(source_rate) - dst_rate) > 1e-6 and len(op) >= 2:
-        from hhtools.io.scene_serialize import resample_joint_q
+    n_robot = int(np.asarray(getattr(retargeted, "joint_q", np.zeros((0,)))).shape[0])
+    if len(op) > 0 and n_robot > 0:
+        if source_rate is not None and abs(float(source_rate) - dst_rate) > 1e-6:
+            if len(op) == 1:
+                op = np.repeat(op, n_robot, axis=0)
+                oq_xyzw = np.repeat(oq_xyzw, n_robot, axis=0)
+            else:
+                src_est = int(round(n_robot * float(source_rate) / max(dst_rate, 1e-6)))
+                src_target = (
+                    int(source_num_frames)
+                    if source_num_frames is not None and int(source_num_frames) > 0
+                    else max(len(op), src_est)
+                )
+                if len(op) < src_target:
+                    idx_src = np.minimum(np.arange(src_target), len(op) - 1)
+                    op = op[idx_src]
+                    oq_xyzw = oq_xyzw[idx_src]
+                from hhtools.io.scene_serialize import resample_joint_q
 
-        q = np.asarray(oq_xyzw, dtype=np.float64).copy()
-        for i in range(1, len(q)):  # one hemisphere, so the interpolation takes the short arc
-            if float(q[i] @ q[i - 1]) < 0.0:
-                q[i] = -q[i]
-        track = resample_joint_q(
-            np.concatenate([op.astype(np.float64), q], axis=1),
-            float(source_rate),
-            dst_rate,
-            root_coord_count=7,
-        )
-        op, oq_xyzw = track[:, :3].astype(np.float32), track[:, 3:7].astype(np.float32)
+                q = np.asarray(oq_xyzw, dtype=np.float64).copy()
+                for i in range(1, len(q)):  # one hemisphere, so interpolation takes short arc
+                    if float(q[i] @ q[i - 1]) < 0.0:
+                        q[i] = -q[i]
+                track = resample_joint_q(
+                    np.concatenate([op.astype(np.float64), q], axis=1),
+                    float(source_rate),
+                    dst_rate,
+                    root_coord_count=7,
+                )
+                op, oq_xyzw = track[:, :3].astype(np.float32), track[:, 3:7].astype(np.float32)
+                if len(op) != n_robot and len(op) > 0:
+                    idx_dst = np.minimum(np.arange(n_robot), len(op) - 1)
+                    op = op[idx_dst]
+                    oq_xyzw = oq_xyzw[idx_dst]
+        elif len(op) < n_robot:
+            idx_hold = np.minimum(np.arange(n_robot), len(op) - 1)
+            op = op[idx_hold]
+            oq_xyzw = oq_xyzw[idx_hold]
     oq_wxyz = np.empty_like(oq_xyzw)
     oq_wxyz[..., 0] = oq_xyzw[..., 3]
     oq_wxyz[..., 1:] = oq_xyzw[..., :3]
@@ -394,10 +421,17 @@ def _object_track_blobs(
             pose_track = fb["raw_object_poses"]
             poses_source = "raw"
 
+    src_n_raw = int(np.asarray(getattr(source_motion, "positions", np.zeros((0,)))).shape[0])
+    n_robot = int(np.asarray(getattr(retargeted, "joint_q", np.zeros((0,)))).shape[0])
     blobs: list[dict[str, object]] = []
     for k, ob in enumerate(objects):
         blob = _object_track_blob(
-            ob, retargeted, smpl_scale=smpl_scale, z_offset=z_offset, source_rate=source_rate
+            ob,
+            retargeted,
+            smpl_scale=smpl_scale,
+            z_offset=z_offset,
+            source_rate=source_rate,
+            source_num_frames=src_n_raw or None,
         )
         if pose_track is not None:
             trk_pos = np.asarray(pose_track["positions"], dtype=np.float32)
@@ -425,6 +459,10 @@ def _object_track_blobs(
                     )
                     op = track[:, :3].astype(np.float32)
                     oq_xyzw = track[:, 3:7].astype(np.float32)
+                if n_robot > 0 and len(op) > 0 and len(op) != n_robot:
+                    idx_dst = np.minimum(np.arange(n_robot), len(op) - 1)
+                    op = op[idx_dst]
+                    oq_xyzw = oq_xyzw[idx_dst]
                 oq_wxyz = np.empty_like(oq_xyzw)
                 oq_wxyz[..., 0] = oq_xyzw[..., 3]
                 oq_wxyz[..., 1:] = oq_xyzw[..., :3]
@@ -469,7 +507,9 @@ def _save_object_track_csv(
         writer = csv.writer(fp)
         if include_header:
             for key in sorted(header_meta):
-                fp.write(f"# {key}: {header_meta[key]}\n")
+                safe_key = " ".join(str(key).replace("\r", "\n").splitlines()).strip()
+                safe_val = " ".join(str(header_meta[key]).replace("\r", "\n").splitlines()).strip()
+                fp.write(f"# {safe_key}: {safe_val}\n")
             writer.writerow(OBJECT_CSV_HEADER)
         for frame in range(num_frames):
             q = quats_wxyz[frame]
@@ -503,10 +543,14 @@ def _write_object_tracks(
     csv_header: bool = True,
     source_rate: float | None = None,
     use_refined_object_poses: bool = False,
+    filename_prefix: str = "",
+    protected_paths: tuple[Path, ...] | list[Path] | set[Path] = (),
 ) -> list[str]:
-    """Write ``object_<i>_<name>.{csv|pkl}`` sidecars in the robot frame."""
+    """Write ``<prefix>object_<i>_<name>.{csv|pkl}`` sidecars in the robot frame."""
     written: list[str] = []
     use_csv = (fmt or "csv").lower() == "csv"
+    protected = {Path(p).resolve() for p in protected_paths}
+    written_resolved: set[Path] = set()
     blobs = _object_track_blobs(
         retargeted,
         source_motion,
@@ -520,7 +564,13 @@ def _write_object_tracks(
             (c if c.isalnum() or c in "._-" else "_" for c in str(blob["name"])),
         )
         ext = "csv" if use_csv else "pkl"
-        obj_path = clip_dir / f"object_{idx}_{safe_name}.{ext}"
+        obj_path = clip_dir / f"{filename_prefix}object_{idx}_{safe_name}.{ext}"
+        obj_resolved = obj_path.resolve()
+        if obj_resolved in protected or obj_resolved in written_resolved:
+            raise ValueError(
+                f"object track destination {obj_path} collides with protected or prior output path"
+            )
+        written_resolved.add(obj_resolved)
         if use_csv:
             _save_object_track_csv(
                 obj_path,
@@ -529,6 +579,7 @@ def _write_object_tracks(
                 include_header=csv_header,
             )
         else:
+            clip_dir.mkdir(parents=True, exist_ok=True)
             with open(obj_path, "wb") as f:
                 pickle.dump(blob, f)
         written.append(obj_path.name)

@@ -192,12 +192,57 @@ def test_object_feedback_handoff_slow_motion_and_static_prop() -> None:
         config=ObjectFeedbackConfig(rest_hold=False, ramp_s=0.0, max_pos_correction_m=0.08),
     )
     # During [0..20) and [20..40), the grasping hand is stationary, so refined object stays
-    # strictly stationary (0.0 mm drag from the free hand's 120 mm sweep) and seamless.
+    # strictly stationary (0.0 mm drag from the free hand's 120 mm sweep) and carries the
+    # prior correction smoothly across the 19->20 hand-off without snapping back to raw.
     assert float(np.ptp(res_ho.refined_pos[:20, 0], axis=0).max()) < 1e-12
     assert float(np.ptp(res_ho.refined_pos[20:, 0], axis=0).max()) < 1e-12
-    assert float(np.linalg.norm(res_ho.refined_pos[20, 0] - res_ho.refined_pos[19, 0])) < 1e-12
+    np.testing.assert_allclose(
+        res_ho.refined_pos[20, 0] - res_ho.refined_pos[19, 0],
+        raw_pos[20, 0] - raw_pos[19, 0],
+        atol=1e-12,
+    )
 
-    # 2. Sustained slow motion (0.04 m/s for 600 frames at 30 Hz) must NOT trigger rest_hold.
+    # 1b. Exact left -> both -> right carry at 10 mm/frame must have zero transition lag.
+    T_c = 30
+    rp_c = np.zeros((T_c, 1, 3), dtype=np.float64)
+    rp_c[:, 0, 0] = 0.01 * np.arange(T_c)
+    rr_c = np.tile(np.eye(3), (T_c, 1, 1, 1))
+    hp_c = np.zeros((T_c, 2, 3), dtype=np.float64)
+    hp_c[:, 0] = rp_c[:, 0] + np.array([0.0, 0.1, 0.0])
+    hp_c[:, 1] = rp_c[:, 0] + np.array([0.0, -0.1, 0.0])
+    hr_c = np.tile(np.eye(3), (T_c, 2, 1, 1))
+    cm_c = np.zeros((T_c, 2, 1), dtype=bool)
+    cm_c[:10, 0, 0] = True
+    cm_c[10:20, :, 0] = True
+    cm_c[20:, 1, 0] = True
+    res_carry = refine_grasped_object_poses(rp_c, rr_c, hp_c, hr_c, cm_c, fps)
+    assert res_carry.max_pos_delta_m < 1e-12
+
+    # 1c. Brief 2-frame single-hand dropout inside a two-hand carry does not break continuity.
+    cm_drop = np.ones((T_c, 2, 1), dtype=bool)
+    cm_drop[14:16, 1, 0] = False
+    hp_drop = hp_c.copy()
+    hp_drop[5:, :, 1] += 0.02
+    res_drop = refine_grasped_object_poses(rp_c, rr_c, hp_drop, hr_c, cm_drop, fps)
+    assert res_drop.grasp_feedback_frames == T_c
+    step_14_15 = float(np.linalg.norm(res_drop.refined_pos[15, 0] - res_drop.refined_pos[14, 0]))
+    assert step_14_15 == pytest.approx(0.01, abs=1e-6)
+
+    # 2. Sustained slow motion (0.04 m/s for 600 frames) AND 38 mm monotonic 30-frame slide
+    #    exceeding the default 30 mm rest_max_disp_m must NOT trigger rest_hold.
+    slide_pos = np.zeros((30, 1, 3), dtype=np.float64)
+    slide_pos[:, 0, 0] = np.linspace(0.0, 0.038, 30)
+    res_slide = refine_grasped_object_poses(
+        slide_pos,
+        np.tile(np.eye(3), (30, 1, 1, 1)),
+        np.zeros((30, 0, 3)),
+        np.zeros((30, 0, 3, 3)),
+        np.zeros((30, 0, 1), dtype=bool),
+        fps,
+        config=ObjectFeedbackConfig(rest_hold=True, rest_max_disp_m=0.03),
+    )
+    assert res_slide.rest_hold_frames == 0
+    assert np.allclose(res_slide.refined_pos, slide_pos, atol=1e-12)
     T_slow = 600
     slow_pos = np.zeros((T_slow, 1, 3), dtype=np.float64)
     slow_pos[:, 0, 0] = 0.04 * (np.arange(T_slow) / fps)
