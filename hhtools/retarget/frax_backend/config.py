@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import numbers
 from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -142,7 +143,26 @@ class FraxConfig:
     scale_normalize_weights: bool = False
     _explicit_fields: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
 
+    def __new__(cls, *args: Any, **kwargs: Any) -> FraxConfig:
+        obj = super().__new__(cls)
+        if (args or kwargs) and "_explicit_fields" not in kwargs:
+            fnames = [f.name for f in fields(cls) if f.init]
+            explicit: set[str] = set()
+            for i in range(min(len(args), len(fnames))):
+                name = fnames[i]
+                if not name.startswith("_") and name != "profile":
+                    explicit.add(name)
+            for name in kwargs:
+                if not name.startswith("_") and name != "profile":
+                    explicit.add(name)
+            object.__setattr__(obj, "_pending_explicit", frozenset(explicit))
+        return obj
+
     def __post_init__(self) -> None:
+        pending = getattr(self, "_pending_explicit", None)
+        if pending is not None:
+            object.__delattr__(self, "_pending_explicit")
+            object.__setattr__(self, "_explicit_fields", pending)
         if not isinstance(self.profile, str) or self.profile not in _VALID_PROFILES:
             raise ValueError(f"retarget.frax.profile must be one of {sorted(_VALID_PROFILES)}")
         if not isinstance(self.floor_mode, str) or self.floor_mode not in _VALID_FLOOR_MODES:
@@ -178,8 +198,9 @@ class FraxConfig:
             "steps_per_frame",
         ):
             val = getattr(self, iname)
-            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            if isinstance(val, bool) or not isinstance(val, numbers.Integral) or int(val) <= 0:
                 raise ValueError(f"retarget.frax.{iname} must be a positive integer")
+            object.__setattr__(self, iname, int(val))
         for fname, allow_zero in (
             ("regularization", False),
             ("damping", True),
@@ -193,7 +214,7 @@ class FraxConfig:
             ("accel_weight", True),
         ):
             raw = getattr(self, fname)
-            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            if isinstance(raw, bool) or not isinstance(raw, numbers.Real):
                 raise ValueError(f"retarget.frax.{fname} must be a finite number")
             val = float(raw)
             if not math.isfinite(val) or val < 0.0 or (val == 0.0 and not allow_zero):
@@ -202,7 +223,7 @@ class FraxConfig:
             object.__setattr__(self, fname, val)
         if self.midpoint_weight is not None:
             if isinstance(self.midpoint_weight, bool) or not isinstance(
-                self.midpoint_weight, (int, float)
+                self.midpoint_weight, numbers.Real
             ):
                 raise ValueError("retarget.frax.midpoint_weight must be a finite number or None")
             mw = float(self.midpoint_weight)
@@ -211,7 +232,7 @@ class FraxConfig:
             object.__setattr__(self, "midpoint_weight", mw)
         if (
             isinstance(self.cbf_gain_dt_cap, bool)
-            or not isinstance(self.cbf_gain_dt_cap, (int, float))
+            or not isinstance(self.cbf_gain_dt_cap, numbers.Real)
             or not math.isfinite(float(self.cbf_gain_dt_cap))
             or not (0.0 < float(self.cbf_gain_dt_cap) <= 1.0)
         ):
@@ -219,7 +240,7 @@ class FraxConfig:
         object.__setattr__(self, "cbf_gain_dt_cap", float(self.cbf_gain_dt_cap))
         if (
             isinstance(self.sca_decay, bool)
-            or not isinstance(self.sca_decay, (int, float))
+            or not isinstance(self.sca_decay, numbers.Real)
             or not math.isfinite(float(self.sca_decay))
             or not (0.0 <= float(self.sca_decay) < 1.0)
         ):
@@ -236,20 +257,6 @@ class FraxConfig:
                     f"FraxConfig(profile={self.profile!r}) does not expand profile defaults; "
                     f"use FraxConfig.from_profile({self.profile!r})"
                 )
-        elif not self._explicit_fields:
-            # Record direct-constructor non-default overrides so a subsequent
-            # ``.with_overrides(profile="emr")`` preserves explicit choices.
-            from dataclasses import MISSING
-
-            inferred: list[str] = []
-            for f in fields(self):
-                if f.name.startswith("_") or f.name == "profile":
-                    continue
-                default_val = f.default if f.default is not MISSING else f.default_factory()
-                if getattr(self, f.name) != default_val:
-                    inferred.append(f.name)
-            if inferred:
-                object.__setattr__(self, "_explicit_fields", frozenset(inferred))
 
     @classmethod
     def from_profile(cls, profile: FraxProfileName = "legacy", **overrides: Any) -> FraxConfig:

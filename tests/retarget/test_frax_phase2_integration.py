@@ -332,9 +332,17 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
         > float(np.mean(res_ground.joint_q[:, 2])) + 0.08
     )
 
-    # (b) +0.65 m hover under EMR + floor_mode="spheres" ALSO preserves flight (no downward snap).
+    # (b) +0.65 m hover AND -0.03 m underground under EMR + floor_mode="spheres" using
+    # visual foot meshes (toy_humanoid_urdf_with_visuals) so clip_ground_snap measures soles!
+    from tests.retarget.frax_toy_robot import toy_humanoid_urdf_with_visuals
+
+    toy_vis = write_toy_robot(
+        tmp_path / "vis",
+        urdf=toy_humanoid_urdf_with_visuals(),
+        name="toy_flight_spheres_vis",
+    )
     pipe_sph = FraxPipeline(
-        toy,
+        toy_vis,
         scaler_config=scaler_cfg,
         pipeline_config=pipe_cfg,
         frax_config=FraxConfig.from_profile("emr", floor_mode="spheres", frame_bucket=32),
@@ -351,8 +359,62 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
     )
     res_flight_sph = pipe_sph.run(flight_65_motion)
     assert res_flight_sph.meta["frax"]["has_credible_foot_stance"] is False
-    assert float(res_flight_sph.meta.get("clip_floor_snap_m", 0.0)) >= 0.0
-    assert float(np.mean(res_flight_sph.joint_q[:, 2])) > 1.25
+    assert float(res_flight_sph.meta.get("clip_floor_snap_m", 0.0)) == pytest.approx(0.0, abs=1e-6)
+    assert float(np.mean(res_flight_sph.joint_q[:, 2])) > 1.35
+
+    # Underground pose with no credible stance MUST still be lifted upward (delta < 0 allowed!).
+    jq_under = res_flight_sph.joint_q[:4].copy()
+    snapped_base, _delta_base, meas_base = pipe_sph._apply_clip_floor_snap(jq_under)
+    assert meas_base is True
+    jq_buried = snapped_base.copy()
+    jq_buried[:, 2] -= 0.03  # push soles 30 mm below floor z=0
+    pipe_sph._active_has_credible_foot_stance = False
+    try:
+        lifted, delta_up, meas_up = pipe_sph._apply_clip_floor_snap(jq_buried)
+    finally:
+        pipe_sph._active_has_credible_foot_stance = None
+    assert meas_up is True
+    assert delta_up < -0.02
+    assert float(np.mean(lifted[:, 2] - jq_buried[:, 2])) > 0.02
+
+    # (c) Tall-sole R2R source (d_src=0.16 m) detects stance grounded & rejects +0.12 m hover.
+    r2r_pipe = FraxPipeline(
+        toy,
+        scaler_config=scaler_cfg,
+        pipeline_config=pipe_cfg,
+        frax_config=emr_cfg,
+        is_r2r=True,
+    )
+    tall_pos = motion_walk.positions.copy()
+    tall_pos[:, :, 2] += 0.10  # ankles move from 0.06 m -> 0.16 m (matching d_src = 0.16 m)
+    tall_grounded = Motion(
+        name="r2r_tall_sole_grounded",
+        hierarchy=motion_walk.hierarchy,
+        positions=tall_pos,
+        quaternions=motion_walk.quaternions.copy(),
+        framerate=30.0,
+        meta={
+            "source_floor_z_world": 0.0,
+            "robot_to_robot_source_sole_thickness_m": 0.16,
+        },
+    )
+    res_tall_g = r2r_pipe.run(tall_grounded)
+    assert res_tall_g.meta["frax"]["has_credible_foot_stance"] is True
+    tall_air_pos = tall_pos.copy()
+    tall_air_pos[:, :, 2] += 0.12  # hover 12 cm above declared floor (ankles at 0.28 m)
+    tall_air = Motion(
+        name="r2r_tall_sole_airborne",
+        hierarchy=motion_walk.hierarchy,
+        positions=tall_air_pos,
+        quaternions=motion_walk.quaternions.copy(),
+        framerate=30.0,
+        meta={
+            "source_floor_z_world": 0.0,
+            "robot_to_robot_source_sole_thickness_m": 0.16,
+        },
+    )
+    res_tall_air = r2r_pipe.run(tall_air)
+    assert res_tall_air.meta["frax"]["has_credible_foot_stance"] is False
 
     # 1c. Single NaN ankle sample inside a stationary stance does not freeze clip (Astra R2 P1-1).
     nan_ank_pos = motion_walk.positions.copy()

@@ -311,13 +311,29 @@ def test_phase2_frax_config_profile_expansion_and_validation(tmp_path):
     with pytest.raises(ValueError, match="floor"):
         FraxConfig(floor=1)
 
-    # Normalized numeric storage & direct-constructor provenance (Astra R2 P2-3).
+    # Normalized numeric storage & direct-constructor provenance (Astra R2/R3 P2).
+    import pickle
+
     cfg_int_w = FraxConfig.from_profile("emr", accel_weight=1)
     assert isinstance(cfg_int_w.accel_weight, float) and cfg_int_w.accel_weight == 1.0
+    cfg_np = FraxConfig(steps_per_frame=np.int64(2), accel_weight=np.float32(0.25))
+    assert type(cfg_np.steps_per_frame) is int and cfg_np.steps_per_frame == 2
+    assert type(cfg_np.accel_weight) is float and cfg_np.accel_weight == pytest.approx(0.25)
     cfg_direct = FraxConfig(steps_per_frame=4).with_overrides(profile="emr")
     assert cfg_direct.profile == "emr"
     assert cfg_direct.steps_per_frame == 4
     assert cfg_direct.floor_mode == "points"
+    # Explicitly passing legacy-default values to direct constructor MUST survive profile expansion!
+    cfg_def_k = FraxConfig(steps_per_frame=1).with_overrides(profile="emr")
+    assert cfg_def_k.steps_per_frame == 1
+    assert cfg_def_k.floor_mode == "points"
+    cfg_def_arm = FraxConfig(arm_frames=False).with_overrides(profile="emr")
+    assert cfg_def_arm.arm_frames is False
+    assert cfg_def_arm.stance_contact is True
+    # Pickle round-trip preserves exact equality and leaves no stray transient attributes.
+    emr_rt = pickle.loads(pickle.dumps(FraxConfig.from_profile("emr")))
+    assert emr_rt == FraxConfig.from_profile("emr")
+    assert not hasattr(emr_rt, "_pending_explicit")
 
     yaml_path.write_text(
         yaml.safe_dump({"retarget": {"frax": {"steps_per_frame": 1.9}}}),

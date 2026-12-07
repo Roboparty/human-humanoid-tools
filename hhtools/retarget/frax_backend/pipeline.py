@@ -1587,18 +1587,21 @@ class FraxPipeline(IKPipelineBase):
             or joint_q_out.shape[0] == 0
             or self._root_coord_count < 7
         ):
-            snapped, shift, applied = super()._apply_clip_floor_snap(joint_q_out)
-            # Preserve genuine flight clips in spheres mode too when stance_contact
-            # explicitly determined there is no credible foot stance: never snap
-            # downward (only retain upward lifts that resolve underground penetration).
+            snapped, delta, applied = super()._apply_clip_floor_snap(joint_q_out)
+            # Base helper convention (clip_ground_snap.py): delta = ref_z - ground_z
+            # and out[:, 2] = q[:, 2] - delta, so delta > 0 lowers the robot while
+            # delta < 0 lifts it.  Preserve genuine flight clips in spheres mode too
+            # when stance_contact explicitly determined there is no credible foot
+            # stance: block downward shifts (delta > 0), while keeping upward lifts
+            # (delta < 0) that resolve underground penetration.
             if (
                 applied
-                and shift < 0.0
+                and delta > 0.0
                 and self.frax_config.stance_contact
                 and self._active_has_credible_foot_stance is False
             ):
                 return np.asarray(joint_q_out, dtype=np.float32), 0.0, False
-            return snapped, shift, applied
+            return snapped, delta, applied
 
         from hhtools.retarget.clip_ground_snap import (
             UPRIGHT_ROOT_ABOVE_SOLE_M,
@@ -1849,11 +1852,29 @@ class FraxPipeline(IKPipelineBase):
                 is_r2r=self._is_r2r,
             )
             if ankle_pos is not None and n_real > 0 and ankle_pos.shape[0] == n_real:
+                from hhtools.core.grounding import R2R_SOURCE_SOLE_THICKNESS_META_KEY
+
+                raw_d_src = (
+                    motion.meta.get(R2R_SOURCE_SOLE_THICKNESS_META_KEY)
+                    if isinstance(getattr(motion, "meta", None), dict)
+                    else None
+                )
+                max_ank_cap = 0.11
+                if raw_d_src is not None:
+                    try:
+                        d_src_val = float(raw_d_src)
+                    except (TypeError, ValueError):
+                        d_src_val = float("nan")
+                    if np.isfinite(d_src_val) and d_src_val >= 0.0:
+                        # Respect measured source sole depth (e.g. tall-sole R2R robots)
+                        # while retaining margin for legacy-floating source trajectories.
+                        max_ank_cap = max(max_ank_cap, d_src_val + 0.06)
                 modes = detect_foot_contact_modes(
                     ankle_pos,
                     fps=float(motion.framerate),
                     toe_pos=toe_pos,
                     floor_z=0.0,
+                    max_ankle_above_floor=max_ank_cap,
                 )
                 any_contacts_real = modes.any_contact
                 ankle_contacts_real = modes.ankle_contact
