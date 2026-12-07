@@ -496,7 +496,7 @@ def _urdf_link_geometry_in_mj_bodies(
     """
     import mujoco
 
-    from hhtools.analysis.emr_eval import _mj_geom_surface_points
+    from hhtools.robot.mj_geometry import mj_geom_surface_points as _mj_geom_surface_points
 
     has_free = mj_model.njnt > 0 and int(mj_model.jnt_type[0]) == int(mujoco.mjtJoint.mjJNT_FREE)
     urdf_path = Path(robot.preset.urdf_path) if robot.preset.urdf_path else None
@@ -1109,7 +1109,7 @@ def build_robot_geometry_proxies(
                 _MAX_ROBOT_HEIGHT_M,
             )
 
-    from hhtools.analysis.emr_eval import _urdf_link_to_mj_body
+    from hhtools.robot.mj_geometry import urdf_link_to_mj_body as _urdf_link_to_mj_body
 
     urdf_path = Path(robot.preset.urdf_path) if robot.preset.urdf_path else None
     link_to_mj = _urdf_link_to_mj_body(mj_model, urdf_path)

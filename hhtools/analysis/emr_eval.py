@@ -44,6 +44,13 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from numpy.typing import NDArray
 
+from hhtools.robot.mj_geometry import (
+    mj_geom_surface_points as _mj_geom_surface_points,
+)
+from hhtools.robot.mj_geometry import (
+    urdf_link_to_mj_body as _urdf_link_to_mj_body,
+)
+
 if TYPE_CHECKING:
     from hhtools.core.motion import Motion
     from hhtools.retarget.retarget_result import IKTargetTrace, RetargetedMotion
@@ -278,58 +285,6 @@ def _hull_vertices(points: NDArray[np.float64]) -> NDArray[np.float64]:
             return uniq
 
 
-def _unit_sphere_points(n: int = 64) -> NDArray[np.float64]:
-    idx = np.arange(n, dtype=np.float64) + 0.5
-    phi = np.arccos(1.0 - 2.0 * idx / n)
-    theta = np.pi * (1.0 + math.sqrt(5.0)) * idx
-    return np.c_[np.cos(theta) * np.sin(phi), np.sin(theta) * np.sin(phi), np.cos(phi)]
-
-
-def _mj_geom_surface_points(mj_model: Any, gid: int) -> NDArray[np.float64]:
-    """Surface points of one MuJoCo geom expressed in its owning body frame."""
-    import mujoco
-
-    gtype = int(mj_model.geom_type[gid])
-    center = np.asarray(mj_model.geom_pos[gid], dtype=np.float64)
-    qw, qx, qy, qz = (float(v) for v in mj_model.geom_quat[gid])
-    rot = _quat_xyzw_to_rotmat(np.array([qx, qy, qz, qw], dtype=np.float64))
-    size = np.asarray(mj_model.geom_size[gid], dtype=np.float64)
-
-    if gtype == int(mujoco.mjtGeom.mjGEOM_MESH):
-        mid = int(mj_model.geom_dataid[gid])
-        start = int(mj_model.mesh_vertadr[mid])
-        count = int(mj_model.mesh_vertnum[mid])
-        local = np.asarray(mj_model.mesh_vert[start : start + count], dtype=np.float64)
-    elif gtype == int(mujoco.mjtGeom.mjGEOM_BOX):
-        corners = np.array(
-            [(sx, sy, sz) for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for sz in (-1.0, 1.0)],
-            dtype=np.float64,
-        )
-        local = corners * size[:3]
-    elif gtype in (int(mujoco.mjtGeom.mjGEOM_CAPSULE), int(mujoco.mjtGeom.mjGEOM_CYLINDER)):
-        radius, half_len = float(size[0]), float(size[1])
-        ang = np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False)
-        ring = np.c_[radius * np.cos(ang), radius * np.sin(ang)]
-        parts = [
-            np.c_[ring, np.full(len(ring), -half_len)],
-            np.c_[ring, np.full(len(ring), half_len)],
-        ]
-        if gtype == int(mujoco.mjtGeom.mjGEOM_CAPSULE):
-            cap = _unit_sphere_points(64) * radius
-            parts.append(cap[cap[:, 2] >= 0.0] + np.array([0.0, 0.0, half_len]))
-            parts.append(cap[cap[:, 2] <= 0.0] - np.array([0.0, 0.0, half_len]))
-        local = np.vstack(parts)
-    elif gtype in (int(mujoco.mjtGeom.mjGEOM_SPHERE), int(mujoco.mjtGeom.mjGEOM_ELLIPSOID)):
-        scale = size[:3] if gtype == int(mujoco.mjtGeom.mjGEOM_ELLIPSOID) else np.full(3, size[0])
-        local = _unit_sphere_points(96) * scale
-    else:
-        return np.zeros((0, 3), dtype=np.float64)
-
-    if local.shape[0] == 0:
-        return np.zeros((0, 3), dtype=np.float64)
-    return center + local @ rot.T
-
-
 # ---------------------------------------------------------------------------
 # Source contact detection (H2R ankle+toe and R2R ankle-only)
 # ---------------------------------------------------------------------------
@@ -440,71 +395,6 @@ def _resolve_ik_link_name(spec: Any) -> str | None:
         link = spec.get("link") or spec.get("body")
         return str(link) if link is not None else None
     return str(spec)
-
-
-def _urdf_link_to_mj_body(
-    mj_model: Any, urdf_path: Path | None
-) -> dict[str, tuple[int, NDArray[np.float64]]]:
-    """Map every URDF link name to ``(mj_body_id, T_body_link)`` (handles fixed-joint merging)."""
-    import mujoco
-
-    from hhtools.retarget.frax_backend._urdf import origin_transform
-
-    has_free = mj_model.njnt > 0 and int(mj_model.jnt_type[0]) == int(mujoco.mjtJoint.mjJNT_FREE)
-    out: dict[str, tuple[int, NDArray[np.float64]]] = {}
-    for bid in range(mj_model.nbody):
-        name = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, bid)
-        if name:
-            out[name] = (bid, np.eye(4, dtype=np.float64))
-
-    if urdf_path is None or not Path(urdf_path).is_file():
-        return out
-
-    urdf_root = ET.parse(urdf_path).getroot()
-    parent_joint: dict[str, ET.Element] = {}
-    child_links: set[str] = set()
-    for joint in urdf_root.findall("joint"):
-        c = joint.find("child")
-        if c is not None and c.get("link"):
-            cname = str(c.get("link"))
-            parent_joint[cname] = joint
-            child_links.add(cname)
-
-    root_links = [
-        str(el.get("name"))
-        for el in urdf_root.findall("link")
-        if el.get("name") and str(el.get("name")) not in child_links
-    ]
-    root_link = root_links[0] if len(root_links) == 1 else None
-
-    for link_el in urdf_root.findall("link"):
-        lname = link_el.get("name")
-        if not lname or lname in out:
-            continue
-        cur = str(lname)
-        tx = np.eye(4, dtype=np.float64)
-        hops = 0
-        found_bid = -1
-        while hops < 64:
-            bid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, cur)
-            if bid >= 0:
-                found_bid = int(bid)
-                break
-            if cur == root_link and not has_free:
-                found_bid = 0
-                break
-            joint = parent_joint.get(cur)
-            if joint is None:
-                break
-            p = joint.find("parent")
-            if p is None or not p.get("link"):
-                break
-            tx = origin_transform(joint) @ tx
-            cur = str(p.get("link"))
-            hops += 1
-        if found_bid >= 0:
-            out[str(lname)] = (found_bid, tx)
-    return out
 
 
 def _independent_body_pairs(
@@ -803,14 +693,19 @@ def evaluate_retargeted_motion(
         dof_row=zero_dof,
         dof_qpos_adrs=dof_qpos_adrs,
     )
-    pair_d0 = np.array(
+    raw_pair_d0 = np.array(
         [
             _pair_min_geom_distance(mj_model, mj_data, body_geoms[a], body_geoms[b])
             for a, b in sc_pairs
         ],
         dtype=np.float64,
     )
-    # Baseline floor for each pair: built-in zero-pose overlaps do not count as new penetration.
+    # Exclude permanent CAD housing overlaps (> 5 mm mesh overlap at zero pose, e.g.
+    # gimbal wrist housings whose boxes rotate inside each other). Solver-independent.
+    keep_mask = raw_pair_d0 >= -0.005
+    sc_pairs = [pair for pair, keep in zip(sc_pairs, keep_mask, strict=True) if keep]
+    pair_d0 = raw_pair_d0[keep_mask]
+    # Baseline floor for remaining pairs: minor rest-pose touch does not count as new penetration.
     pair_baseline = np.minimum(pair_d0, 0.0)
 
     # Per-frame FK pass: body poses, exact floor envelopes, foot contact points, self-collision.
