@@ -1130,6 +1130,15 @@ def _load_proxies_from_cache(cache_dir: Path, digest: str) -> RobotGeometryProxi
 # ---------------------------------------------------------------------------
 
 
+def _freeze_proxy_arrays(proxies: RobotGeometryProxies) -> RobotGeometryProxies:
+    """Mark all cached numpy point arrays read-only to prevent memo mutation."""
+    for arr in proxies.foot_floor_points.values():
+        arr.setflags(write=False)
+    for arr in proxies.body_floor_points.values():
+        arr.setflags(write=False)
+    return proxies
+
+
 def build_robot_geometry_proxies(
     robot: URDFRobotModel,
     *,
@@ -1175,6 +1184,7 @@ def build_robot_geometry_proxies(
     if use_cache and resolved_cache is not None:
         disk_hit = _load_proxies_from_cache(resolved_cache, digest)
         if disk_hit is not None:
+            _freeze_proxy_arrays(disk_hit)
             with _MEMO_LOCK:
                 _MEMO[digest] = disk_hit
                 while len(_MEMO) > _MAX_MEMO:
@@ -1292,6 +1302,7 @@ def build_robot_geometry_proxies(
         except OSError:
             _log.warning("failed to persist geometry proxy cache %s", digest, exc_info=True)
 
+    _freeze_proxy_arrays(proxies)
     if use_cache:
         with _MEMO_LOCK:
             _MEMO[digest] = proxies

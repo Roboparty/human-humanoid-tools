@@ -275,9 +275,9 @@ class _BoundedExecutableDict(OrderedDict):
             self.popitem(last=False)
             evicted = True
         mc = map_count()
-        if mc is not None and mc >= self._map_budget and len(self) > 1:
-            n_drop = max(len(self) // 3, 1)
-            for _ in range(min(n_drop, len(self) - 1)):
+        if mc is not None and mc >= self._map_budget and len(self) > 2:
+            n_drop = min(max(len(self) // 3, 1), len(self) - 2)
+            for _ in range(n_drop):
                 self.popitem(last=False)
                 evicted = True
         if evicted:
@@ -403,7 +403,7 @@ class _Solver:
             fn = self.single.lower(frames).compile()
             elapsed = time.perf_counter() - start
             self.compiled[key] = fn
-            self.compiled.make_room()
+            self.compiled.make_room(protect=(key,))
             self.compile_seconds += elapsed
             return fn, elapsed
 
@@ -988,6 +988,10 @@ class FraxPipeline(IKPipelineBase):
                 f"robot {robot.preset.name!r}: ik_map links not in the URDF: {missing}"
             )
         self._last_stats: dict[str, object] = {}
+        self._snap_lock = threading.Lock()
+        self._foot_ground_deficit_m: float = _foot_descendant_ground_deficit_m(
+            self.robot, self.frax_model, self.frax_config
+        )
 
     # ---- IKPipelineBase contract ---------------------------------------------
 
@@ -1020,6 +1024,7 @@ class FraxPipeline(IKPipelineBase):
             or self.frax_model.proxies is None
             or not self.frax_model.proxies.foot_floor_points
             or joint_q_out.shape[0] == 0
+            or self._root_coord_count < 7
         ):
             return super()._apply_clip_floor_snap(joint_q_out)
 
@@ -1041,24 +1046,41 @@ class FraxPipeline(IKPipelineBase):
         if not foot_pts_list:
             return super()._apply_clip_floor_snap(joint_q_out)
 
-        j_arr = np.asarray(foot_joints, dtype=np.int64)
-        p_arr = np.vstack(foot_pts_list)
+        body_joints: list[int] = []
+        body_pts_list: list[NDArray[np.float64]] = []
+        if self.frax_config.floor_body_points:
+            for link, pts in sorted(model.proxies.body_floor_points.items()):
+                frame = model.link_frames.get(link)
+                if frame is None or len(pts) == 0:
+                    continue
+                j_idx, T = frame
+                body_joints.extend([j_idx] * len(pts))
+                body_pts_list.append(pts @ T[:3, :3].T + T[:3, 3])
+
         q_frax = model.frax_q_from_joint_q(joint_q_out)
         robot = model.robot
-        prog = getattr(self, "_proxy_floor_snap_prog", None)
-        if prog is None:
-            j_jnp = jnp.asarray(j_arr, dtype=jnp.int64)
-            p_jnp = jnp.asarray(p_arr, dtype=jnp.float64)
+        with self._snap_lock:
+            prog = getattr(self, "_proxy_floor_snap_prog", None)
+            if prog is None:
+                fj = jnp.asarray(np.asarray(foot_joints, dtype=np.int64))
+                fp = jnp.asarray(np.vstack(foot_pts_list), dtype=jnp.float64)
+                has_body = len(body_pts_list) > 0
+                bj = jnp.asarray(np.asarray(body_joints, dtype=np.int64)) if has_body else fj
+                bp = jnp.asarray(np.vstack(body_pts_list), dtype=jnp.float64) if has_body else fp
 
-            def _min_z(q_row):
-                tfs = robot.joint_to_world_transforms(q_row)
-                rot = tfs[j_jnp, 2, :3]
-                tz = tfs[j_jnp, 2, 3]
-                return jnp.min(jnp.sum(rot * p_jnp, axis=1) + tz)
+                def _min_z(q_row):
+                    tfs = robot.joint_to_world_transforms(q_row)
+                    f_z = jnp.min(jnp.sum(tfs[fj, 2, :3] * fp, axis=1) + tfs[fj, 2, 3])
+                    if has_body:
+                        b_z = jnp.min(jnp.sum(tfs[bj, 2, :3] * bp, axis=1) + tfs[bj, 2, 3])
+                        return jnp.stack([f_z, jnp.minimum(f_z, b_z)])
+                    return jnp.stack([f_z, f_z])
 
-            prog = RowProgram(_min_z, (np.zeros((model.nq,), dtype=np.float64),), block=64)
-            self._proxy_floor_snap_prog = prog
-        foot_min_z = np.asarray(prog(np.asarray(q_frax, dtype=np.float64)), dtype=np.float64)
+                prog = RowProgram(_min_z, (np.zeros((model.nq,), dtype=np.float64),), block=64)
+                self._proxy_floor_snap_prog = prog
+        min_zs = np.asarray(prog(np.asarray(q_frax, dtype=np.float64)), dtype=np.float64)
+        foot_min_z = min_zs[:, 0]
+        all_min_z = min_zs[:, 1]
 
         root_z = np.asarray(joint_q_out[:, 2], dtype=np.float64)
         upright = (root_z - foot_min_z) >= float(UPRIGHT_ROOT_ABOVE_SOLE_M)
@@ -1069,9 +1091,13 @@ class FraxPipeline(IKPipelineBase):
             ref_z = float(np.min(samples))
         target_z = float(self.frax_config.floor_margin)
         shift = target_z - ref_z
+        # Never allow a downward foot-only shift to push non-foot body links below floor_margin.
+        min_safe_shift = target_z - float(np.min(all_min_z))
+        shift = max(shift, min_safe_shift)
+        out_f32 = np.asarray(joint_q_out, dtype=np.float32)
         if not np.isfinite(shift) or abs(shift) < 1e-6:
-            return joint_q_out, 0.0, False
-        snapped = np.asarray(joint_q_out, dtype=np.float32).copy()
+            return out_f32, 0.0, False
+        snapped = out_f32.copy()
         snapped[:, 2] = (np.asarray(joint_q_out[:, 2], dtype=np.float64) + shift).astype(np.float32)
         return snapped, float(shift), True
 
@@ -1175,8 +1201,13 @@ class FraxPipeline(IKPipelineBase):
         entries = self.ik_mapping.entries
         targets = np.asarray(prepared.ik_targets, dtype=float)
         W_pos, W_rot = self._objective_weights(entries, prepared, source_format)
+        pos = np.ascontiguousarray(targets[:, :, 0:3]).copy()
+        if self._foot_ground_deficit_m > 1e-3:
+            # Align all target heights uniformly with the true foot-descendant sole so the
+            # floor barrier does not push feet upward against lower hip targets (leg folding).
+            pos[:, :, 2] += self._foot_ground_deficit_m
         frames = {
-            "pos": np.ascontiguousarray(targets[:, :, 0:3]),
+            "pos": pos,
             "rmat": _rotation_matrices(targets[:, :, 3:7]),
             "w_pos": W_pos,
             "w_rot": W_rot,
@@ -1354,6 +1385,62 @@ class FraxPipeline(IKPipelineBase):
             r if r is not None else self._empty_result(m)
             for r, m in zip(results, motions, strict=True)
         ]
+
+
+def _foot_descendant_ground_deficit_m(
+    robot: URDFRobotModel,
+    model: FraxRobotModel,
+    config: FraxConfig,
+) -> float:
+    """Positive vertical gap (m) when a foot descendant sole sits below ``feet.*_contact_link``.
+
+    ``HumanToRobotScaler`` references the floor to ``feet.*_contact_link`` (e.g.
+    an ankle gimbal link on some auto-scaffolded URDFs such as Unitree H2 where
+    ``ankle_pitch_link`` sits 5 cm below ``ankle_roll_link``). Lifting all IK
+    targets uniformly by this constant deficit before solving keeps hips and feet
+    aligned with the true descendant sole enforced by :class:`PointFloorConstraint`.
+    """
+    if not (config.floor and config.floor_mode == "points" and model.proxies is not None):
+        return 0.0
+    foot_pts = model.proxies.foot_floor_points
+    if not foot_pts:
+        return 0.0
+    preset = robot.preset
+    feet = preset.feet if isinstance(getattr(preset, "feet", None), dict) else {}
+    ik_map = dict(preset.ik_map or {})
+    contact_links: set[str] = set()
+    for side in ("left", "right"):
+        link = feet.get(f"{side}_contact_link") or ik_map.get(f"{side}_ankle")
+        if isinstance(link, dict):
+            link = link.get("link") or link.get("body")
+        if link:
+            contact_links.add(str(link))
+    if not contact_links:
+        return 0.0
+
+    q0 = jnp.asarray(model.robot.default_configuration, dtype=jnp.float64)
+    tfs0 = np.asarray(model.robot.joint_to_world_transforms(q0), dtype=np.float64)
+
+    def _link_min_z(lname: str, pts: NDArray[np.float64]) -> float | None:
+        frame = model.link_frames.get(lname)
+        if frame is None or len(pts) == 0:
+            return None
+        j_idx, T = frame
+        pts_j = pts @ T[:3, :3].T + T[:3, 3]
+        return float(np.min(pts_j @ tfs0[j_idx, 2, :3] + tfs0[j_idx, 2, 3]))
+
+    all_zs = [z for ln, pts in foot_pts.items() if (z := _link_min_z(ln, pts)) is not None]
+    origin = np.zeros((1, 3), dtype=np.float64)
+    contact_zs = []
+    for ln in contact_links:
+        pts = foot_pts.get(ln)
+        z = _link_min_z(ln, pts if pts is not None and len(pts) > 0 else origin)
+        if z is not None:
+            contact_zs.append(z)
+    if not all_zs or not contact_zs:
+        return 0.0
+    deficit = min(contact_zs) - min(all_zs)
+    return float(deficit) if np.isfinite(deficit) and deficit > 1e-3 else 0.0
 
 
 def _sanitize_nonfinite_frames(q: NDArray[np.float64], q_default: Any) -> int:

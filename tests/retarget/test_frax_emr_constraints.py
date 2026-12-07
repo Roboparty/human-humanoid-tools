@@ -366,13 +366,18 @@ def test_program_cache_lru_linux_budget_and_block_programs(monkeypatch: pytest.M
     assert "a" in cache and "c" in cache
     assert cleared["n"] == 1
 
-    # 2. Linux /proc/self/maps budget exceeded: drops oldest third (>= 1).
+    # 2. Linux /proc/self/maps budget exceeded: drops oldest third (>= 1) while keeping >= 1 entry,
+    #    never evicting protected keys or a sole entry (Opus P0-1).
     monkeypatch.setattr(bp, "map_count", lambda: 50_000)
     cache_linux = bp.ProgramCache(droppable=lambda k: True, map_budget=40_000, max_droppable=10)
-    for i in range(6):
+    cache_linux["only"] = 99
+    assert cache_linux.make_room() == 0
+    assert "only" in cache_linux
+    for i in range(5):
         cache_linux[f"p{i}"] = i
-    dropped_linux = cache_linux.make_room()
+    dropped_linux = cache_linux.make_room(protect=("only",))
     assert dropped_linux == 2
+    assert "only" in cache_linux
     assert "p0" not in cache_linux and "p1" not in cache_linux
     assert len(cache_linux) == 4
     assert cleared["n"] == 2

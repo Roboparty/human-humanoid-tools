@@ -219,24 +219,29 @@ class LinkPointFloorConstraint(InequalityConstraint):
             raise ValueError(
                 "LinkPointFloorConstraint needs one non-empty point array per joint index"
             )
-        p_max = max(len(p) for p in pts)
+        self.rows_per_link = max(1, int(rows_per_link))
+        max_pts = max(len(p) for p in pts)
+        p_max = max(max_pts, self.rows_per_link)
         self.points = np.zeros((len(pts), p_max, 3), dtype=np.float64)
         self.valid = np.zeros((len(pts), p_max), dtype=bool)
         for i, p in enumerate(pts):
             self.points[i, : len(p)] = p
+            # Fill padding slots with a valid point from the same link (masked to large finite z)
+            # so a link with fewer points than rows_per_link never degrades other links' budgets.
+            if len(p) < p_max:
+                self.points[i, len(p) :] = p[0]
             self.valid[i, : len(p)] = True
-        min_pts = min(len(p) for p in pts)
-        self.rows_per_link = max(1, min(int(rows_per_link), min_pts))
         self.gain = float(gain)
         self.penalty = float(penalty)
         self.margin = float(margin)
         self.num_rows = len(pts) * self.rows_per_link
 
     def lowest(self, joint_tfs: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """Heights ``[L, P_max]`` (invalid slots ``+inf``) and ``[L, rows_per_link]`` indices."""
+        """Heights ``[L, P_max]`` (padding slots ``+1e6``) and ``[L, rows_per_link]`` indices."""
         tfs = joint_tfs[self.joint_idx]
         z_raw = tfs[:, None, 2, 3] + jnp.einsum("lb,lpb->lp", tfs[:, 2, :3], self.points)
-        z = jnp.where(self.valid, z_raw, jnp.inf)
+        pad_z = jnp.asarray(1e6, dtype=z_raw.dtype)
+        z = jnp.where(self.valid, z_raw, pad_z)
         cols = jnp.arange(z.shape[1])[None, :]
         zz = z
         sel = []

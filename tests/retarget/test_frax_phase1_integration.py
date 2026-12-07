@@ -32,15 +32,17 @@ def _preset_with_yaml(tmp_path: Path, frax_block: dict) -> RobotPreset:
 
 
 def test_frax_config_profile_expansion_precedence_and_validation(tmp_path: Path):
-    # Default legacy config is unchanged.
+    # Default legacy config is unchanged and matches an empty preset field-for-field.
     cfg_default = FraxConfig()
     assert cfg_default.profile == "legacy"
     assert cfg_default.floor_mode == "spheres"
     assert cfg_default.self_collision_mode == "spheres"
     assert cfg_default.cbf_gain_dt_cap == 1.0
+    assert frax_config_for_preset(_preset_with_yaml(tmp_path, {})) == cfg_default
 
-    # Profile expansion via from_profile.
+    # Profile expansion via from_profile and with_overrides stay 100% consistent.
     cfg_emr = FraxConfig.from_profile("emr")
+    assert FraxConfig().with_overrides(profile="emr") == cfg_emr
     assert cfg_emr.profile == "emr"
     assert cfg_emr.floor_mode == "points"
     assert cfg_emr.floor_body_points is True
@@ -330,3 +332,61 @@ def test_phase1_end_to_end_pipeline_frame_alignment_and_non_regression(tmp_path:
     n_bad = _sanitize_nonfinite_frames(q_bad, np.array([0.0, 0.0]))
     assert n_bad == 1
     np.testing.assert_allclose(q_bad[1], [1.0, 2.0])
+
+
+def test_foot_descendant_ground_deficit_handles_lower_descendant_and_virtual_contact():
+    from types import SimpleNamespace
+
+    from hhtools.retarget.frax_backend.pipeline import _foot_descendant_ground_deficit_m
+
+    class _FakeRobot:
+        default_configuration = np.zeros(7, dtype=np.float64)
+
+        def joint_to_world_transforms(self, _q):
+            t0 = np.eye(4, dtype=np.float64)
+            t1 = np.eye(4, dtype=np.float64)
+            t1[2, 3] = -0.05  # descendant sole sits 50 mm lower than contact link
+            return np.stack([t0, t1], axis=0)
+
+    preset = SimpleNamespace(
+        feet={"left_contact_link": "left_ankle_roll"},
+        ik_map={},
+    )
+    urdf_robot = SimpleNamespace(preset=preset)
+    cfg = FraxConfig.from_profile("emr")
+
+    # Case 1: contact link has its own mesh at z=0, descendant sole sits at z=-0.055.
+    model_with_mesh = SimpleNamespace(
+        robot=_FakeRobot(),
+        link_frames={
+            "left_ankle_roll": (0, np.eye(4, dtype=np.float64)),
+            "left_foot_sole": (1, np.eye(4, dtype=np.float64)),
+        },
+        proxies=SimpleNamespace(
+            foot_floor_points={
+                "left_ankle_roll": np.array([[0.0, 0.0, -0.005]], dtype=np.float64),
+                "left_foot_sole": np.array([[0.0, 0.0, -0.005]], dtype=np.float64),
+            }
+        ),
+    )
+    assert _foot_descendant_ground_deficit_m(urdf_robot, model_with_mesh, cfg) == pytest.approx(
+        0.05, abs=1e-6
+    )
+
+    # Case 2: contact link is virtual (no mesh in foot_floor_points); uses link origin z=0.
+    model_virtual = SimpleNamespace(
+        robot=_FakeRobot(),
+        link_frames=model_with_mesh.link_frames,
+        proxies=SimpleNamespace(
+            foot_floor_points={
+                "left_foot_sole": np.array([[0.0, 0.0, -0.005]], dtype=np.float64),
+            }
+        ),
+    )
+    assert _foot_descendant_ground_deficit_m(urdf_robot, model_virtual, cfg) == pytest.approx(
+        0.055, abs=1e-6
+    )
+
+    # Case 3: legacy spheres floor mode returns 0.0.
+    assert _foot_descendant_ground_deficit_m(urdf_robot, model_with_mesh, FraxConfig()) == 0.0
+

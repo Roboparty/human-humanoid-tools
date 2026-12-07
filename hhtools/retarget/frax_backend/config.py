@@ -143,11 +143,19 @@ class FraxConfig:
         return cls(profile=resolved, **merged)
 
     def with_overrides(self, **overrides: Any) -> FraxConfig:
-        """Return a copy with ``overrides`` applied (unknown keys rejected)."""
+        """Return a copy with ``overrides`` applied (unknown keys rejected).
+
+        When ``profile`` is supplied, expands that profile's preset fields
+        before applying any other explicit keyword overrides so ``profile``
+        and its concrete constraint switches stay consistent.
+        """
         known = {f.name for f in fields(self)}
         unknown = sorted(set(overrides) - known)
         if unknown:
             raise ValueError(f"unknown FRAX option(s): {', '.join(unknown)}")
+        if "profile" in overrides:
+            resolved, expanded = resolve_profile_settings(yaml_block={}, overrides=overrides)
+            return replace(self, profile=resolved, **expanded)
         return replace(self, **overrides)
 
 

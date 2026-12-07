@@ -22,7 +22,7 @@ from __future__ import annotations
 import gc
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 import numpy as np
@@ -126,6 +126,29 @@ class ProgramCache(dict):
             super().__delitem__(key)
             self._used.pop(key, None)
 
+    def pop(self, key: Any, *args: Any) -> Any:
+        with self._lock:
+            self._used.pop(key, None)
+            return super().pop(key, *args)
+
+    def popitem(self) -> tuple[Any, Any]:
+        with self._lock:
+            key, val = super().popitem()
+            self._used.pop(key, None)
+            return key, val
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        with self._lock:
+            if key in self:
+                return self[key]
+            self[key] = default
+            return default
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        with self._lock:
+            for k, v in dict(*args, **kwargs).items():
+                self[k] = v
+
     def clear(self) -> None:
         with self._lock:
             had_entries = len(self) > 0
@@ -135,23 +158,33 @@ class ProgramCache(dict):
             _clear_jax_caches_if_loaded()
             gc.collect()
 
-    def make_room(self) -> int:
-        """Evict LRU droppable entries if over map budget or ``max_droppable``."""
+    def make_room(self, *, protect: Collection[Any] = ()) -> int:
+        """Evict LRU droppable entries if over map budget or ``max_droppable``.
+
+        Keys in ``protect`` are never evicted, and Linux map-budget pressure
+        never evicts the last remaining entry in this cache (avoiding compile /
+        evict thrashing when another part of the process pushes ``/proc/self/maps``
+        past ``map_budget``).
+        """
+        protected = set(protect)
         with self._lock:
-            victims = sorted(
+            all_droppable = sorted(
                 (k for k in list(self.keys()) if self.droppable(k)),
                 key=lambda k: self._used.get(k, 0),
             )
+            victims = [k for k in all_droppable if k not in protected]
             if not victims:
                 return 0
             count = map_count()
             to_drop: list[Any] = []
-            if count is not None and count >= self.map_budget:
-                # Over Linux virtual memory map budget -> drop oldest third (at least 1).
-                n_drop = max(len(victims) // 3, 1)
+            if len(all_droppable) > self.max_droppable:
+                n_over = len(all_droppable) - self.max_droppable
+                to_drop = victims[:n_over]
+            elif count is not None and count >= self.map_budget and len(all_droppable) > 1:
+                # Over Linux map budget: drop oldest third while preserving >= 1 entry.
+                max_evict = len(all_droppable) - 1
+                n_drop = min(max(len(all_droppable) // 3, 1), max_evict, len(victims))
                 to_drop = victims[:n_drop]
-            elif len(victims) > self.max_droppable:
-                to_drop = victims[: len(victims) - self.max_droppable]
 
             for k in to_drop:
                 super().__delitem__(k)
