@@ -532,6 +532,13 @@ def _save_object_track_csv(
     return path
 
 
+def _export_path_key(path: Path) -> str:
+    """Case-folded resolved path key so macOS/Windows case-insensitive aliases collide."""
+    import os
+
+    return os.path.normcase(str(Path(path).resolve())).casefold()
+
+
 def _write_object_tracks(
     clip_dir: Path,
     retargeted,
@@ -549,8 +556,8 @@ def _write_object_tracks(
     """Write ``<prefix>object_<i>_<name>.{csv|pkl}`` sidecars in the robot frame."""
     written: list[str] = []
     use_csv = (fmt or "csv").lower() == "csv"
-    protected = {Path(p).resolve() for p in protected_paths}
-    written_resolved: set[Path] = set()
+    protected = {_export_path_key(Path(p)) for p in protected_paths}
+    written_keys: set[str] = set()
     blobs = _object_track_blobs(
         retargeted,
         source_motion,
@@ -565,12 +572,12 @@ def _write_object_tracks(
         )
         ext = "csv" if use_csv else "pkl"
         obj_path = clip_dir / f"{filename_prefix}object_{idx}_{safe_name}.{ext}"
-        obj_resolved = obj_path.resolve()
-        if obj_resolved in protected or obj_resolved in written_resolved:
+        obj_key = _export_path_key(obj_path)
+        if obj_key in protected or obj_key in written_keys:
             raise ValueError(
                 f"object track destination {obj_path} collides with protected or prior output path"
             )
-        written_resolved.add(obj_resolved)
+        written_keys.add(obj_key)
         if use_csv:
             _save_object_track_csv(
                 obj_path,
@@ -958,11 +965,11 @@ def write_retarget_export_bundle(
 
     primary_ext = "pkl" if fmt == "pkl" else "csv"
     primary_path = ensure_export_path(out_root, clip_dir / f"{stem}.{primary_ext}")
-    primary_resolved = primary_path.resolve()
+    primary_key = _export_path_key(primary_path)
 
     # Reserve primary artifact path before writing either output: if any object sidecar
-    # filename would collide with ``primary_path`` (e.g. stem == "object_0_box"), assign a
-    # non-colliding sidecar prefix upfront so the robot artifact is never overwritten.
+    # filename would collide with ``primary_path`` (including case-only aliases such as
+    # stem == "OBJECT_0_BOX"), assign a non-colliding sidecar prefix upfront.
     sidecar_prefix = ""
     raw_objects = list(getattr(source_motion, "objects", None) or [])
     if raw_objects:
@@ -973,8 +980,8 @@ def write_retarget_export_bundle(
 
         def _collides_primary(pfx: str) -> bool:
             return any(
-                (clip_dir / f"{pfx}object_{idx}_{sname}.{primary_ext}").resolve()
-                == primary_resolved
+                _export_path_key(clip_dir / f"{pfx}object_{idx}_{sname}.{primary_ext}")
+                == primary_key
                 for idx, sname in enumerate(safe_obj_names)
             )
 

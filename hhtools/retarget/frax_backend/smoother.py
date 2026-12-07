@@ -812,6 +812,8 @@ def gate_and_project_violated_windows(
         if full_fallback:
             retracted_windows = max(retracted_windows, 1)
             retracted_frames = T
+    elif project_fn is None and retracted_frames >= T and np.array_equal(out_f32, q_pre):
+        full_fallback = True
 
     return SmootherResult(
         joint_q=out_f32,

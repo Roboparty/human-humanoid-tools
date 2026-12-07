@@ -732,30 +732,31 @@ def test_short_object_track_without_mapped_hand_exports_aligned_frames(
     )
     motion_4 = _walk_motion(synthetic_terrain_motion, frames=4, terrain=None, objects=[long_prop])
     ret_4 = dataclasses.replace(res_no_fb, joint_q=res_no_fb.joint_q[:4].copy())
-    for fmt_chk in ("csv", "pkl"):
-        out_col = write_retarget_export_bundle(
-            ret_4,
-            toy_no_hands,
-            motion_4,
-            tmp_path / f"collide_{fmt_chk}",
-            stem="object_0_box",
-            fps=None,
-            fmt=fmt_chk,
-            backend="frax",
-            resample_fn=_identity_resample,
-            pack_scene=False,
-        )
-        assert (out_col / f"object_0_box.{fmt_chk}").is_file()
-        assert (out_col / f"track_object_0_box.{fmt_chk}").is_file()
-        if fmt_chk == "pkl":
-            with open(out_col / "object_0_box.pkl", "rb") as fp:
-                pkl_c = pickle.load(fp)
-            assert pkl_c["robot"]["joint_q"].shape[0] == 4
-            assert pkl_c["objects"][0]["positions"].shape[0] == 4
-        else:
-            from hhtools.io.robot_csv import load_robot_csv
+    for stem_chk in ("object_0_box", "OBJECT_0_BOX"):
+        for fmt_chk in ("csv", "pkl"):
+            out_col = write_retarget_export_bundle(
+                ret_4,
+                toy_no_hands,
+                motion_4,
+                tmp_path / f"collide_{stem_chk}_{fmt_chk}",
+                stem=stem_chk,
+                fps=None,
+                fmt=fmt_chk,
+                backend="frax",
+                resample_fn=_identity_resample,
+                pack_scene=False,
+            )
+            assert (out_col / f"{stem_chk}.{fmt_chk}").is_file()
+            assert (out_col / f"track_object_0_box.{fmt_chk}").is_file()
+            if fmt_chk == "pkl":
+                with open(out_col / f"{stem_chk}.pkl", "rb") as fp:
+                    pkl_c = pickle.load(fp)
+                assert pkl_c["robot"]["joint_q"].shape[0] == 4
+                assert pkl_c["objects"][0]["positions"].shape[0] == 4
+            else:
+                from hhtools.io.robot_csv import load_robot_csv
 
-            assert load_robot_csv(out_col / "object_0_box.csv").joint_q.shape[0] == 4
+                assert load_robot_csv(out_col / f"{stem_chk}.csv").joint_q.shape[0] == 4
 
 
 def test_cli_refined_object_sidecars_isolated_and_collision_safe(
@@ -820,17 +821,17 @@ def test_cli_refined_object_sidecars_isolated_and_collision_safe(
     assert s_a.is_file() and s_b.is_file()
     assert s_a.read_text() != s_b.read_text()
 
-    # 1b. Two batch inputs in different folders sharing identical motion.name == "take"
-    #     must NOT overwrite each other's robot CSV or object sidecars.
+    # 1b. Two batch inputs in different folders sharing identical or case-only-different
+    #     motion names ("Take" vs "take") must NOT overwrite each other's CSV or sidecars.
     dir_a = tmp_path / "A"
     dir_b = tmp_path / "B"
     dir_a.mkdir()
     dir_b.mkdir()
-    t1_path = dir_a / "take.npy"
+    t1_path = dir_a / "Take.npy"
     t2_path = dir_b / "take.npy"
     t1_path.write_bytes(b"1")
     t2_path.write_bytes(b"2")
-    clips[t1_path] = _make_clip("take", 0.0)
+    clips[t1_path] = _make_clip("Take", 0.0)
     clips[t2_path] = _make_clip("take", 0.7)
     dup_dir = tmp_path / "dup_batch"
     res_dup = runner.invoke(

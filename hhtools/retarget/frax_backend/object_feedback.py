@@ -365,15 +365,15 @@ def refine_grasped_object_poses(
     rest_frames = 0
 
     for k in range(K):
-        # 1. Rigid grasp feedback episodes — apply grasp_min_frames to each continuous
-        #    grasp episode (at least one hand in contact), then partition moving episodes
-        #    strictly on changes in the active hand set so:
+        # 1. Rigid grasp feedback episodes — apply grasp_min_frames and acquisition/release
+        #    ramp weights over each continuous moving grasp episode [ea, eb), then partition
+        #    the episode on changes in the active hand set so:
         #    * A free/released hand never drags the object (only hands actually in contact
         #      drive each sub-segment).
-        #    * Brief 1–2 frame bimanual overlaps or single-hand carry bridges inside a
-        #      qualifying episode are preserved so hand-off corrections stay continuous.
+        #    * Brief 1–2 frame bimanual overlaps or final hand-off tails preserve both
+        #      established corrections and smooth episode release ramps.
         grasped_mask = np.zeros(T, dtype=bool)
-        moving_segments: list[tuple[int, int, tuple[int, ...]]] = []
+        moving_episodes_segs: list[tuple[int, int, list[tuple[int, int, tuple[int, ...]]]]] = []
         if H > 0:
             any_hand_k = cm[:, :, k].any(axis=1)
             for ea, eb in _contiguous_runs(any_hand_k, int(cfg.grasp_min_frames)):
@@ -388,6 +388,7 @@ def refine_grasped_object_poses(
                     and ep_ang < float(cfg.min_grasp_object_rot_rad)
                 ):
                     continue
+                ep_segs: list[tuple[int, int, tuple[int, ...]]] = []
                 t_idx = ea
                 while t_idx < eb:
                     active_t = tuple(int(h) for h in range(H) if cm[t_idx, h, k])
@@ -397,76 +398,68 @@ def refine_grasped_object_poses(
                         if next_active != active_t:
                             break
                         t_end += 1
-                    moving_segments.append((t_idx, t_end, active_t))
+                    ep_segs.append((t_idx, t_end, active_t))
                     t_idx = t_end
+                moving_episodes_segs.append((ea, eb, ep_segs))
 
-        prev_seg_end = -1
-        for seg_i, (a, b, active_hands) in enumerate(moving_segments):
-            grasped_mask[a:b] = True
+        for ea, eb, ep_segs in moving_episodes_segs:
+            ep_weights = _episode_ramp_weights(ea, eb, T, ramp_frames)
+            prev_seg_end = -1
+            for a, b, active_hands in ep_segs:
+                grasped_mask[a:b] = True
 
-            frame_o: list[NDArray[np.float64]] = []
-            frame_r: list[NDArray[np.float64]] = []
-            for t in range(a, b):
-                if len(active_hands) >= 2:
-                    h0, h1 = active_hands[0], active_hands[1]
-                    fo, fr = _bimanual_frame(hp[t, h0], hr[t, h0], hp[t, h1], hr[t, h1])
+                frame_o: list[NDArray[np.float64]] = []
+                frame_r: list[NDArray[np.float64]] = []
+                for t in range(a, b):
+                    if len(active_hands) >= 2:
+                        h0, h1 = active_hands[0], active_hands[1]
+                        fo, fr = _bimanual_frame(hp[t, h0], hr[t, h0], hp[t, h1], hr[t, h1])
+                    else:
+                        h0 = active_hands[0]
+                        fo, fr = hp[t, h0], hr[t, h0]
+                    frame_o.append(fo)
+                    frame_r.append(fr)
+
+                # Anchor rigid hand-to-object attachment at segment acquisition.
+                # On a direct hand-off (prev_seg_end == a), carry the previous frame's
+                # correction forward onto the current raw pose at frame ``a`` (deliberately
+                # transferring the single-frame raw carry step rp[a]-rp[a-1] so exact
+                # hand tracking incurs zero cumulative transition lag).
+                if prev_seg_end == a and a > 0:
+                    anchor_p = rp[a, k] + (ref_p[a - 1, k] - rp[a - 1, k])
+                    anchor_r = rr[a, k] @ (rr[a - 1, k].T @ ref_r[a - 1, k])
+                    p_rel = frame_r[0].T @ (anchor_p - frame_o[0])
+                    r_rel = frame_r[0].T @ anchor_r
                 else:
-                    h0 = active_hands[0]
-                    fo, fr = hp[t, h0], hr[t, h0]
-                frame_o.append(fo)
-                frame_r.append(fr)
+                    anchor_n = min(2, b - a)
+                    rel_ps = np.stack(
+                        [frame_r[i].T @ (rp[a + i, k] - frame_o[i]) for i in range(anchor_n)],
+                        axis=0,
+                    )
+                    rel_rs = np.stack(
+                        [frame_r[i].T @ rr[a + i, k] for i in range(anchor_n)], axis=0
+                    )
+                    p_rel = np.mean(rel_ps, axis=0)
+                    r_rel = _chordal_mean_rotation(rel_rs)
 
-            # Anchor rigid hand-to-object attachment at segment acquisition.
-            # On a direct hand-off (prev_seg_end == a), carry the previous frame's
-            # correction forward onto the current raw pose at frame ``a`` (deliberately
-            # transferring the single-frame raw carry step rp[a]-rp[a-1] so exact
-            # hand tracking incurs zero cumulative transition lag).
-            if prev_seg_end == a and a > 0:
-                anchor_p = rp[a, k] + (ref_p[a - 1, k] - rp[a - 1, k])
-                anchor_r = rr[a, k] @ (rr[a - 1, k].T @ ref_r[a - 1, k])
-                p_rel = frame_r[0].T @ (anchor_p - frame_o[0])
-                r_rel = frame_r[0].T @ anchor_r
-                handoff_in = True
-            else:
-                anchor_n = min(2, b - a)
-                rel_ps = np.stack(
-                    [frame_r[i].T @ (rp[a + i, k] - frame_o[i]) for i in range(anchor_n)], axis=0
-                )
-                rel_rs = np.stack([frame_r[i].T @ rr[a + i, k] for i in range(anchor_n)], axis=0)
-                p_rel = np.mean(rel_ps, axis=0)
-                r_rel = _chordal_mean_rotation(rel_rs)
-                handoff_in = False
-
-            weights = _episode_ramp_weights(a, b, T, ramp_frames)
-            if handoff_in and ramp_frames > 0:
-                # Keep full weight across hand-off entry (already anchored continuously).
-                m_in = min(ramp_frames, b - a)
-                weights[:m_in] = 1.0
-            # Keep full weight across hand-off exit if another moving segment immediately follows.
-            next_starts_at_b = (
-                seg_i + 1 < len(moving_segments) and moving_segments[seg_i + 1][0] == b
-            )
-            if next_starts_at_b and ramp_frames > 0:
-                m_out = min(ramp_frames, b - a)
-                weights[-m_out:] = 1.0
-
-            for i in range(b - a):
-                t = a + i
-                pred_p = frame_o[i] + frame_r[i] @ p_rel
-                pred_r = frame_r[i] @ r_rel
-                clamped_p, clamped_r = _clamp_pose_delta(
-                    rp[t, k],
-                    rr[t, k],
-                    pred_p,
-                    pred_r,
-                    cfg.max_pos_correction_m,
-                    cfg.max_rot_correction_rad,
-                )
-                w = float(weights[i])
-                ref_p[t, k] = (1.0 - w) * rp[t, k] + w * clamped_p
-                ref_r[t, k] = _blend_rotation(rr[t, k], clamped_r, w)
-            grasp_frames += b - a
-            prev_seg_end = b
+                weights = ep_weights[a - ea : b - ea]
+                for i in range(b - a):
+                    t = a + i
+                    pred_p = frame_o[i] + frame_r[i] @ p_rel
+                    pred_r = frame_r[i] @ r_rel
+                    clamped_p, clamped_r = _clamp_pose_delta(
+                        rp[t, k],
+                        rr[t, k],
+                        pred_p,
+                        pred_r,
+                        cfg.max_pos_correction_m,
+                        cfg.max_rot_correction_rad,
+                    )
+                    w = float(weights[i])
+                    ref_p[t, k] = (1.0 - w) * rp[t, k] + w * clamped_p
+                    ref_r[t, k] = _blend_rotation(rr[t, k], clamped_r, w)
+                grasp_frames += b - a
+                prev_seg_end = b
 
         # 2. rest_hold stabilization on ungrasped stationary intervals
         # Evaluate speed within each contiguous ungrasped segment over a ~0.15 s

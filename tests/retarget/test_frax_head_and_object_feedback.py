@@ -251,6 +251,32 @@ def test_object_feedback_handoff_slow_motion_and_static_prop() -> None:
         assert float(res_ov.refined_pos[11, 0, 1]) == pytest.approx(0.04, abs=1e-6)
         assert float(res_ov.refined_pos[15, 0, 1]) == pytest.approx(0.04, abs=1e-6)
 
+    # 1e. Short final hand-off tail before release preserves the episode release ramp.
+    T_rel = 30
+    rp_rel = np.zeros((T_rel, 1, 3), dtype=np.float64)
+    rp_rel[:, 0, 0] = 0.01 * np.arange(T_rel)
+    hp_rel = np.zeros((T_rel, 2, 3), dtype=np.float64)
+    hp_rel[:, 0] = rp_rel[:, 0] + np.array([0.0, 0.1, 0.0])
+    hp_rel[:, 1] = rp_rel[:, 0] + np.array([0.0, -0.1, 0.0])
+    hp_rel[2:10, :, 1] += np.linspace(0.0, 0.04, 8)[:, None]
+    hp_rel[10:, :, 1] += 0.04
+    cm_rel = np.zeros((T_rel, 2, 1), dtype=bool)
+    # 16f left, 2f bimanual overlap, 2f right-only tail, then release at frame 20
+    cm_rel[:18, 0, 0] = True
+    cm_rel[16:20, 1, 0] = True
+    res_rel = refine_grasped_object_poses(
+        rp_rel,
+        rr_c,
+        hp_rel,
+        hr_c,
+        cm_rel,
+        fps,
+        config=ObjectFeedbackConfig(rest_hold=False, ramp_s=0.15, max_pos_correction_m=0.08),
+    )
+    # Correction must taper down cleanly before frame 20 (NOT stay at 40 mm and drop to 0 in 1f).
+    assert float(res_rel.refined_pos[19, 0, 1]) < 0.015
+    assert float(res_rel.refined_pos[19, 0, 1]) < float(res_rel.refined_pos[18, 0, 1])
+
     # 2. Sustained slow motion (0.04 m/s for 600 frames), 38 mm 30-frame slide, AND long
     #    1,920-frame tracks with 31 mm translation / 0.151 rad rotation must NOT trigger rest_hold.
     slide_pos = np.zeros((30, 1, 3), dtype=np.float64)

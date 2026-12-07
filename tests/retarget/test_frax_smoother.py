@@ -281,6 +281,20 @@ def test_smoother_retraction_never_exceeds_saturated_velocity_limit() -> None:
     assert res_fb.retracted_frames == T
     np.testing.assert_allclose(res_fb.joint_q, q_pre, atol=0.0)
 
+    # Direct all-frame window retraction with project_fn=None also marks full_retraction_fallback.
+    q_pre12 = np.zeros((12, 8), dtype=np.float32)
+    q_pre12[:, 6] = 1.0
+    q_bad12 = q_pre12.copy()
+    q_bad12[:, 7] = -0.1
+    res_all = gate_and_project_violated_windows(
+        q_pre12, q_bad12, lambda jq: jq[:, 7:8].astype(np.float64), project_fn=None
+    )
+    assert res_all.retracted_frames == 12
+    assert res_all.violated_frames_after == 0
+    assert res_all.full_retraction_fallback is True
+    assert res_all.applied is False
+    np.testing.assert_allclose(res_all.joint_q, q_pre12, atol=0.0)
+
 
 def test_per_transition_velocity_guard_detects_middle_violation() -> None:
     """Separate incoming/outgoing velocity columns catch a new violation flanked by old ones."""
