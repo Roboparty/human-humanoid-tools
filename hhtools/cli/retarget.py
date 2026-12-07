@@ -683,6 +683,11 @@ def interaction_mesh_run(
             "interaction-mesh SQP)."
         ),
     ),
+    frax_profile: str | None = typer.Option(
+        None,
+        "--frax-profile",
+        help="Optional FRAX scene profile ('legacy' or 'emr') when --solver frax is active.",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Retarget with interaction-mesh (Laplacian SQP / RTI MPC) and write robot CSV."""
@@ -741,10 +746,29 @@ def interaction_mesh_run(
                     o.positions = o.positions[:limit_frames]
                     o.quaternions = o.quaternions[:limit_frames]
         if solver == "frax":
-            from hhtools.retarget.frax_backend import FraxScenePipeline
+            from hhtools.retarget.frax_backend import (
+                FraxConfig,
+                FraxSceneConfig,
+                FraxScenePipeline,
+            )
 
+            frax_cfg = None
+            scene_cfg = None
+            if frax_profile is not None:
+                prof = frax_profile.strip().lower()
+                if prof not in ("legacy", "emr"):
+                    raise typer.BadParameter(
+                        f"--frax-profile must be 'legacy' or 'emr', got {frax_profile!r}"
+                    )
+                frax_cfg = FraxConfig.from_profile(prof)  # type: ignore[arg-type]
+                scene_cfg = FraxSceneConfig.from_profile(prof)  # type: ignore[arg-type]
             pipe = FraxScenePipeline.from_calibration(
-                robot_model, motion, str(cal_path), human_height=human_height,
+                robot_model,
+                motion,
+                str(cal_path),
+                human_height=human_height,
+                frax_config=frax_cfg,
+                scene_config=scene_cfg,
             )
         else:
             pipe = InteractionMeshPipeline.from_calibration(

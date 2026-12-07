@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 
 __all__ = [
+    "DEFAULT_MAX_SDF_PMAP_BYTES",
     "MAP_RESERVE",
     "MapProgram",
     "ProgramCache",
@@ -35,10 +36,48 @@ __all__ = [
     "ScanProgram",
     "map_count",
     "map_limit",
+    "max_pmap_devices_for_sdfs",
 ]
 
 #: Mappings kept free on Linux for upcoming compilations and the rest of the process.
 MAP_RESERVE: int = 20_000
+#: Default byte budget for replicating ObjectSDF buffers across multi-device pmap.
+DEFAULT_MAX_SDF_PMAP_BYTES: int = 128 * 1024 * 1024
+
+
+def max_pmap_devices_for_sdfs(
+    object_sdfs: Collection[Any],
+    *,
+    max_total_bytes: int = DEFAULT_MAX_SDF_PMAP_BYTES,
+    available_devices: int | None = None,
+) -> tuple[int, int]:
+    """Compute safe pmap device cap and total SDF byte footprint for a scene.
+
+    Prevents large ``ObjectSDF`` 3D grids from multiplying process RSS across
+    every CPU device when executing multi-device ``pmap`` / ``device_vmap``
+    batches.  Returns ``(max_devices, total_sdf_bytes)``.
+    """
+    total_bytes = 0
+    for sdf in object_sdfs or ():
+        vals = getattr(sdf, "values", None)
+        if vals is not None:
+            total_bytes += int(np.asarray(vals).nbytes)
+    if available_devices is None:
+        jax_mod = sys.modules.get("jax")
+        if jax_mod is not None and hasattr(jax_mod, "local_device_count"):
+            try:
+                avail = max(1, int(jax_mod.local_device_count()))
+            except Exception:
+                avail = 1
+        else:
+            avail = 1
+    else:
+        avail = max(1, int(available_devices))
+
+    budget = max(1, int(max_total_bytes))
+    if total_bytes <= 0:
+        return avail, 0
+    return max(1, min(avail, budget // total_bytes)), total_bytes
 
 
 def map_count() -> int | None:

@@ -375,13 +375,61 @@ def _object_track_blobs(
     smpl_scale: float,
     z_offset: float,
     source_rate: float | None = None,
+    use_refined_object_poses: bool = False,
 ) -> list[dict[str, object]]:
-    return [
-        _object_track_blob(
+    objects = list(getattr(source_motion, "objects", []) or [])
+    if not objects:
+        return []
+    refined = None
+    if use_refined_object_poses:
+        meta = getattr(retargeted, "meta", None) or {}
+        fb = meta.get("object_feedback") if isinstance(meta, dict) else None
+        if isinstance(fb, dict) and isinstance(fb.get("refined_object_poses"), dict):
+            refined = fb["refined_object_poses"]
+
+    blobs: list[dict[str, object]] = []
+    for k, ob in enumerate(objects):
+        blob = _object_track_blob(
             ob, retargeted, smpl_scale=smpl_scale, z_offset=z_offset, source_rate=source_rate
         )
-        for ob in (getattr(source_motion, "objects", []) or [])
-    ]
+        if refined is not None:
+            ref_pos = np.asarray(refined["positions"], dtype=np.float32)
+            ref_quat_xyzw = np.asarray(refined["quaternions_xyzw"], dtype=np.float32)
+            if ref_pos.ndim == 3 and k < ref_pos.shape[1]:
+                op = ref_pos[:, k].copy()
+                oq_xyzw = ref_quat_xyzw[:, k].copy()
+                dst_rate = float(retargeted.sample_rate)
+                if (
+                    source_rate is not None
+                    and abs(float(source_rate) - dst_rate) > 1e-6
+                    and len(op) >= 2
+                ):
+                    from hhtools.io.scene_serialize import resample_joint_q
+
+                    q = oq_xyzw.astype(np.float64)
+                    for i in range(1, len(q)):
+                        if float(q[i] @ q[i - 1]) < 0.0:
+                            q[i] = -q[i]
+                    track = resample_joint_q(
+                        np.concatenate([op.astype(np.float64), q], axis=1),
+                        float(source_rate),
+                        dst_rate,
+                        root_coord_count=7,
+                    )
+                    op = track[:, :3].astype(np.float32)
+                    oq_xyzw = track[:, 3:7].astype(np.float32)
+                oq_wxyz = np.empty_like(oq_xyzw)
+                oq_wxyz[..., 0] = oq_xyzw[..., 3]
+                oq_wxyz[..., 1:] = oq_xyzw[..., :3]
+                blob["positions"] = op
+                blob["quaternions"] = oq_wxyz
+                blob["object_poses_source"] = "refined"
+            else:
+                blob["object_poses_source"] = "raw"
+        else:
+            blob["object_poses_source"] = "raw"
+        blobs.append(blob)
+    return blobs
 
 
 def _save_object_track_csv(
@@ -447,21 +495,32 @@ def _write_object_tracks(
     fmt: str,
     csv_header: bool = True,
     source_rate: float | None = None,
+    use_refined_object_poses: bool = False,
 ) -> list[str]:
     """Write ``object_<i>_<name>.{csv|pkl}`` sidecars in the robot frame."""
     written: list[str] = []
     use_csv = (fmt or "csv").lower() == "csv"
-    for idx, ob in enumerate(getattr(source_motion, "objects", []) or []):
-        blob = _object_track_blob(
-            ob, retargeted, smpl_scale=smpl_scale, z_offset=z_offset, source_rate=source_rate,
-        )
+    blobs = _object_track_blobs(
+        retargeted,
+        source_motion,
+        smpl_scale=smpl_scale,
+        z_offset=z_offset,
+        source_rate=source_rate,
+        use_refined_object_poses=use_refined_object_poses,
+    )
+    for idx, blob in enumerate(blobs):
         safe_name = "".join(
-            (c if c.isalnum() or c in "._-" else "_" for c in str(ob.name)),
+            (c if c.isalnum() or c in "._-" else "_" for c in str(blob["name"])),
         )
         ext = "csv" if use_csv else "pkl"
         obj_path = clip_dir / f"object_{idx}_{safe_name}.{ext}"
         if use_csv:
-            _save_object_track_csv(obj_path, blob, include_header=csv_header)
+            _save_object_track_csv(
+                obj_path,
+                blob,
+                meta={"object_poses_source": str(blob.get("object_poses_source", "raw"))},
+                include_header=csv_header,
+            )
         else:
             with open(obj_path, "wb") as f:
                 pickle.dump(blob, f)
@@ -684,6 +743,16 @@ def apply_export_time_window(
     meta["export_t_end"] = f"{i1 / sr:.6f}"
     meta["export_frame_start"] = str(i0)
     meta["export_frame_end"] = str(i1)
+    if isinstance(meta.get("object_feedback"), dict):
+        fb_copy = dict(meta["object_feedback"])
+        for pose_key in ("raw_object_poses", "refined_object_poses"):
+            if isinstance(fb_copy.get(pose_key), dict):
+                pdict = dict(fb_copy[pose_key])
+                for arr_key in ("positions", "quaternions_xyzw"):
+                    if arr_key in pdict:
+                        pdict[arr_key] = np.asarray(pdict[arr_key])[i0:i1].copy()
+                fb_copy[pose_key] = pdict
+        meta["object_feedback"] = fb_copy
     ret2 = dataclasses.replace(
         retargeted,
         joint_q=jq[i0:i1].astype(np.float32, copy=True),
@@ -728,6 +797,7 @@ def write_retarget_export_bundle(
     pack_scene: bool = True,
     t_start: float | None = None,
     t_end: float | None = None,
+    use_refined_object_poses: bool = False,
 ) -> Path:
     """Write a clip bundle and return the path to a ``.zip`` (or bare file if no scene).
 
@@ -807,6 +877,13 @@ def write_retarget_export_bundle(
         csv_meta["playback_mesh_z_lift"] = meta["playback_mesh_z_lift"]
     if is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY):
         csv_meta[FLIGHT_PRESERVED_META_KEY] = "True"
+    if getattr(source_motion, "objects", None):
+        has_refined = isinstance(meta.get("object_feedback"), dict) and isinstance(
+            meta["object_feedback"].get("refined_object_poses"), dict
+        )
+        csv_meta["object_poses_source"] = (
+            "refined" if (use_refined_object_poses and has_refined) else "raw"
+        )
 
     if fmt == "pkl":
         blob: dict[str, object] = {
@@ -820,7 +897,9 @@ def write_retarget_export_bundle(
                 smpl_scale=smpl_scale,
                 z_offset=z_offset,
                 source_rate=float(retargeted.sample_rate),
+                use_refined_object_poses=use_refined_object_poses,
             ),
+            "object_poses_source": csv_meta.get("object_poses_source", "raw"),
         }
         terrain_robot = _scaled_terrain(source_motion, smpl_scale, z_terrain)
         if terrain_robot is not None:
@@ -852,6 +931,7 @@ def write_retarget_export_bundle(
             fmt=fmt,
             csv_header=csv_header,
             source_rate=float(retargeted.sample_rate),
+            use_refined_object_poses=use_refined_object_poses,
         )
 
     mesh_names: list[str] = []

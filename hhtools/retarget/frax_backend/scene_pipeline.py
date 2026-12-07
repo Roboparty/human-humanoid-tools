@@ -19,7 +19,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields, replace
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -39,17 +39,31 @@ from frax.ik import (  # noqa: E402
 )
 
 from hhtools.core.motion import Motion  # noqa: E402
+from hhtools.retarget.frax_backend.block_programs import (  # noqa: E402
+    DEFAULT_MAX_SDF_PMAP_BYTES,
+    max_pmap_devices_for_sdfs,
+)
 from hhtools.retarget.frax_backend.config import FraxConfig, frax_config_for_preset  # noqa: E402
 from hhtools.retarget.frax_backend.hand_contact import (  # noqa: E402
+    contact_mask,
     hand_body_joints,
     hand_surface_points,
+    hand_target_groups,
     project_hand_targets,
 )
+from hhtools.retarget.frax_backend.head_clearance import head_clearance_points  # noqa: E402
 from hhtools.retarget.frax_backend.model import FraxRobotModel  # noqa: E402
+from hhtools.retarget.frax_backend.object_feedback import (  # noqa: E402
+    ObjectFeedbackConfig,
+    refine_grasped_object_poses,
+)
 from hhtools.retarget.frax_backend.objects import (  # noqa: E402
+    ConvexPartObjectConstraint,
     ObjectConstraint,
     ObjectSDF,
+    build_object_convex_parts,
     build_object_sdf,
+    convex_parts_distance_rows,
     object_distance_rows,
     object_grid_pad,
 )
@@ -66,11 +80,19 @@ from hhtools.retarget.frax_backend.pipeline import (  # noqa: E402
     _rotation_matrices,
     _WeightedFrameTask,
 )
+from hhtools.retarget.frax_backend.proxies import foot_sole_edge_points  # noqa: E402
+from hhtools.retarget.frax_backend.smoother import (  # noqa: E402
+    gate_and_project_violated_windows,
+    smooth_trajectory_banded,
+)
+from hhtools.retarget.frax_backend.stance import contact_weights, make_no_slip_task  # noqa: E402
 from hhtools.retarget.frax_backend.terrain import (  # noqa: E402
     FootStickConstraint,
+    SoleTerrainNormalTask,
     TerrainConstraint,
     build_terrain_grid,
     column_distance_rows,
+    terrain_support_normal_at,
 )
 from hhtools.retarget.interaction_mesh.config import InteractionMeshPipelineConfig  # noqa: E402
 from hhtools.retarget.interaction_mesh.mpc_loop import (  # noqa: E402
@@ -245,8 +267,50 @@ class FraxSceneConfig:
     terrain_point_margin: float = 0.0
     terrain_points_per_body: int = 16
     terrain_point_rows: int = 16
+    # ---- Phase 3 EMR scene upgrades (all off / legacy by default) ----
+    profile: Literal["legacy", "emr"] = "legacy"
+    sole_edge_points: bool = False
+    sole_edge_max_points_per_foot: int = 24
+    sole_edge_radius: float = 0.002
+    sole_edge_rows: int = 24
+    sole_normal_weight: float = 0.0
+    foot_anti_slip_mode: Literal["stick", "no_slip", "none"] = "stick"
+    terrain_no_slip_weight: float = 8.0
+    terrain_plant_weight: float = 0.6
+    arm_rotations: bool = False
+    arm_rotation_weight: float = 0.35
+    object_cavity_fill: bool = False
+    object_cavity_ratio_threshold: float = 1.0
+    object_cavity_hand_clearance: float = 0.02
+    object_convex_parts: bool = False
+    object_convex_max_parts: int = 16
+    object_convex_max_planes: int = 32
+    object_convex_contact_tolerance: float = 0.002
+    object_convex_parts_force_hull: bool = False
+    head_clearance: bool = False
+    head_clearance_slices: int = 3
+    head_clearance_points_per_slice: int = 8
+    post_smoother: bool = False
+    smoother_vel_weight: float = 0.0
+    smoother_acc_weight: float = 0.04
+    smoother_chunk_frames: int = 1024
+    smoother_overlap_frames: int = 64
+    smoother_cbf_project: bool = True
+    smoother_window_bucket: int = 32
+    object_feedback: bool = False
+    object_feedback_rest_hold: bool = True
+    object_feedback_max_pos_m: float = 0.08
+    object_feedback_max_rot_rad: float = 0.35
+    max_sdf_pmap_bytes: int = DEFAULT_MAX_SDF_PMAP_BYTES
 
     def __post_init__(self) -> None:
+        if self.profile not in ("legacy", "emr"):
+            raise ValueError(f"profile must be 'legacy' or 'emr', got {self.profile!r}")
+        if self.foot_anti_slip_mode not in ("stick", "no_slip", "none"):
+            raise ValueError(
+                "foot_anti_slip_mode must be 'stick', 'no_slip', or 'none', "
+                f"got {self.foot_anti_slip_mode!r}"
+            )
         if self.substeps < 1:
             raise ValueError(f"substeps must be >= 1, got {self.substeps}")
         if self.terrain_margin < 0.0:
@@ -261,6 +325,60 @@ class FraxSceneConfig:
             raise ValueError(
                 f"terrain_points_per_body must be >= 0, got {self.terrain_points_per_body}"
             )
+        if self.sole_edge_rows < 1 or self.sole_edge_max_points_per_foot < 4:
+            raise ValueError("sole_edge_rows must be >= 1 and sole_edge_max_points_per_foot >= 4")
+        if self.sole_edge_radius < 0.0 or self.sole_normal_weight < 0.0:
+            raise ValueError("sole_edge_radius and sole_normal_weight must be >= 0")
+        if self.terrain_no_slip_weight < 0.0 or self.terrain_plant_weight < 0.0:
+            raise ValueError("terrain_no_slip_weight and terrain_plant_weight must be >= 0")
+        if self.arm_rotation_weight < 0.0:
+            raise ValueError("arm_rotation_weight must be >= 0")
+        if self.object_convex_max_parts < 1 or self.object_convex_max_planes < 6:
+            raise ValueError(
+                "object_convex_max_parts must be >= 1 and object_convex_max_planes >= 6"
+            )
+        if self.object_convex_contact_tolerance < 0.0:
+            raise ValueError("object_convex_contact_tolerance must be >= 0")
+        if self.head_clearance_slices < 1 or self.head_clearance_points_per_slice < 3:
+            raise ValueError("head_clearance_slices >= 1 and head_clearance_points_per_slice >= 3")
+        if self.smoother_vel_weight < 0.0 or self.smoother_acc_weight < 0.0:
+            raise ValueError("smoother_vel_weight and smoother_acc_weight must be >= 0")
+        if self.smoother_chunk_frames < 8 or self.smoother_window_bucket < 1:
+            raise ValueError("smoother_chunk_frames >= 8 and smoother_window_bucket >= 1")
+        if self.max_sdf_pmap_bytes < 1:
+            raise ValueError("max_sdf_pmap_bytes must be >= 1")
+
+    @classmethod
+    def from_profile(
+        cls,
+        profile: Literal["legacy", "emr"] = "legacy",
+        **overrides: Any,
+    ) -> FraxSceneConfig:
+        """Build a :class:`FraxSceneConfig` from a named profile with explicit overrides."""
+        prof = str(profile).strip().lower()
+        if prof == "legacy":
+            base: dict[str, Any] = {"profile": "legacy"}
+        elif prof == "emr":
+            base = {
+                "profile": "emr",
+                "sole_edge_points": True,
+                "sole_normal_weight": 0.5,
+                "foot_anti_slip_mode": "no_slip",
+                "arm_rotations": True,
+                "object_cavity_fill": True,
+                "object_convex_parts": True,
+                "head_clearance": True,
+                "post_smoother": True,
+                "object_feedback": True,
+            }
+        else:
+            raise ValueError(f"unknown FRAX scene profile: {profile!r}")
+        known = {f.name for f in fields(cls)}
+        unknown = sorted(set(overrides) - known)
+        if unknown:
+            raise ValueError(f"unknown FRAX scene option(s): {', '.join(unknown)}")
+        base.update(overrides)
+        return cls(**base)
 
     def with_overrides(self, **overrides: Any) -> FraxSceneConfig:
         """Return a copy with ``overrides`` applied (unknown keys rejected)."""
@@ -472,11 +590,13 @@ def _compiled_object_dist_kernel(
     sample: Any,
     pos: Any,
     rot: Any,
+    *,
+    kind: str = "sdf",
 ) -> Any:
     """Single-object distance kernel shared by spheres and hand points (single-flight LRU)."""
     args = (ref, sample, pos, rot)
     leaves, tree = jax.tree.flatten(args)
-    key = (tree, tuple((x.shape, x.dtype) for x in leaves))
+    key = (kind, tree, tuple((x.shape, x.dtype) for x in leaves))
     while True:
         with _CACHE_LOCK:
             fn = _OBJECT_GAP_CACHE.get(key)
@@ -490,10 +610,11 @@ def _compiled_object_dist_kernel(
                 break
         waiter.wait()
     try:
+        row_fn = convex_parts_distance_rows if kind == "parts" else object_distance_rows
         jitted = jax.jit(
-            lambda r, pts, p, rot_m: jax.vmap(
-                lambda pt, pi, ri: object_distance_rows(r, pt, pi, ri)[0]
-            )(pts, p, rot_m)
+            lambda r, pts, p, rot_m: jax.vmap(lambda pt, pi, ri: row_fn(r, pt, pi, ri)[0])(
+                pts, p, rot_m
+            )
         )
         compiled = jitted.lower(*args).compile()
         with _CACHE_LOCK:
@@ -518,6 +639,7 @@ def _object_gap_fn(
     radii: NDArray,
     *,
     frame_bucket: int = 64,
+    parts_refs: list[dict | None] | None = None,
 ) -> Callable[..., NDArray]:
     """``gap(centres, points=None)``: ``d - r`` (m) of every sphere and ``d`` of every point.
 
@@ -525,9 +647,11 @@ def _object_gap_fn(
     world hand surface points; ``pos`` (T, K, 3) and ``rot`` (T, K, 3, 3) are the object poses
     of those frames.  Negative means penetration.  The columns, per object the spheres then the
     points, ``(T, K * (S + P))``, are the pairs the guards compare one by one; the per-frame
-    minimum is for reporting.
+    minimum is for reporting.  When ``parts_refs[k]`` is not ``None``, object ``k`` is evaluated
+    against its plane-reduced convex-parts decomposition instead of the SDF grid.
     """
     refs = [s.as_ref() for s in sdfs]
+    p_refs = list(parts_refs) if parts_refs is not None else [None] * len(refs)
     pos_arr = np.asarray(pos, dtype=np.float64)
     rot_arr = np.asarray(rot, dtype=np.float64)
     radii_arr = np.asarray(radii, dtype=np.float64)
@@ -557,8 +681,17 @@ def _object_gap_fn(
         pts_pad = jnp.asarray(_pad_axis0(combined, padded_len), dtype=jnp.float64)
         parts = []
         for k, ref in enumerate(refs):
-            fn = _compiled_object_dist_kernel(ref, pts_pad, pos_per_obj[k], rot_per_obj[k])
-            dist = np.asarray(fn(ref, pts_pad, pos_per_obj[k], rot_per_obj[k]))[:T].copy()
+            pr = p_refs[k]
+            if pr is not None:
+                fn = _compiled_object_dist_kernel(
+                    pr, pts_pad, pos_per_obj[k], rot_per_obj[k], kind="parts"
+                )
+                dist = np.asarray(fn(pr, pts_pad, pos_per_obj[k], rot_per_obj[k]))[:T].copy()
+            else:
+                fn = _compiled_object_dist_kernel(
+                    ref, pts_pad, pos_per_obj[k], rot_per_obj[k], kind="sdf"
+                )
+                dist = np.asarray(fn(ref, pts_pad, pos_per_obj[k], rot_per_obj[k]))[:T].copy()
             if n_s > 0:
                 dist[:, :n_s] -= radii_arr
             parts.append(dist)
@@ -766,8 +899,10 @@ class _SceneSolver:
     points_fn: Callable[[Any], Any]
     floor_fn: Callable[[Any], Any] | None
     sphere_fn: Callable[[Any], Any] | None = None  # all collision spheres, (T, S, 3)
-    hand_points_fn: Callable[[Any], Any] | None = None  # object hand surface points, (T, H, 3)
-    terrain_hand_points_fn: Callable[[Any], Any] | None = None  # terrain hand points, (T, Ht, 3)
+    hand_points_fn: Callable[[Any], Any] | None = None  # object hand/head surface points, (T, H, 3)
+    terrain_hand_points_fn: Callable[[Any], Any] | None = None  # terrain hand/head points
+    sole_points_fn: Callable[[Any], Any] | None = None  # dense stair-edge sole points
+    tasks: tuple[str, ...] = ()
     compiled: OrderedDict[tuple, Any] = field(default_factory=OrderedDict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -815,7 +950,17 @@ def _build_scene_solver(
     hand_sphere_joints: tuple[int, ...] = (),
     terrain_hand_joints: list[int] | None = None,
     terrain_hand_offsets: NDArray | None = None,
+    sole_point_joints: list[int] | None = None,
+    sole_point_offsets: NDArray | None = None,
+    sole_normal_joints: list[int] | None = None,
+    sole_normal_local_ups: NDArray | None = None,
+    has_no_slip: bool = False,
+    no_slip_feet_support: tuple[tuple[NDArray, NDArray], ...] = (),
+    arm_joints: list[int] | None = None,
+    object_modes: tuple[str, ...] = (),
 ) -> _SceneSolver:
+    if has_stick and has_no_slip:
+        raise ValueError("FootStickConstraint and NoSlipTask are mutually exclusive")
     robot = model.robot
     gain = float(fps)
     dt = 1.0 / gain
@@ -839,6 +984,56 @@ def _build_scene_solver(
             w_key="w_root",
         ),
     ]
+    task_names = ["points", "root_rot"]
+    sole_normal_joints = list(sole_normal_joints or [])
+    if (
+        has_terrain
+        and scene_config.sole_normal_weight > 0.0
+        and sole_normal_joints
+        and sole_normal_local_ups is not None
+    ):
+        tasks.append(
+            SoleTerrainNormalTask(
+                robot,
+                sole_normal_joints,
+                sole_normal_local_ups,
+                gain=gain,
+                weight=float(scene_config.sole_normal_weight),
+            )
+        )
+        task_names.append("sole_normal")
+    if has_no_slip and no_slip_feet_support:
+        tasks.append(
+            make_no_slip_task(
+                robot,
+                no_slip_feet_support,
+                weight=float(scene_config.terrain_no_slip_weight),
+                plant_weight=float(scene_config.terrain_plant_weight),
+                gain_plant=gain,
+                floor_z=(
+                    float(scene_config.terrain_margin)
+                    if has_terrain
+                    else float(frax_config.floor_margin)
+                ),
+                terrain_key="terrain" if has_terrain else None,
+            )
+        )
+        task_names.append("no_slip")
+    arm_joints = list(arm_joints or [])
+    if arm_joints and scene_config.arm_rotation_weight > 0.0:
+        tasks.append(
+            _WeightedFrameTask(
+                robot,
+                arm_joints,
+                gain=gain,
+                offsets=np.tile(np.eye(4), (len(arm_joints), 1, 1)),
+                pos_key=None,
+                rot_key="arm_rmat",
+                w_key="w_arm",
+            )
+        )
+        task_names.append("arm_rot")
+
     lower, upper = _actuated_limits(model, frax_config)
     v_max = None
     if frax_config.velocity_limits:
@@ -858,16 +1053,29 @@ def _build_scene_solver(
     ]
     names = ["joint_limits" + ("" if v_max is None else "+velocity")]
     terrain_hand_joints = list(terrain_hand_joints or [])
+    sole_point_joints = list(sole_point_joints or [])
     if has_terrain and model.has_collision and model.floor_sphere_idxs:
-        terrain_hand_kwargs: dict[str, Any] = {}
+        terrain_extra_kwargs: dict[str, Any] = {}
         if terrain_hand_joints:
-            terrain_hand_kwargs = {
-                "point_joints": terrain_hand_joints,
-                "point_offsets": terrain_hand_offsets,
-                "point_margin": float(scene_config.terrain_margin)
-                + float(scene_config.terrain_point_margin),
-                "point_max_rows": int(scene_config.terrain_point_rows),
-            }
+            terrain_extra_kwargs.update(
+                {
+                    "point_joints": terrain_hand_joints,
+                    "point_offsets": terrain_hand_offsets,
+                    "point_margin": float(scene_config.terrain_margin)
+                    + float(scene_config.terrain_point_margin),
+                    "point_max_rows": int(scene_config.terrain_point_rows),
+                }
+            )
+        if sole_point_joints:
+            terrain_extra_kwargs.update(
+                {
+                    "sole_point_joints": sole_point_joints,
+                    "sole_point_offsets": sole_point_offsets,
+                    "sole_point_radius": float(scene_config.sole_edge_radius),
+                    "sole_point_margin": float(scene_config.terrain_margin),
+                    "sole_point_max_rows": int(scene_config.sole_edge_rows),
+                }
+            )
         constraints.append(
             TerrainConstraint(
                 robot,
@@ -876,7 +1084,7 @@ def _build_scene_solver(
                 gain=gain,
                 margin=float(scene_config.terrain_margin),
                 window=terrain_window,
-                **terrain_hand_kwargs,
+                **terrain_extra_kwargs,
             )
         )
         names.append("terrain")
@@ -892,6 +1100,7 @@ def _build_scene_solver(
         )
         names.append("floor")
     hand_joints = list(hand_joints or [])
+    modes = object_modes if len(object_modes) == n_objects else ("sdf",) * n_objects
     if n_objects and model.has_collision:
         hand_kwargs: dict[str, Any] = {}
         if hand_joints:
@@ -907,16 +1116,29 @@ def _build_scene_solver(
                 "point_margin": float(scene_config.object_point_margin),
             }
         for k in range(n_objects):
-            constraints.append(
-                ObjectConstraint(
-                    robot,
-                    index=k,
-                    max_rows=int(scene_config.object_rows),
-                    gain=gain,
-                    margin=float(scene_config.object_margin),
-                    **hand_kwargs,
+            if modes[k] == "convex_parts":
+                constraints.append(
+                    ConvexPartObjectConstraint(
+                        robot,
+                        index=k,
+                        max_rows=int(scene_config.object_rows),
+                        gain=gain,
+                        margin=float(scene_config.object_margin),
+                        contact_tolerance=float(scene_config.object_convex_contact_tolerance),
+                        **hand_kwargs,
+                    )
                 )
-            )
+            else:
+                constraints.append(
+                    ObjectConstraint(
+                        robot,
+                        index=k,
+                        max_rows=int(scene_config.object_rows),
+                        gain=gain,
+                        margin=float(scene_config.object_margin),
+                        **hand_kwargs,
+                    )
+                )
         names.append("objects")
     if has_stick:
         constraints.append(
@@ -929,10 +1151,71 @@ def _build_scene_solver(
         )
         names.append("foot_stick")
     if frax_config.self_collision and model.has_self_collision:
-        constraints.append(
-            SelfCollisionConstraint(robot, max_rows=int(frax_config.self_collision_rows), gain=gain)
-        )
-        names.append("self_collision")
+        added_sc = False
+        if frax_config.self_collision_mode == "capsules" and model.proxies is not None:
+            from hhtools.retarget.frax_backend.constraints import (
+                CapsuleSelfCollision,
+                compute_capsule_zero_pose_margins,
+            )
+
+            cap_joints: list[int] = []
+            cap_p0: list[NDArray[np.float64]] = []
+            cap_p1: list[NDArray[np.float64]] = []
+            cap_r: list[float] = []
+            link_cap_ids: dict[str, list[int]] = {}
+            for link, clist in sorted(model.proxies.capsules.items()):
+                frame = model.link_frames.get(link)
+                if frame is None:
+                    continue
+                j_idx, tf_l = frame
+                for cap in clist:
+                    link_cap_ids.setdefault(link, []).append(len(cap_joints))
+                    cap_joints.append(j_idx)
+                    cap_p0.append(tf_l[:3, :3] @ np.asarray(cap.p0, dtype=np.float64) + tf_l[:3, 3])
+                    cap_p1.append(tf_l[:3, :3] @ np.asarray(cap.p1, dtype=np.float64) + tf_l[:3, 3])
+                    cap_r.append(float(cap.radius))
+            pair_idxs = [
+                (ia, ib)
+                for la, lb in model.proxies.capsule_pairs
+                if la in link_cap_ids and lb in link_cap_ids
+                for ia in link_cap_ids[la]
+                for ib in link_cap_ids[lb]
+                if cap_joints[ia] != cap_joints[ib]
+            ]
+            if pair_idxs:
+                sc_margin: Any = float(frax_config.self_collision_margin)
+                if frax_config.self_collision_zero_pose_clearance:
+                    sc_margin = compute_capsule_zero_pose_margins(
+                        robot,
+                        cap_joints,
+                        cap_p0,
+                        cap_p1,
+                        cap_r,
+                        pair_idxs,
+                        margin=float(frax_config.self_collision_margin),
+                    )
+                constraints.append(
+                    CapsuleSelfCollision(
+                        robot,
+                        joint_idx=cap_joints,
+                        p0=cap_p0,
+                        p1=cap_p1,
+                        radius=cap_r,
+                        pairs=pair_idxs,
+                        max_rows=int(frax_config.self_collision_rows),
+                        gain=gain,
+                        margin=sc_margin,
+                    )
+                )
+                names.append("self_collision_capsules")
+                added_sc = True
+        if not added_sc:
+            constraints.append(
+                SelfCollisionConstraint(
+                    robot, max_rows=int(frax_config.self_collision_rows), gain=gain
+                )
+            )
+            names.append("self_collision")
 
     solver = DiffIKSolver(
         robot,
@@ -1010,6 +1293,17 @@ def _build_scene_solver(
 
         terrain_hand_points_fn = jax.jit(jax.vmap(terrain_hand_points))
 
+    sole_points_fn = None
+    if sole_point_joints:
+        spj = np.asarray(sole_point_joints)
+        spo = np.asarray(sole_point_offsets, dtype=float)[:, :3, 3]
+
+        def sole_points(q):
+            tfs = robot.joint_to_world_transforms(q)[spj]
+            return jnp.einsum("pab,pb->pa", tfs[:, :3, :3], spo) + tfs[:, :3, 3]
+
+        sole_points_fn = jax.jit(jax.vmap(sole_points))
+
     return _SceneSolver(
         ik=solver,
         solve=jax.jit(solve),
@@ -1019,6 +1313,8 @@ def _build_scene_solver(
         sphere_fn=sphere_fn,
         hand_points_fn=hand_points_fn,
         terrain_hand_points_fn=terrain_hand_points_fn,
+        sole_points_fn=sole_points_fn,
+        tasks=tuple(task_names),
     )
 
 
@@ -1120,8 +1416,19 @@ class FraxScenePipeline:
         hand_sphere_joints=(),
         terrain_hand_joints=(),
         terrain_hand_offsets=None,
+        sole_point_joints=(),
+        sole_point_offsets=None,
+        sole_normal_joints=(),
+        sole_normal_local_ups=None,
+        has_no_slip=False,
+        no_slip_feet_support=(),
+        arm_joints=(),
+        object_modes=(),
     ) -> _SceneSolver:
         model = self.frax_model
+        ns_key = tuple(
+            (tuple(int(x) for x in j), _offset_key(p)) for j, p in no_slip_feet_support
+        )
         key = (
             model.cache_key,
             self.frax_config,
@@ -1140,6 +1447,14 @@ class FraxScenePipeline:
             tuple(hand_sphere_joints),
             tuple(terrain_hand_joints),
             () if not len(terrain_hand_joints) else _offset_key(terrain_hand_offsets),
+            tuple(sole_point_joints),
+            () if not len(sole_point_joints) else _offset_key(sole_point_offsets),
+            tuple(sole_normal_joints),
+            () if sole_normal_local_ups is None else _offset_key(sole_normal_local_ups),
+            bool(has_no_slip),
+            ns_key,
+            tuple(arm_joints),
+            tuple(object_modes),
         )
         with _CACHE_LOCK:
             solver = _SCENE_SOLVER_CACHE.get(key)
@@ -1164,11 +1479,91 @@ class FraxScenePipeline:
                 hand_sphere_joints=tuple(hand_sphere_joints),
                 terrain_hand_joints=list(terrain_hand_joints),
                 terrain_hand_offsets=terrain_hand_offsets,
+                sole_point_joints=list(sole_point_joints),
+                sole_point_offsets=sole_point_offsets,
+                sole_normal_joints=list(sole_normal_joints),
+                sole_normal_local_ups=sole_normal_local_ups,
+                has_no_slip=bool(has_no_slip),
+                no_slip_feet_support=tuple(no_slip_feet_support),
+                arm_joints=list(arm_joints),
+                object_modes=tuple(object_modes),
             )
             _SCENE_SOLVER_CACHE[key] = solver
             while len(_SCENE_SOLVER_CACHE) > _MAX_CACHED_SCENE_SOLVERS:
                 _SCENE_SOLVER_CACHE.popitem(last=False)
         return solver
+
+    def _scene_arm_rotation_targets(
+        self, motion: Motion, n_frames: int
+    ) -> tuple[list[int], NDArray[np.float64] | None]:
+        """Compute Invariant 4 elbow-plane arm rotations in the scene world frame."""
+        from hhtools.core.math import quaternion as Q
+        from hhtools.retarget.frax_backend.arms import (
+            apply_bone_arm_rotations,
+            resolve_canonical_bone_indices,
+        )
+
+        scaler_cfg = getattr(self.front.scaler, "config", None)
+        if scaler_cfg is None:
+            return [], None
+        joint_offsets = getattr(scaler_cfg, "joint_offsets", None) or {}
+        ik_map = dict(self.robot.preset.ik_map or {})
+        if not joint_offsets or not ik_map:
+            return [], None
+
+        rest_pose = getattr(scaler_cfg, "source_rest_pose", None)
+        if rest_pose is None:
+            q_all = np.asarray(motion.quaternions[:n_frames], dtype=np.float64)
+            ident = np.array([0.0, 0.0, 0.0, 1.0])
+            off = np.minimum(np.abs(q_all - ident).max(), np.abs(q_all + ident).max())
+            if off < _IDENTITY_QUAT_TOL:
+                return [], None
+        arm_motion = apply_bone_arm_rotations(motion, rest_pose=rest_pose)
+        if arm_motion is motion:
+            return [], None
+        bone_names = tuple(motion.hierarchy.bone_names)
+        canon_to_src = resolve_canonical_bone_indices(bone_names)
+        arm_canons = ("left_shoulder", "left_elbow", "right_shoulder", "right_elbow")
+        arm_joints: list[int] = []
+        rmats_per_joint: list[NDArray[np.float64]] = []
+        seen_j: set[int] = set()
+        for canon in arm_canons:
+            src_idx = canon_to_src.get(canon)
+            if src_idx is None:
+                continue
+            src_bone = bone_names[src_idx]
+            entry = ik_map.get(canon)
+            offset_entry = joint_offsets.get(src_bone)
+            if offset_entry is None:
+                offset_entry = joint_offsets.get(canon)
+            if entry is None or offset_entry is None:
+                continue
+            if isinstance(entry, str):
+                link_name = entry
+            elif isinstance(entry, dict):
+                link_name = str(entry.get("r_body") or entry.get("body") or entry.get("link") or "")
+            else:
+                link_name = str(getattr(entry, "r_body", "") or getattr(entry, "body", "") or "")
+            if not link_name or link_name not in self.frax_model.link_frames:
+                continue
+            j_idx, T_jl = self.frax_model.link_frames[link_name]
+            if j_idx in seen_j:
+                continue
+            if isinstance(offset_entry, tuple) and len(offset_entry) >= 2:
+                q_off_arr = np.asarray(offset_entry[1], dtype=np.float64).reshape(4)
+            else:
+                continue
+            q_src = np.asarray(arm_motion.quaternions[:n_frames, src_idx], dtype=np.float64)
+            q_link = Q.normalize(Q.multiply(q_src, np.broadcast_to(q_off_arr, q_src.shape)))
+            R_link = _rotation_matrices(q_link)  # (T, 3, 3)
+            # Frame task tracks joint frame: R_joint = R_link @ R_jl^T
+            R_joint = np.einsum("tij,kj->tik", R_link, T_jl[:3, :3])
+            arm_joints.append(int(j_idx))
+            seen_j.add(int(j_idx))
+            rmats_per_joint.append(R_joint)
+        if not arm_joints:
+            return [], None
+        return arm_joints, np.stack(rmats_per_joint, axis=1)  # (T, A, 3, 3)
 
     def _empty_result(self, motion: Motion) -> RetargetedMotion:
         return RetargetedMotion(
@@ -1275,9 +1670,43 @@ class FraxScenePipeline:
 
         # ---- objects ----
         object_sdfs: list[ObjectSDF] = []
+        object_parts_refs: list[dict | None] = []
+        object_modes: list[str] = []
         object_build_s: list[float] = []
         object_pos = object_rot = None
         if cfg.objects and motion.objects and model.has_collision:
+            # The solver frame of the front half: (p - [0, 0, z_min]) * smpl_scale.
+            shift = np.array([0.0, 0.0, float(st.z_min)])
+            tracks = []
+            for k, ob in enumerate(motion.objects):
+                p = np.asarray(ob.positions, dtype=np.float64)
+                q_obj = np.asarray(ob.quaternions, dtype=np.float64)
+                if len(p) == 0 or len(q_obj) == 0 or len(q_obj) < len(p):
+                    raise ValueError(
+                        f"object {k} ({getattr(ob, 'name', '')!r}) has empty or mismatched "
+                        f"trajectory (positions={len(p)}, quaternions={len(q_obj)}); "
+                        "fix or drop the object track before retargeting"
+                    )
+                if not (np.isfinite(p).all() and np.isfinite(q_obj).all()):
+                    raise ValueError(
+                        f"object {k} ({getattr(ob, 'name', '')!r}) has non-finite positions or "
+                        "quaternions; fix or drop the object track before retargeting"
+                    )
+                idx = np.minimum(np.arange(T), len(p) - 1)
+                tracks.append(((p[idx] - shift) * float(st.smpl_scale), q_obj[idx]))
+            object_pos = np.stack([t[0] for t in tracks], axis=1)  # (T, K, 3)
+            object_rot = np.stack(
+                [_rotation_matrices(t[1]) for t in tracks], axis=1
+            )  # (T, K, 3, 3)
+
+            # Optional source hand points (world) for open-container hand_free_solid carving.
+            src_hand_world: NDArray[np.float64] | None = None
+            if cfg.object_cavity_fill:
+                h_groups = hand_target_groups(points)
+                h_cols = sorted({idx_i for idxs, _ in h_groups.values() for idx_i in idxs})
+                if h_cols:
+                    src_hand_world = np.asarray(targets[:, h_cols, :], dtype=np.float64)
+
             build_start = time.perf_counter()
             pad = object_grid_pad(
                 float(np.max(np.asarray(model.robot.flat_collision_radii))),
@@ -1285,55 +1714,86 @@ class FraxScenePipeline:
             )
             for k, ob in enumerate(motion.objects):
                 tic = time.perf_counter()
+                hand_local = None
+                if cfg.object_cavity_fill and src_hand_world is not None:
+                    # Transform source hand targets into object k's local frame: (p - pos) @ rot.
+                    rel_h = src_hand_world - object_pos[:, k : k + 1, :]
+                    hand_local = np.einsum("tpi,tij->tpj", rel_h, object_rot[:, k]).reshape(-1, 3)
                 sdf = build_object_sdf(
                     ob,
                     st.smpl_scale,
                     dx=float(cfg.object_grid_dx),
                     pad=pad,
                     shape_bucket=int(cfg.object_grid_bucket),
+                    cavity_fill=bool(cfg.object_cavity_fill),
+                    cavity_ratio_threshold=float(cfg.object_cavity_ratio_threshold),
+                    hand_local_points=hand_local,
+                    hand_clearance=float(cfg.object_cavity_hand_clearance),
                 )
                 object_build_s.append(round(time.perf_counter() - tic, 3))
                 object_sdfs.append(sdf)
-                static[f"object_sdf_{k}"] = sdf.as_ref()
+
+                use_parts = False
+                parts_ref = None
+                if cfg.object_convex_parts and (
+                    not sdf.cavity_applied or cfg.object_convex_parts_force_hull
+                ):
+                    decomp = build_object_convex_parts(
+                        ob,
+                        st.smpl_scale,
+                        max_parts=int(cfg.object_convex_max_parts),
+                        max_planes=int(cfg.object_convex_max_planes),
+                        contact_tolerance=float(cfg.object_convex_contact_tolerance),
+                        use_coacd=True,
+                    )
+                    if decomp.source == "coacd" or cfg.object_convex_parts_force_hull:
+                        parts_ref = decomp.as_ref()
+                        static[f"object_parts_{k}"] = parts_ref
+                        use_parts = True
+                if not use_parts:
+                    static[f"object_sdf_{k}"] = sdf.as_ref()
+                object_parts_refs.append(parts_ref)
+                object_modes.append("convex_parts" if use_parts else "sdf")
             _LOG.info(
                 "FRAX object SDFs: %d object(s) in %.2fs",
                 len(object_sdfs),
                 time.perf_counter() - build_start,
             )
-            # The solver frame of the front half: (p - [0, 0, z_min]) * smpl_scale.
-            shift = np.array([0.0, 0.0, float(st.z_min)])
-            tracks = []
-            for k, ob in enumerate(motion.objects):
-                p = np.asarray(ob.positions, dtype=np.float64)
-                q = np.asarray(ob.quaternions, dtype=np.float64)
-                if len(p) == 0 or len(q) == 0 or len(q) < len(p):
-                    raise ValueError(
-                        f"object {k} ({getattr(ob, 'name', '')!r}) has empty or mismatched "
-                        f"trajectory (positions={len(p)}, quaternions={len(q)}); "
-                        "fix or drop the object track before retargeting"
-                    )
-                if not (np.isfinite(p).all() and np.isfinite(q).all()):
-                    raise ValueError(
-                        f"object {k} ({getattr(ob, 'name', '')!r}) has non-finite positions or "
-                        "quaternions; fix or drop the object track before retargeting"
-                    )
-                idx = np.minimum(np.arange(T), len(p) - 1)
-                tracks.append(((p[idx] - shift) * float(st.smpl_scale), q[idx]))
-            object_pos = np.stack([t[0] for t in tracks], axis=1)  # (T, K, 3)
-            object_rot = np.stack(
-                [_rotation_matrices(t[1]) for t in tracks], axis=1
-            )  # (T, K, 3, 3)
+
+        max_pmap_devices, object_sdf_bytes = max_pmap_devices_for_sdfs(
+            object_sdfs, max_total_bytes=int(cfg.max_sdf_pmap_bytes)
+        )
+
+        # ---- optional multi-slice head clearance points ----
+        head_pts: list[RobotMpcPoint] = []
+        if cfg.head_clearance and model.has_collision:
+            ik_head = (self.robot.preset.ik_map or {}).get("head")
+            head_links = (ik_head,) if isinstance(ik_head, str) and ik_head else ()
+            head_pts = head_clearance_points(
+                scene.model,
+                head_links=head_links,
+                n_slices=int(cfg.head_clearance_slices),
+                points_per_slice=int(cfg.head_clearance_points_per_slice),
+            )
 
         hand_joints: list[int] = []
         hand_offsets = np.zeros((0, 4, 4))
         hand_sphere_joints: tuple[int, ...] = ()
         object_contact: dict[str, dict] | None = None
         if object_sdfs:
+            obj_surface_pts: list[RobotMpcPoint] = []
+            hand_only_pts: list[RobotMpcPoint] = []
             if cfg.object_hand_points:
-                hand_points = hand_surface_points(scene.model, int(cfg.object_points_per_body))
-                if hand_points:
-                    hand_joints, hand_offsets = self._frames_for(scene, hand_points)
-                    hand_sphere_joints = hand_body_joints(hand_points, hand_joints)
+                hand_only_pts = hand_surface_points(scene.model, int(cfg.object_points_per_body))
+                obj_surface_pts.extend(hand_only_pts)
+            if head_pts:
+                obj_surface_pts.extend(head_pts)
+            if obj_surface_pts:
+                hand_joints, hand_offsets = self._frames_for(scene, obj_surface_pts)
+                if hand_only_pts:
+                    hand_sphere_joints = hand_body_joints(
+                        hand_only_pts, hand_joints[: len(hand_only_pts)]
+                    )
             if cfg.object_contact_targets:
                 targets, object_contact = project_hand_targets(
                     targets,
@@ -1352,16 +1812,42 @@ class FraxScenePipeline:
 
         terrain_hand_joints: list[int] = []
         terrain_hand_offsets = np.zeros((0, 4, 4))
-        if (
-            grid is not None
-            and cfg.terrain_hand_points
-            and int(cfg.terrain_points_per_body) > 0
-            and model.has_collision
-            and model.floor_sphere_idxs
-        ):
-            t_hand_pts = hand_surface_points(scene.model, int(cfg.terrain_points_per_body))
-            if t_hand_pts:
-                terrain_hand_joints, terrain_hand_offsets = self._frames_for(scene, t_hand_pts)
+        if grid is not None and model.has_collision and model.floor_sphere_idxs:
+            t_surf_pts: list[RobotMpcPoint] = []
+            if cfg.terrain_hand_points and int(cfg.terrain_points_per_body) > 0:
+                t_surf_pts.extend(
+                    hand_surface_points(scene.model, int(cfg.terrain_points_per_body))
+                )
+            if head_pts:
+                t_surf_pts.extend(head_pts)
+            if t_surf_pts:
+                terrain_hand_joints, terrain_hand_offsets = self._frames_for(scene, t_surf_pts)
+
+        # ---- dense stair-edge sole points ----
+        left, right = resolve_foot_mpc_points(points, P)
+        foot_pts_resolved = [pt for pt in (left, right) if pt]
+        foot_idx = [next(i for i, p in enumerate(points) if p is pt) for pt in foot_pts_resolved]
+        sole_point_joints: list[int] = []
+        sole_point_offsets = np.zeros((0, 4, 4))
+        sole_pts_by_body: dict[str, tuple[list[int], NDArray[np.float64]]] = {}
+        if grid is not None and cfg.sole_edge_points and model.has_collision and foot_pts_resolved:
+            foot_bodies = [pt.body_name for pt in foot_pts_resolved]
+            sole_mpc_pts = foot_sole_edge_points(
+                scene.model,
+                foot_bodies,
+                max_spacing=min(float(grid.dx), 0.025),
+                radius=float(cfg.sole_edge_radius),
+                max_points_per_foot=int(cfg.sole_edge_max_points_per_foot),
+            )
+            if sole_mpc_pts:
+                sole_point_joints, sole_point_offsets = self._frames_for(scene, sole_mpc_pts)
+                for bname in dict.fromkeys(foot_bodies):
+                    sel = [i for i, pt in enumerate(sole_mpc_pts) if pt.body_name == bname]
+                    if sel:
+                        sole_pts_by_body[bname] = (
+                            [sole_point_joints[i] for i in sel],
+                            sole_point_offsets[sel, :3, 3],
+                        )
 
         # ---- per-frame reference data ----
         frames: dict[str, NDArray] = {
@@ -1383,21 +1869,86 @@ class FraxScenePipeline:
             frames["object_pos"] = object_pos
             frames["object_rot"] = object_rot
 
-        left, right = resolve_foot_mpc_points(points, P)
-        foot_idx = [next(i for i, p in enumerate(points) if p is pt) for pt in (left, right) if pt]
-        has_stick = bool(cfg.foot_sticking and foot_idx)
-        stick_frames = 0
-        if has_stick:
-            # Planted: the pinned point's own target barely moved (physical XY speed, scaled
-            # to 30 Hz reference so 60/90/120 fps captures behave identically to 30 fps).
-            planted, frames["foot_speed_cap"] = _foot_sticking_schedule(
+        # ---- foot anti-slip (strictly mutually exclusive: stick vs no_slip vs none) ----
+        planted = np.zeros((T, len(foot_idx)), dtype=bool)
+        speed_cap_arr = None
+        if foot_idx:
+            planted, speed_cap_arr = _foot_sticking_schedule(
                 targets[:, foot_idx, :2],
                 fps,
                 velocity_threshold=float(cfg.foot_sticking_velocity_threshold),
                 tolerance=float(cfg.foot_sticking_tolerance),
                 substeps=int(cfg.substeps),
             )
-            stick_frames = int(planted.any(axis=1).sum())
+        anti_slip_mode = cfg.foot_anti_slip_mode
+        has_stick = bool(anti_slip_mode == "stick" and cfg.foot_sticking and foot_idx)
+        has_no_slip = bool(anti_slip_mode == "no_slip" and foot_idx)
+        stick_frames = int(planted.any(axis=1).sum()) if (has_stick or has_no_slip) else 0
+        no_slip_feet_support: list[tuple[NDArray, NDArray]] = []
+        if has_stick and speed_cap_arr is not None:
+            frames["foot_speed_cap"] = speed_cap_arr
+        elif has_no_slip:
+            # Sample sole-bottom points at radius=0.0 so NoSlip clearance z - H(x,y) is exact
+            # with zero sole_edge_radius / ankle-height offset bias on both terrain and flat floor.
+            ns_foot_bodies = [pt.body_name for pt in foot_pts_resolved]
+            ns_spacing = min(float(grid.dx), 0.04) if grid is not None else 0.04
+            ns_mpc_pts = foot_sole_edge_points(
+                scene.model,
+                ns_foot_bodies,
+                max_spacing=ns_spacing,
+                radius=0.0,
+                max_points_per_foot=12,
+            )
+            ns_by_body: dict[str, tuple[list[int], NDArray[np.float64]]] = {}
+            if ns_mpc_pts:
+                ns_j, ns_off = self._frames_for(scene, ns_mpc_pts)
+                for bname in dict.fromkeys(ns_foot_bodies):
+                    sel = [i for i, pt in enumerate(ns_mpc_pts) if pt.body_name == bname]
+                    if sel:
+                        ns_by_body[bname] = (
+                            [ns_j[i] for i in sel],
+                            ns_off[sel, :3, 3],
+                        )
+            for fi, pt in zip(foot_idx, foot_pts_resolved, strict=True):
+                if pt.body_name in ns_by_body:
+                    sj_list, sp_arr = ns_by_body[pt.body_name]
+                    no_slip_feet_support.append(
+                        (np.asarray(sj_list, dtype=np.int64), np.asarray(sp_arr, dtype=np.float64))
+                    )
+                else:
+                    no_slip_feet_support.append(
+                        (
+                            np.asarray([point_joints[fi]], dtype=np.int64),
+                            np.asarray(point_offsets[fi, :3, 3], dtype=np.float64)[None, :],
+                        )
+                    )
+            cw = contact_weights(planted, fps=fps)
+            frames["contact_w"] = cw
+            frames["plant_w"] = cw
+
+        # ---- stance sole-normal terrain alignment task ----
+        sole_normal_joints: list[int] = []
+        sole_normal_local_ups: NDArray[np.float64] | None = None
+        if grid is not None and cfg.sole_normal_weight > 0.0 and foot_idx:
+            sole_normal_joints = [point_joints[i] for i in foot_idx]
+            q_def = jnp.asarray(model.robot.default_configuration, dtype=jnp.float64)
+            tfs_def = np.asarray(model.robot.joint_to_world_transforms(q_def))
+            world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            sole_normal_local_ups = np.stack(
+                [tfs_def[j, :3, :3].T @ world_up for j in sole_normal_joints], axis=0
+            )
+            frames["sole_target_normal"] = terrain_support_normal_at(grid, targets[:, foot_idx, :2])
+            frames["sole_normal_w"] = contact_weights(planted, fps=fps)
+
+        # ---- optional scene arm rotations consuming arms.py ----
+        arm_joints: list[int] = []
+        if cfg.arm_rotations and cfg.arm_rotation_weight > 0.0:
+            arm_joints, arm_rmat = self._scene_arm_rotation_targets(motion, T)
+            if arm_joints and arm_rmat is not None:
+                frames["arm_rmat"] = arm_rmat
+                frames["w_arm"] = np.full(
+                    (T, len(arm_joints)), float(cfg.arm_rotation_weight), dtype=np.float64
+                )
 
         bucket = max(1, int(self.frax_config.frame_bucket))
         padded_len = max(bucket, -(-T // bucket) * bucket)
@@ -1422,6 +1973,14 @@ class FraxScenePipeline:
             hand_sphere_joints,
             terrain_hand_joints,
             terrain_hand_offsets,
+            sole_point_joints,
+            sole_point_offsets,
+            sole_normal_joints,
+            sole_normal_local_ups,
+            has_no_slip,
+            tuple(no_slip_feet_support),
+            arm_joints,
+            tuple(object_modes),
         )
         q0 = self._initial_q(
             points,
@@ -1466,21 +2025,35 @@ class FraxScenePipeline:
             return np.asarray(solver.floor_fn(jnp.asarray(model.frax_q_from_joint_q(jq))))
 
         def terrain_gaps(jq: NDArray) -> NDArray:
-            """Signed gap of every (frame, sphere/hand-point) to the terrain."""
+            """Signed gap of every (frame, sphere/hand-point/sole-edge-point) to the terrain."""
             q_frax = jnp.asarray(model.frax_q_from_joint_q(jq))
-            s_gap = _terrain_distance(grid, np.asarray(solver.floor_fn(q_frax)), window) - radii
-            if solver.terrain_hand_points_fn is None:
-                return s_gap
-            h_gap = _terrain_distance(
-                grid, np.asarray(solver.terrain_hand_points_fn(q_frax)), window
-            )
-            return np.concatenate([s_gap, h_gap], axis=1)
+            gap_parts = [
+                _terrain_distance(grid, np.asarray(solver.floor_fn(q_frax)), window) - radii
+            ]
+            if solver.terrain_hand_points_fn is not None:
+                gap_parts.append(
+                    _terrain_distance(
+                        grid, np.asarray(solver.terrain_hand_points_fn(q_frax)), window
+                    )
+                )
+            if solver.sole_points_fn is not None:
+                gap_parts.append(
+                    _terrain_distance(grid, np.asarray(solver.sole_points_fn(q_frax)), window)
+                    - float(cfg.sole_edge_radius)
+                )
+            return gap_parts[0] if len(gap_parts) == 1 else np.concatenate(gap_parts, axis=1)
 
         object_gaps = None
         object_gap_per_frame = None
         if object_sdfs:
             all_radii = np.asarray(model.robot.flat_collision_radii)
-            object_gap = _object_gap_fn(object_sdfs, object_pos, object_rot, all_radii)
+            object_gap = _object_gap_fn(
+                object_sdfs,
+                object_pos,
+                object_rot,
+                all_radii,
+                parts_refs=object_parts_refs,
+            )
 
             def object_gaps(jq: NDArray) -> NDArray:
                 """Signed gap of every (frame, object, sphere), ``(T, K * S)``."""
@@ -1502,22 +2075,97 @@ class FraxScenePipeline:
                 parts.append(object_gaps(jq))
             return np.concatenate(parts, axis=1)
 
-        pre_edit = joint_q
-        joint_q = apply_upper_body_roll_narrowing_post_ik(
-            joint_q, dof_names, self.robot.preset, root_coord_count=7, robot_model=self.robot
-        )
-        # The narrowing edits shoulder joints without regard to their limits.
-        joint_q[:, 7:] = np.clip(joint_q[:, 7:], dof_lo, dof_hi)
         limited_frames = 0
-        if terrain_spheres or object_gap_per_frame is not None:
-            # The edit must not create or deepen a penetration the solve had avoided.
-            joint_q, limited_frames = _limit_edit_by_terrain(pre_edit, joint_q, guard_gaps, fps)
-            if limited_frames:
-                _LOG.info(
-                    "FRAX shoulder edit limited in %d of %d frames (terrain/object penetration)",
-                    limited_frames,
-                    T,
+        if cfg.profile == "legacy":
+            pre_edit = joint_q
+            joint_q = apply_upper_body_roll_narrowing_post_ik(
+                joint_q, dof_names, self.robot.preset, root_coord_count=7, robot_model=self.robot
+            )
+            # The narrowing edits shoulder joints without regard to their limits.
+            joint_q[:, 7:] = np.clip(joint_q[:, 7:], dof_lo, dof_hi)
+            if terrain_spheres or object_gap_per_frame is not None:
+                # The edit must not create or deepen a penetration the solve had avoided.
+                joint_q, limited_frames = _limit_edit_by_terrain(pre_edit, joint_q, guard_gaps, fps)
+                if limited_frames:
+                    _LOG.info(
+                        "FRAX shoulder edit limited in %d of %d frames (terrain/object)",
+                        limited_frames,
+                        T,
+                    )
+
+        # ---- Phase 3 banded Cholesky Gauss-Newton smoother + gated CBF projection ----
+        smoother_meta: dict[str, Any] | None = None
+        if cfg.post_smoother and T > 2:
+            pre_sm = joint_q.copy()
+            track_w = np.where(planted.any(axis=1), 2.0, 1.0) if foot_idx else np.ones(T)
+            q_sm, sm_chunks, sm_gn = smooth_trajectory_banded(
+                pre_sm,
+                fps,
+                vel_weight=float(cfg.smoother_vel_weight),
+                acc_weight=float(cfg.smoother_acc_weight),
+                track_weights=track_w,
+                dof_lower=dof_lo,
+                dof_upper=dof_hi,
+                chunk_frames=int(cfg.smoother_chunk_frames),
+                overlap_frames=int(cfg.smoother_overlap_frames),
+            )
+            has_guard = bool(
+                terrain_spheres or flat_floor_spheres or object_gap_per_frame is not None
+            )
+            if has_guard:
+                project_cb = None
+                if cfg.smoother_cbf_project:
+
+                    def _project_win(
+                        q_win: NDArray, a: int, b: int, win_padded_len: int
+                    ) -> NDArray:
+                        win_frames = {k: v[a:b] for k, v in frames.items()}
+                        win_pad = _pad_frames(win_frames, win_padded_len)
+                        if has_stick:
+                            win_pad["foot_speed_cap"][b - a :] = _FREE_FOOT_SPEED
+                        q0_w = model.frax_q_from_joint_q(q_win[:1])[0]
+                        fn_w, _ = solver.compiled_for(win_pad, static, q0_w)
+                        q_w_all, *_ = fn_w(win_pad, static, q0_w)
+                        q_w_np = np.asarray(jax.block_until_ready(q_w_all))[: b - a]
+                        q_w_out = model.joint_q_from_frax_q(q_w_np)
+                        q_w_out[:, 7:] = np.clip(q_w_out[:, 7:], dof_lo, dof_hi).astype(np.float32)
+                        return q_w_out
+
+                    project_cb = _project_win
+
+                sm_res = gate_and_project_violated_windows(
+                    pre_sm,
+                    q_sm,
+                    guard_gaps,
+                    project_cb,
+                    window_bucket=int(cfg.smoother_window_bucket),
+                    chunks=sm_chunks,
+                    gn_iters=sm_gn,
                 )
+                joint_q = sm_res.joint_q
+                smoother_meta = {
+                    "applied": sm_res.applied,
+                    "chunks": sm_res.chunks,
+                    "gn_iters": sm_res.gn_iters,
+                    "violated_frames_before": sm_res.violated_frames_before,
+                    "projected_windows": sm_res.projected_windows,
+                    "projected_frames": sm_res.projected_frames,
+                    "violated_frames_after": sm_res.violated_frames_after,
+                    "window_buckets_used": list(sm_res.window_buckets_used),
+                }
+            else:
+                joint_q = q_sm
+                smoother_meta = {
+                    "applied": True,
+                    "chunks": sm_chunks,
+                    "gn_iters": sm_gn,
+                    "violated_frames_before": 0,
+                    "projected_windows": 0,
+                    "projected_frames": 0,
+                    "violated_frames_after": 0,
+                    "window_buckets_used": [],
+                }
+
         q_out = jnp.asarray(model.frax_q_from_joint_q(joint_q))
 
         floor_offset = 0.0
@@ -1533,6 +2181,13 @@ class FraxScenePipeline:
                     grid.vertical_clearance(th_pts, np.full(th_pts.shape[:-1], th_margin)).min()
                 )
                 drop = min(drop, th_drop)
+            if solver.sole_points_fn is not None:
+                sp_pts = np.asarray(solver.sole_points_fn(q_out))
+                sp_rad = float(cfg.sole_edge_radius) + margin
+                sp_drop = float(
+                    grid.vertical_clearance(sp_pts, np.full(sp_pts.shape[:-1], sp_rad)).min()
+                )
+                drop = min(drop, sp_drop)
             floor_offset = _terrain_snap_offset(drop)
             if object_gap_per_frame is not None:
                 floor_offset, reduced = _limit_root_shift(
@@ -1559,6 +2214,15 @@ class FraxScenePipeline:
                     window,
                 )
                 signed_min_gap = min(signed_min_gap, th_gap)
+            if solver.sole_points_fn is not None:
+                sp_gap = _returned_min_gap(
+                    grid,
+                    solver.sole_points_fn(q_out),
+                    np.full(len(sole_point_joints), float(cfg.sole_edge_radius), dtype=np.float64),
+                    floor_offset,
+                    window,
+                )
+                signed_min_gap = min(signed_min_gap, sp_gap)
         clip_floor_snap = 0.0
         clip_floor_snap_applied = False
         if terrain is None and self.front.cfg.clip_floor_snap:
@@ -1588,6 +2252,63 @@ class FraxScenePipeline:
         object_min_gap = float("nan")
         if object_gap_per_frame is not None:
             object_min_gap = float(object_gap_per_frame(joint_q).min())
+
+        # ---- Phase 3 optional rigid grasp object feedback + rest_hold ----
+        object_feedback_meta: dict[str, Any] | None = None
+        if (
+            cfg.object_feedback
+            and object_sdfs
+            and object_pos is not None
+            and object_rot is not None
+        ):
+            h_groups = hand_target_groups(points)
+            h_ref_indices = [ref_i for _, ref_i in sorted(h_groups.values())]
+            if h_ref_indices:
+                q_final_frax = jnp.asarray(model.frax_q_from_joint_q(joint_q))
+                h_j_ids = [point_joints[i] for i in h_ref_indices]
+                h_off_t = np.asarray(
+                    [point_offsets[i, :3, 3] for i in h_ref_indices], dtype=np.float64
+                )
+                tfs_h_all = np.asarray(
+                    jax.vmap(model.robot.joint_to_world_transforms)(q_final_frax)
+                )[:, h_j_ids]  # (T, H, 4, 4)
+                h_rot = tfs_h_all[:, :, :3, :3]
+                h_pos = np.einsum("thij,hj->thi", h_rot, h_off_t) + tfs_h_all[:, :, :3, 3]
+                H_cnt = len(h_ref_indices)
+                K_cnt = len(object_sdfs)
+                grasp_mask = np.zeros((T, H_cnt, K_cnt), dtype=bool)
+                for hi in range(H_cnt):
+                    for ko, sdf_o in enumerate(object_sdfs):
+                        loc_h = np.einsum(
+                            "tji,tj->ti",
+                            object_rot[:, ko],
+                            h_pos[:, hi] - object_pos[:, ko],
+                        )
+                        d_h = sdf_o.signed_distance(loc_h)
+                        grasp_mask[:, hi, ko] = contact_mask(
+                            d_h,
+                            enter=float(cfg.object_contact_distance),
+                            leave=float(cfg.object_contact_release),
+                            min_frames=int(cfg.object_contact_min_frames),
+                        )
+                fb_res = refine_grasped_object_poses(
+                    object_pos,
+                    object_rot,
+                    h_pos,
+                    h_rot,
+                    grasp_mask,
+                    fps,
+                    config=ObjectFeedbackConfig(
+                        rest_hold=bool(cfg.object_feedback_rest_hold),
+                        max_pos_correction_m=float(cfg.object_feedback_max_pos_m),
+                        max_rot_correction_rad=float(cfg.object_feedback_max_rot_rad),
+                    ),
+                )
+                object_feedback_meta = fb_res.to_meta_dict(
+                    object_names=[
+                        str(getattr(ob, "name", f"obj_{i}")) for i, ob in enumerate(motion.objects)
+                    ]
+                )
 
         robot_pts = np.array(solver.points_fn(q_out))
         robot_pts[..., 2] -= floor_offset  # the snaps only translate the root vertically
@@ -1631,15 +2352,26 @@ class FraxScenePipeline:
             "execution_provenance": self.execution_provenance(),
             "frax": {
                 "frax_version": _frax_version(),
+                "profile": cfg.profile,
                 "regularization": self.frax_config.regularization,
                 "constraints": list(solver.constraints),
+                "tasks": list(solver.tasks),
+                "anti_slip_mode": anti_slip_mode,
                 "collision_source": model.collision_source,
                 "collision_spheres": model.num_collision_spheres,
                 "floor_spheres": len(model.floor_sphere_idxs),
                 "sole_spheres": len(model.sole_sphere_idxs),
+                "sole_edge_points": len(sole_point_joints),
+                "sole_normal_weight": float(cfg.sole_normal_weight) if sole_normal_joints else 0.0,
+                "arm_rotations_links": len(arm_joints),
+                "head_clearance_points": len(head_pts),
                 "self_collision_pairs": model.num_self_collision_pairs,
                 "substeps": cfg.substeps,
                 "objects": len(object_sdfs),
+                "object_modes": list(object_modes),
+                "object_cavity_applied": [bool(s.cavity_applied) for s in object_sdfs],
+                "object_sdf_bytes": int(object_sdf_bytes),
+                "max_pmap_devices": int(max_pmap_devices),
                 "object_rows": int(cfg.object_rows) if object_sdfs else 0,
                 "object_sdf_shapes": [tuple(s.values.shape) for s in object_sdfs],
                 "object_sdf_build_s": object_build_s,
@@ -1659,6 +2391,10 @@ class FraxScenePipeline:
                 "foot_target_projection": st.foot_target_projection,
             },
         }
+        if smoother_meta is not None:
+            meta["frax"]["smoother"] = smoother_meta
+        if object_feedback_meta is not None:
+            meta["object_feedback"] = object_feedback_meta
         if grid is not None:
             meta["frax"]["terrain_hand_points"] = len(terrain_hand_joints)
         if object_sdfs:
