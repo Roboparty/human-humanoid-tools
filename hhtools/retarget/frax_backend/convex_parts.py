@@ -58,7 +58,7 @@ __all__ = [
     "reduce_convex_hull_planes",
 ]
 
-CONVEX_PARTS_SCHEMA_VERSION = 5
+CONVEX_PARTS_SCHEMA_VERSION = 6
 DEFAULT_MAX_PARTS = 16
 DEFAULT_MAX_PLANES = 32
 MAX_PLANES_PER_PART = 32
@@ -428,7 +428,7 @@ def mark_internal_seam_planes(
     part_vertices: Sequence[NDArray[np.float64]],
     *,
     seam_probe_m: float = 0.002,
-    plane_tol_m: float = 1e-4,
+    plane_tol_m: float = 1e-5,
 ) -> tuple[tuple[ConvexPart, ...], int]:
     """Identify fully-covered internal cut-seam planes between adjacent convex parts.
 
@@ -624,30 +624,41 @@ def _eval_parts_distance_numpy(
             n_other = len(other_ms)
             los = np.full((n_other, 7, in_k.size, nk.shape[0]), np.inf, dtype=np.float64)
             his = np.full((n_other, 7, in_k.size, nk.shape[0]), -np.inf, dtype=np.float64)
+            # Reduce over neighbor planes q sequentially so NumPy allocates ZERO (Nk, P, P)
+            # residual buffers (only (Nk, P) per active plane, skipping padded dummy planes).
             for m_i, m in enumerate(other_ms):
                 nm = normals[m]
-                r_face_km = np.einsum("npi,qi->npq", x_face_k, nm) - offsets[m][None, None, :]
-                g_km = nk @ nm.T  # (P, P)
-                pos_g = g_km[None, :, :] > 1e-12
-                neg_g = g_km[None, :, :] < -1e-12
-                safe_g = np.where(pos_g | neg_g, g_km[None, :, :], 1.0)
-                shifts_km = np.einsum("spi,qi->spq", u7_k, nm)  # (7, P, P)
-                for s_i in range(7):
-                    r_s = r_face_km + shifts_km[s_i][None, :, :]
-                    t_b = (_ray_tol - r_s) / safe_g
-                    par_bad = (~pos_g) & (~neg_g) & (r_s > _ray_tol)
-                    lo_q = np.where(neg_g, t_b, np.where(par_bad, np.inf, 0.0))
-                    hi_q = np.where(pos_g, t_b, np.where(par_bad, -np.inf, _ray_len))
-                    los[m_i, s_i] = np.maximum(np.max(lo_q, axis=-1), 0.0)
-                    his[m_i, s_i] = np.minimum(np.min(hi_q, axis=-1), _ray_len)
+                off_m = offsets[m]
+                lo_m = np.zeros((7, in_k.size, nk.shape[0]), dtype=np.float64)
+                hi_m = np.full((7, in_k.size, nk.shape[0]), _ray_len, dtype=np.float64)
+                for q in range(nm.shape[0]):
+                    nmq = nm[q]
+                    if not np.any(nmq):
+                        continue
+                    r_face_q = x_face_k @ nmq - off_m[q]  # (Nk, P)
+                    g_q = nk @ nmq  # (P,)
+                    pos_g = g_q > 1e-12
+                    neg_g = g_q < -1e-12
+                    safe_g = np.where(pos_g | neg_g, g_q, 1.0)
+                    sh_q = u7_k @ nmq  # (7, P)
+                    for s_i in range(7):
+                        r_sq = r_face_q + sh_q[s_i][None, :]
+                        t_b = (_ray_tol - r_sq) / safe_g[None, :]
+                        par_bad = (~pos_g[None, :]) & (~neg_g[None, :]) & (r_sq > _ray_tol)
+                        lo_q = np.where(neg_g[None, :], t_b, np.where(par_bad, np.inf, 0.0))
+                        hi_q = np.where(pos_g[None, :], t_b, np.where(par_bad, -np.inf, _ray_len))
+                        np.maximum(lo_m[s_i], lo_q, out=lo_m[s_i])
+                        np.minimum(hi_m[s_i], hi_q, out=hi_m[s_i])
+                los[m_i] = lo_m
+                his[m_i] = hi_m
             order = np.argsort(los, axis=0)
             lo_s = np.take_along_axis(los, order, axis=0)
             hi_s = np.take_along_axis(his, order, axis=0)
             reach = np.zeros((7, in_k.size, nk.shape[0]), dtype=np.float64)
             for m_i in range(n_other):
-                valid = (lo_s[m_i] <= hi_s[m_i]) & (lo_s[m_i] <= reach + 1e-9)
+                valid = (lo_s[m_i] <= hi_s[m_i]) & (lo_s[m_i] <= reach)
                 reach = np.where(valid, np.maximum(reach, hi_s[m_i]), reach)
-            inside_other_k = np.all(reach >= (_ray_len - 1e-9), axis=0)
+            inside_other_k = np.all(reach >= _ray_len, axis=0)
             exposed_k = use_ext_n[in_k, k, :] & (~inside_other_k)
             has_exposed_k = np.any(exposed_k, axis=-1, keepdims=True)
             use_ext_n[in_k, k, :] = np.where(has_exposed_k, exposed_k, use_ext_n[in_k, k, :])

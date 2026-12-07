@@ -499,6 +499,8 @@ def test_two_box_partial_coverage_with_80mm_strip_keeps_exposed_face() -> None:
         ([p_base, _slab(0.0, 0.0005), _slab(0.0005, 0.030)], False),
         ([p_base, _slab(0.0005, 0.030), _slab(-0.00025, 0.0)], True),
         ([p_base, _slab(0.0, 0.00020), _slab(0.00025, 0.030)], True),
+        ([p_base, _slab(0.0, 0.00020), _slab(0.0002200005, 0.030)], True),
+        ([p_base, _slab(0.0, 0.00020), _slab(0.0002199995, 0.030)], False),
         ([p_base, _upper_box(-0.050, -0.00025), _upper_box(0.00025, 0.050)], True),
         ([p_base, _upper_box(-0.050, 0.0)], True),
     ):
@@ -519,6 +521,28 @@ def test_two_box_partial_coverage_with_80mm_strip_keeps_exposed_face() -> None:
         )
         assert float(d_jx_t[0]) == pytest.approx(exp_d, abs=1e-6)
         np.testing.assert_allclose(np.asarray(g_jx_t[0]), exp_n, atol=1e-6)
+
+    # Query inside the wafer (0, 0, 0.199 mm) with a 50 um air pocket above it (cap at 0.25 mm):
+    # preprocessing must keep the wafer top exterior so both kernels return -1 um, +Z.
+    wafer_parts = [p_base, _slab(0.0, 0.00020), _slab(0.00025, 0.030)]
+    marked_w, _ = mark_internal_seam_planes(wafer_parts, [np.zeros((1, 3))] * 3)
+    decomp_w = ConvexPartDecomposition(
+        parts=marked_w, source="coacd", max_planes_per_part=32, seam_planes_marked=0
+    )
+    q_w = np.array([[0.0, 0.0, 0.000199]], dtype=np.float64)
+    d_w_np, n_w_np = decomp_w.signed_distance_and_normal(q_w)
+    assert float(d_w_np[0]) == pytest.approx(-1e-6, abs=1e-9)
+    np.testing.assert_allclose(n_w_np[0], [0.0, 0.0, 1.0], atol=1e-6)
+    try:
+        from hhtools.retarget.frax_backend.objects import convex_parts_distance_rows
+    except ImportError:
+        pass
+    else:
+        d_w_jx, g_w_jx = convex_parts_distance_rows(
+            decomp_w.as_ref(pad_parts=4, pad_planes=8), q_w, np.zeros(3), np.eye(3)
+        )
+        assert float(d_w_jx[0]) == pytest.approx(-1e-6, abs=1e-9)
+        np.testing.assert_allclose(np.asarray(g_w_jx[0]), [0.0, 0.0, 1.0], atol=1e-6)
 
 
 def test_convex_parts_distance_kernel_bounded_memory_and_numpy_parity() -> None:

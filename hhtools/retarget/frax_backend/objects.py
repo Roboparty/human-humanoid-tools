@@ -880,7 +880,7 @@ def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
                     def _sweep_once(reach, _):
                         def _absorb_m(r_acc, lohi):
                             lo_i, hi_i = lohi
-                            valid = (lo_i <= hi_i) & (lo_i <= r_acc + 1e-9)
+                            valid = (lo_i <= hi_i) & (lo_i <= r_acc)
                             return jnp.where(valid, jnp.maximum(r_acc, hi_i), r_acc), None
 
                         r_next, _ = jax.lax.scan(_absorb_m, reach, (los, his))
@@ -888,7 +888,7 @@ def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
 
                     init_reach = jnp.zeros((7,) + step_face_k.shape, dtype=nk.dtype)
                     reach, _ = jax.lax.scan(_sweep_once, init_reach, ks)
-                    inside_other_k = jnp.all(reach >= (ray_len - 1e-9), axis=0)
+                    inside_other_k = jnp.all(reach >= ray_len, axis=0)
                     exposed_k = base_k & (~inside_other_k)
                     has_exposed_k = jnp.any(exposed_k, axis=-1, keepdims=True)
                     return jnp.where(has_exposed_k, exposed_k, base_k)
