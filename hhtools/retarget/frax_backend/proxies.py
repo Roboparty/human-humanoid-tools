@@ -45,6 +45,7 @@ import tempfile
 import threading
 import time
 import types
+import weakref
 import xml.etree.ElementTree as ET
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
@@ -69,7 +70,7 @@ __all__ = [
     "fit_link_capsules",
 ]
 
-PROXY_SCHEMA_VERSION = 4
+PROXY_SCHEMA_VERSION = 5
 
 DEFAULT_FLOOR_EPS_M = 1e-3
 DEFAULT_BODY_FLOOR_EPS_M = 2e-3
@@ -95,7 +96,7 @@ _MAX_ROBOT_HEIGHT_M = 5.0
 _MEMO_LOCK = threading.RLock()
 _MEMO: OrderedDict[str, RobotGeometryProxies] = OrderedDict()
 _BUILD_LOCKS_GUARD = threading.Lock()
-_BUILD_LOCKS: dict[str, threading.Lock] = {}
+_BUILD_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
 _MAX_MEMO = 16
 
 
@@ -382,7 +383,10 @@ def _make_capsule_spec(
     shrink_m: float,
 ) -> CapsuleSpec:
     """Build a ``CapsuleSpec`` with the safe radius shrink floor."""
-    r_eff = max(float(r_raw) - float(shrink_m), 0.5 * float(r_raw), 1e-3)
+    sh = float(shrink_m)
+    if not math.isfinite(sh) or sh < 0.0:
+        raise ValueError(f"shrink_m must be finite and non-negative, got {shrink_m!r}")
+    r_eff = max(float(r_raw) - sh, 0.5 * float(r_raw), 1e-3)
     return CapsuleSpec(
         p0=(float(a[0]), float(a[1]), float(a[2])),
         p1=(float(b[0]), float(b[1]), float(b[2])),
@@ -483,6 +487,11 @@ def fit_link_capsules(
     encloses the full convex hull) when the pair meaningfully reduces bounding
     volume (<= 90% of 1-capsule volume) and passes full-hull coverage checks.
     """
+    if n_capsules not in ("auto", 1, 2):
+        raise ValueError(f"n_capsules must be 'auto', 1, or 2, got {n_capsules!r}")
+    sh = float(shrink_m)
+    if not math.isfinite(sh) or sh < 0.0:
+        raise ValueError(f"shrink_m must be finite and non-negative, got {shrink_m!r}")
     pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     if pts.shape[0] == 0:
         return ()
@@ -635,18 +644,23 @@ def _urdf_link_geometry_in_mj_bodies(
 
     root_link_name: str | None = None
     if urdf_path is not None and urdf_path.is_file():
-        urdf_root = ET.parse(urdf_path).getroot()
-        children = {
-            str(j.find("child").get("link"))
-            for j in urdf_root.findall("joint")
-            if j.find("child") is not None and j.find("child").get("link")
-        }
-        roots = [
-            str(el.get("name"))
-            for el in urdf_root.findall("link")
-            if el.get("name") and str(el.get("name")) not in children
-        ]
-        root_link_name = roots[0] if len(roots) == 1 else None
+        try:
+            urdf_root = ET.parse(urdf_path).getroot()
+        except (ET.ParseError, OSError):
+            _log.warning("failed to parse URDF %s while collecting link geometry", urdf_path)
+            urdf_root = None
+        if urdf_root is not None:
+            children = {
+                str(j.find("child").get("link"))
+                for j in urdf_root.findall("joint")
+                if j.find("child") is not None and j.find("child").get("link")
+            }
+            roots = [
+                str(el.get("name"))
+                for el in urdf_root.findall("link")
+                if el.get("name") and str(el.get("name")) not in children
+            ]
+            root_link_name = roots[0] if len(roots) == 1 else None
 
     body_geoms: dict[int, list[int]] = {}
     for gid in range(int(mj_model.ngeom)):
@@ -683,19 +697,21 @@ def _collapsed_candidate_pairs(
     mj_model: Any,
     link_to_bid: Mapping[str, int],
 ) -> tuple[list[tuple[str, str]], dict[tuple[str, str], int]]:
-    """Candidate self-collision link pairs on the collapsed active-body tree.
+    """Candidate self-collision link pairs combining collapsed and uncollapsed tree distances.
 
-    Intermediate bodies without geometry (such as empty 3-DoF hip or shoulder
-    gimbal carriers) are collapsed first. Then:
+    * **Collapsed active-body distance** (>= 2): folds geometry-less intermediate
+      bodies (such as empty 3-DoF hip or shoulder gimbal carriers) and connects
+      root-level active bodies through a virtual root ``-1`` so sibling limbs
+      under a geometry-less ``base_link`` never disconnect with distance ``999``.
+      This removes directly adjacent active bodies (collapsed distance == 1).
+    * **Uncollapsed MuJoCo tree distance** (>= 3 on same-chain ancestor-descendant
+      pairs, >= 2 across branches): matches EMR's ``tree_distance >= 3`` on the
+      true kinematic tree so universal-joint sockets (e.g. ``torso <-> shoulder_roll``)
+      are excluded without dropping ``torso <-> forearm`` or ``thigh <-> foot`` when
+      intermediate gimbal bodies carry no geometry.
 
-    * **Same-chain (ancestor-descendant) pairs** require graph distance >= 3
-      (matching EMR's ``tree_distance >= 3`` on humanoid chains so single-link
-      universal-joint sockets such as ``torso <-> shoulder_roll`` or
-      ``knee <-> ankle_pitch`` are never treated as self-collision pairs).
-    * **Cross-branch pairs** (two separate limbs sharing a common ancestor,
-      e.g. ``left_thigh <-> right_thigh``) require graph distance >= 2.
-
-    Returns ``(sorted_pairs, pair_distances)``.
+    Returns ``(sorted_pairs, pair_distances)`` where ``pair_distances`` holds
+    the collapsed graph distance (used for ``max_tree_distance`` exclude checks).
     """
     bid_to_link = {bid: lname for lname, bid in link_to_bid.items()}
     active_bids = sorted(bid_to_link)
@@ -703,15 +719,18 @@ def _collapsed_candidate_pairs(
         return [], {}
     active_set = set(active_bids)
 
-    adj: dict[int, set[int]] = {b: set() for b in active_bids}
+    # 1. Collapsed active-body graph (with virtual root -1 linking root-level active bodies).
+    virtual_root = -1
+    adj_col: dict[int, set[int]] = {b: set() for b in active_bids}
+    adj_col[virtual_root] = set()
     parent_active: dict[int, int | None] = {b: None for b in active_bids}
     for b in active_bids:
         cur = int(mj_model.body_parentid[b])
         hops = 0
         while cur != b and hops < 64:
             if cur in active_set:
-                adj[b].add(cur)
-                adj[cur].add(b)
+                adj_col[b].add(cur)
+                adj_col[cur].add(b)
                 parent_active[b] = cur
                 break
             nxt = int(mj_model.body_parentid[cur])
@@ -719,6 +738,18 @@ def _collapsed_candidate_pairs(
                 break
             cur = nxt
             hops += 1
+        if parent_active[b] is None:
+            adj_col[b].add(virtual_root)
+            adj_col[virtual_root].add(b)
+
+    # 2. Full uncollapsed MuJoCo body tree for EMR same-chain tree_distance >= 3 check.
+    nbody = int(mj_model.nbody)
+    adj_full: dict[int, set[int]] = {b: set() for b in range(nbody)}
+    for b in range(1, nbody):
+        p = int(mj_model.body_parentid[b])
+        if 0 <= p < nbody and p != b:
+            adj_full[b].add(p)
+            adj_full[p].add(b)
 
     # Precompute ancestor sets on the collapsed active-body tree.
     ancestors: dict[int, set[int]] = {}
@@ -732,26 +763,33 @@ def _collapsed_candidate_pairs(
             cur_p = parent_active[cur_p]
         ancestors[b] = anc
 
-    pairs: list[tuple[str, str]] = []
-    pair_dist: dict[tuple[str, str], int] = {}
-    for i, ba in enumerate(active_bids):
-        dist = {ba: 0}
-        queue = deque([ba])
+    def _bfs(adj_map: dict[int, set[int]], start: int) -> dict[int, int]:
+        dist = {start: 0}
+        queue = deque([start])
         while queue:
             u = queue.popleft()
-            for v in adj[u]:
+            for v in adj_map.get(u, ()):
                 if v not in dist:
                     dist[v] = dist[u] + 1
                     queue.append(v)
+        return dist
+
+    pairs: list[tuple[str, str]] = []
+    pair_dist: dict[tuple[str, str], int] = {}
+    for i, ba in enumerate(active_bids):
+        d_col_map = _bfs(adj_col, ba)
+        d_full_map = _bfs(adj_full, ba)
         for bb in active_bids[i + 1 :]:
-            d = dist.get(bb, 999)
+            d_col = d_col_map.get(bb, 999)
+            if d_col < 2:
+                continue
             same_chain = (ba in ancestors[bb]) or (bb in ancestors[ba])
-            min_dist = 3 if same_chain else 2
-            if d >= min_dist:
-                la, lb = bid_to_link[ba], bid_to_link[bb]
-                pair = (la, lb) if la < lb else (lb, la)
-                pairs.append(pair)
-                pair_dist[pair] = d
+            if same_chain and d_full_map.get(bb, 999) < 3:
+                continue
+            la, lb = bid_to_link[ba], bid_to_link[bb]
+            pair = (la, lb) if la < lb else (lb, la)
+            pairs.append(pair)
+            pair_dist[pair] = d_col
     pairs.sort()
     return pairs, pair_dist
 
@@ -770,15 +808,18 @@ def _np_segment_distance_batch(
     b = np.sum(d1 * d2, axis=-1)
     denom = a * e - b * b
     eps = 1e-12
-    safe_denom = np.where(denom > eps, denom, 1.0)
-    safe_a = np.where(a > eps, a, 1.0)
-    safe_e = np.where(e > eps, e, 1.0)
-    s = np.where(denom > eps, np.clip((b * f - c * e) / safe_denom, 0.0, 1.0), 0.0)
-    s = np.where(e > eps, s, np.clip(-c / safe_a, 0.0, 1.0))
-    s = np.where(a > eps, s, 0.0)
-    t = np.where(e > eps, (b * s + f) / safe_e, 0.0)
+    a_pos = a > eps
+    e_pos = e > eps
+    non_parallel = a_pos & e_pos & (denom > eps * (a * e))
+    safe_denom = np.where(non_parallel, denom, 1.0)
+    safe_a = np.where(a_pos, a, 1.0)
+    safe_e = np.where(e_pos, e, 1.0)
+    s = np.where(non_parallel, np.clip((b * f - c * e) / safe_denom, 0.0, 1.0), 0.0)
+    s = np.where(e_pos, s, np.clip(-c / safe_a, 0.0, 1.0))
+    s = np.where(a_pos, s, 0.0)
+    t = np.where(e_pos, (b * s + f) / safe_e, 0.0)
     tc = np.clip(t, 0.0, 1.0)
-    s = np.where((t != tc) & (a > eps), np.clip((tc * b - c) / safe_a, 0.0, 1.0), s)
+    s = np.where((t != tc) & a_pos, np.clip((tc * b - c) / safe_a, 0.0, 1.0), s)
     diff = (b0 + tc[..., None] * d2) - (a0 + s[..., None] * d1)
     return np.sqrt(np.maximum(np.sum(diff * diff, axis=-1), 0.0))
 
@@ -823,6 +864,7 @@ def _filter_exclude_pairs(
     *,
     pair_distances: Mapping[tuple[str, str], int] | None = None,
     max_tree_distance: int = DEFAULT_EXCLUDE_MAX_TREE_DIST,
+    shrink_m: float = DEFAULT_CAPSULE_SHRINK_M,
     n_samples: int = DEFAULT_RANDOM_POSE_SAMPLES,
     seed: int = DEFAULT_RANDOM_SEED,
 ) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
@@ -960,9 +1002,9 @@ def _filter_exclude_pairs(
     zero_cap_d = np.full(n_pairs, np.inf, dtype=np.float64)
     zero_mesh_d = np.full(n_pairs, np.inf, dtype=np.float64)
     mesh_overlap_hits = np.zeros(n_pairs, dtype=np.int64)
-    cap_overlap_hits = np.zeros(n_pairs, dtype=np.int64)
     fromto = np.zeros(6, dtype=np.float64)
     adrs_arr = np.asarray(jnt_qpos_adrs, dtype=np.int64)
+    cap_gate = 2.0 * max(0.0, float(shrink_m)) + 0.005
 
     def _mesh_dist_pair(la: str, lb: str) -> float:
         ga_list = eval_geoms[link_to_bid[la]]
@@ -970,7 +1012,8 @@ def _filter_exclude_pairs(
         best = 0.03
         for ga in ga_list:
             for gb in gb_list:
-                d = float(mujoco.mj_geomDistance(mj_model, mj_data, ga, gb, best, fromto))
+                cutoff = max(best, 1e-6)
+                d = float(mujoco.mj_geomDistance(mj_model, mj_data, ga, gb, cutoff, fromto))
                 best = min(best, d)
         return best
 
@@ -1017,10 +1060,8 @@ def _filter_exclude_pairs(
 
         if step == 0:
             zero_cap_d[:] = pair_cap_min
-        else:
-            cap_overlap_hits += (pair_cap_min < -1e-4).astype(np.int64)
 
-        need_mesh = np.arange(n_pairs) if step == 0 else np.flatnonzero(pair_cap_min < 0.01)
+        need_mesh = np.arange(n_pairs) if step == 0 else np.flatnonzero(pair_cap_min < cap_gate)
         for p_idx in need_mesh:
             la, lb = check_pairs[int(p_idx)]
             dm = _mesh_dist_pair(la, lb)
@@ -1044,11 +1085,15 @@ def _filter_exclude_pairs(
             excluded_set.add(pair)
             continue
 
-        # Rule (b): only drop capsule-only false contacts that ALREADY overlap at the
-        # reference rest pose (e.g. tight shoulder/hip cutouts). Pairs cleanly separated
-        # at rest are kept so sparse deep-flexion contacts (elbow-vs-torso) are never lost.
+        # Rule (b): only drop capsule-only false contacts when sampling actually ran (n_rand > 0)
+        # AND capsules ALREADY overlap at the reference rest pose (tight shoulder/hip cutouts).
         rest_cap_overlap = zero_cap_d[p_idx] < -1e-4
-        if not rest_cap_overlap or mesh_overlap_hits[p_idx] > 0 or zero_mesh_d[p_idx] < -1e-3:
+        if (
+            n_rand <= 0
+            or not rest_cap_overlap
+            or mesh_overlap_hits[p_idx] > 0
+            or zero_mesh_d[p_idx] < -1e-3
+        ):
             continue
 
         path_jids = [
@@ -1066,7 +1111,7 @@ def _filter_exclude_pairs(
                 mj_data.qpos[:] = qpos_ref
                 mj_data.qpos[p_adrs] = s_row
                 mujoco.mj_kinematics(mj_model, mj_data)
-                if _cap_dist_pair(la, lb) < 0.01 and _mesh_dist_pair(la, lb) < -1e-3:
+                if _cap_dist_pair(la, lb) < cap_gate and _mesh_dist_pair(la, lb) < -1e-3:
                     path_mesh_hit = True
                     break
         if not path_mesh_hit:
@@ -1316,10 +1361,15 @@ def _freeze_proxy_arrays(proxies: RobotGeometryProxies) -> RobotGeometryProxies:
     )
 
 
-def _with_cache_hit_meta(proxies: RobotGeometryProxies, *, hit: bool) -> RobotGeometryProxies:
-    if bool(proxies.meta.get("cache_hit", False)) == hit:
-        return proxies
-    return replace(proxies, meta=types.MappingProxyType({**dict(proxies.meta), "cache_hit": hit}))
+def _with_cache_hit_meta(
+    proxies: RobotGeometryProxies, *, hit: bool, robot_name: str | None = None
+) -> RobotGeometryProxies:
+    updates: dict[str, Any] = {}
+    if bool(proxies.meta.get("cache_hit", False)) != hit:
+        updates["meta"] = types.MappingProxyType({**dict(proxies.meta), "cache_hit": hit})
+    if robot_name is not None and proxies.robot_name != robot_name:
+        updates["robot_name"] = robot_name
+    return replace(proxies, **updates) if updates else proxies
 
 
 def _digest_lock(digest: str) -> threading.Lock:
@@ -1328,13 +1378,6 @@ def _digest_lock(digest: str) -> threading.Lock:
         if lock is None:
             lock = threading.Lock()
             _BUILD_LOCKS[digest] = lock
-            if len(_BUILD_LOCKS) > 128:
-                # Prune unlocked stale entries to keep lock table bounded.
-                for k in list(_BUILD_LOCKS):
-                    if k != digest and not _BUILD_LOCKS[k].locked():
-                        _BUILD_LOCKS.pop(k, None)
-                        if len(_BUILD_LOCKS) <= 64:
-                            break
         return lock
 
 
@@ -1370,12 +1413,13 @@ def build_robot_geometry_proxies(
         seed=seed,
     )
 
+    req_name = str(robot.preset.name)
     if use_cache:
         with _MEMO_LOCK:
             hit = _MEMO.get(digest)
             if hit is not None:
                 _MEMO.move_to_end(digest)
-                return _with_cache_hit_meta(hit, hit=True)
+                return _with_cache_hit_meta(hit, hit=True, robot_name=req_name)
 
     with _digest_lock(digest):
         if use_cache:
@@ -1383,7 +1427,7 @@ def build_robot_geometry_proxies(
                 hit = _MEMO.get(digest)
                 if hit is not None:
                     _MEMO.move_to_end(digest)
-                    return _with_cache_hit_meta(hit, hit=True)
+                    return _with_cache_hit_meta(hit, hit=True, robot_name=req_name)
 
         resolved_cache = (
             cache_dir if cache_dir is not None else (_proxy_cache_dir() if use_cache else None)
@@ -1396,7 +1440,7 @@ def build_robot_geometry_proxies(
                     _MEMO[digest] = frozen_hit
                     while len(_MEMO) > _MAX_MEMO:
                         _MEMO.popitem(last=False)
-                return _with_cache_hit_meta(frozen_hit, hit=True)
+                return _with_cache_hit_meta(frozen_hit, hit=True, robot_name=req_name)
 
         t0 = time.perf_counter()
         link_to_bid, _link_points, body_geoms, body_hulls, has_free = (
@@ -1492,6 +1536,7 @@ def build_robot_geometry_proxies(
             capsules,
             candidates,
             pair_distances=pair_dists,
+            shrink_m=shrink_m,
             n_samples=n_random_poses,
             seed=seed,
         )

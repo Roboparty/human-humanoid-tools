@@ -344,3 +344,24 @@ def test_fit_floor_support_points_validates_eps_and_bounds_dense_hulls():
     assert 8 <= sel_capped.shape[0] <= 64
     assert err_capped < 1e-2
 
+
+def test_segment_distance_scale_invariant_and_capsule_validation():
+    from hhtools.retarget.frax_backend.proxies import _np_segment_distance_batch
+
+    # Long limb (0.5 m) intersecting a near-spherical capsule (1.5e-6 m) at midpoint.
+    a0 = np.array([[0.0, 0.0, 0.0]])
+    a1 = np.array([[0.5, 0.0, 0.0]])
+    b0 = np.array([[0.25, -0.75e-6, 0.0]])
+    b1 = np.array([[0.25, 0.75e-6, 0.0]])
+    d = _np_segment_distance_batch(a0, a1, b0, b1)
+    assert float(d[0]) == pytest.approx(0.0, abs=1e-9)
+
+    pts = np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]])
+    with pytest.raises(ValueError, match="shrink_m"):
+        fit_link_capsules(pts, shrink_m=-0.01)
+    with pytest.raises(ValueError, match="shrink_m"):
+        fit_link_capsules(pts, shrink_m=float("nan"))
+    with pytest.raises(ValueError, match="n_capsules"):
+        fit_link_capsules(pts, n_capsules=3)
+
+
