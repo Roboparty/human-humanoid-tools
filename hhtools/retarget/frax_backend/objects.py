@@ -194,7 +194,10 @@ def _hand_points_digest(hand_local_points: NDArray | None) -> str:
     import hashlib
 
     h = hashlib.sha256()
-    h.update(np.ascontiguousarray(np.round(pts, 5)).tobytes())
+    # Canonicalize -0.0 to +0.0 and hash exact float64 bytes (no precision loss).
+    canon = np.ascontiguousarray(pts + 0.0, dtype=np.float64)
+    h.update(str(canon.shape).encode("ascii"))
+    h.update(canon.tobytes())
     return h.hexdigest()[:24]
 
 
@@ -754,11 +757,14 @@ def build_object_convex_parts(
 
 
 def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
-    """JAX signed distance ``(S,)`` and world outward normals ``(S, 3)`` for convex parts.
+    """JAX signed distance ``(S,)`` and exact world spatial gradient ``(S, 3)`` for convex parts.
 
-    Matches :meth:`ConvexPartDecomposition.signed_distance_and_normal` exactly:
-    smooth conservative supporting-plane distance outside each convex part, and
-    strictly exterior-face exit normals inside (skipping internal cut seams).
+    Matches :meth:`ConvexPartDecomposition.signed_distance_and_normal` distances:
+    conservative supporting-plane distance ``S / ||w||`` outside each part (returning
+    its exact analytical spatial gradient ``2w/||w|| - (d/||w||^2) sum_{r_p>0}(w.n_p) n_p``
+    so CBF QP rows match finite differences on oblique edges and corners), and exposed
+    exterior-face exit distance/normal inside (skipping fully-covered internal cut seams
+    and partially-covered neighbor strips).
     """
     centers = jnp.asarray(centers, dtype=jnp.float64)
     pos = jnp.asarray(pos, dtype=jnp.float64)
@@ -769,6 +775,7 @@ def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
     offsets = jnp.asarray(parts_ref["offsets"], dtype=jnp.float64)  # (K, P)
     exterior = jnp.asarray(parts_ref["exterior"], dtype=jnp.bool_)  # (K, P)
     part_active = jnp.asarray(parts_ref["part_active"], dtype=jnp.bool_)  # (K,)
+    K = int(normals.shape[0])
 
     r = jnp.einsum("ni,kpi->nkp", local, normals) - offsets[None, :, :]  # (S, K, P)
     max_r = jnp.max(r, axis=-1)  # (S, K)
@@ -778,29 +785,50 @@ def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
     w = jnp.einsum("nkp,kpi->nki", pos_r, normals)  # (S, K, 3)
     w_norm2 = jnp.sum(w * w, axis=-1)  # (S, K)
     w_ok = w_norm2 > _TINY
-    w_norm = jnp.sqrt(jnp.where(w_ok, w_norm2, 1.0))
+    w_norm2_safe = jnp.where(w_ok, w_norm2, 1.0)
+    w_norm = jnp.sqrt(w_norm2_safe)
     sup_d = jnp.where(w_ok, jnp.sum(pos_r * pos_r, axis=-1) / w_norm, max_r)
     argmax_r = jnp.argmax(r, axis=-1)  # (S, K)
-    k_idx = jnp.arange(normals.shape[0])[None, :]
+    k_idx = jnp.arange(K)[None, :]
     fallback_n = normals[k_idx, argmax_r]  # (S, K, 3)
-    sup_n = jnp.where(w_ok[:, :, None], w / w_norm[:, :, None], fallback_n)
+    # Exact analytical gradient of sup_d = sum(pos_r^2) / ||w||:
+    #   grad(sup_d) = (2 w / ||w||) - (sup_d / ||w||^2) * sum_{r_p > 0} (w . n_p) n_p
+    nw = jnp.einsum("nki,kpi->nkp", w, normals)  # (S, K, P)
+    dn_vec = jnp.einsum("nkp,kpi->nki", jnp.where(r > 0.0, nw, 0.0), normals)  # (S, K, 3)
+    sup_grad = jnp.where(
+        w_ok[:, :, None],
+        (2.0 * w / w_norm[:, :, None]) - (sup_d / w_norm2_safe)[:, :, None] * dn_vec,
+        fallback_n,
+    )
 
     has_ext = jnp.any(exterior, axis=-1)  # (K,)
     use_ext = jnp.where(has_ext[:, None], exterior, True)  # (K, P)
-    r_exit = jnp.where(use_ext[None, :, :], r, -1e30)
+    use_ext_n = jnp.broadcast_to(use_ext[None, :, :], r.shape)
+    if K > 1:
+        step_out = jnp.maximum(-r, 0.0) + 1e-3  # (S, K, P)
+        x_exit = local[:, None, None, :] + step_out[:, :, :, None] * normals[None, :, :, :]
+        r_other = jnp.einsum("nkpi,mqi->nkpmq", x_exit, normals) - offsets[None, None, None, :, :]
+        max_r_other = jnp.max(r_other, axis=-1)  # (S, K, P, M)
+        other_mask = part_active[None, :] & (~jnp.eye(K, dtype=jnp.bool_))  # (K, M)
+        inside_other = jnp.any((max_r_other < -1e-4) & other_mask[None, :, None, :], axis=-1)
+        exposed = use_ext_n & (~inside_other)
+        has_exposed = jnp.any(exposed, axis=-1, keepdims=True)
+        use_ext_n = jnp.where(has_exposed, exposed, use_ext_n)
+
+    r_exit = jnp.where(use_ext_n, r, -1e30)
     exit_idx = jnp.argmax(r_exit, axis=-1)  # (S, K)
     in_d = jnp.take_along_axis(r_exit, exit_idx[:, :, None], axis=-1)[..., 0]
     in_n = normals[k_idx, exit_idx]  # (S, K, 3)
 
     part_d = jnp.where(outside_part, sup_d, in_d)
-    part_n = jnp.where(outside_part[:, :, None], sup_n, in_n)
+    part_g = jnp.where(outside_part[:, :, None], sup_grad, in_n)
     part_d = jnp.where(part_active[None, :], part_d, 1e30)
 
     best_k = jnp.argmin(part_d, axis=-1)  # (S,)
     n_idx = jnp.arange(local.shape[0])
     d_out = part_d[n_idx, best_k]
-    n_local = part_n[n_idx, best_k]
-    return d_out, n_local @ rot.T
+    g_local = part_g[n_idx, best_k]
+    return d_out, g_local @ rot.T
 
 
 @jax.tree_util.register_static
@@ -810,7 +838,8 @@ class ConvexPartObjectConstraint(_SphereConstraint):
     Reads the packed convex parts pytree from ``ref[f"object_parts_{index}"]`` and pose
     from ``ref["object_pos"][index]`` / ``ref["object_rot"][index]``.  Uses ``float32``
     top-k row selection (Invariant 2) and supports an explicit grasp ``contact_tolerance``
-    applied to hand surface points so fingers/palms can close snugly onto contact faces.
+    (or per-point ``point_contact_tolerance`` array so head points stay at ``0.0``
+    tolerance while hand points can close snugly onto contact faces).
     """
 
     def __init__(
@@ -827,6 +856,7 @@ class ConvexPartObjectConstraint(_SphereConstraint):
         point_offsets=None,
         point_margin: float = 0.0,
         contact_tolerance: float = 0.0,
+        point_contact_tolerance=None,
     ):
         assert robot.has_collision_data
         super().__init__(robot, gain, penalty)
@@ -834,7 +864,9 @@ class ConvexPartObjectConstraint(_SphereConstraint):
         self.margin = float(margin)
         self.contact_tolerance = float(contact_tolerance)
         self.sphere_idxs = (
-            np.arange(len(self.radii)) if sphere_idxs is None else np.asarray(sphere_idxs)
+            np.arange(len(self.radii))
+            if sphere_idxs is None
+            else np.asarray(sphere_idxs, dtype=int)
         )
         n_s = len(self.sphere_idxs)
         self.sphere_margins = (
@@ -850,6 +882,12 @@ class ConvexPartObjectConstraint(_SphereConstraint):
             else np.broadcast_to(np.asarray(point_offsets, dtype=float), (n_p, 4, 4)).copy()
         )
         self.point_margin = float(point_margin)
+        if point_contact_tolerance is None:
+            self.point_contact_tolerance = np.full((n_p,), self.contact_tolerance, dtype=float)
+        else:
+            self.point_contact_tolerance = np.broadcast_to(
+                np.asarray(point_contact_tolerance, dtype=float), (n_p,)
+            ).copy()
         self._set_num_rows(n_s + n_p, max_rows)
 
     def _keep_f32(self, h):
@@ -860,14 +898,14 @@ class ConvexPartObjectConstraint(_SphereConstraint):
     def rows(self, q, ref):
         robot = self.robot
         joint_tfs = robot.joint_to_world_transforms(q)
-        pos = robot._link_collision_positions(joint_tfs)[self.sphere_idxs]
-        radii = self.radii[self.sphere_idxs]
         k = self.index
         n_s, n_p = len(self.sphere_idxs), len(self.point_joints)
-        sphere_margin = self.margin if self.sphere_margins is None else self.sphere_margins
         parts_ref = ref[f"object_parts_{k}"]
         if n_p == 0:
-            d, normals = convex_parts_distance_rows(
+            pos = robot._link_collision_positions(joint_tfs)[self.sphere_idxs]
+            radii = self.radii[self.sphere_idxs]
+            sphere_margin = self.margin if self.sphere_margins is None else self.sphere_margins
+            d, grads = convex_parts_distance_rows(
                 parts_ref, pos, ref["object_pos"][k], ref["object_rot"][k]
             )
             h = d - radii - sphere_margin
@@ -875,7 +913,7 @@ class ConvexPartObjectConstraint(_SphereConstraint):
             spheres = jnp.asarray(self.sphere_idxs)[keep]
             Jv, Jw = robot._joint_jacobians(joint_tfs)
             J = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)
-            dh = jnp.einsum("ki,kij->kj", normals[keep], J)
+            dh = jnp.einsum("ki,kij->kj", grads[keep], J)
             return -dh, self.gain * h[keep]
 
         Jv, Jw = robot._joint_jacobians(joint_tfs)
@@ -883,11 +921,23 @@ class ConvexPartObjectConstraint(_SphereConstraint):
         tfs_p, Jv_p, _ = offset_transforms_and_jacobians(
             joint_tfs[pj], Jv[pj], Jw[pj], self.point_offsets
         )
+        eff_point_margin = self.point_margin - self.point_contact_tolerance
+        if n_s == 0:
+            d, grads = convex_parts_distance_rows(
+                parts_ref, tfs_p[:, :3, 3], ref["object_pos"][k], ref["object_rot"][k]
+            )
+            h = d - eff_point_margin
+            keep = self._keep_f32(h)
+            dh = jnp.einsum("ki,kij->kj", grads[keep], Jv_p[keep])
+            return -dh, self.gain * h[keep]
+
+        pos = robot._link_collision_positions(joint_tfs)[self.sphere_idxs]
+        radii = self.radii[self.sphere_idxs]
+        sphere_margin = self.margin if self.sphere_margins is None else self.sphere_margins
         centres = jnp.concatenate([pos, tfs_p[:, :3, 3]], axis=0)
-        d, normals = convex_parts_distance_rows(
+        d, grads = convex_parts_distance_rows(
             parts_ref, centres, ref["object_pos"][k], ref["object_rot"][k]
         )
-        eff_point_margin = self.point_margin - self.contact_tolerance
         h = jnp.concatenate([d[:n_s] - radii - sphere_margin, d[n_s:] - eff_point_margin])
         keep = self._keep_f32(h)
         is_sphere = keep < n_s
@@ -895,5 +945,5 @@ class ConvexPartObjectConstraint(_SphereConstraint):
         J_s = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)
         J_p = Jv_p[jnp.clip(keep - n_s, 0, n_p - 1)]
         J = jnp.where(is_sphere[:, None, None], J_s, J_p)
-        dh = jnp.einsum("ki,kij->kj", normals[keep], J)
+        dh = jnp.einsum("ki,kij->kj", grads[keep], J)
         return -dh, self.gain * h[keep]

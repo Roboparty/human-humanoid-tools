@@ -277,3 +277,71 @@ def test_build_object_sdf_with_cavity_fill_and_hand_pocket(tmp_path: Path) -> No
     )
     assert sdf_pocket.pocket_carved_voxels > 0
     assert float(sdf_pocket.signed_distance(pocket_pt)) > 0.005
+
+
+def test_rotated_open_ended_tube_is_never_filled(tmp_path: Path) -> None:
+    """An open-ended hollow tube rotated 45° or at arbitrary Euler angles stays hollow."""
+    from scipy.spatial.transform import Rotation
+
+    outer_r, wall, height, sections = 0.055, 0.006, 0.14, 32
+    inner_r = outer_r - wall
+    z_bot, z_top = -0.5 * height, 0.5 * height
+    angles = np.linspace(0.0, 2.0 * np.pi, sections, endpoint=False)
+    ca, sa = np.cos(angles), np.sin(angles)
+    r0 = np.column_stack([outer_r * ca, outer_r * sa, np.full(sections, z_bot)])
+    r1 = np.column_stack([outer_r * ca, outer_r * sa, np.full(sections, z_top)])
+    r2 = np.column_stack([inner_r * ca, inner_r * sa, np.full(sections, z_top)])
+    r3 = np.column_stack([inner_r * ca, inner_r * sa, np.full(sections, z_bot)])
+    verts = np.vstack([r0, r1, r2, r3])
+    faces = []
+    for i in range(sections):
+        j = (i + 1) % sections
+        faces.extend(
+            [
+                (i, j, sections + j),
+                (i, sections + j, sections + i),
+                (sections + i, sections + j, 2 * sections + j),
+                (sections + i, 2 * sections + j, 2 * sections + i),
+                (2 * sections + i, 2 * sections + j, 3 * sections + j),
+                (2 * sections + i, 3 * sections + j, 3 * sections + i),
+                (3 * sections + i, 3 * sections + j, j),
+                (3 * sections + i, j, i),
+            ]
+        )
+    tube = trimesh.Trimesh(vertices=verts, faces=np.asarray(faces, dtype=np.int64), process=True)
+    trimesh.repair.fix_normals(tube)
+
+    for euler_deg in ((0.0, 0.0, 0.0), (45.0, 0.0, 0.0), (35.0, 40.0, 25.0)):
+        rot = Rotation.from_euler("xyz", euler_deg, degrees=True).as_matrix()
+        v_rot = np.asarray(tube.vertices, dtype=np.float64) @ rot.T
+        res = cavity_fill_mesh(
+            v_rot,
+            np.asarray(tube.faces, dtype=np.int64),
+            voxel=0.004,
+            use_cache=False,
+        )
+        assert res.applied is False, f"open tube at {euler_deg} deg must not be filled"
+        assert res.cavity_ratio < 0.05
+        # Verify the tube's center bore stays open air.
+        ci, cj, ck = np.round((np.zeros(3) - res.origin) / res.voxel).astype(int)
+        assert not res.filled_solid[ci, cj, ck]
+
+    # A closed-bottom cup rotated 45 deg still has strictly 1 mouth and IS filled.
+    cup = _open_cup_mesh()
+    rot45 = Rotation.from_euler("x", 45.0, degrees=True).as_matrix()
+    res_cup = cavity_fill_mesh(
+        np.asarray(cup.vertices, dtype=np.float64) @ rot45.T,
+        np.asarray(cup.faces, dtype=np.int64),
+        voxel=0.004,
+        use_cache=False,
+    )
+    assert res_cup.applied is True and res_cup.cavity_ratio >= 1.0
+
+
+def test_sdf_hand_points_digest_preserves_full_precision() -> None:
+    pytest.importorskip("frax")
+    from hhtools.retarget.frax_backend.objects import _hand_points_digest
+
+    p1 = np.array([[0.010000, 0.0, 0.0]], dtype=np.float64)
+    p2 = np.array([[0.010002, 0.0, 0.0]], dtype=np.float64)
+    assert _hand_points_digest(p1) != _hand_points_digest(p2)

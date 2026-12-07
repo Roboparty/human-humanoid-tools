@@ -54,7 +54,7 @@ __all__ = [
     "hand_free_solid",
 ]
 
-CAVITY_SCHEMA_VERSION = 1
+CAVITY_SCHEMA_VERSION = 2
 DEFAULT_CAVITY_RATIO_THRESHOLD = 1.0
 DEFAULT_HAND_CLEARANCE_M = 0.02
 DEFAULT_MAX_GRID_DIM = 160
@@ -85,20 +85,24 @@ class CavityFillResult:
 
 
 def detect_open_cavity_voxels(raw_solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
-    """Detect one-sided open cavity voxels outside ``raw_solid`` via 6 axial rays.
+    """Detect one-sided open cavity voxels outside ``raw_solid``.
 
-    A free voxel ``(i, j, k)`` is classified as an open cavity iff at least 5 of
-    the 6 axial directions (``+x, -x, +y, -y, +z, -z``) intersect ``raw_solid``.
+    Combines a fast 6-direction axial ray pass-through filter (requiring
+    ``>= 5`` blocked axial rays) with a rotation-invariant topological
+    single-mouth check:
 
-    This criterion has two key geometric invariants:
-
-    * **Handle / ring-hole preservation (2-ray pass-through)**: any void with an
-      unobstructed axis (both ``+a`` and ``-a`` escape) has at most 4 blocked
-      rays and is never filled.
     * **Open corner / chair-seat preservation**: an open corner has 3 blocked
-      rays, and a chair seat with back + two armrests has at most 4 blocked rays,
-      so neither is filled.
+      rays, and an armchair seat with back + two armrests has at most 4 blocked
+      rays, so neither enters the candidate mask.
+    * **Arbitrary-angle handle / ring / through-hole preservation**: each
+      6-connected candidate cavity component must touch at most **one**
+      26-connected exterior mouth opening (``n_mouths <= 1``).  Any open-ended
+      tube, handle loop, or ring hole — even rotated 45° or at an arbitrary
+      3-D Euler orientation — opens onto two disjoint exterior air mouths
+      separated by the solid wall and is therefore rejected.
     """
+    from scipy.ndimage import binary_dilation, find_objects, label
+
     solid = np.asarray(raw_solid, dtype=bool)
     if solid.ndim != 3 or solid.size == 0 or not solid.any():
         return np.zeros_like(solid, dtype=bool)
@@ -118,7 +122,38 @@ def detect_open_cavity_voxels(raw_solid: NDArray[np.bool_]) -> NDArray[np.bool_]
         + hit_neg_z.astype(np.uint8)
         + hit_pos_z.astype(np.uint8)
     )
-    return (~solid) & (hits >= 5)
+    cand = (~solid) & (hits >= 5)
+    if not cand.any():
+        return cand
+
+    # Topological mouth check: reject any connected cavity component with >= 2
+    # disjoint exterior openings (rotated through-holes, tubes, handles).
+    s6 = np.zeros((3, 3, 3), dtype=bool)
+    s6[1, 1, 1] = True
+    s6[0, 1, 1] = s6[2, 1, 1] = s6[1, 0, 1] = s6[1, 2, 1] = s6[1, 1, 0] = s6[1, 1, 2] = True
+    s26 = np.ones((3, 3, 3), dtype=bool)
+
+    solid_pad = np.pad(solid, 1, mode="constant", constant_values=False)
+    cand_pad = np.pad(cand, 1, mode="constant", constant_values=False)
+    air_pad = (~solid_pad) & (~cand_pad)
+    comp_labels, _ = label(cand_pad, structure=s6)
+    out_pad = np.zeros_like(cand_pad, dtype=bool)
+
+    slices = find_objects(comp_labels)
+    for cid, slc in enumerate(slices, start=1):
+        if slc is None:
+            continue
+        exp = tuple(
+            slice(max(0, s.start - 1), min(comp_labels.shape[ax], s.stop + 1))
+            for ax, s in enumerate(slc)
+        )
+        sub_comp = comp_labels[exp] == cid
+        sub_mouth = binary_dilation(sub_comp, structure=s6) & air_pad[exp]
+        _, n_mouths = label(sub_mouth, structure=s26)
+        if n_mouths <= 1:
+            out_pad[exp] |= sub_comp
+
+    return out_pad[1:-1, 1:-1, 1:-1]
 
 
 def _cavity_cache_dir(cache_dir: Path | None) -> Path | None:

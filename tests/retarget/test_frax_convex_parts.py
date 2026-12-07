@@ -220,3 +220,101 @@ def test_jax_convex_part_constraint_matches_numpy_and_finite_diff(tmp_path: Path
     _, h_notol = c_notol.rows(q, ref)
     assert float((h_scaled[-1] - h_notol[-1]) / c.gain) == pytest.approx(0.002, abs=1e-12)
     assert jax.jit(c.rows)(q, ref)[0].shape == G.shape
+
+    # Point-only constraint (empty sphere_idxs) and per-point contact tolerance mask.
+    c_pts = ConvexPartObjectConstraint(
+        model.robot,
+        index=0,
+        sphere_idxs=[],
+        max_rows=None,
+        gain=10.0,
+        margin=0.005,
+        point_joints=[model.nv_floating, model.nv_floating],
+        point_offsets=np.tile(np.eye(4), (2, 1, 1)),
+        point_margin=0.004,
+        point_contact_tolerance=[0.02, 0.0],
+    )
+    G_p, h_p = c_pts.rows(q, ref)
+    assert G_p.shape == (2, model.nv)
+    assert np.all(np.isfinite(np.asarray(G_p)))
+    # Point 0 (hand) gets +0.02 tolerance while point 1 (head) stays at 0.0 tolerance.
+    assert float((h_p[0] - h_p[1]) / c_pts.gain) == pytest.approx(0.02, abs=1e-12)
+
+
+def test_oblique_triangular_prism_cbf_gradient_matches_finite_differences() -> None:
+    pytest.importorskip("frax")
+
+    from hhtools.retarget.frax_backend.objects import convex_parts_distance_rows
+
+    # Triangular prism with oblique dihedral angle at (1.3, -0.1, 0.4)
+    tri_xy = np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 0.8660254]], dtype=np.float64)
+    verts = np.vstack(
+        [
+            np.column_stack([tri_xy, np.zeros(3)]),
+            np.column_stack([tri_xy, np.ones(3)]),
+        ]
+    )
+    decomp = decompose_convex_parts(verts, use_coacd=False, use_cache=False)
+    ref = decomp.as_ref()
+    pos = np.zeros(3, dtype=np.float64)
+    rot = np.eye(3, dtype=np.float64)
+
+    for pt in (
+        np.array([1.3, -0.1, 0.4]),
+        np.array([1.15, 0.35, 1.2]),
+        np.array([-0.2, -0.15, 0.5]),
+    ):
+        _, g_jax = convex_parts_distance_rows(ref, pt[None, :], pos, rot)
+        g_ana = np.asarray(g_jax)[0]
+        eps = 1e-6
+        g_fd = np.zeros(3, dtype=np.float64)
+        for ax in range(3):
+            e = np.zeros(3)
+            e[ax] = eps
+            dp = float(convex_parts_distance_rows(ref, (pt + e)[None, :], pos, rot)[0][0])
+            dm = float(convex_parts_distance_rows(ref, (pt - e)[None, :], pos, rot)[0][0])
+            g_fd[ax] = (dp - dm) / (2.0 * eps)
+        np.testing.assert_allclose(g_ana, g_fd, atol=1e-6, rtol=1e-5)
+
+
+def test_partial_face_contact_preserves_exposed_exterior_face() -> None:
+    """A small box attached to one strip of a larger box must not suppress the exposed face."""
+    big = trimesh.creation.box(extents=(1.0, 1.0, 1.0))  # [-0.5, 0.5]^3
+    small = trimesh.creation.box(extents=(0.2, 1.0, 0.2))
+    small.apply_translation([0.4, 0.0, 0.6])  # covers only x in [0.3, 0.5] of big's z=+0.5 face
+    p_big = reduce_convex_hull_planes(np.asarray(big.vertices, dtype=np.float64))
+    p_small = reduce_convex_hull_planes(np.asarray(small.vertices, dtype=np.float64))
+    marked, _ = mark_internal_seam_planes(
+        [p_big, p_small],
+        [np.asarray(big.vertices, dtype=np.float64), np.asarray(small.vertices, dtype=np.float64)],
+    )
+    decomp = ConvexPartDecomposition(
+        parts=marked, source="coacd", max_planes_per_part=32, seam_planes_marked=0
+    )
+    # 1 mm inside the EXPOSED portion of big's top face (x = -0.2, y = 0, z = 0.499)
+    d_exp, n_exp = decomp.signed_distance_and_normal(np.array([[-0.2, 0.0, 0.499]]))
+    assert float(d_exp[0]) == pytest.approx(-0.001, abs=1e-6)
+    np.testing.assert_allclose(n_exp[0], [0.0, 0.0, 1.0], atol=1e-6)
+
+    # 1 mm below the COVERED strip (x = 0.4, y = 0, z = 0.499) must NOT push up into small box
+    d_cov, n_cov = decomp.signed_distance_and_normal(np.array([[0.4, 0.0, 0.499]]))
+    assert float(d_cov[0]) < -0.05
+    assert float(n_cov[0, 2]) < 0.5
+
+
+def test_coplanar_square_is_bounded_and_max_planes_ceiling_is_enforced() -> None:
+    sq = np.array(
+        [[-0.1, -0.1, 0.0], [0.1, -0.1, 0.0], [0.1, 0.1, 0.0], [-0.1, 0.1, 0.0]],
+        dtype=np.float64,
+    )
+    part = reduce_convex_hull_planes(sq)
+    decomp = ConvexPartDecomposition(
+        parts=(part,), source="single_hull", max_planes_per_part=32, seam_planes_marked=0
+    )
+    d_far, _ = decomp.signed_distance_and_normal(np.array([[20.0, 0.0, 0.0]]))
+    assert float(d_far[0]) >= 19.7
+
+    with pytest.raises(ValueError, match="max_planes"):
+        reduce_convex_hull_planes(sq, max_planes=64)
+    with pytest.raises(ValueError, match="max_planes"):
+        decompose_convex_parts(sq, max_planes=64, use_coacd=False, use_cache=False)

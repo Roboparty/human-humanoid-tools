@@ -49,6 +49,7 @@ __all__ = [
     "DEFAULT_CONTACT_TOLERANCE_M",
     "DEFAULT_MAX_PARTS",
     "DEFAULT_MAX_PLANES",
+    "MAX_PLANES_PER_PART",
     "ConvexPart",
     "ConvexPartDecomposition",
     "coacd_available",
@@ -57,9 +58,10 @@ __all__ = [
     "reduce_convex_hull_planes",
 ]
 
-CONVEX_PARTS_SCHEMA_VERSION = 1
+CONVEX_PARTS_SCHEMA_VERSION = 2
 DEFAULT_MAX_PARTS = 16
 DEFAULT_MAX_PLANES = 32
+MAX_PLANES_PER_PART = 32
 DEFAULT_CONTACT_TOLERANCE_M = 0.002
 _INACTIVE_PLANE_OFFSET = 1e6
 _COPLANAR_COS = float(math.cos(math.radians(2.0)))
@@ -132,11 +134,13 @@ class ConvexPartDecomposition:
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """Conservative signed distance and outward unit normal at ``local_points`` ``(..., 3)``.
 
-        * Outside every part: smooth conservative supporting-plane distance
-          ``sum(max(r, 0)^2) / ||sum(max(r, 0) n)|| <= dist(x, P_k)`` (exact on
-          orthogonal faces, edges, and corners; C1-smooth everywhere outside).
-        * Inside a part: exits strictly through the nearest *exterior* face
-          (never across an internal seam plane into an adjacent part).
+        * Outside every part: piecewise-smooth (Lipschitz ``C^0`` across plane
+          activation boundaries, smooth on each active-plane region) conservative
+          supporting-plane distance ``sum(max(r, 0)^2) / ||sum(max(r, 0) n)||
+          <= dist(x, P_k)`` (exact on orthogonal faces, edges, and corners).
+        * Inside a part: exits through the nearest exposed exterior face (never
+          across an internal cut seam or a partially covered strip into an
+          adjacent part).
         """
         pts = np.asarray(local_points, dtype=np.float64)
         batch = pts.shape[:-1]
@@ -175,6 +179,71 @@ def _box_part(lo: NDArray[np.float64], hi: NDArray[np.float64]) -> ConvexPart:
     )
 
 
+def _cube_sphere_dirs() -> NDArray[np.float64]:
+    dirs = [
+        (dx, dy, dz)
+        for dx in (-1.0, 0.0, 1.0)
+        for dy in (-1.0, 0.0, 1.0)
+        for dz in (-1.0, 0.0, 1.0)
+        if not (dx == 0.0 and dy == 0.0 and dz == 0.0)
+    ]
+    arr = np.asarray(dirs, dtype=np.float64)
+    return arr / np.linalg.norm(arr, axis=1, keepdims=True)
+
+
+_BOUND_DIRS_26 = _cube_sphere_dirs()
+
+
+def _obb_part(verts: NDArray[np.float64], *, min_half_thickness: float = 1e-3) -> ConvexPart:
+    """Tight bounded 6-plane OBB enclosing ``verts`` (handles coplanar / rank-deficient meshes)."""
+    center = verts.mean(axis=0)
+    centered = verts - center
+    _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    # Ensure right-handed orthonormal frame (3, 3)
+    axes = np.asarray(vt, dtype=np.float64)
+    if axes.shape[0] < 3:
+        axes = np.eye(3, dtype=np.float64)
+    if np.linalg.det(axes) < 0.0:
+        axes[2] = -axes[2]
+    proj = verts @ axes.T  # (V, 3)
+    lo_p = proj.min(axis=0)
+    hi_p = proj.max(axis=0)
+    half_span = 0.5 * (hi_p - lo_p)
+    pad = np.maximum(float(min_half_thickness) - half_span, 0.0)
+    lo_p = lo_p - pad
+    hi_p = hi_p + pad
+
+    normals = np.vstack([axes, -axes])
+    offsets = np.concatenate([hi_p, -lo_p])
+    # Compute conservative world AABB from the 8 padded OBB corners
+    corners_local = np.array(
+        [
+            [x, y, z]
+            for x in (lo_p[0], hi_p[0])
+            for y in (lo_p[1], hi_p[1])
+            for z in (lo_p[2], hi_p[2])
+        ],
+        dtype=np.float64,
+    )
+    corners_world = corners_local @ axes
+    return ConvexPart(
+        normals=np.ascontiguousarray(normals, dtype=np.float64),
+        offsets=np.ascontiguousarray(offsets, dtype=np.float64),
+        exterior_mask=np.ones(6, dtype=np.bool_),
+        centroid=center.copy(),
+        bounds_min=corners_world.min(axis=0),
+        bounds_max=corners_world.max(axis=0),
+    )
+
+
+def _normals_are_bounded(normals: NDArray[np.float64], min_support: float = 0.1) -> bool:
+    """True iff half-space normals positively span R^3 (so the polytope is bounded)."""
+    if normals.shape[0] < 4:
+        return False
+    support = np.max(_BOUND_DIRS_26 @ normals.T, axis=1)
+    return bool(float(support.min()) > float(min_support))
+
+
 def reduce_convex_hull_planes(
     vertices: NDArray[np.float64],
     *,
@@ -183,10 +252,16 @@ def reduce_convex_hull_planes(
     """Build a conservative outer half-space polytope with ``<= max_planes`` faces.
 
     Every input vertex ``v`` satisfies ``normals @ v <= offsets + 1e-9``.
+    Enforces ``6 <= max_planes <= MAX_PLANES_PER_PART`` (32) and handles
+    coplanar / rank-deficient meshes via a bounded thin OBB extrusion.
     """
     from scipy.spatial import ConvexHull, QhullError
 
-    max_p = max(6, int(max_planes))
+    max_p = int(max_planes)
+    if max_p < 6 or max_p > MAX_PLANES_PER_PART:
+        raise ValueError(
+            f"max_planes must be in [6, {MAX_PLANES_PER_PART}], got {max_planes!r}"
+        )
     verts = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
     verts = verts[np.all(np.isfinite(verts), axis=1)]
     if verts.shape[0] == 0:
@@ -196,8 +271,14 @@ def reduce_convex_hull_planes(
     hi = verts.max(axis=0)
     span = hi - lo
     if verts.shape[0] < 4 or float(np.max(span)) < 1e-9:
-        pad = np.maximum(0.5 * (1e-4 - span), 0.0)
+        pad = np.maximum(0.5 * (2e-3 - span), 0.0)
         return _box_part(lo - pad, hi + pad)
+
+    # Detect affine rank deficiency (coplanar / collinear meshes) before Qhull.
+    centered = verts - verts.mean(axis=0)
+    svals = np.linalg.svd(centered, compute_uv=False)
+    if svals.size < 3 or float(svals[2]) < max(1e-6, 1e-5 * float(svals[0])):
+        return _obb_part(verts)
 
     hull = None
     for opts in (None, "QJ"):
@@ -207,8 +288,7 @@ def reduce_convex_hull_planes(
         except QhullError:
             continue
     if hull is None or hull.equations.shape[0] == 0:
-        pad = np.maximum(0.5 * (1e-4 - span), 0.0)
-        return _box_part(lo - pad, hi + pad)
+        return _obb_part(verts)
 
     hull_verts = verts[hull.vertices]
     eqs = np.asarray(hull.equations, dtype=np.float64)  # (F, 4): n . x + b <= 0
@@ -216,8 +296,8 @@ def reduce_convex_hull_planes(
     norms = np.linalg.norm(raw_n, axis=1, keepdims=True)
     valid = norms[:, 0] > _TINY
     raw_n = raw_n[valid] / norms[valid]
-    if raw_n.shape[0] == 0:
-        return _box_part(lo, hi)
+    if raw_n.shape[0] < 4:
+        return _obb_part(verts)
 
     # Deduplicate near-coplanar normals keeping outermost supporting offset max(n . v).
     kept_n: list[NDArray[np.float64]] = []
@@ -247,6 +327,9 @@ def reduce_convex_hull_planes(
         n_arr[i] = merged
         n_arr = n_arr[keep_mask]
 
+    if not _normals_are_bounded(n_arr):
+        return _obb_part(verts)
+
     # Exact conservative outer offsets: max_{v in hull_verts} (n . v).
     offsets = np.max(hull_verts @ n_arr.T, axis=0)
     return ConvexPart(
@@ -266,27 +349,26 @@ def mark_internal_seam_planes(
     seam_probe_m: float = 0.002,
     plane_tol_m: float = 0.003,
 ) -> tuple[tuple[ConvexPart, ...], int]:
-    """Identify internal cut-seam planes shared between adjacent convex parts.
+    """Identify fully-covered internal cut-seam planes between adjacent convex parts.
 
     A plane ``(n_i, d_i)`` of part ``k`` is marked non-exterior (internal seam)
-    when either:
+    ONLY when **every** sample point of its face polygon (centroid, every face
+    vertex, and midpoints between each vertex and the face centroid), nudged
+    outward by ``seam_probe_m``, is covered by the union of other parts
+    (``min_{m != k} max_j (n_{m,j} . p - d_{m,j}) <= plane_tol_m``).
 
-    * Probing ``seam_probe_m`` outward from its face centroid (and face vertices)
-      lands strictly inside another part ``m != k``; or
-    * Part ``m != k`` has an opposite-facing coplanar face
-      (``n_i . n_{m,j} <= _OPPOSITE_COS`` and ``|d_i + d_{m,j}| <= plane_tol_m``)
-      whose vertex AABB overlaps face ``i``'s vertex AABB.
-
-    All planes are retained in ``(normals, offsets)`` so every part stays a
-    bounded convex polytope; only ``exterior_mask`` changes so interior push-out
-    never exits through a cut seam into an adjacent part.
+    Partially-contacted faces (e.g. a small box attached to one strip of a
+    larger box's face) stay marked exterior so exposed portions of the face
+    retain exact outward exit normals; local per-query neighbor checks handle
+    the covered strip cleanly without suppressing the exposed face.
     """
     n_parts = len(parts)
     if n_parts <= 1:
         return tuple(parts), 0
 
-    # Precompute per-part face centroids and face vertex AABBs.
-    face_info: list[list[tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]]] = []
+    face_samples: list[
+        list[tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]]
+    ] = []
     for part, verts in zip(parts, part_vertices, strict=True):
         v = np.asarray(verts, dtype=np.float64).reshape(-1, 3)
         span = float(np.linalg.norm(part.bounds_max - part.bounds_min))
@@ -296,8 +378,18 @@ def mark_internal_seam_planes(
         for i in range(part.num_planes):
             on_face = np.abs(proj[:, i] - part.offsets[i]) <= tol
             fv = v[on_face] if on_face.any() else v[np.argmax(proj[:, i])][None, :]
-            per_face.append((fv.mean(axis=0), fv.min(axis=0), fv.max(axis=0)))
-        face_info.append(per_face)
+            centroid = fv.mean(axis=0)
+            # Sample face centroid, all face vertices, and centroid-to-vertex midpoints.
+            if fv.shape[0] > 32:
+                # Keep deterministic extremes + uniform subset to bound probe cost.
+                idx_sub = np.linspace(0, fv.shape[0] - 1, 32, dtype=int)
+                fv_s = fv[idx_sub]
+            else:
+                fv_s = fv
+            mids = 0.5 * (fv_s + centroid[None, :])
+            samples = np.vstack([centroid[None, :], fv_s, mids])
+            per_face.append((samples, fv.min(axis=0), fv.max(axis=0)))
+        face_samples.append(per_face)
 
     updated: list[ConvexPart] = []
     total_seams = 0
@@ -305,35 +397,29 @@ def mark_internal_seam_planes(
         ext_mask = np.ones(part.num_planes, dtype=np.bool_)
         for i in range(part.num_planes):
             ni = part.normals[i]
-            di = float(part.offsets[i])
-            c_face, f_lo, f_hi = face_info[k][i]
-            probe = c_face + float(seam_probe_m) * ni
-            is_seam = False
+            samples, f_lo, f_hi = face_samples[k][i]
+            # Slight inward pull toward centroid avoids false misses right on boundary bevels.
+            c = samples[0]
+            shrunk = c[None, :] + 0.96 * (samples - c[None, :])
+            probes = shrunk + float(seam_probe_m) * ni[None, :]
+
+            # Collect candidate neighboring parts whose AABB touches this face's probes.
+            p_lo = probes.min(axis=0)
+            p_hi = probes.max(axis=0)
+            covered = np.zeros(probes.shape[0], dtype=bool)
             for m, other in enumerate(parts):
                 if m == k:
                     continue
-                # Quick AABB rejection
-                if np.any(f_hi + plane_tol_m < other.bounds_min) or np.any(
-                    f_lo - plane_tol_m > other.bounds_max
+                if np.any(p_hi + plane_tol_m < other.bounds_min) or np.any(
+                    p_lo - plane_tol_m > other.bounds_max
                 ):
                     continue
-                # Test 1: outward probe point strictly inside neighbor part m
-                if float(np.max(other.normals @ probe - other.offsets)) < -1e-4:
-                    is_seam = True
+                # Probe point is covered by other part m iff max_j(n_{m,j} . p - d_{m,j}) <= tol
+                res_m = np.max(probes @ other.normals.T - other.offsets[None, :], axis=1)
+                covered |= res_m <= float(plane_tol_m)
+                if covered.all():
                     break
-                # Test 2: opposite coplanar face with overlapping face AABB
-                dots = other.normals @ ni
-                opp_idx = np.flatnonzero(dots <= _OPPOSITE_COS)
-                for j in opp_idx:
-                    if abs(di + float(other.offsets[j])) > plane_tol_m:
-                        continue
-                    _, o_lo, o_hi = face_info[m][int(j)]
-                    if np.all(f_hi + plane_tol_m >= o_lo) and np.all(o_hi + plane_tol_m >= f_lo):
-                        is_seam = True
-                        break
-                if is_seam:
-                    break
-            if is_seam:
+            if covered.all():
                 ext_mask[i] = False
                 total_seams += 1
         updated.append(
@@ -352,12 +438,13 @@ def mark_internal_seam_planes(
 def _eval_parts_distance_numpy(
     ref: dict, local: NDArray[np.float64]
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Pure-NumPy evaluation of union-of-convex-parts signed distance and outward normal."""
+    """Pure-NumPy evaluation of union-of-convex-parts signed distance and outward unit normal."""
     normals = np.asarray(ref["normals"], dtype=np.float64)  # (K, P, 3)
     offsets = np.asarray(ref["offsets"], dtype=np.float64)  # (K, P)
     exterior = np.asarray(ref["exterior"], dtype=bool)  # (K, P)
     part_active = np.asarray(ref["part_active"], dtype=bool)  # (K,)
     pts = np.asarray(local, dtype=np.float64).reshape(-1, 3)  # (N, 3)
+    K = int(normals.shape[0])
 
     # Signed plane residuals: r[n, k, p] = normals[k, p] . pts[n] - offsets[k, p]
     r = np.einsum("ni,kpi->nkp", pts, normals) - offsets[None, :, :]  # (N, K, P)
@@ -372,14 +459,30 @@ def _eval_parts_distance_numpy(
     w_norm = np.sqrt(np.where(w_ok, w_norm2, 1.0))
     sup_d = np.where(w_ok, np.sum(pos * pos, axis=-1) / w_norm, max_r)
     argmax_r = np.argmax(r, axis=-1)  # (N, K)
-    k_idx = np.arange(normals.shape[0])[None, :]
+    k_idx = np.arange(K)[None, :]
     fallback_n = normals[k_idx, argmax_r]  # (N, K, 3)
     sup_n = np.where(w_ok[:, :, None], w / w_norm[:, :, None], fallback_n)
 
-    # Inside: exit through nearest exterior plane (never an internal cut seam).
+    # Inside: exit through nearest exposed exterior plane (excluding both fully-marked
+    # internal seams and partially-covered strips whose projected exit enters a neighbor).
     has_ext = np.any(exterior, axis=-1)  # (K,)
     use_ext = np.where(has_ext[:, None], exterior, True)  # (K, P)
-    r_exit = np.where(use_ext[None, :, :], r, -1e30)
+    use_ext_n = np.broadcast_to(use_ext[None, :, :], r.shape).copy()
+    if K > 1 and np.any((~outside_part) & part_active[None, :]):
+        # Candidate exit points nudged 1 mm past each plane: x_exit = x + (-r + 1e-3) * n
+        step_out = np.maximum(-r, 0.0) + 1e-3  # (N, K, P)
+        x_exit = pts[:, None, None, :] + step_out[:, :, :, None] * normals[None, :, :, :]
+        # Evaluate each candidate exit against every other active part m != k
+        # r_other[n, k, p, m, q] = normals[m, q] . x_exit[n, k, p] - offsets[m, q]
+        r_other = np.einsum("nkpi,mqi->nkpmq", x_exit, normals) - offsets[None, None, None, :, :]
+        max_r_other = np.max(r_other, axis=-1)  # (N, K, P, M)
+        other_mask = part_active[None, :] & (~np.eye(K, dtype=bool))  # (K, M)
+        inside_other = np.any((max_r_other < -1e-4) & other_mask[None, :, None, :], axis=-1)
+        exposed = use_ext_n & (~inside_other)
+        has_exposed = np.any(exposed, axis=-1, keepdims=True)
+        use_ext_n = np.where(has_exposed, exposed, use_ext_n)
+
+    r_exit = np.where(use_ext_n, r, -1e30)
     exit_idx = np.argmax(r_exit, axis=-1)  # (N, K)
     in_d = np.take_along_axis(r_exit, exit_idx[:, :, None], axis=-1)[..., 0]
     in_n = normals[k_idx, exit_idx]  # (N, K, 3)
@@ -571,7 +674,11 @@ def decompose_convex_parts(
     gracefully falls back to a single plane-reduced convex hull (or analytic
     box if ``vertices`` is ``None``).
     """
-    max_p = max(6, int(max_planes))
+    max_p = int(max_planes)
+    if max_p < 6 or max_p > MAX_PLANES_PER_PART:
+        raise ValueError(
+            f"max_planes must be in [6, {MAX_PLANES_PER_PART}], got {max_planes!r}"
+        )
     max_k = max(1, int(max_parts))
     tol = float(contact_tolerance)
     if not math.isfinite(tol) or tol < 0.0:
