@@ -522,24 +522,43 @@ def test_two_box_partial_coverage_with_80mm_strip_keeps_exposed_face() -> None:
         assert float(d_jx_t[0]) == pytest.approx(exp_d, abs=1e-6)
         np.testing.assert_allclose(np.asarray(g_jx_t[0]), exp_n, atol=1e-6)
 
-    # Query inside the wafer (0, 0, 0.199 mm) with a 50 um air pocket above it (cap at 0.25 mm):
-    # preprocessing must keep the wafer top exterior so both kernels return -1 um, +Z.
-    wafer_parts = [p_base, _slab(0.0, 0.00020), _slab(0.00025, 0.030)]
-    marked_w, _ = mark_internal_seam_planes(wafer_parts, [np.zeros((1, 3))] * 3)
-    decomp_w = ConvexPartDecomposition(
-        parts=marked_w, source="coacd", max_planes_per_part=32, seam_planes_marked=0
-    )
+    # Query inside the wafer (0, 0, 0.199 mm) with (a) a 50 um air pocket, (b) a cap 0.5 pm
+    # beyond the 10 um tolerance (0.2100000005 mm), and (c) four boxes tiled around a 0.1x0.1 mm
+    # centered square hole: preprocessing must keep the wafer top exterior in all three cases.
+    def _box(x0: float, x1: float, y0: float, y1: float, z0: float, z1: float):
+        b = trimesh.creation.box(extents=(x1 - x0, y1 - y0, z1 - z0))
+        b.apply_translation([0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)])
+        return reduce_convex_hull_planes(np.asarray(b.vertices, dtype=np.float64))
+
+    wafer = _slab(0.0, 0.00020)
+    hole_h = 0.00005  # 0.1 x 0.1 mm centered hole
+    tiled_hole_parts = [
+        p_base,
+        wafer,
+        _box(-0.050, -hole_h, -0.060, 0.060, 0.00020, 0.030),
+        _box(hole_h, 0.050, -0.060, 0.060, 0.00020, 0.030),
+        _box(-hole_h, hole_h, -0.060, -hole_h, 0.00020, 0.030),
+        _box(-hole_h, hole_h, hole_h, 0.060, 0.00020, 0.030),
+    ]
     q_w = np.array([[0.0, 0.0, 0.000199]], dtype=np.float64)
-    d_w_np, n_w_np = decomp_w.signed_distance_and_normal(q_w)
-    assert float(d_w_np[0]) == pytest.approx(-1e-6, abs=1e-9)
-    np.testing.assert_allclose(n_w_np[0], [0.0, 0.0, 1.0], atol=1e-6)
-    try:
-        from hhtools.retarget.frax_backend.objects import convex_parts_distance_rows
-    except ImportError:
-        pass
-    else:
+    for w_parts in (
+        [p_base, wafer, _slab(0.00025, 0.030)],
+        [p_base, wafer, _slab(0.0002100000005, 0.030)],
+        tiled_hole_parts,
+    ):
+        marked_w, _ = mark_internal_seam_planes(w_parts, [np.zeros((1, 3))] * len(w_parts))
+        decomp_w = ConvexPartDecomposition(
+            parts=marked_w, source="coacd", max_planes_per_part=32, seam_planes_marked=0
+        )
+        d_w_np, n_w_np = decomp_w.signed_distance_and_normal(q_w)
+        assert float(d_w_np[0]) == pytest.approx(-1e-6, abs=1e-9)
+        np.testing.assert_allclose(n_w_np[0], [0.0, 0.0, 1.0], atol=1e-6)
+        try:
+            from hhtools.retarget.frax_backend.objects import convex_parts_distance_rows
+        except ImportError:
+            continue
         d_w_jx, g_w_jx = convex_parts_distance_rows(
-            decomp_w.as_ref(pad_parts=4, pad_planes=8), q_w, np.zeros(3), np.eye(3)
+            decomp_w.as_ref(pad_parts=8, pad_planes=8), q_w, np.zeros(3), np.eye(3)
         )
         assert float(d_w_jx[0]) == pytest.approx(-1e-6, abs=1e-9)
         np.testing.assert_allclose(np.asarray(g_w_jx[0]), [0.0, 0.0, 1.0], atol=1e-6)

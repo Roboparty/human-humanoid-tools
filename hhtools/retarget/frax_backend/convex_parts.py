@@ -58,7 +58,7 @@ __all__ = [
     "reduce_convex_hull_planes",
 ]
 
-CONVEX_PARTS_SCHEMA_VERSION = 6
+CONVEX_PARTS_SCHEMA_VERSION = 7
 DEFAULT_MAX_PARTS = 16
 DEFAULT_MAX_PLANES = 32
 MAX_PLANES_PER_PART = 32
@@ -496,7 +496,7 @@ def mark_internal_seam_planes(
                     bq = dmq - max(float(nmq @ p0), float(nmq @ p_probe))
                     an = float(np.linalg.norm(aq))
                     if an <= 1e-12:
-                        if bq < -1e-12:
+                        if bq < 0.0:
                             empty_slice = True
                             break
                         continue
@@ -512,19 +512,19 @@ def mark_internal_seam_planes(
                 for piece in remaining:
                     inter = piece
                     for aq, bq in halfplanes:
-                        inter = _clip_halfplane_2d(inter, aq, bq)
+                        inter = _clip_halfplane_2d(inter, aq, bq, eps=0.0)
                         if inter.shape[0] < 3:
                             break
-                    if _poly_area_2d(inter) <= 1e-10:
+                    if _poly_area_2d(inter) <= 1e-14:
                         next_remaining.append(piece)
                         continue
                     cur = piece
                     for aq, bq in halfplanes:
-                        outside = _clip_halfplane_2d(cur, -aq, -bq)
-                        if _poly_area_2d(outside) > 1e-10:
+                        outside = _clip_halfplane_2d(cur, -aq, -bq, eps=0.0)
+                        if _poly_area_2d(outside) > 1e-14:
                             next_remaining.append(outside)
-                        cur = _clip_halfplane_2d(cur, aq, bq)
-                        if _poly_area_2d(cur) <= 1e-10:
+                        cur = _clip_halfplane_2d(cur, aq, bq, eps=0.0)
+                        if _poly_area_2d(cur) <= 1e-14:
                             break
                     if len(next_remaining) > _MAX_SPLIT_PIECES:
                         bailed = True
@@ -537,7 +537,7 @@ def mark_internal_seam_planes(
 
             if not bailed:
                 uncovered_area = sum(_poly_area_2d(p) for p in remaining)
-                if uncovered_area <= 1e-6 * face_area:
+                if uncovered_area <= 1e-14:
                     ext_mask[i] = False
                     total_seams += 1
         updated.append(
