@@ -33,8 +33,8 @@ __all__ = [
 FraxProfileName = Literal["legacy", "emr"]
 
 #: Explicit expansion of each named FRAX profile into concrete FraxConfig fields.
-#: Phase 1 populates geometry/collision switches; Phase 2 will add multi-step,
-#: stance no-slip, arm frames, and SCA-local smoothing switches here.
+#: Includes Phase 1 geometry/collision switches and Phase 2 multi-step,
+#: stance no-slip, arm frames, and SCA-local smoothing switches.
 PROFILE_EXPANSIONS: dict[str, dict[str, Any]] = {
     "legacy": {
         "floor_mode": "spheres",
@@ -45,6 +45,15 @@ PROFILE_EXPANSIONS: dict[str, dict[str, Any]] = {
         "self_collision_zero_pose_clearance": False,
         "self_collision_rows": 64,
         "cbf_gain_dt_cap": 1.0,
+        "steps_per_frame": 1,
+        "arm_frames": False,
+        "stance_contact": False,
+        "no_slip_weight": 0.0,
+        "plant_weight": 0.0,
+        "root_smooth_weight": 0.0,
+        "sca_smooth_weight": 0.0,
+        "sca_decay": 0.85,
+        "scale_normalize_weights": False,
     },
     "emr": {
         "floor_mode": "points",
@@ -55,6 +64,15 @@ PROFILE_EXPANSIONS: dict[str, dict[str, Any]] = {
         "self_collision_zero_pose_clearance": True,
         "self_collision_rows": 48,
         "cbf_gain_dt_cap": 0.8,
+        "steps_per_frame": 2,
+        "arm_frames": True,
+        "stance_contact": True,
+        "no_slip_weight": 2.0,
+        "plant_weight": 0.8,
+        "root_smooth_weight": 0.05,
+        "sca_smooth_weight": 0.5,
+        "sca_decay": 0.85,
+        "scale_normalize_weights": True,
     },
 }
 
@@ -167,14 +185,10 @@ def resolve_profile_settings(
     expanded field ready to feed into :class:`~hhtools.retarget.frax_backend.config.FraxConfig`.
     """
     yaml_map = {
-        k: v
-        for k, v in (yaml_block or {}).items()
-        if v is not None or k in _NULLABLE_OVERRIDE_KEYS
+        k: v for k, v in (yaml_block or {}).items() if v is not None or k in _NULLABLE_OVERRIDE_KEYS
     }
     override_map = {
-        k: v
-        for k, v in (overrides or {}).items()
-        if v is not None or k in _NULLABLE_OVERRIDE_KEYS
+        k: v for k, v in (overrides or {}).items() if v is not None or k in _NULLABLE_OVERRIDE_KEYS
     }
 
     raw_profile = override_map.get("profile")

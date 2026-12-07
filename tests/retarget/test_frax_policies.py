@@ -198,3 +198,79 @@ def test_ik_pipeline_base_hooks_default_noop_and_respect_policy(tmp_path, monkey
         raw_q.copy(), motion, prep
     )
     assert calls == ["clamp", "heading"]
+
+
+def test_phase2_frax_config_profile_expansion_and_validation(tmp_path):
+    import yaml
+
+    from hhtools.retarget.frax_backend.config import FraxConfig, frax_config_for_preset
+    from hhtools.robot.base import RobotPreset
+
+    leg = FraxConfig()
+    assert leg.profile == "legacy"
+    assert leg.steps_per_frame == 1
+    assert leg.arm_frames is False
+    assert leg.stance_contact is False
+    assert leg.no_slip_weight == 0.0
+    assert leg.plant_weight == 0.0
+    assert leg.root_smooth_weight == 0.0
+    assert leg.sca_smooth_weight == 0.0
+    assert leg.scale_normalize_weights is False
+
+    emr = FraxConfig.from_profile("emr")
+    assert emr.profile == "emr"
+    assert emr.steps_per_frame == 2
+    assert emr.arm_frames is True
+    assert emr.stance_contact is True
+    assert emr.no_slip_weight > 0.0
+    assert emr.plant_weight > 0.0
+    assert emr.root_smooth_weight > 0.0
+    assert emr.sca_smooth_weight > 0.0
+    assert emr.scale_normalize_weights is True
+
+    # Switching back to legacy resets Phase 2 keys as well.
+    back = emr.with_overrides(profile="legacy")
+    assert back == leg
+
+    # Strict validation rejects bad Phase 2 scalars/booleans.
+    with pytest.raises(ValueError, match="steps_per_frame"):
+        FraxConfig(steps_per_frame=0)
+    with pytest.raises(ValueError, match="steps_per_frame"):
+        FraxConfig(steps_per_frame=True)
+    with pytest.raises(ValueError, match="sca_decay"):
+        FraxConfig(sca_decay=1.0)
+    with pytest.raises(ValueError, match="no_slip_weight"):
+        FraxConfig(no_slip_weight=-0.1)
+
+    # robot.yaml retarget.frax precedence: overrides > yaml > profile > legacy.
+    yaml_path = tmp_path / "robot.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                "retarget": {
+                    "frax": {
+                        "profile": "emr",
+                        "steps_per_frame": 3,
+                        "no_slip_weight": 1.2,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    preset = RobotPreset(
+        name="dummy",
+        display_name="Dummy",
+        root_dir=tmp_path,
+        urdf_path=None,
+        meta={"yaml_path": str(yaml_path)},
+    )
+    cfg_yaml = frax_config_for_preset(preset)
+    assert cfg_yaml.steps_per_frame == 3
+    assert cfg_yaml.no_slip_weight == pytest.approx(1.2)
+    assert cfg_yaml.arm_frames is True
+
+    cfg_cli = frax_config_for_preset(preset, steps_per_frame=1, arm_frames=False)
+    assert cfg_cli.steps_per_frame == 1
+    assert cfg_cli.arm_frames is False
+    assert cfg_cli.no_slip_weight == pytest.approx(1.2)

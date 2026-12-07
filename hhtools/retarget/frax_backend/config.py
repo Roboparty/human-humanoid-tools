@@ -84,6 +84,24 @@ class FraxConfig:
         cbf_gain_dt_cap: Upper bound on barrier ``gain * dt`` in ``(0, 1]``
             (``1.0`` preserves legacy uncapped ``1/dt`` gain; ``0.8`` leaves
             margin against rotational linearization curvature).
+        steps_per_frame: Re-linearized Semantic B QP substeps per frame
+            (``1`` for legacy; ``2`` for EMR).
+        arm_frames: Enable Invariant 4 dual rest-frame elbow-plane arm
+            rotations in source space before scaling (auto-disabled for R2R).
+        stance_contact: Enable foot contact detection, C^2 stance target
+            locking with leg-reach attenuation, and QP ``NoSlipTask``.
+        no_slip_weight: Relative (when ``scale_normalize_weights`` is True) or
+            absolute ``NoSlipTask`` contact-centroid XY weight.
+        plant_weight: Relative or absolute soft floor-planting weight pulling
+            floating stance feet down toward ``floor_margin``.
+        root_smooth_weight: Relative or absolute root translation acceleration
+            smoothing weight around source root velocity (substep 0) / 0 (substep >= 1).
+        sca_smooth_weight: Relative or absolute self-collision-aware local-chain
+            damping weight applied only to DOFs driving active self-collision pairs.
+        sca_decay: Per-frame SCA activity decay at 30 Hz in ``[0, 1)``
+            (fps-normalized via ``sca_decay ** (30 * dt)``).
+        scale_normalize_weights: Normalize regularization, penalties, and Phase 2
+            weights by active task weight RMS ``s_w / s_ref`` (Invariant 1).
     """
 
     regularization: float = 0.1
@@ -109,6 +127,15 @@ class FraxConfig:
     self_collision_margin: float = 0.0
     self_collision_zero_pose_clearance: bool = False
     cbf_gain_dt_cap: float = 1.0
+    steps_per_frame: int = 1
+    arm_frames: bool = False
+    stance_contact: bool = False
+    no_slip_weight: float = 0.0
+    plant_weight: float = 0.0
+    root_smooth_weight: float = 0.0
+    sca_smooth_weight: float = 0.0
+    sca_decay: float = 0.85
+    scale_normalize_weights: bool = False
 
     def __post_init__(self) -> None:
         if self.profile not in _VALID_PROFILES:
@@ -126,12 +153,25 @@ class FraxConfig:
             or int(self.floor_body_rows_per_link) <= 0
         ):
             raise ValueError("retarget.frax.floor_body_rows_per_link must be a positive integer")
+        if isinstance(self.steps_per_frame, bool) or int(self.steps_per_frame) <= 0:
+            raise ValueError("retarget.frax.steps_per_frame must be a positive integer")
         if not math.isfinite(float(self.self_collision_margin)) or self.self_collision_margin < 0.0:
             raise ValueError("retarget.frax.self_collision_margin must be >= 0")
         if not math.isfinite(float(self.cbf_gain_dt_cap)) or not (
             0.0 < float(self.cbf_gain_dt_cap) <= 1.0
         ):
             raise ValueError("retarget.frax.cbf_gain_dt_cap must lie in (0, 1]")
+        for fname in (
+            "no_slip_weight",
+            "plant_weight",
+            "root_smooth_weight",
+            "sca_smooth_weight",
+        ):
+            val = float(getattr(self, fname))
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"retarget.frax.{fname} must be finite and >= 0")
+        if not math.isfinite(float(self.sca_decay)) or not (0.0 <= float(self.sca_decay) < 1.0):
+            raise ValueError("retarget.frax.sca_decay must lie in [0, 1)")
         if self.profile != "legacy":
             from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
 
@@ -200,6 +240,10 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "floor_margin": True,
         "self_collision_margin": True,
         "solver_tol": False,
+        "no_slip_weight": True,
+        "plant_weight": True,
+        "root_smooth_weight": True,
+        "sca_smooth_weight": True,
     }
     for key, allow_zero in scalar_floats.items():
         if key in block:
@@ -212,6 +256,13 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
                 f"got {block['cbf_gain_dt_cap']!r}"
             )
         values["cbf_gain_dt_cap"] = cap
+    if "sca_decay" in block:
+        dec = float(block["sca_decay"])
+        if not math.isfinite(dec) or not (0.0 <= dec < 1.0):
+            raise ValueError(
+                f"retarget.frax.sca_decay must lie in [0, 1), got {block['sca_decay']!r}"
+            )
+        values["sca_decay"] = dec
     if "midpoint_weight" in block:
         raw = block["midpoint_weight"]
         values["midpoint_weight"] = (
@@ -224,6 +275,9 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "self_collision",
         "self_collision_zero_pose_clearance",
         "global_ik_init",
+        "arm_frames",
+        "stance_contact",
+        "scale_normalize_weights",
     ):
         if key in block:
             if not isinstance(block[key], bool):
@@ -235,6 +289,7 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "converge_max_iters",
         "frame_bucket",
         "global_ik_samples",
+        "steps_per_frame",
     ):
         if key in block:
             if isinstance(block[key], bool):
@@ -301,6 +356,7 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
 
     known_yaml_keys = set(scalar_floats) | {
         "cbf_gain_dt_cap",
+        "sca_decay",
         "midpoint_weight",
         "velocity_limits",
         "floor",
@@ -315,6 +371,10 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "converge_max_iters",
         "frame_bucket",
         "global_ik_samples",
+        "steps_per_frame",
+        "arm_frames",
+        "stance_contact",
+        "scale_normalize_weights",
         "joint_regularization",
         "joint_damping",
         "joint_limit_overrides",
