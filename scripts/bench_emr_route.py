@@ -241,6 +241,11 @@ def _format_markdown(
                 lines.append("- **Regressions**: " + "; ".join(gate.regressions))
             if gate.improvements:
                 lines.append("- **Improvements**: " + "; ".join(gate.improvements))
+            if gate.datum_adjusted_clips:
+                lines.append(
+                    "- **Underground-baseline datum-adjusted gMPJPE**: "
+                    + "; ".join(gate.datum_adjusted_clips)
+                )
             if gate.applied_rel_tols:
                 tol_desc = ", ".join(
                     f"`{m}` rel={gate.applied_rel_tols[m]:.0%}"
@@ -276,6 +281,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=float,
         default=0.50,
         help="Explicit relative p95 tolerance for steady_fps in check_pareto_gate (default 0.50).",
+    )
+    parser.add_argument(
+        "--strict-raw-datum",
+        action="store_true",
+        help="Disable underground-baseline datum alignment for g_mpjpe_mm in check_pareto_gate.",
     )
     parser.add_argument(
         "--fail-on-gate",
@@ -319,6 +329,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             baseline_rows,
             candidate_rows,
             p95_rel_tols={"steady_fps": float(args.steady_fps_rel_tol)},
+            allow_underground_baseline_datum=not bool(args.strict_raw_datum),
         )
         if candidate_rows
         else None
@@ -349,6 +360,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "hard_failures": list(gate.hard_failures),
                 "regressions": list(gate.regressions),
                 "improvements": list(gate.improvements),
+                "datum_adjusted_clips": list(gate.datum_adjusted_clips),
                 "applied_rel_tols": dict(gate.applied_rel_tols),
                 "applied_abs_tols": dict(gate.applied_abs_tols),
             }

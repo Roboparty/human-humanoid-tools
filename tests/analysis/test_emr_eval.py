@@ -448,3 +448,163 @@ def test_source_contact_detection_and_pareto_gate():
     gate_empty = check_pareto_gate(base, empty_cand, min_improvements=1)
     assert gate_empty.passed is False
     assert any("0 frames" in msg for msg in gate_empty.hard_failures)
+
+    # Dropping a baseline-present gated metric on candidate must hard-fail, never turn FAIL->PASS.
+    dropped_cand = [
+        EMREvalResult(**{**r.to_dict(), "g_mpjpe_mm": None, "proxy_diagnostic": None})
+        for r in good_cand
+    ]
+    gate_dropped = check_pareto_gate(base, dropped_cand, min_improvements=1)
+    assert gate_dropped.passed is False
+    assert any(
+        "missing/nonfinite" in msg and "g_mpjpe_mm" in msg for msg in gate_dropped.hard_failures
+    )
+
+    # Underground-baseline datum alignment: passes when |dZ*| <= base_floor_pen + 5 mm and
+    # hard-fails when a candidate floats beyond that bound.
+    sunken_base = [
+        EMREvalResult(
+            **{
+                **r.to_dict(),
+                "floor_pen_max_mm": 50.0,
+                "g_mpjpe_mm": 50.0,
+                "g_mpjpe_z_aligned_mm": 50.0,
+                "proxy_diagnostic": None,
+            }
+        )
+        for r in base
+    ]
+    lifted_ok = [
+        EMREvalResult(
+            **{
+                **r.to_dict(),
+                "g_mpjpe_mm": 80.0,
+                "g_mpjpe_z_aligned_mm": 49.0,
+                "g_mpjpe_z_shift_mm": 49.5,
+                "proxy_diagnostic": None,
+            }
+        )
+        for r in good_cand
+    ]
+    gate_datum_ok = check_pareto_gate(
+        sunken_base, lifted_ok, min_improvements=1, allow_underground_baseline_datum=True
+    )
+    assert gate_datum_ok.passed is True
+    assert len(gate_datum_ok.datum_adjusted_clips) == len(base)
+
+    lifted_float = [
+        EMREvalResult(
+            **{**r.to_dict(), "g_mpjpe_z_shift_mm": 120.0, "proxy_diagnostic": None}
+        )
+        for r in lifted_ok
+    ]
+    gate_datum_bad = check_pareto_gate(
+        sunken_base, lifted_float, min_improvements=1, allow_underground_baseline_datum=True
+    )
+    assert gate_datum_bad.passed is False
+    assert any("vertical datum shift" in msg for msg in gate_datum_bad.hard_failures)
+
+
+def test_analytic_sphere_floor_rest_overlap_differential_and_lafan_toes(tmp_path: Path):
+    """Regression tests for Astra 6.2 P1-3 (rest overlap), P1-4 (analytic sphere), P1-5 (LAFAN)."""
+    from hhtools.analysis.emr_eval import _prim_lowest_world_point, _resolve_contact_mask
+
+    # 1. Analytic support of a 100 mm sphere rotated arbitrarily has 0.000 mm error (not 3.39 mm).
+    ang = 0.73
+    rot_diag = np.array(
+        [
+            [np.cos(ang), 0.0, np.sin(ang)],
+            [0.0, 1.0, 0.0],
+            [-np.sin(ang), 0.0, np.cos(ang)],
+        ],
+        dtype=np.float64,
+    )
+    z_min, p_w = _prim_lowest_world_point(
+        "sphere",
+        np.zeros(3),
+        np.eye(3),
+        np.array([0.10, 0.0, 0.0]),
+        rot_diag,
+        np.array([0.0, 0.0, 0.095]),
+    )
+    assert z_min == pytest.approx(-0.005, abs=1e-12)
+    assert p_w[2] == pytest.approx(-0.005, abs=1e-12)
+
+    # 2. Sliding sibling spheres starting at 10 mm rest overlap -> 50 mm overlap MUST report 40 mm.
+    from hhtools.robot.base import RobotPreset
+    from hhtools.robot.loader import load_robot
+
+    urdf = tmp_path / "sliding_siblings.urdf"
+    urdf.write_text(
+        """<robot name="siblings">
+  <link name="base">
+    <inertial><mass value="1.0"/>
+      <inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><box size="0.02 0.02 0.02"/></geometry></collision>
+  </link>
+  <link name="s1">
+    <inertial><mass value="0.5"/>
+      <inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><sphere radius="0.05"/></geometry></collision>
+  </link>
+  <link name="s2">
+    <inertial><mass value="0.5"/>
+      <inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <collision><geometry><sphere radius="0.05"/></geometry></collision>
+  </link>
+  <joint name="j1" type="prismatic">
+    <parent link="base"/><child link="s1"/><origin xyz="-0.045 0 0.2"/><axis xyz="1 0 0"/>
+    <limit lower="-0.1" upper="0.1" effort="10" velocity="5"/>
+  </joint>
+  <joint name="j2" type="prismatic">
+    <parent link="base"/><child link="s2"/><origin xyz="0.045 0 0.2"/><axis xyz="1 0 0"/>
+    <limit lower="-0.1" upper="0.1" effort="10" velocity="5"/>
+  </joint>
+</robot>""",
+        encoding="utf-8",
+    )
+    preset = RobotPreset(
+        name="siblings",
+        display_name="Siblings",
+        root_dir=tmp_path,
+        urdf_path=urdf,
+        dof_order=["j1", "j2"],
+        ik_map={"hips": "base"},
+    )
+    rob = load_robot(preset)
+    # At q=0 centers are 90 mm apart (radii sum 100 mm -> 10 mm rest overlap).
+    # Move j1=+0.02, j2=-0.02 -> centers 50 mm apart (50 mm overlap -> 40 mm excess!).
+    q = np.zeros((4, 9), dtype=np.float32)
+    q[:, 6] = 1.0  # identity xyzw quat
+    q[:, 7] = 0.02
+    q[:, 8] = -0.02
+    rm = RetargetedMotion(
+        name="slide",
+        joint_q=q,
+        sample_rate=30.0,
+        dof_names=("j1", "j2"),
+        root_coord_count=7,
+    )
+    ev = evaluate_retargeted_motion(rob, rm)
+    assert ev.eval_self_pair_count >= 1
+    assert ev.self_pen_max_mm == pytest.approx(40.0, abs=0.5)
+
+    # 3. LAFAN LeftToe / RightToe bone names resolve as source_h2r (ankle+toe).
+    hier = Hierarchy.from_parent_names(
+        ["Hips", "LeftFoot", "LeftToe", "RightFoot", "RightToe"],
+        [None, "Hips", "LeftFoot", "Hips", "RightFoot"],
+    )
+    pos = np.zeros((10, 5, 3), dtype=np.float32)
+    quat = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (10, 5, 1))
+    src = Motion(name="lafan_test", hierarchy=hier, positions=pos, quaternions=quat, framerate=30.0)
+    _mask, src_kind = _resolve_contact_mask(
+        n_frames=10,
+        fps=30.0,
+        foot_z_min=np.zeros((10, 2)),
+        ground_z=0.0,
+        source_motion=src,
+        source_contact=None,
+        is_r2r=False,
+    )
+    assert src_kind == "source_h2r"
+

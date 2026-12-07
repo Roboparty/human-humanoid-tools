@@ -253,6 +253,7 @@ class ParetoGateResult:
     summaries: dict[str, PairedMetricSummary]
     applied_rel_tols: dict[str, float] = field(default_factory=dict)
     applied_abs_tols: dict[str, float] = field(default_factory=dict)
+    datum_adjusted_clips: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -403,7 +404,7 @@ def _resolve_ik_link_name(spec: Any) -> str | None:
     if isinstance(spec, str):
         return spec
     if isinstance(spec, Mapping):
-        link = spec.get("link") or spec.get("body")
+        link = spec.get("t_body") or spec.get("link") or spec.get("body")
         return str(link) if link is not None else None
     return str(spec)
 
@@ -413,48 +414,146 @@ def _independent_body_pairs(
 ) -> list[tuple[int, int]]:
     """Build non-adjacent body pairs strictly from MuJoCo kinematics (solver-independent).
 
-    Collapses geometry-less intermediate bodies (e.g., 3-DoF gimbal carriers)
-    before enforcing graph distance >= 2 so adjacent limbs across a zero-length
-    shoulder/hip gimbal are not spuriously tested as self-collision.
+    Collapses geometry-less intermediate bodies (e.g., 3-DoF gimbal carriers) to
+    exclude directly adjacent active bodies (``d_col < 2``), and enforces EMR's
+    uncollapsed ``tree_distance >= 3`` on same-chain ancestor-descendant pairs
+    so 2-DoF universal-joint housings (e.g. ``knee <-> ankle`` or
+    ``wrist_roll <-> wrist_pitch``) are excluded without dropping cross-branch
+    sibling pairs (``d == 2``) or arbitrary rest-overlapping non-housing pairs.
     """
     active = sorted(bid for bid, gids in body_geoms.items() if gids)
     if len(active) < 2:
         return []
     active_set = set(active)
 
-    # Collapse geometry-less bodies: connect each active body to its nearest active ancestor.
-    adj: dict[int, set[int]] = {b: set() for b in active}
+    # 1. Collapsed active-body graph (virtual root -1 links root-level active bodies).
+    virtual_root = -1
+    adj_col: dict[int, set[int]] = {b: set() for b in active}
+    adj_col[virtual_root] = set()
+    parent_active: dict[int, int | None] = {b: None for b in active}
     for b in active:
         cur = int(mj_model.body_parentid[b])
         hops = 0
         while cur != b and hops < 64:
             if cur in active_set:
-                adj[b].add(cur)
-                adj[cur].add(b)
+                adj_col[b].add(cur)
+                adj_col[cur].add(b)
+                parent_active[b] = cur
                 break
             nxt = int(mj_model.body_parentid[cur])
             if nxt == cur:
                 break
             cur = nxt
             hops += 1
+        if parent_active[b] is None:
+            adj_col[b].add(virtual_root)
+            adj_col[virtual_root].add(b)
 
-    # Shortest-path distance on the collapsed active-body tree; keep distance >= 2.
-    pairs: list[tuple[int, int]] = []
-    for i, a in enumerate(active):
-        dist = {a: 0}
-        queue = deque([a])
+    # 2. Full uncollapsed MuJoCo body tree for same-chain distance >= 3 check.
+    nbody = int(mj_model.nbody)
+    adj_full: dict[int, set[int]] = {b: set() for b in range(nbody)}
+    for b in range(1, nbody):
+        p = int(mj_model.body_parentid[b])
+        if 0 <= p < nbody and p != b:
+            adj_full[b].add(p)
+            adj_full[p].add(b)
+
+    ancestors: dict[int, set[int]] = {}
+    for b in active:
+        anc: set[int] = set()
+        cur_p = parent_active[b]
+        for _ in range(64):
+            if cur_p is None:
+                break
+            anc.add(cur_p)
+            cur_p = parent_active[cur_p]
+        ancestors[b] = anc
+
+    def _bfs(adj_map: dict[int, set[int]], start: int, max_d: int) -> dict[int, int]:
+        dist = {start: 0}
+        queue = deque([start])
         while queue:
             u = queue.popleft()
-            if dist[u] >= 2:
+            if dist[u] >= max_d:
                 continue
-            for v in adj[u]:
+            for v in adj_map.get(u, ()):
                 if v not in dist:
                     dist[v] = dist[u] + 1
                     queue.append(v)
+        return dist
+
+    pairs: list[tuple[int, int]] = []
+    for i, a in enumerate(active):
+        d_col = _bfs(adj_col, a, 2)
+        d_full = _bfs(adj_full, a, 3)
         for b in active[i + 1 :]:
-            if dist.get(b, 999) >= 2:
-                pairs.append((a, b))
+            if d_col.get(b, 999) < 2:
+                continue
+            same_chain = (a in ancestors[b]) or (b in ancestors[a])
+            if same_chain and d_full.get(b, 999) < 3:
+                continue
+            pairs.append((a, b))
     return pairs
+
+
+def _prim_lowest_world_point(
+    gtype_tag: str,
+    center_b: NDArray[np.float64],
+    rot_b: NDArray[np.float64],
+    size: NDArray[np.float64],
+    rot_w: NDArray[np.float64],
+    pos_w: NDArray[np.float64],
+) -> tuple[float, NDArray[np.float64]]:
+    """Exact analytic minimum world Z and contact point for curved MuJoCo primitives."""
+    c_w = rot_w @ center_b + pos_w
+    r_g = rot_w @ rot_b
+    # Bottom row of r_g is world +Z expressed in the geom's local frame.
+    rz = r_g[2]
+    if gtype_tag == "sphere":
+        rad = float(size[0])
+        p_w = c_w - np.array([0.0, 0.0, rad], dtype=np.float64)
+        return float(c_w[2] - rad), p_w
+    if gtype_tag == "capsule":
+        rad, half_len = float(size[0]), float(size[1])
+        z_min = float(c_w[2] - half_len * abs(float(rz[2])) - rad)
+        u2 = r_g[:, 2]
+        if abs(float(rz[2])) > 1e-6:
+            sgn = 1.0 if rz[2] > 0.0 else -1.0
+            p_w = c_w - (sgn * half_len) * u2 - np.array([0.0, 0.0, rad], dtype=np.float64)
+        else:
+            p_w = c_w - np.array([0.0, 0.0, rad], dtype=np.float64)
+        return z_min, p_w
+    if gtype_tag == "cylinder":
+        rad, half_len = float(size[0]), float(size[1])
+        rho = math.hypot(float(rz[0]), float(rz[1]))
+        z_min = float(c_w[2] - half_len * abs(float(rz[2])) - rad * rho)
+        pz_loc = -half_len if rz[2] > 1e-6 else (half_len if rz[2] < -1e-6 else 0.0)
+        if rho > 1e-9:
+            px_loc = -rad * float(rz[0]) / rho
+            py_loc = -rad * float(rz[1]) / rho
+        else:
+            px_loc, py_loc = 0.0, 0.0
+        p_w = c_w + r_g @ np.array([px_loc, py_loc, pz_loc], dtype=np.float64)
+        return z_min, p_w
+    # Ellipsoid
+    sx, sy, sz = float(size[0]), float(size[1]), float(size[2])
+    denom = math.sqrt(
+        (sx * float(rz[0])) ** 2 + (sy * float(rz[1])) ** 2 + (sz * float(rz[2])) ** 2
+    )
+    z_min = float(c_w[2] - denom)
+    if denom > 1e-12:
+        p_loc = np.array(
+            [
+                -(sx * sx * float(rz[0])) / denom,
+                -(sy * sy * float(rz[1])) / denom,
+                -(sz * sz * float(rz[2])) / denom,
+            ],
+            dtype=np.float64,
+        )
+        p_w = c_w + r_g @ p_loc
+    else:
+        p_w = c_w.copy()
+    return z_min, p_w
 
 
 def _set_mj_pose(
@@ -671,12 +770,22 @@ def evaluate_retargeted_motion(
             if info.limit_upper is not None and math.isfinite(info.limit_upper):
                 urdf_hi[i] = float(info.limit_upper)
 
-    # Collect per-body evaluation geoms & exact convex-hull surface vertices
-    # (union of collision + visual geoms, matching true render/eval envelope).
+    # Collect per-body evaluation geoms: exact convex hulls for polyhedra (MESH/BOX) and
+    # exact analytic support descriptors for curved primitives (SPHERE/CAPSULE/CYLINDER/ELLIPSOID)
+    # so floor penetration has zero discretization error in every orientation.
+    prim_tag_map = {
+        int(mujoco.mjtGeom.mjGEOM_SPHERE): "sphere",
+        int(mujoco.mjtGeom.mjGEOM_CAPSULE): "capsule",
+        int(mujoco.mjtGeom.mjGEOM_CYLINDER): "cylinder",
+        int(mujoco.mjtGeom.mjGEOM_ELLIPSOID): "ellipsoid",
+    }
+    _PrimEntry = tuple[str, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
     body_geoms: dict[int, list[int]] = {}
     body_coll_geoms: dict[int, list[int]] = {}
     body_hull_pts: dict[int, NDArray[np.float64]] = {}
+    body_prims: dict[int, list[_PrimEntry]] = {}
     body_coll_hull_pts: dict[int, NDArray[np.float64]] = {}
+    body_coll_prims: dict[int, list[_PrimEntry]] = {}
     for gid in range(int(mj_model.ngeom)):
         if int(mj_model.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_PLANE):
             continue  # static floor/wall planes are never robot self-geometry
@@ -687,17 +796,43 @@ def evaluate_retargeted_motion(
         if int(mj_model.geom_contype[gid]) or int(mj_model.geom_conaffinity[gid]):
             body_coll_geoms.setdefault(bid, []).append(gid)
 
+    def _split_poly_and_prims(
+        gids: Sequence[int],
+    ) -> tuple[
+        NDArray[np.float64] | None,
+        list[tuple[str, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]],
+    ]:
+        poly_chunks: list[NDArray[np.float64]] = []
+        prims: list[tuple[str, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]] = []
+        for gid in gids:
+            gtype = int(mj_model.geom_type[gid])
+            tag = prim_tag_map.get(gtype)
+            if tag is not None:
+                c_b = np.asarray(mj_model.geom_pos[gid], dtype=np.float64)
+                qw, qx, qy, qz = (float(v) for v in mj_model.geom_quat[gid])
+                r_b = _quat_xyzw_to_rotmat(np.array([qx, qy, qz, qw], dtype=np.float64))
+                sz = np.asarray(mj_model.geom_size[gid], dtype=np.float64)
+                prims.append((tag, c_b, r_b, sz))
+            else:
+                pts = _mj_geom_surface_points(mj_model, gid)
+                if pts.shape[0] > 0:
+                    poly_chunks.append(pts)
+        hull = _hull_vertices(np.vstack(poly_chunks)) if poly_chunks else None
+        return hull, prims
+
     for bid, gids in body_geoms.items():
-        chunks = [_mj_geom_surface_points(mj_model, gid) for gid in gids]
-        chunks = [c for c in chunks if c.shape[0] > 0]
-        if chunks:
-            body_hull_pts[bid] = _hull_vertices(np.vstack(chunks))
+        hull, prims = _split_poly_and_prims(gids)
+        if hull is not None:
+            body_hull_pts[bid] = hull
+        if prims:
+            body_prims[bid] = prims
         cgids = body_coll_geoms.get(bid)
         if cgids:
-            c_chunks = [_mj_geom_surface_points(mj_model, gid) for gid in cgids]
-            c_chunks = [c for c in c_chunks if c.shape[0] > 0]
-            if c_chunks:
-                body_coll_hull_pts[bid] = _hull_vertices(np.vstack(c_chunks))
+            c_hull, c_prims = _split_poly_and_prims(cgids)
+            if c_hull is not None:
+                body_coll_hull_pts[bid] = c_hull
+            if c_prims:
+                body_coll_prims[bid] = c_prims
 
     # Resolve foot body IDs (ankle + all kinematic descendants) and URDF link map.
     urdf_path = Path(robot.preset.urdf_path) if robot.preset.urdf_path else None
@@ -706,9 +841,13 @@ def evaluate_retargeted_motion(
     left_foot_bids = {link_to_mj[k][0] for k in left_foot_links if k in link_to_mj}
     right_foot_bids = {link_to_mj[k][0] for k in right_foot_links if k in link_to_mj}
     foot_bids = left_foot_bids | right_foot_bids
-    body_nonfoot_bids = {bid for bid in body_hull_pts if bid not in foot_bids}
+    all_geom_bids = set(body_hull_pts) | set(body_prims)
+    all_coll_bids = set(body_coll_hull_pts) | set(body_coll_prims)
+    body_nonfoot_bids = {bid for bid in all_geom_bids if bid not in foot_bids}
 
-    # Independent non-adjacent self-collision pairs & zero-pose baseline d0.
+    # Independent non-adjacent self-collision pairs & zero-pose differential baseline d0.
+    # Every non-housing pair is retained and scored differentially against min(d0, 0) so a
+    # rest-pose overlap never hides worsening penetration (e.g. 10 mm -> 50 mm).
     sc_pairs = _independent_body_pairs(mj_model, body_geoms)
     zero_dof = np.zeros(len(dof_names), dtype=np.float64)
     _set_mj_pose(
@@ -719,19 +858,13 @@ def evaluate_retargeted_motion(
         dof_row=zero_dof,
         dof_qpos_adrs=dof_qpos_adrs,
     )
-    raw_pair_d0 = np.array(
+    pair_d0 = np.array(
         [
             _pair_min_geom_distance(mj_model, mj_data, body_geoms[a], body_geoms[b])
             for a, b in sc_pairs
         ],
         dtype=np.float64,
     )
-    # Exclude permanent CAD housing overlaps (> 5 mm mesh overlap at zero pose, e.g.
-    # gimbal wrist housings whose boxes rotate inside each other). Solver-independent.
-    keep_mask = raw_pair_d0 >= -0.005
-    sc_pairs = [pair for pair, keep in zip(sc_pairs, keep_mask, strict=True) if keep]
-    pair_d0 = raw_pair_d0[keep_mask]
-    # Baseline floor for remaining pairs: minor rest-pose touch does not count as new penetration.
     pair_baseline = np.minimum(pair_d0, 0.0)
 
     # Per-frame FK pass: body poses, exact floor envelopes, foot contact points, self-collision.
@@ -779,15 +912,17 @@ def evaluate_retargeted_motion(
         body_world_rot[f] = rot_w
         body_world_pos[f] = pos_w
 
-        # Exact convex-hull vertical lower envelope per body (pool multi-body foot links
-        # before taking the bearing centroid so articulated heel/toe sub-links never teleport).
+        # Exact floor lower envelope per body: convex hulls for polyhedra + analytic support
+        # for curved primitives (pool multi-body foot links before computing bearing centroid).
         for side_idx, side_bids in enumerate((left_foot_bids, right_foot_bids)):
             side_world_chunks: list[NDArray[np.float64]] = []
             for bid in side_bids:
                 pts = body_hull_pts.get(bid)
-                if pts is None or pts.shape[0] == 0:
-                    continue
-                side_world_chunks.append(pts @ rot_w[bid].T + pos_w[bid])
+                if pts is not None and pts.shape[0] > 0:
+                    side_world_chunks.append(pts @ rot_w[bid].T + pos_w[bid])
+                for tag, c_b, r_b, sz in body_prims.get(bid, ()):
+                    _, p_w = _prim_lowest_world_point(tag, c_b, r_b, sz, rot_w[bid], pos_w[bid])
+                    side_world_chunks.append(p_w[None, :])
             if side_world_chunks:
                 pooled = np.vstack(side_world_chunks)
                 zs = pooled[:, 2]
@@ -802,16 +937,25 @@ def evaluate_retargeted_motion(
 
         nonfoot_lo = np.inf
         for bid in body_nonfoot_bids:
-            pts = body_hull_pts[bid]
-            z = pts @ rot_w[bid, 2, :] + pos_w[bid, 2]
-            lo_z = float(np.min(z))
-            nonfoot_lo = min(nonfoot_lo, lo_z)
+            pts = body_hull_pts.get(bid)
+            if pts is not None and pts.shape[0] > 0:
+                z = pts @ rot_w[bid, 2, :] + pos_w[bid, 2]
+                nonfoot_lo = min(nonfoot_lo, float(np.min(z)))
+            for tag, c_b, r_b, sz in body_prims.get(bid, ()):
+                z_p, _ = _prim_lowest_world_point(tag, c_b, r_b, sz, rot_w[bid], pos_w[bid])
+                nonfoot_lo = min(nonfoot_lo, z_p)
         body_nonfoot_z_min[f] = nonfoot_lo
         overall_z_min[f] = min(float(np.min(foot_z_min[f])), nonfoot_lo)
+
         coll_lo = np.inf
-        for bid, cpts in body_coll_hull_pts.items():
-            cz = cpts @ rot_w[bid, 2, :] + pos_w[bid, 2]
-            coll_lo = min(coll_lo, float(np.min(cz)))
+        for bid in all_coll_bids:
+            cpts = body_coll_hull_pts.get(bid)
+            if cpts is not None and cpts.shape[0] > 0:
+                cz = cpts @ rot_w[bid, 2, :] + pos_w[bid, 2]
+                coll_lo = min(coll_lo, float(np.min(cz)))
+            for tag, c_b, r_b, sz in body_coll_prims.get(bid, ()):
+                z_p, _ = _prim_lowest_world_point(tag, c_b, r_b, sz, rot_w[bid], pos_w[bid])
+                coll_lo = min(coll_lo, z_p)
         collision_overall_z_min[f] = coll_lo
 
         # Independent GJK/EPA self-collision check.
@@ -1162,8 +1306,8 @@ def _resolve_contact_mask(
             pos = np.asarray(source_motion.positions[:n_frames], dtype=np.float64)
             toes: tuple[int, ...] = ()
             if not is_r2r:
-                lt = _find(("left_toe", "lefttoebase", "left_foot", "l_toe"))
-                rt = _find(("right_toe", "righttoebase", "right_foot", "r_toe"))
+                lt = _find(("left_toe", "lefttoebase", "lefttoe", "left_foot", "l_toe", "ltoe"))
+                rt = _find(("right_toe", "righttoebase", "righttoe", "right_foot", "r_toe", "rtoe"))
                 if lt is not None and rt is not None and lt != la and rt != ra:
                     toes = (lt, rt)
             mask = detect_source_contacts(pos, fps, ankle_indices=(la, ra), toe_indices=toes)
@@ -1395,9 +1539,22 @@ def check_pareto_gate(
     p95_rel_tols: Mapping[str, float] | None = None,
     p95_abs_tols: Mapping[str, float] | None = None,
     min_improvements: int = 1,
+    allow_underground_baseline_datum: bool = False,
 ) -> ParetoGateResult:
-    """Verify the Section 2.3 Pareto non-regression gate over paired clips."""
+    """Verify the Section 2.3 Pareto non-regression gate over paired clips.
+
+    Args:
+        allow_underground_baseline_datum: When ``True``, matched clips where
+            ``baseline.floor_pen_max_mm > 5.0`` (i.e. the baseline itself sinks
+            underground due to a mis-specified foot datum) evaluate global
+            tracking via exact convex ``g_mpjpe_z_aligned_mm`` while enforcing
+            the strict anti-float bound ``|dZ*| <= baseline.floor_pen_max_mm + 5.0``;
+            grounded clips still strictly gate raw ``g_mpjpe_mm``.
+    """
     summaries = summarize_ab_comparison(baseline, candidate)
+    base_by_key = {(r.robot_name, r.clip_name): r for r in baseline}
+    cand_by_key = {(r.robot_name, r.clip_name): r for r in candidate}
+    matched_keys = sorted(set(base_by_key) & set(cand_by_key))
     abs_tols = {
         "floor_pen_rate_2mm": 0.005,
         "self_pen_rate_10mm": 0.005,
@@ -1411,6 +1568,9 @@ def check_pareto_gate(
     rel_tols_override = {str(k): float(v) for k, v in (p95_rel_tols or {}).items()}
 
     hard_failures: list[str] = []
+    for k in sorted(set(base_by_key) - set(cand_by_key)):
+        hard_failures.append(f"candidate missing baseline clip {k[0]}:{k[1]}")
+
     for r in candidate:
         if r.num_frames <= 0:
             hard_failures.append(f"{r.robot_name}:{r.clip_name} has 0 frames")
@@ -1436,14 +1596,74 @@ def check_pareto_gate(
         "unexplained_jump_rate",
         "steady_fps",
     )
+    # Missing or non-finite candidate values for any baseline-present gated metric hard-fail
+    # so dropping a failing metric can never turn a gate FAIL into PASS.
+    for m in gate_metrics:
+        for k in matched_keys:
+            bv = getattr(base_by_key[k], m)
+            cv = getattr(cand_by_key[k], m)
+            if (
+                bv is not None
+                and math.isfinite(float(bv))
+                and (cv is None or not math.isfinite(float(cv)))
+            ):
+                hard_failures.append(f"{k[0]}:{k[1]} missing/nonfinite candidate {m}")
+
+    datum_adjusted_clips: list[str] = []
     applied_rel_tols: dict[str, float] = {}
     applied_abs_tols: dict[str, float] = {}
     for m in gate_metrics:
+        rel_tol = float(rel_tols_override.get(m, p95_rel_tol))
+        abs_tol = float(abs_tols.get(m, 0.0))
+        if m == "g_mpjpe_mm" and allow_underground_baseline_datum and matched_keys:
+            b_vals: list[float] = []
+            c_vals: list[float] = []
+            for k in matched_keys:
+                br, cr = base_by_key[k], cand_by_key[k]
+                if br.g_mpjpe_mm is None or cr.g_mpjpe_mm is None:
+                    continue
+                if br.floor_pen_max_mm > 5.0 and cr.g_mpjpe_z_aligned_mm is not None:
+                    b_eff = (
+                        float(br.g_mpjpe_z_aligned_mm)
+                        if br.g_mpjpe_z_aligned_mm is not None
+                        else float(br.g_mpjpe_mm)
+                    )
+                    c_eff = float(cr.g_mpjpe_z_aligned_mm)
+                    max_shift = float(br.floor_pen_max_mm) + 5.0
+                    dz = (
+                        float(cr.g_mpjpe_z_shift_mm)
+                        if cr.g_mpjpe_z_shift_mm is not None
+                        else math.inf
+                    )
+                    if not math.isfinite(dz) or abs(dz) > max_shift:
+                        hard_failures.append(
+                            f"{k[0]}:{k[1]} vertical datum shift |dZ*|={abs(dz):.1f} mm "
+                            f"exceeds underground baseline cap {max_shift:.1f} mm"
+                        )
+                    datum_adjusted_clips.append(
+                        f"{k[0]}:{k[1]} (base_floor_pen={br.floor_pen_max_mm:.1f} mm, "
+                        f"dZ*={dz:+.1f} mm)"
+                    )
+                    b_vals.append(b_eff)
+                    c_vals.append(c_eff)
+                else:
+                    b_vals.append(float(br.g_mpjpe_mm))
+                    c_vals.append(float(cr.g_mpjpe_mm))
+            if b_vals:
+                applied_rel_tols[m] = rel_tol
+                applied_abs_tols[m] = abs_tol
+                b_p95 = float(np.percentile(np.asarray(b_vals, dtype=np.float64), 95))
+                c_p95 = float(np.percentile(np.asarray(c_vals, dtype=np.float64), 95))
+                tol = max(abs_tol, abs(b_p95) * rel_tol)
+                if c_p95 > b_p95 + tol:
+                    regressions.append(
+                        f"{m} (datum-adjusted) p95 regressed: {b_p95:.4g} -> {c_p95:.4g}"
+                    )
+                continue
+
         s = summaries.get(m)
         if s is None:
             continue
-        rel_tol = float(rel_tols_override.get(m, p95_rel_tol))
-        abs_tol = float(abs_tols.get(m, 0.0))
         applied_rel_tols[m] = rel_tol
         applied_abs_tols[m] = abs_tol
         if s.lower_is_better:
@@ -1487,4 +1707,5 @@ def check_pareto_gate(
         summaries=summaries,
         applied_rel_tols=applied_rel_tols,
         applied_abs_tols=applied_abs_tols,
+        datum_adjusted_clips=tuple(datum_adjusted_clips),
     )
