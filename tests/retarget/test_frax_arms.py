@@ -323,8 +323,79 @@ def test_hyperextension_entering_blend_band_stays_continuous():
     r_up, r_fo = bone_arm_rotations_for_side(ps, pe, pw, rs, re, basis=basis)
     max_step_up = max(_geodesic_angle_rad(r_up[t], r_up[t - 1]) for t in range(1, n))
     max_step_fo = max(_geodesic_angle_rad(r_fo[t], r_fo[t - 1]) for t in range(1, n))
-    assert max_step_up < math.radians(6.0)
-    assert max_step_fo < math.radians(6.0)
+    assert max_step_up < math.radians(15.0)
+    assert max_step_fo < math.radians(15.0)
+    # Reversible return to +35° matches exact flexion twist.
+    assert _geodesic_angle_rad(r_up[-1], r_up[0]) < 1e-10
+    assert _geodesic_angle_rad(r_fo[-1], r_fo[0]) < 1e-10
+
+
+def test_straight_arm_humerus_rotation_rebend_has_no_180_flip():
+    """Opus R2 P1-A: bend 15° -> straight -> rotate humerus 144° -> re-bend 60°."""
+    p_s0 = np.array([0.0, 0.2, 1.4])
+    p_e0 = np.array([0.0, 0.5, 1.4])
+    p_w0 = np.array([0.0, 0.8, 1.4])
+    r_s0 = np.eye(3)
+    r_e0 = _rot_axis(np.array([0.0, 1.0, 0.0]), 0.4)
+    basis = compute_dual_arm_rest_basis(p_s0, p_e0, p_w0, r_s0, r_e0)
+    hinge0 = np.array([0.0, 0.0, -1.0])
+
+    seq_bend = list(np.linspace(15.0, 0.0, 16)) + [0.0] * 20 + list(np.linspace(0.0, 60.0, 31))
+    seq_rot = [0.0] * 16 + list(np.linspace(0.0, 144.0, 20)) + [144.0] * 31
+    n = len(seq_bend)
+    ps = np.tile(p_s0, (n, 1))
+    pe = np.tile(p_e0, (n, 1))
+    pw = np.empty((n, 3))
+    rs = np.empty((n, 3, 3))
+    re = np.empty((n, 3, 3))
+    for t, (b_deg, r_deg) in enumerate(zip(seq_bend, seq_rot, strict=True)):
+        r_hum = _rot_axis(np.array([0.0, 1.0, 0.0]), math.radians(float(r_deg)))
+        r_b = _rot_axis(r_hum @ hinge0, math.radians(float(b_deg)))
+        pw[t] = p_e0 + r_b @ (p_w0 - p_e0)
+        rs[t] = r_hum @ r_s0
+        re[t] = r_b @ r_hum @ r_e0
+
+    r_up, r_fo = bone_arm_rotations_for_side(ps, pe, pw, rs, re, basis=basis)
+    max_step_up = max(_geodesic_angle_rad(r_up[t], r_up[t - 1]) for t in range(1, n))
+    max_step_fo = max(_geodesic_angle_rad(r_fo[t], r_fo[t - 1]) for t in range(1, n))
+    assert max_step_up < math.radians(10.0)
+    assert max_step_fo < math.radians(10.0)
+    r_hum_end = _rot_axis(np.array([0.0, 1.0, 0.0]), math.radians(144.0))
+    r_b_end = _rot_axis(r_hum_end @ hinge0, math.radians(60.0))
+    assert _geodesic_angle_rad(r_up[-1], r_hum_end @ r_s0) < 1e-10
+    assert _geodesic_angle_rad(r_fo[-1], r_b_end @ r_hum_end @ r_e0) < 1e-10
+
+
+def test_mild_hyperextension_to_deep_flexion_sweep_has_no_180_jump():
+    """Astra R2 P1-2: planar -12° -> +60° sweep in 1° steps has zero 180° snap."""
+    p_s0 = np.array([0.0, 0.2, 1.4])
+    p_e0 = np.array([0.0, 0.5, 1.4])
+    p_w0 = np.array([0.0, 0.8, 1.4])
+    r_s0 = np.eye(3)
+    r_e0 = _rot_axis(np.array([0.0, 1.0, 0.0]), 0.4)
+    basis = compute_dual_arm_rest_basis(p_s0, p_e0, p_w0, r_s0, r_e0)
+    hinge = np.array([0.0, 0.0, -1.0])
+
+    angles_deg = np.arange(-12.0, 61.0, 1.0)
+    n = len(angles_deg)
+    ps = np.tile(p_s0, (n, 1))
+    pe = np.tile(p_e0, (n, 1))
+    pw = np.empty((n, 3))
+    rs = np.tile(r_s0, (n, 1, 1))
+    re = np.empty((n, 3, 3))
+    for t, deg in enumerate(angles_deg):
+        rb = _rot_axis(hinge, math.radians(float(deg)))
+        pw[t] = p_e0 + rb @ (p_w0 - p_e0)
+        re[t] = rb @ r_e0
+
+    r_up, r_fo = bone_arm_rotations_for_side(ps, pe, pw, rs, re, basis=basis)
+    max_step_up = max(_geodesic_angle_rad(r_up[t], r_up[t - 1]) for t in range(1, n))
+    max_step_fo = max(_geodesic_angle_rad(r_fo[t], r_fo[t - 1]) for t in range(1, n))
+    assert max_step_up < math.radians(20.0)
+    assert max_step_fo < math.radians(20.0)
+    # Above +22° (including +34° -> +35° and +60°), output matches exact flexion.
+    assert _geodesic_angle_rad(r_up[-1], r_s0) < 1e-10
+    assert _geodesic_angle_rad(r_fo[-1], _rot_axis(hinge, math.radians(60.0)) @ r_e0) < 1e-10
 
 
 @pytest.mark.parametrize("raw_err_deg", [110.0, 150.0])

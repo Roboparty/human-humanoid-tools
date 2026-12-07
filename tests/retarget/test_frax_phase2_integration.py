@@ -392,6 +392,7 @@ def test_phase2_calibrated_r_body_rest_rmat_and_r2r_mutual_exclusion(tmp_path: P
     new_ik["left_shoulder"] = {
         "t_body": "left_upper_arm_link",
         "r_body": "left_upper_arm_rot_frame",
+        "t_offset": [0.10, 0.0, 0.0],
         "t_weight": 1.0,
         "r_weight": 1.0,
     }
@@ -408,6 +409,9 @@ def test_phase2_calibrated_r_body_rest_rmat_and_r2r_mutual_exclusion(tmp_path: P
     q_rest[4] = r_el  # LeftForeArm
     motion.quaternions[:] = q_rest[None, :, :]
     rest_pose = rest_pose_from_motion(motion, frame=0, source_tag="test_rest")
+    # Pronate forearm on frames 1..5 so rest != every frame (Opus P2-1).
+    q_pron = np.array([0.0, 0.0, np.sin(np.pi / 4.0), np.cos(np.pi / 4.0)], dtype=np.float32)
+    motion.quaternions[1:, 4] = Q.multiply(q_pron[None, :], motion.quaternions[1:, 4])
     cal = RobotRetargetCalibration(
         robot=toy_r.preset.name,
         reference="lafan_bvh",
@@ -415,10 +419,15 @@ def test_phase2_calibrated_r_body_rest_rmat_and_r2r_mutual_exclusion(tmp_path: P
     )
     scaler_cfg = build_scaler_config_soma_style(cal, toy_r, rest_pose, reference_motion=motion)
     assert scaler_cfg.source_rest_pose is rest_pose
+    from hhtools.retarget.newton_basic.scaler import adapt_scaler_config_for_hierarchy
+
+    adapted = adapt_scaler_config_for_hierarchy(scaler_cfg, motion.hierarchy)
+    assert adapted.source_rest_pose is rest_pose
 
     pipe = FraxPipeline(
         toy_r,
         scaler_config=scaler_cfg,
+        human_height=scaler_cfg.human_height_assumption,
         pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
         frax_config=FraxConfig.from_profile("emr", frame_bucket=16),
     )
@@ -433,11 +442,22 @@ def test_phase2_calibrated_r_body_rest_rmat_and_r2r_mutual_exclusion(tmp_path: P
     import jax.numpy as jnp
 
     j_r, T_r = pipe.frax_model.link_frame("left_upper_arm_rot_frame")
+    j_t, T_t = pipe.frax_model.link_frame("left_upper_arm_link")
+    j_h, T_h = pipe.frax_model.link_frame(toy_r.base_link)
     q0 = jnp.asarray(pipe.frax_model.robot.default_configuration, dtype=jnp.float64)
     tfs0 = np.asarray(pipe.frax_model.robot.joint_to_world_transforms(q0), dtype=np.float64)
     expected_rmat = tfs0[j_r, :3, :3] @ T_r[:3, :3]
     actual_rmat = job.frames["rmat"][0, ls_col]
     assert np.allclose(actual_rmat, expected_rmat, atol=1e-3)
+    # Astra P2-2: calibrated shoulder target includes t_offset = [0.10, 0, 0] in t_body frame.
+    hips_col = next(i for i, e in enumerate(pipe.ik_mapping.entries) if e.canonical_name == "hips")
+    world_t = tfs0[j_t] @ T_t
+    world_h = tfs0[j_h] @ T_h
+    expected_rel_pos = (
+        world_t[:3, 3] + world_t[:3, :3] @ np.array([0.10, 0.0, 0.0]) - world_h[:3, 3]
+    )
+    actual_rel_pos = job.frames["pos"][0, ls_col] - job.frames["pos"][0, hips_col]
+    assert np.allclose(actual_rel_pos, expected_rel_pos, atol=1e-4)
 
     # R2R rejects simultaneous frax_config and frax_profile.
     with pytest.raises(ValueError, match="not both"):

@@ -820,6 +820,23 @@ def _ik_map_rot_links(model: URDFRobotModel) -> dict[str, str]:
     return rot_links
 
 
+def _ik_map_t_offsets(model: URDFRobotModel) -> dict[str, NDArray[np.float64]]:
+    """Return ``{canonical: t_offset_vec3}`` for ``ik_map`` entries with non-zero offset."""
+    from hhtools.robot.kinematics import effective_ik_map
+
+    offsets: dict[str, NDArray[np.float64]] = {}
+    for canonical, spec in effective_ik_map(model.preset).items():
+        if not isinstance(spec, dict):
+            continue
+        raw = spec.get("t_offset")
+        if raw is None:
+            continue
+        vec = np.asarray(raw, dtype=np.float64).reshape(-1)
+        if vec.size == 3 and np.all(np.isfinite(vec)) and float(np.linalg.norm(vec)) > 0.0:
+            offsets[str(canonical)] = vec
+    return offsets
+
+
 def _ik_map_pairs(model: URDFRobotModel) -> list[tuple[str, str]]:
     """Flatten ``robot.yaml:ik_map`` into ``(canonical, link_name)`` pairs.
 
@@ -1004,6 +1021,7 @@ def derive_calibration_params(
 
     pairs = _ik_map_pairs(model)
     rot_links = _ik_map_rot_links(model)
+    t_offsets = _ik_map_t_offsets(model)
     link_for_canonical = {c: ln for c, ln in pairs}
 
     saved_q = model.zero_configuration()
@@ -1079,7 +1097,10 @@ def derive_calibration_params(
             out.translation_offsets[canonical] = (0.0, 0.0, 0.0)
             continue
 
-        link_pos = link_T[:3, 3]
+        off = t_offsets.get(canonical)
+        link_pos = (
+            link_T[:3, 3] + link_T[:3, :3] @ off if off is not None else link_T[:3, 3]
+        )
         rot_link_name = rot_links.get(canonical, link_name)
         rot_link_T = link_transforms.get(rot_link_name, link_T)
         link_R = rot_link_T[:3, :3]
@@ -1649,6 +1670,7 @@ def build_scaler_config_soma_style(
         )
     pairs = _ik_map_pairs(model)
     rot_links = _ik_map_rot_links(model)
+    t_offsets = _ik_map_t_offsets(model)
 
     # Robot-side rest FK at the calibrated joint configuration.
     saved_q = model.zero_configuration()
@@ -1874,7 +1896,10 @@ def build_scaler_config_soma_style(
         link_T = link_transforms.get(link_name)
         if link_T is None:
             continue
-        p_rbt_j = link_T[:3, 3].astype(np.float32)
+        off = t_offsets.get(canonical)
+        p_rbt_j = (
+            link_T[:3, 3] + link_T[:3, :3] @ off if off is not None else link_T[:3, 3]
+        ).astype(np.float32)
         rot_link_name = rot_links.get(canonical, link_name)
         rot_link_T = link_transforms.get(rot_link_name, link_T)
         q_rbt_j = _rotmat_to_xyzw(rot_link_T[:3, :3]).astype(np.float32)

@@ -1531,10 +1531,18 @@ class FraxPipeline(IKPipelineBase):
     def _preprocess_source_motion(self, motion: Motion) -> Motion:
         pre = self._frax_preprocess_policy
         if pre is not None and pre.enable_arm_frames:
+            rest_pose = getattr(self.scaler_config, "source_rest_pose", None)
+            if rest_pose is None and not getattr(self, "_warned_missing_arm_rest_pose", False):
+                self._warned_missing_arm_rest_pose = True
+                _log.warning(
+                    "robot %r: arm_frames enabled without calibrated source_rest_pose "
+                    "(e.g. bundled scaler YAML); falling back to clip-estimated rest basis",
+                    self.robot.preset.name,
+                )
             return apply_bone_arm_rotations(
                 motion,
                 source_to_canonical=self._source_to_canonical_override,
-                rest_pose=getattr(self.scaler_config, "source_rest_pose", None),
+                rest_pose=rest_pose,
             )
         return motion
 

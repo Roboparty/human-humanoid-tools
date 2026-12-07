@@ -285,7 +285,7 @@ def estimate_dual_arm_rest_basis_from_clip(
     r_elbow: ArrayLike,
     *,
     forward_world: ArrayLike | None = None,
-    min_bend_sin: float = 0.25,
+    min_bend_sin: float = _DEFAULT_STRAIGHT_LO_SIN,
 ) -> DualArmRestBasis:
     """Estimate dual rest bases directly from a motion clip when no rest pose is given.
 
@@ -386,8 +386,6 @@ def bone_arm_rotations_for_side(
     forward_world: ArrayLike | None = None,
     straight_blend_lo_deg: float = 8.0,
     straight_blend_hi_deg: float = 22.0,
-    hysteresis_cos: float = 0.25,
-    flip_guard_deg: float = 35.0,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Compute elbow-plane upper-arm and forearm rotation matrices for one arm.
 
@@ -399,13 +397,9 @@ def bone_arm_rotations_for_side(
         forward_world: Optional ``(F, 3)`` or ``(3,)`` torso forward vectors used
             only as a secondary fallback if the raw shoulder axis is degenerate.
         straight_blend_lo_deg: Bend angle (deg) below which the hinge axis is
-            100% raw shoulder fallback.
+            100% raw shoulder fallback (``alpha == 0``).
         straight_blend_hi_deg: Bend angle (deg) above which the hinge axis is
-            100% kinematic ``u × v`` plane normal.
-        hysteresis_cos: Cosine deadband in ``[0, 1)`` guarding sign flips near
-            elbow straightness / slight hyperextension.
-        flip_guard_deg: Maximum bend angle (deg) at which a sudden 180° cross-product
-            sign reversal is flipped back to stay continuous with the prior frame.
+            100% kinematic ``u × v`` plane normal (``alpha == 1``).
 
     Returns:
         ``(R_upper, R_fore)`` each ``(F, 3, 3)`` float64 ``SO(3)`` matrices.
@@ -423,8 +417,6 @@ def bone_arm_rotations_for_side(
     sin_hi = math.sin(
         math.radians(max(float(straight_blend_lo_deg) + 1e-3, float(straight_blend_hi_deg)))
     )
-    sin_flip_guard = math.sin(math.radians(min(max(float(flip_guard_deg), 1.0), 89.0)))
-    hyst = min(max(float(hysteresis_cos), 0.0), 0.95)
 
     fwd_arr: NDArray[np.float64] | None = None
     if forward_world is not None:
@@ -440,8 +432,6 @@ def bone_arm_rotations_for_side(
     r_fore = np.empty((n_frames, 3, 3), dtype=np.float64)
 
     h_prev: NDArray[np.float64] | None = None
-    h_kin_prev: NDArray[np.float64] | None = None
-    sign_state: float = 1.0
     phi_prev: float | None = None
 
     for t in range(n_frames):
@@ -450,6 +440,7 @@ def bone_arm_rotations_for_side(
         if lu < 1e-6 or lv < 1e-6:
             r_upper[t] = rs[t]
             r_fore[t] = re[t]
+            phi_prev = None
             continue
 
         # Fallback hinge axis from raw shoulder twist, projected orthogonal to u.
@@ -465,36 +456,21 @@ def bone_arm_rotations_for_side(
         s = float(np.linalg.norm(cross))
         alpha = _quintic_smoothstep((s - sin_lo) / (sin_hi - sin_lo))
 
-        if s > 1e-6:
+        if alpha <= 0.0 or s <= 1e-6:
+            # Straight-arm band (<= straight_blend_lo_deg): pure raw fallback.
+            # Resetting phi_prev here is exact because alpha == 0 makes h_out
+            # independent of phi, so humerus rotation while straight or crossing
+            # 0° from mild hyperextension to flexion can never latch a stale sign.
+            h_out = h_fb
+            phi_prev = None
+        else:
             h_bend = cross / s
-            # Determine kinematic hinge sign strictly from kinematic history
-            # (never from noisy raw shoulder twist ``h_fb``):
-            # * Any deep bend (``s >= sin_flip_guard``) is unambiguously flexion (+1).
-            # * Near straightness / mild hyperextension (``s < sin_flip_guard``),
-            #   keep continuity against the previous kinematic hinge axis ``h_kin_prev``
-            #   with cosine deadband ``hyst``.
-            if s >= sin_flip_guard:
-                sign_state = 1.0
-            elif h_kin_prev is not None:
-                h_kin_ref, nh_kr = _project_perp(h_kin_prev, u)
-                if nh_kr >= 1e-4 and float(np.dot(sign_state * h_bend, h_kin_ref)) < -hyst:
-                    sign_state = -sign_state
-            else:
-                sign_state = 1.0
-            h_bend_eff = sign_state * h_bend
-            if s >= sin_lo:
-                h_kin_prev = h_bend_eff
-
             e_a = h_fb
             e_b = np.cross(u, e_a)
-            phi_raw = math.atan2(float(np.dot(h_bend_eff, e_b)), float(np.dot(h_bend_eff, e_a)))
-
-            if alpha <= 0.0:
-                h_out = h_fb
-                phi_prev = None
-            elif alpha >= 1.0:
-                h_out = h_bend_eff
-                # Reset to the shortest representative in (-pi, pi]; at alpha == 1,
+            phi_raw = math.atan2(float(np.dot(h_bend, e_b)), float(np.dot(h_bend, e_a)))
+            if alpha >= 1.0:
+                h_out = h_bend
+                # Reset to shortest representative in (-pi, pi]; at alpha == 1,
                 # 2*pi shifts leave h_out unchanged and prevent unbounded winding.
                 phi_prev = phi_raw
             else:
@@ -509,10 +485,6 @@ def bone_arm_rotations_for_side(
                 h_out, nh_out = _unit3(h_out)
                 if nh_out < _EPS:
                     h_out = h_fb
-        else:
-            h_out = h_fb
-            sign_state = 1.0
-            phi_prev = None
 
         h_prev = h_out
         r_upper[t] = orthonormal_frame(u, h_out) @ b_s_t
@@ -648,8 +620,6 @@ def apply_bone_arm_rotations(
     rest_pose: object | None = None,
     straight_blend_lo_deg: float = 8.0,
     straight_blend_hi_deg: float = 22.0,
-    hysteresis_cos: float = 0.25,
-    flip_guard_deg: float = 35.0,
 ) -> Motion:
     """Return a copy of ``motion`` with elbow-plane shoulder & elbow rotations.
 
@@ -773,8 +743,6 @@ def apply_bone_arm_rotations(
             forward_world=fwd_world,
             straight_blend_lo_deg=straight_blend_lo_deg,
             straight_blend_hi_deg=straight_blend_hi_deg,
-            hysteresis_cos=hysteresis_cos,
-            flip_guard_deg=flip_guard_deg,
         )
         q_up = _mat64_to_quat_xyzw(r_up)
         q_fo = _mat64_to_quat_xyzw(r_fo)
