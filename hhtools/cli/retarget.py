@@ -265,7 +265,10 @@ def retarget(
     frax_profile: str | None = typer.Option(
         None,
         "--frax-profile",
-        help="FRAX only: solver profile ('legacy' or 'emr'; default: robot.yaml / legacy).",
+        help=(
+            "Flat FRAX only: solver profile ('legacy' or 'emr'; default: robot.yaml / legacy). "
+            "Scene clips use FraxScenePipeline."
+        ),
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
@@ -284,6 +287,15 @@ def retarget(
     backend = backend.strip().lower()
     if backend not in ("newton", "frax"):
         raise typer.BadParameter("--backend must be 'newton' or 'frax'")
+    if frax_profile is not None:
+        from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
+
+        norm_prof = frax_profile.strip().lower()
+        if norm_prof not in PROFILE_EXPANSIONS:
+            raise typer.BadParameter(
+                f"--frax-profile must be one of {sorted(PROFILE_EXPANSIONS)}, got {frax_profile!r}"
+            )
+        frax_profile = norm_prof
     if backend == "frax":
         from hhtools.retarget.frax_backend import missing_frax_dependencies
 

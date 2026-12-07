@@ -146,16 +146,27 @@ def test_frax_pipeline_phase2_emr_single_batch_and_r2r_policies(tmp_path: Path):
     assert meta["preprocess_policy"]["enable_stance_target_lock"] is True
     assert meta["preprocess_policy"]["enable_feet_stabilizer"] is False
     assert meta["postprocess_policy"]["enable_per_frame_foot_height_clamp"] is False
-    assert "max_slack" in meta and meta["max_slack"] >= 0.0
-    assert "mean_active_rows" in meta
+    assert "max_slack" in meta and np.isfinite(meta["max_slack"]) and meta["max_slack"] < 0.05
+    assert "mean_active_rows" in meta and meta["mean_active_rows"] >= 0.0
+    # Astra P2-provenance: complete config & pre-solve datum provenance recorded.
+    assert "floor_margin" in meta
+    assert "self_collision_rows" in meta
+    assert "floor_body_rows_per_link" in meta
+    assert "joint_regularization" in meta
+    assert "pre_solve_datum_shift_m" in meta
+    assert meta["has_credible_foot_stance"] is True
 
-    # 2. run_batch with SmoothState matches single-clip output cleanly.
+    # 2. run_batch with SmoothState matches single-clip output AND carries rich diagnostics.
     motion_short = _make_walking_motion(n_frames=12, fps=30.0)
     batch_res = pipe_emr.run_batch([motion, motion_short])
     assert len(batch_res) == 2
     assert batch_res[0].joint_q.shape == res_single.joint_q.shape
     assert batch_res[1].joint_q.shape == (12, 7 + len(toy.dof_names()))
     assert np.max(np.abs(batch_res[0].joint_q - res_single.joint_q)) < 1e-4
+    bmeta = batch_res[0].meta["frax"]
+    assert "max_slack" in bmeta and np.isfinite(bmeta["max_slack"])
+    assert "mean_active_rows" in bmeta
+    assert bmeta["nonfinite_fallback_frames"] == 0
 
     # 3. R2R mode automatically disables arm_frames while keeping stance lock & NoSlip active.
     pipe_r2r = FraxPipeline(
@@ -195,3 +206,278 @@ def test_cli_retarget_exposes_frax_profile_option():
     res = CliRunner().invoke(app, ["run", "--help"])
     assert res.exit_code == 0
     assert "--frax-profile" in res.output
+
+    # Opus Nit: invalid --frax-profile fails cleanly with BadParameter (no uncaught traceback).
+    bad = CliRunner().invoke(
+        app,
+        [
+            "run",
+            "dummy.npz",
+            "--robot",
+            "nonexistent",
+            "-o",
+            "out.csv",
+            "--backend",
+            "frax",
+            "--frax-profile",
+            "bogus_profile",
+        ],
+    )
+    assert bad.exit_code != 0
+    assert "bogus_profile" in bad.output or "frax-profile" in bad.output
+    assert "Traceback" not in bad.output
+
+
+@pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
+def test_phase2_fixed_sole_link_ground_datum_and_spheres_fallback(tmp_path: Path):
+    """Fixed sole child keeps NoSlip/datum; spheres+stance still computes sole datum."""
+    from dataclasses import replace
+
+    from hhtools.retarget.frax_backend import FraxPipeline
+    from hhtools.retarget.frax_backend.pipeline import _foot_support_points_by_side
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    # 1. Fixed child sole link merged into parent foot body (Astra P1-5).
+    toy = write_toy_robot(tmp_path, name="toy_fixed_sole")
+    urdf_path = Path(toy.preset.urdf_path)
+    urdf_txt = urdf_path.read_text(encoding="utf-8")
+    extra_soles = """
+  <link name="left_sole_pad">
+    <inertial><origin xyz="0 0 0"/><mass value="0.05"/>
+      <inertia ixx="1e-4" ixy="0" ixz="0" iyy="1e-4" iyz="0" izz="1e-4"/>
+    </inertial>
+  </link>
+  <joint name="left_sole_fixed" type="fixed">
+    <parent link="left_foot_link"/><child link="left_sole_pad"/>
+    <origin xyz="0 0 -0.02"/>
+  </joint>
+  <link name="right_sole_pad">
+    <inertial><origin xyz="0 0 0"/><mass value="0.05"/>
+      <inertia ixx="1e-4" ixy="0" ixz="0" iyy="1e-4" iyz="0" izz="1e-4"/>
+    </inertial>
+  </link>
+  <joint name="right_sole_fixed" type="fixed">
+    <parent link="right_foot_link"/><child link="right_sole_pad"/>
+    <origin xyz="0 0 -0.02"/>
+  </joint>
+</robot>
+"""
+    urdf_path.write_text(urdf_txt.replace("</robot>", extra_soles), encoding="utf-8")
+
+    from hhtools.robot.loader import load_robot
+
+    preset_fixed = replace(
+        toy.preset,
+        feet={"left_contact_link": "left_sole_pad", "right_contact_link": "right_sole_pad"},
+    )
+    toy_fixed = load_robot(preset_fixed)
+    motion = _make_walking_motion(n_frames=16, fps=30.0)
+    scaler_cfg = _scaler_for_walk(motion)
+    pipe_cfg = PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0)
+
+    emr_cfg = FraxConfig.from_profile("emr", frame_bucket=32)
+    pipe = FraxPipeline(
+        toy_fixed, scaler_config=scaler_cfg, pipeline_config=pipe_cfg, frax_config=emr_cfg
+    )
+    left_sup, right_sup = _foot_support_points_by_side(toy_fixed, pipe.frax_model)
+    assert left_sup is not None and right_sup is not None
+    assert pipe._ankle_target_to_sole_z_by_side[0] is not None
+    assert pipe._ankle_target_to_sole_z_by_side[1] is not None
+    res = pipe.run(motion)
+    assert "no_slip+plant" in res.meta["frax"]["constraints"]
+
+    # 2. Opus P1-2: emr + floor_mode="spheres" STILL computes ankle-to-sole datum!
+    spheres_emr = FraxConfig.from_profile("emr", floor_mode="spheres", frame_bucket=32)
+    pipe_sph = FraxPipeline(
+        toy_fixed, scaler_config=scaler_cfg, pipeline_config=pipe_cfg, frax_config=spheres_emr
+    )
+    assert pipe_sph._ankle_target_to_sole_z_by_side[0] is not None
+    assert pipe_sph._frax_preprocess_policy.enable_feet_stabilizer is False
+
+
+@pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
+def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path: Path):
+    """Astra P1-3 & P1-7: airborne clip is not slammed to floor; batch detects injected NaN."""
+    from hhtools.retarget.frax_backend import FraxPipeline
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    toy = write_toy_robot(tmp_path, name="toy_flight_batch")
+    motion_walk = _make_walking_motion(n_frames=16, fps=30.0)
+    scaler_cfg = _scaler_for_walk(motion_walk)
+    pipe_cfg = PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0)
+    emr_cfg = FraxConfig.from_profile("emr", frame_bucket=32)
+    pipe = FraxPipeline(
+        toy, scaler_config=scaler_cfg, pipeline_config=pipe_cfg, frax_config=emr_cfg
+    )
+
+    # 1. Pure flight clip (whole skeleton hovering 0.65 m above floor z=0):
+    # bypass _floor_normalize_motion by checking _clip_job + _apply_clip_floor_snap directly!
+    flight_pos = motion_walk.positions.copy()
+    flight_pos[:, :, 2] += 0.65
+    flight_motion = Motion(
+        name="flight",
+        hierarchy=motion_walk.hierarchy,
+        positions=flight_pos,
+        quaternions=motion_walk.quaternions.copy(),
+        framerate=30.0,
+    )
+    prepared = pipe._prepare_solver_targets(flight_motion)
+    job = pipe._clip_job(flight_motion, prepared, "")
+    assert job.has_credible_foot_stance is False
+    assert job.pre_solve_datum_shift_m == pytest.approx(0.0, abs=1e-9)
+    jq = pipe._solve_clip(job)
+    pipe._active_has_credible_foot_stance = job.has_credible_foot_stance
+    try:
+        snapped, shift_m, applied = pipe._apply_clip_floor_snap(jq)
+    finally:
+        pipe._active_has_credible_foot_stance = None
+    assert shift_m >= 0.0  # NEVER shifts downward to erase genuine flight!
+    assert float(np.mean(snapped[:, 2])) > 1.25
+
+    # 2. Single-clip vs run_batch NaN fallback diagnostic parity (Astra P1-7).
+    poison_pos = motion_walk.positions.copy()
+    poison_pos[6, 0, :] = np.nan
+    motion_poison = Motion(
+        name="walk_poison",
+        hierarchy=motion_walk.hierarchy,
+        positions=poison_pos,
+        quaternions=motion_walk.quaternions.copy(),
+        framerate=30.0,
+    )
+    res_single_bad = pipe.run(motion_poison)
+    batch_pair = pipe.run_batch([motion_walk, motion_poison])
+    assert res_single_bad.meta["frax"]["nonfinite_fallback_frames"] >= 1
+    assert batch_pair[0].meta["frax"]["nonfinite_fallback_frames"] == 0
+    assert (
+        batch_pair[1].meta["frax"]["nonfinite_fallback_frames"]
+        == res_single_bad.meta["frax"]["nonfinite_fallback_frames"]
+    )
+    assert np.all(np.isfinite(batch_pair[1].joint_q))
+
+
+@pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
+def test_phase2_calibrated_r_body_rest_rmat_and_r2r_mutual_exclusion(tmp_path: Path):
+    """Astra P1-1 & P2-config: distinct r_body closes calibrated FK; R2R rejects dual args."""
+    from dataclasses import replace
+
+    from hhtools.retarget.calibration.calibration import (
+        RobotRetargetCalibration,
+        build_scaler_config_soma_style,
+    )
+    from hhtools.retarget.frax_backend import FraxPipeline
+    from hhtools.retarget.newton_basic.rest_pose import rest_pose_from_motion
+    from hhtools.retarget.robot_to_robot import retarget_robot_to_robot
+    from hhtools.robot.loader import load_robot
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    # Build toy robot with a fixed child link rotated 45 deg around Z as r_body != t_body!
+    toy_base = write_toy_robot(tmp_path, name="toy_rbody")
+    urdf_path = Path(toy_base.preset.urdf_path)
+    urdf_txt = urdf_path.read_text(encoding="utf-8")
+    rot_child = """
+  <link name="left_upper_arm_rot_frame">
+    <inertial><origin xyz="0 0 0"/><mass value="0.01"/>
+      <inertia ixx="1e-5" ixy="0" ixz="0" iyy="1e-5" iyz="0" izz="1e-5"/>
+    </inertial>
+    <visual><geometry><sphere radius="0.01"/></geometry></visual>
+  </link>
+  <joint name="left_upper_arm_rot_fixed" type="fixed">
+    <parent link="left_upper_arm_link"/><child link="left_upper_arm_rot_frame"/>
+    <origin xyz="0 0 0" rpy="0.4 -0.3 0.8"/>
+  </joint>
+</robot>
+"""
+    urdf_path.write_text(urdf_txt.replace("</robot>", rot_child), encoding="utf-8")
+    new_ik = dict(toy_base.preset.ik_map)
+    new_ik["left_shoulder"] = {
+        "t_body": "left_upper_arm_link",
+        "r_body": "left_upper_arm_rot_frame",
+        "t_weight": 1.0,
+        "r_weight": 1.0,
+    }
+    toy_r = load_robot(replace(toy_base.preset, ik_map=new_ik))
+
+    motion = _make_walking_motion(n_frames=6, fps=30.0)
+    # Construct calibrated SourceRestPose from frame 0 with heterogeneous shoulder/elbow frames.
+    r_sh = np.array([0.2, -0.3, 0.4, 0.842615], dtype=np.float32)
+    r_sh /= np.linalg.norm(r_sh)
+    r_el = np.array([-0.4, 0.5, -0.2, 0.741620], dtype=np.float32)
+    r_el /= np.linalg.norm(r_el)
+    q_rest = motion.quaternions[0].copy()
+    q_rest[3] = r_sh  # LeftArm
+    q_rest[4] = r_el  # LeftForeArm
+    motion.quaternions[:] = q_rest[None, :, :]
+    rest_pose = rest_pose_from_motion(motion, frame=0, source_tag="test_rest")
+    cal = RobotRetargetCalibration(
+        robot=toy_r.preset.name,
+        reference="lafan_bvh",
+        calibrated_joint_q=toy_r.zero_configuration(),
+    )
+    scaler_cfg = build_scaler_config_soma_style(cal, toy_r, rest_pose, reference_motion=motion)
+    assert scaler_cfg.source_rest_pose is rest_pose
+
+    pipe = FraxPipeline(
+        toy_r,
+        scaler_config=scaler_cfg,
+        pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
+        frax_config=FraxConfig.from_profile("emr", frame_bucket=16),
+    )
+    # Run the actual production front half (_preprocess_source_motion -> scaler -> _clip_job).
+    pre_m = pipe._preprocess_source_motion(motion)
+    prepared = pipe._prepare_solver_targets(pre_m)
+    job = pipe._clip_job(pre_m, prepared, "")
+    ls_col = next(
+        i for i, e in enumerate(pipe.ik_mapping.entries) if e.canonical_name == "left_shoulder"
+    )
+    # Compare emitted frames["rmat"] at rest against FRAX robot FK of r_body!
+    import jax.numpy as jnp
+
+    j_r, T_r = pipe.frax_model.link_frame("left_upper_arm_rot_frame")
+    q0 = jnp.asarray(pipe.frax_model.robot.default_configuration, dtype=jnp.float64)
+    tfs0 = np.asarray(pipe.frax_model.robot.joint_to_world_transforms(q0), dtype=np.float64)
+    expected_rmat = tfs0[j_r, :3, :3] @ T_r[:3, :3]
+    actual_rmat = job.frames["rmat"][0, ls_col]
+    assert np.allclose(actual_rmat, expected_rmat, atol=1e-3)
+
+    # R2R rejects simultaneous frax_config and frax_profile.
+    with pytest.raises(ValueError, match="not both"):
+        retarget_robot_to_robot(
+            source_model=toy_base,
+            target_model=toy_base,
+            calibrated_joint_q=toy_base.zero_configuration(),
+            source_motion=motion,
+            backend="frax",
+            frax_config=FraxConfig(),
+            frax_profile="emr",
+        )
+
+    # Astra P2-homogeneity: scaling all configured task weights by alpha preserves
+    # the full EMR pipeline solution even when smooth_joint_filter_weight > 0!
+    def _run_scaled_pipeline(alpha: float) -> np.ndarray:
+        ik_scaled = {}
+        for canon, spec in toy_base.preset.ik_map.items():
+            if isinstance(spec, dict):
+                t_b = spec.get("t_body") or spec.get("link")
+                r_b = spec.get("r_body") or t_b
+                tw = float(spec.get("t_weight", 1.0)) * alpha
+                rw = float(spec.get("r_weight", 1.0)) * alpha
+            else:
+                t_b = r_b = str(spec)
+                tw = rw = float(alpha)
+            ik_scaled[canon] = {"t_body": t_b, "r_body": r_b, "t_weight": tw, "r_weight": rw}
+        toy_s = load_robot(replace(toy_base.preset, ik_map=ik_scaled))
+        p_s = FraxPipeline(
+            toy_s,
+            scaler_config=_scaler_for_walk(motion),
+            pipeline_config=PipelineConfig(
+                num_initialization_frames=0,
+                num_stabilization_frames=0,
+                smooth_joint_filter_weight=5.5,
+            ),
+            frax_config=FraxConfig.from_profile("emr", frame_bucket=16),
+        )
+        return p_s.run(motion).joint_q
+
+    jq_1 = _run_scaled_pipeline(1.0)
+    jq_3 = _run_scaled_pipeline(3.0)
+    assert np.max(np.abs(jq_3 - jq_1)) < 5e-4

@@ -274,3 +274,44 @@ def test_phase2_frax_config_profile_expansion_and_validation(tmp_path):
     assert cfg_cli.steps_per_frame == 1
     assert cfg_cli.arm_frames is False
     assert cfg_cli.no_slip_weight == pytest.approx(1.2)
+
+    # Opus P2-7: with_overrides(profile=...) preserves yaml-explicit keys!
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                "retarget": {
+                    "frax": {
+                        "profile": "legacy",
+                        "self_collision_rows": 36,
+                        "floor_margin": 0.003,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg_leg_yaml = frax_config_for_preset(preset)
+    assert cfg_leg_yaml.profile == "legacy"
+    assert cfg_leg_yaml.self_collision_rows == 36
+    cfg_upgraded = cfg_leg_yaml.with_overrides(profile="emr")
+    assert cfg_upgraded.profile == "emr"
+    assert cfg_upgraded.floor_mode == "points"
+    assert cfg_upgraded.self_collision_rows == 36  # preserved from yaml!
+    assert cfg_upgraded.floor_margin == pytest.approx(0.003)
+
+    # Astra P2-config: reject non-integral counts and non-boolean flags via from_profile & yaml!
+    with pytest.raises(ValueError, match="steps_per_frame"):
+        FraxConfig.from_profile("emr", steps_per_frame=1.9)
+    with pytest.raises(ValueError, match="stance_contact"):
+        FraxConfig.from_profile("emr", stance_contact="false")
+    with pytest.raises(ValueError, match="regularization"):
+        FraxConfig(regularization=True)
+    with pytest.raises(ValueError, match="floor"):
+        FraxConfig(floor=1)
+
+    yaml_path.write_text(
+        yaml.safe_dump({"retarget": {"frax": {"steps_per_frame": 1.9}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="steps_per_frame"):
+        frax_config_for_preset(preset)

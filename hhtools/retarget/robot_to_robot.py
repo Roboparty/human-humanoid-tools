@@ -1741,6 +1741,8 @@ def retarget_robot_to_robot(
     :func:`~hhtools.io.r2r_scene.attach_r2r_clip_scene_to_motion`) make
     ``"frax"`` run the FRAX scene solver and ``"interaction_mesh"`` the MPC.
     """
+    if frax_config is not None and frax_profile is not None:
+        raise ValueError("pass either frax_config or frax_profile, not both")
     effective_motion = _ensure_r2r_source_geometry_meta(source_model, source_motion)
     cfg, ref = _build_scaler_config(source_model, target_model, calibrated_joint_q)
     cfg = _adjust_scaler_config_for_declared_sole_floor(cfg, source_model, effective_motion)
@@ -1851,6 +1853,8 @@ def retarget_robot_to_robot(
     if backend == "frax":
         from hhtools.retarget.frax_backend import FraxPipeline, frax_config_for_preset
 
+        if frax_config is not None and frax_profile is not None:
+            raise ValueError("pass either frax_config or frax_profile, not both")
         eff_frax_cfg = frax_config
         if eff_frax_cfg is None and frax_profile is not None:
             eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=frax_profile)

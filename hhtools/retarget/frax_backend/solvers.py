@@ -494,10 +494,13 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 out.append(inner)
         return tuple(out)
 
-    def _count_pose_overflow(overflow_constraints: tuple[Any, ...], q: Any, ref: Any) -> Any:
+    def _count_pose_overflow(robot: Any, overflow_constraints: tuple[Any, ...], q: Any) -> Any:
+        if not overflow_constraints:
+            return jnp.asarray(0, dtype=jnp.int32)
+        tfs = robot.joint_to_world_transforms(q)
         total = jnp.asarray(0, dtype=jnp.int32)
         for c in overflow_constraints:
-            total = total + jnp.asarray(c.overflow_count(q, ref), dtype=jnp.int32)
+            total = total + jnp.asarray(c.overflow_count(tfs), dtype=jnp.int32)
         return total
 
     def _strip_init_noslip(ref: Any) -> Any:
@@ -712,7 +715,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             init_fb = jnp.where(
                 init_ok, jnp.asarray(0, dtype=jnp.int32), jnp.asarray(1, dtype=jnp.int32)
             )
-            init_ov = _count_pose_overflow(self._overflow_constraints, q_out, ref)
+            init_ov = _count_pose_overflow(self.solver.robot, self._overflow_constraints, q_out)
             return type(state)(q=q_out, qp_warm_start=ws_out), iters, init_fb, init_ov
 
         def init(self, frame: Any):
@@ -734,7 +737,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             frame_ok = jnp.asarray(True)
 
             for _ in range(self.steps_per_frame):
-                ov_k = _count_pose_overflow(self._overflow_constraints, q_cur, ref)
+                ov_k = _count_pose_overflow(self.solver.robot, self._overflow_constraints, q_cur)
                 v_k, ws_k, info_k = self.solver.solve(q_cur, ref, ws_cur)
                 fb_solve = getattr(info_k, "nonfinite_fallback", jnp.asarray(0, dtype=jnp.int32))
                 q_next = self.solver.robot.integrate(q_cur, v_k, dt)
@@ -903,7 +906,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             init_fb = jnp.where(
                 init_ok, jnp.asarray(0, dtype=jnp.int32), jnp.asarray(1, dtype=jnp.int32)
             )
-            init_ov = _count_pose_overflow(self._overflow_constraints, q_out, ref)
+            init_ov = _count_pose_overflow(robot, self._overflow_constraints, q_out)
             v_prev = jnp.zeros((robot.nv,), dtype=jnp.float64)
             act = jnp.zeros((robot.nv,), dtype=jnp.float64)
             state0 = SmoothState(q=q_out, qp_warm_start=ws_out, v_prev=v_prev, act=act)
@@ -977,7 +980,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             frame_ok = jnp.asarray(True)
 
             for _ in range(self.steps_per_frame):
-                ov_k = _count_pose_overflow(self._overflow_constraints, q_cur, ref_base)
+                ov_k = _count_pose_overflow(robot, self._overflow_constraints, q_cur)
                 v_ref = jnp.zeros((nv,), dtype=jnp.float64)
                 v_ref = v_ref.at[:3].set(root_vel_0 - v_sum[:3])
                 v_ref = v_ref.at[nv_f:].set(v_prev_safe[nv_f:] - v_sum[nv_f:])

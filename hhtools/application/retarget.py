@@ -189,7 +189,11 @@ def _retarget_single(
     preset=None,
     frax_profile: str | None = None,
 ):
-    """Run one clip through the requested backend, returning RetargetedMotion."""
+    """Run one clip through the requested backend, returning RetargetedMotion.
+
+    ``frax_profile`` applies to flat FRAX retargeting (``'legacy'`` or ``'emr'``);
+    scene clips (terrain/objects) route to :class:`FraxScenePipeline` (Phase 3).
+    """
     from hhtools.retarget.calibration import resolve_preset_calibration_file
     from hhtools.robot.retarget_profile import bundled_scaler_path
 

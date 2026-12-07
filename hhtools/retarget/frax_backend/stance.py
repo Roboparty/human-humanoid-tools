@@ -719,12 +719,20 @@ def _get_no_slip_task_cls() -> Any:
             floor_z: float = 0.0,
             contact_key: str = "contact_w",
             plant_key: str | None = "plant_w",
+            side_indices: tuple[int, ...] | None = None,
         ) -> None:
             self.robot = robot
             self.n_feet = len(feet_joint_idx)
             counts = [len(j) for j in feet_joint_idx]
             if self.n_feet == 0 or any(c == 0 for c in counts):
                 raise ValueError("NoSlipTask requires at least one support point per foot")
+            self.side_indices = (
+                tuple(range(self.n_feet))
+                if side_indices is None
+                else tuple(int(s) for s in side_indices)
+            )
+            if len(self.side_indices) != self.n_feet:
+                raise ValueError("side_indices length must match feet_joint_idx")
             self.joint_idx = np.concatenate(feet_joint_idx).astype(np.int64)
             self.points = np.vstack(feet_points).astype(np.float64)
             slices: list[tuple[int, int]] = []
@@ -762,11 +770,12 @@ def _get_no_slip_task_cls() -> Any:
             w_rows = []
             zero2 = jnp.zeros((2,), dtype=q.dtype)
             for f, (s0, s1) in enumerate(self.slices):
+                col = self.side_indices[f]
                 z_f = z[s0:s1]
                 jac_f = jac[s0:s1]
                 p_k = jax.nn.softmax(-(z_f - jnp.min(z_f)) / self.sigma)
                 j_xy = jnp.einsum("k,kdv->dv", p_k, jac_f[:, :2, :])
-                w_xy = self.weight * jnp.sqrt(jnp.maximum(c_xy[f], 0.0))
+                w_xy = self.weight * jnp.sqrt(jnp.maximum(c_xy[col], 0.0))
                 j_rows.append(j_xy)
                 v_rows.append(zero2)
                 w_rows.append(jnp.stack([w_xy, w_xy]))
@@ -785,7 +794,7 @@ def _get_no_slip_task_cls() -> Any:
                     # release / floor CBF correction is never resisted.
                     plant_gate = jnp.clip(clearance / 0.002, 0.0, 1.0)
                     w_z = jnp.array(
-                        [self.plant_weight * plant_gate * jnp.sqrt(jnp.maximum(c_z[f], 0.0))],
+                        [self.plant_weight * plant_gate * jnp.sqrt(jnp.maximum(c_z[col], 0.0))],
                         dtype=q.dtype,
                     )
                     j_rows.append(j_z)
@@ -813,6 +822,7 @@ def make_no_slip_task(
     floor_z: float = 0.0,
     contact_key: str = "contact_w",
     plant_key: str | None = "plant_w",
+    side_indices: tuple[int, ...] | None = None,
 ) -> Any:
     """Lazily construct a ``NoSlipTask`` (contact-centroid XY + optional soft Z planting).
 
@@ -861,4 +871,5 @@ def make_no_slip_task(
         floor_z=float(floor_z),
         contact_key=contact_key,
         plant_key=plant_key,
+        side_indices=side_indices,
     )

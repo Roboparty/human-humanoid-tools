@@ -51,6 +51,14 @@ def _newest_calibration_mtime(preset) -> float:
     return newest
 
 
+def _freeze_key(obj: object) -> object:
+    if isinstance(obj, dict):
+        return tuple(sorted((str(k), _freeze_key(v)) for k, v in obj.items()))
+    if isinstance(obj, list | tuple):
+        return tuple(_freeze_key(v) for v in obj)
+    return obj
+
+
 def _scale_context_cache_key(preset) -> tuple[object, ...]:
     yaml_path = preset.meta.get("yaml_path")
     y_mtime = 0.0
@@ -75,7 +83,7 @@ def _scale_context_cache_key(preset) -> tuple[object, ...]:
         y_mtime,
         urdf_mtime,
         cal_mtime,
-        tuple(sorted(preset.ik_map.items())),
+        _freeze_key(preset.ik_map),
         tuple(str(p) for p in preset.mesh_search_paths),
     )
 

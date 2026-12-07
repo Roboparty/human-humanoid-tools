@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from hhtools.retarget.frax_backend.policies import (
@@ -140,42 +140,82 @@ class FraxConfig:
     accel_weight: float = 0.0
     sca_decay: float = 0.85
     scale_normalize_weights: bool = False
+    _explicit_fields: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self.profile not in _VALID_PROFILES:
+        if not isinstance(self.profile, str) or self.profile not in _VALID_PROFILES:
             raise ValueError(f"retarget.frax.profile must be one of {sorted(_VALID_PROFILES)}")
-        if self.floor_mode not in _VALID_FLOOR_MODES:
+        if not isinstance(self.floor_mode, str) or self.floor_mode not in _VALID_FLOOR_MODES:
             raise ValueError(
                 f"retarget.frax.floor_mode must be one of {sorted(_VALID_FLOOR_MODES)}"
             )
-        if self.self_collision_mode not in _VALID_SC_MODES:
+        if (
+            not isinstance(self.self_collision_mode, str)
+            or self.self_collision_mode not in _VALID_SC_MODES
+        ):
             raise ValueError(
                 f"retarget.frax.self_collision_mode must be one of {sorted(_VALID_SC_MODES)}"
             )
-        if (
-            isinstance(self.floor_body_rows_per_link, bool)
-            or int(self.floor_body_rows_per_link) <= 0
+        for bname in (
+            "velocity_limits",
+            "floor",
+            "floor_body_points",
+            "self_collision",
+            "self_collision_zero_pose_clearance",
+            "global_ik_init",
+            "arm_frames",
+            "stance_contact",
+            "scale_normalize_weights",
         ):
-            raise ValueError("retarget.frax.floor_body_rows_per_link must be a positive integer")
-        if isinstance(self.steps_per_frame, bool) or int(self.steps_per_frame) <= 0:
-            raise ValueError("retarget.frax.steps_per_frame must be a positive integer")
-        if not math.isfinite(float(self.self_collision_margin)) or self.self_collision_margin < 0.0:
-            raise ValueError("retarget.frax.self_collision_margin must be >= 0")
-        if not math.isfinite(float(self.cbf_gain_dt_cap)) or not (
-            0.0 < float(self.cbf_gain_dt_cap) <= 1.0
+            if not isinstance(getattr(self, bname), bool):
+                raise ValueError(f"retarget.frax.{bname} must be a boolean")
+        for iname in (
+            "self_collision_rows",
+            "floor_body_rows_per_link",
+            "converge_max_iters",
+            "frame_bucket",
+            "global_ik_samples",
+            "steps_per_frame",
+        ):
+            val = getattr(self, iname)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"retarget.frax.{iname} must be a positive integer")
+        for fname, allow_zero in (
+            ("regularization", False),
+            ("damping", True),
+            ("floor_margin", True),
+            ("self_collision_margin", True),
+            ("solver_tol", False),
+            ("no_slip_weight", True),
+            ("plant_weight", True),
+            ("root_smooth_weight", True),
+            ("sca_smooth_weight", True),
+            ("accel_weight", True),
+        ):
+            raw = getattr(self, fname)
+            if isinstance(raw, bool):
+                raise ValueError(f"retarget.frax.{fname} must be a finite number")
+            val = float(raw)
+            if not math.isfinite(val) or val < 0.0 or (val == 0.0 and not allow_zero):
+                cmp = ">= 0" if allow_zero else "> 0"
+                raise ValueError(f"retarget.frax.{fname} must be finite and {cmp}")
+        if self.midpoint_weight is not None:
+            if isinstance(self.midpoint_weight, bool):
+                raise ValueError("retarget.frax.midpoint_weight must be a finite number or None")
+            mw = float(self.midpoint_weight)
+            if not math.isfinite(mw) or mw < 0.0:
+                raise ValueError("retarget.frax.midpoint_weight must be finite and >= 0")
+        if (
+            isinstance(self.cbf_gain_dt_cap, bool)
+            or not math.isfinite(float(self.cbf_gain_dt_cap))
+            or not (0.0 < float(self.cbf_gain_dt_cap) <= 1.0)
         ):
             raise ValueError("retarget.frax.cbf_gain_dt_cap must lie in (0, 1]")
-        for fname in (
-            "no_slip_weight",
-            "plant_weight",
-            "root_smooth_weight",
-            "sca_smooth_weight",
-            "accel_weight",
+        if (
+            isinstance(self.sca_decay, bool)
+            or not math.isfinite(float(self.sca_decay))
+            or not (0.0 <= float(self.sca_decay) < 1.0)
         ):
-            val = float(getattr(self, fname))
-            if not math.isfinite(val) or val < 0.0:
-                raise ValueError(f"retarget.frax.{fname} must be finite and >= 0")
-        if not math.isfinite(float(self.sca_decay)) or not (0.0 <= float(self.sca_decay) < 1.0):
             raise ValueError("retarget.frax.sca_decay must lie in [0, 1)")
         if self.profile != "legacy":
             from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
@@ -195,30 +235,37 @@ class FraxConfig:
         resolved, merged = resolve_profile_settings(
             yaml_block={}, overrides={"profile": profile, **overrides}
         )
-        known = {f.name for f in fields(cls)}
+        known = {f.name for f in fields(cls) if not f.name.startswith("_")}
         unknown = sorted(set(merged) - known)
         if unknown:
             raise ValueError(f"unknown FRAX option(s): {', '.join(unknown)}")
-        return cls(profile=resolved, **merged)
+        explicit = frozenset(k for k in overrides if k != "profile")
+        return cls(profile=resolved, _explicit_fields=explicit, **merged)
 
     def with_overrides(self, **overrides: Any) -> FraxConfig:
         """Return a copy with ``overrides`` applied (unknown keys rejected).
 
-        When ``profile`` is supplied, expands that profile's preset fields
-        before applying any other explicit keyword overrides so ``profile``
-        and its concrete constraint switches stay consistent.
+        When ``profile`` is supplied, expands that profile's preset fields while
+        preserving any fields explicitly configured on ``self`` (e.g. from
+        ``robot.yaml``) unless overridden here, obeying
+        ``CLI/override > robot.yaml/explicit > profile > legacy``.
         """
-        known = {f.name for f in fields(self)}
+        known = {f.name for f in fields(self) if not f.name.startswith("_")}
         unknown = sorted(set(overrides) - known)
         if unknown:
             raise ValueError(f"unknown FRAX option(s): {', '.join(unknown)}")
         if "profile" in overrides:
-            resolved, expanded = resolve_profile_settings(yaml_block={}, overrides=overrides)
-            return replace(self, profile=resolved, **expanded)
-        return replace(self, **overrides)
+            preserved = {k: getattr(self, k) for k in self._explicit_fields if k in known}
+            resolved, expanded = resolve_profile_settings(yaml_block=preserved, overrides=overrides)
+            new_explicit = self._explicit_fields | frozenset(k for k in overrides if k != "profile")
+            return replace(self, profile=resolved, _explicit_fields=new_explicit, **expanded)
+        new_explicit = self._explicit_fields | frozenset(overrides.keys())
+        return replace(self, _explicit_fields=new_explicit, **overrides)
 
 
 def _positive(value: Any, name: str, *, allow_zero: bool = False) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"retarget.frax.{name} must be a positive number, got {value!r}")
     number = float(value)
     if not math.isfinite(number) or number < 0.0 or (number == 0.0 and not allow_zero):
         raise ValueError(f"retarget.frax.{name} must be a positive number, got {value!r}")
@@ -298,12 +345,10 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "steps_per_frame",
     ):
         if key in block:
-            if isinstance(block[key], bool):
+            raw = block[key]
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
                 raise ValueError(f"retarget.frax.{key} must be a positive integer")
-            number = int(block[key])
-            if number <= 0:
-                raise ValueError(f"retarget.frax.{key} must be a positive integer")
-            values[key] = number
+            values[key] = raw
     if "profile" in block:
         prof = str(block["profile"]).strip().lower()
         if prof not in _VALID_PROFILES:
@@ -391,10 +436,13 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         pname = preset.name if preset is not None else "<none>"
         _log.warning("robot %r: ignoring unknown retarget.frax keys %s", pname, unknown)
 
-    known_fields = {f.name for f in fields(FraxConfig)}
+    known_fields = {f.name for f in fields(FraxConfig) if not f.name.startswith("_")}
     unknown_overrides = sorted(set(overrides) - known_fields)
     if unknown_overrides:
         raise ValueError(f"unknown FRAX option(s): {', '.join(unknown_overrides)}")
 
     resolved_profile, merged = resolve_profile_settings(yaml_block=values, overrides=overrides)
-    return FraxConfig(profile=resolved_profile, **merged)
+    explicit = frozenset(k for k in values if k != "profile") | frozenset(
+        k for k in overrides if k != "profile"
+    )
+    return FraxConfig(profile=resolved_profile, _explicit_fields=explicit, **merged)
