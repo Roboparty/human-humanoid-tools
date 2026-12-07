@@ -107,12 +107,21 @@ def mj_geom_surface_points(mj_model: Any, gid: int) -> NDArray[np.float64]:
         ]
         if gtype == int(mujoco.mjtGeom.mjGEOM_CAPSULE):
             cap = _unit_sphere_points(64) * radius
+            poles = np.array(
+                [[0.0, 0.0, half_len + radius], [0.0, 0.0, -(half_len + radius)]],
+                dtype=np.float64,
+            )
             parts.append(cap[cap[:, 2] >= 0.0] + np.array([0.0, 0.0, half_len]))
             parts.append(cap[cap[:, 2] <= 0.0] - np.array([0.0, 0.0, half_len]))
+            parts.append(poles)
         local = np.vstack(parts)
     elif gtype in (int(mujoco.mjtGeom.mjGEOM_SPHERE), int(mujoco.mjtGeom.mjGEOM_ELLIPSOID)):
         scale = size[:3] if gtype == int(mujoco.mjtGeom.mjGEOM_ELLIPSOID) else np.full(3, size[0])
-        local = _unit_sphere_points(96) * scale
+        cardinals = np.array(
+            [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]],
+            dtype=np.float64,
+        )
+        local = np.vstack([_unit_sphere_points(96), cardinals]) * scale
     else:
         return np.zeros((0, 3), dtype=np.float64)
 
@@ -172,7 +181,7 @@ def urdf_link_to_mj_body(
                 found_bid = 0
                 break
             joint = parent_joint.get(cur)
-            if joint is None:
+            if joint is None or str(joint.get("type", "fixed")).lower() != "fixed":
                 break
             p = joint.find("parent")
             if p is None or not p.get("link"):
