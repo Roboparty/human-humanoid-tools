@@ -317,6 +317,14 @@ class CapsuleSelfCollision(InequalityConstraint):
             raise ValueError(f"max_rows must be positive or None, got {max_rows!r}")
         self.max_rows = None if max_rows is None or int(max_rows) >= m else int(max_rows)
         self.num_rows = m if self.max_rows is None else self.max_rows
+        # Symmetric difference of kinematic velocity masks: actuated DOFs that change
+        # the relative pose of each capsule pair (floating base excluded).
+        vmask = np.asarray(robot.velocity_mask, dtype=bool)
+        ja = self.joint_idx[self.pairs[:, 0]]
+        jb = self.joint_idx[self.pairs[:, 1]]
+        chain_mask = vmask[ja] ^ vmask[jb]
+        chain_mask[:, : int(robot.nv_floating)] = False
+        self.pair_chain_mask = chain_mask
 
     def segments(self, joint_tfs: jax.Array) -> tuple[jax.Array, jax.Array]:
         """World-frame segment endpoints ``([C, 3], [C, 3])``."""
@@ -342,6 +350,12 @@ class CapsuleSelfCollision(InequalityConstraint):
         h, _, _ = self.distances(joint_tfs)
         n_active = jnp.sum(h < active_threshold).astype(jnp.int32)
         return jnp.maximum(n_active - jnp.asarray(self.num_rows, dtype=jnp.int32), 0)
+
+    def active_dof_mask(self, joint_tfs: jax.Array, dist_thresh: float = 0.015) -> jax.Array:
+        """Boolean ``(nv,)`` mask of actuated DOFs driving any pair with ``h <= dist_thresh``."""
+        h, _, _ = self.distances(joint_tfs)
+        near = h <= float(dist_thresh)
+        return jnp.any(near[:, None] & jnp.asarray(self.pair_chain_mask), axis=0)
 
     def rows(self, q: jax.Array, ref: Any) -> tuple[jax.Array, jax.Array]:
         joint_tfs = self.robot.joint_to_world_transforms(q)
@@ -426,6 +440,10 @@ class LinkPairSelfCollision(SelfCollisionConstraint):
         )
         if self.pairs_per_link > 1:
             self.num_rows += self.multi_links * (self.pairs_per_link - 1)
+        vmask = np.asarray(robot.velocity_mask, dtype=bool)
+        chain_mask = vmask[self.blocks["a"]] ^ vmask[self.blocks["b"]]
+        chain_mask[:, : int(robot.nv_floating)] = False
+        self.pair_chain_mask = chain_mask
 
     def _link_pair_blocks(self, robot: Any) -> dict[str, Any]:
         pairs = np.asarray(robot.sc_pairs)
@@ -489,6 +507,13 @@ class LinkPairSelfCollision(SelfCollisionConstraint):
         h_lp = jnp.min(h_val, axis=1) if self.pairs_per_link > 1 else h_val
         n_active = jnp.sum(h_lp < active_threshold).astype(jnp.int32)
         return jnp.maximum(n_active - jnp.asarray(self.max_rows, dtype=jnp.int32), 0)
+
+    def active_dof_mask(self, joint_tfs: jax.Array, dist_thresh: float = 0.015) -> jax.Array:
+        """Boolean ``(nv,)`` mask of actuated DOFs for link pairs with ``h <= dist_thresh``."""
+        h_val, _, _ = self.closest_per_link_pair(joint_tfs)
+        h_lp = jnp.min(h_val, axis=1) if self.pairs_per_link > 1 else h_val
+        near = h_lp <= float(dist_thresh)
+        return jnp.any(near[:, None] & jnp.asarray(self.pair_chain_mask), axis=0)
 
     def rows(self, q: jax.Array, ref: Any) -> tuple[jax.Array, jax.Array]:
         joint_tfs = self.robot.joint_to_world_transforms(q)
