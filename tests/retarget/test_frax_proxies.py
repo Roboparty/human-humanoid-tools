@@ -271,3 +271,74 @@ def test_build_proxies_on_wild_urdf_collapsed_gimbal_and_disk_cache(tmp_path: Pa
         cache_dir=cache_dir,
     )
     assert p3.content_hash != p1.content_hash
+
+    # In-memory memo hit reports cache_hit=True and returns immutable views.
+    p3_memo = build_robot_geometry_proxies(
+        robot,
+        n_dirs=4_000,
+        n_random_poses=64,
+        seed=1,
+        use_cache=True,
+        cache_dir=cache_dir,
+    )
+    assert p3_memo.meta["cache_hit"] is True
+    with pytest.raises(TypeError):
+        p3_memo.meta["injected"] = True  # type: ignore[index]
+    with pytest.raises(TypeError):
+        p3_memo.foot_floor_points["bad"] = np.zeros((1, 3))  # type: ignore[index]
+    first_foot = next(iter(p3_memo.foot_floor_points.values()))
+    with pytest.raises(ValueError, match="read-only"):
+        first_foot[0, 0] = 999.0
+
+
+def test_two_capsule_split_encloses_sparse_flat_torso_box_center():
+    """Regression test for Opus P0-1: 8-corner flat box must have zero uncovered chest gap."""
+    from hhtools.retarget.frax_backend.proxies import _points_to_segment_dist
+
+    corners = np.array(
+        [(x, y, z) for x in (-0.15, 0.15) for y in (-0.10, 0.10) for z in (-0.025, 0.025)],
+        dtype=np.float64,
+    )
+    caps = fit_link_capsules(corners, n_capsules="auto", shrink_m=0.0)
+    assert len(caps) in (1, 2)
+
+    # Dense grid over the ENTIRE box interior and faces (including center strip y=0).
+    xs = np.linspace(-0.15, 0.15, 13)
+    ys = np.linspace(-0.10, 0.10, 11)
+    zs = np.linspace(-0.025, 0.025, 5)
+    grid = np.stack(np.meshgrid(xs, ys, zs, indexing="ij"), axis=-1).reshape(-1, 3)
+
+    signed = np.full(grid.shape[0], np.inf, dtype=np.float64)
+    for c in caps:
+        d = _points_to_segment_dist(
+            grid,
+            np.asarray(c.p0, dtype=np.float64),
+            np.asarray(c.p1, dtype=np.float64),
+        ) - float(c.radius)
+        signed = np.minimum(signed, d)
+    # Every single interior and face point (especially along y=0) must lie inside the union!
+    assert float(np.max(signed)) <= 1e-4
+
+
+def test_fit_floor_support_points_validates_eps_and_bounds_dense_hulls():
+    with pytest.raises(ValueError, match="eps_m"):
+        fit_floor_support_points(np.zeros((10, 3)), eps_m=0.0)
+    with pytest.raises(ValueError, match="eps_m"):
+        fit_floor_support_points(np.zeros((10, 3)), eps_m=-1e-3)
+
+    # Dense 4,000-point sphere hull exercises chunked projection + candidate cap.
+    rng = np.random.default_rng(7)
+    raw = rng.normal(size=(4000, 3))
+    pts = raw / np.linalg.norm(raw, axis=1, keepdims=True) * 0.10
+    sel_uncapped, err_uncapped = fit_floor_support_points(
+        pts, eps_m=2e-3, n_dirs=2_500, max_points=None, is_hull=True
+    )
+    assert err_uncapped <= 2e-3 + 1e-9
+    assert sel_uncapped.shape[0] < pts.shape[0]
+
+    sel_capped, err_capped = fit_floor_support_points(
+        pts, eps_m=2e-3, n_dirs=2_500, max_points=64, is_hull=True
+    )
+    assert 8 <= sel_capped.shape[0] <= 64
+    assert err_capped < 1e-2
+

@@ -20,13 +20,14 @@ Builds and caches two lightweight collision representations directly from any
      torso shells during crouch/kneel/crawl).
 
 2. **1–2 bounding capsules per link (EMR Eq. 4) + false-contact filtering** —
-   PCA capsule fitting (automatically fitting 2 parallel capsules on wide/flat
-   links and 1 capsule on slender links, with safe radius shrink floor
+   minimum-volume Nelder-Mead capsule fitting (automatically fitting 2
+   capsules with exact convex-hull cut-plane cross-sections on wide/flat links
+   and 1 capsule on slender links, with safe radius shrink floor
    ``max(r - shrink_m, 0.5 * r, 1e-3)``), candidate pairs derived from the
-   collapsed active-link kinematic graph (distance >= 2 after folding
-   zero-length / geometry-less gimbal carriers), and fixed-seed random-pose
-   mesh checks to filter permanent CAD seam overlaps and capsule-only cutout
-   false contacts.
+   collapsed active-link kinematic graph (distance >= 2 across branches and
+   >= 3 on same chains after folding geometry-less bodies), and fixed-seed
+   random-pose mesh checks to filter permanent CAD seam overlaps and
+   rest-pose capsule-only cutout false contacts.
 
 All results are persisted in ``<hhtools cache>/frax-proxies/`` using content-
 addressed ``.npz`` + ``.json`` manifests (strictly no pickle) with atomic
@@ -43,10 +44,11 @@ import os
 import tempfile
 import threading
 import time
+import types
 import xml.etree.ElementTree as ET
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -67,7 +69,7 @@ __all__ = [
     "fit_link_capsules",
 ]
 
-PROXY_SCHEMA_VERSION = 3
+PROXY_SCHEMA_VERSION = 4
 
 DEFAULT_FLOOR_EPS_M = 1e-3
 DEFAULT_BODY_FLOOR_EPS_M = 2e-3
@@ -80,11 +82,20 @@ DEFAULT_RANDOM_POSE_SAMPLES = 256
 DEFAULT_EXCLUDE_MAX_TREE_DIST = 4
 DEFAULT_RANDOM_SEED = 0
 
+_MAX_FLOOR_DIRS = 100_000
+_DIR_CHUNK_SIZE = 1_024
+_CAPSULE_SPLIT_ASPECT = 0.40
+_CAPSULE_SPLIT_FLATNESS = 1.5
+_CAPSULE_SPLIT_MIN_WIDTH_M = 0.04
+_CAPSULE_SPLIT_VOL_RATIO = 0.90
+
 _MIN_ROBOT_HEIGHT_M = 0.05
 _MAX_ROBOT_HEIGHT_M = 5.0
 
 _MEMO_LOCK = threading.RLock()
 _MEMO: OrderedDict[str, RobotGeometryProxies] = OrderedDict()
+_BUILD_LOCKS_GUARD = threading.Lock()
+_BUILD_LOCKS: dict[str, threading.Lock] = {}
 _MAX_MEMO = 16
 
 
@@ -105,17 +116,17 @@ class RobotGeometryProxies:
     content_hash: str
     foot_links: tuple[str, ...]
     #: Link name -> (P, 3) floor support points in the link frame (feet).
-    foot_floor_points: dict[str, NDArray[np.float64]]
+    foot_floor_points: Mapping[str, NDArray[np.float64]]
     #: Link name -> (P, 3) floor support points in the link frame (non-foot links).
-    body_floor_points: dict[str, NDArray[np.float64]]
+    body_floor_points: Mapping[str, NDArray[np.float64]]
     #: Link name -> 1 or 2 bounding capsules in the link frame.
-    capsules: dict[str, tuple[CapsuleSpec, ...]]
+    capsules: Mapping[str, tuple[CapsuleSpec, ...]]
     #: Candidate self-collision link pairs (sorted tuples) after exclude filtering.
     capsule_pairs: tuple[tuple[str, str], ...]
     #: Excluded pairs (CAD seam overlaps / capsule-only cutout false contacts).
     exclude_pairs: tuple[tuple[str, str], ...] = ()
     #: Diagnostics recorded during fitting (timings, max support error, counts).
-    meta: dict[str, Any] = field(default_factory=dict)
+    meta: Mapping[str, Any] = field(default_factory=dict)
 
     def signature(self) -> str:
         return self.content_hash
@@ -128,7 +139,7 @@ class RobotGeometryProxies:
 
 def _fibonacci_directions(n_dirs: int) -> NDArray[np.float64]:
     """``(n_dirs, 3)`` quasi-uniform unit vectors on the sphere."""
-    n = max(64, int(n_dirs))
+    n = max(64, min(int(n_dirs), _MAX_FLOOR_DIRS))
     i = np.arange(n, dtype=np.float64) + 0.5
     z = 1.0 - 2.0 * i / n
     r = np.sqrt(np.maximum(0.0, 1.0 - z * z))
@@ -179,6 +190,9 @@ def fit_floor_support_points(
 
     Returns ``(selected_points [K, 3], max_error_m)``.
     """
+    eps = float(eps_m)
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"eps_m must be positive and finite, got {eps_m!r}")
     hv = (
         np.asarray(points, dtype=np.float64).reshape(-1, 3)
         if is_hull
@@ -191,17 +205,40 @@ def fit_floor_support_points(
         return hv.copy(), 0.0
 
     dirs = _fibonacci_directions(n_dirs) if directions is None else directions
-    # Float32 projection to find extreme vertices, then exact float64 set cover.
-    proj_all = hv.astype(np.float32, copy=False) @ dirs.T.astype(np.float32, copy=False)
-    # Keep only vertices that are optimal (argmin) for at least one direction;
-    # this shrinks dense CAD hulls to a few hundred vertices with zero support loss.
-    extremes = np.unique(np.argmin(proj_all, axis=0))
+    n_d = int(dirs.shape[0])
+    # Chunked float32 argmin keeps peak memory bounded even for dense uploaded CAD hulls.
+    hv32 = hv.astype(np.float32, copy=False)
+    dirs32 = dirs.astype(np.float32, copy=False)
+    ext_parts: list[NDArray[np.intp]] = []
+    for start in range(0, n_d, _DIR_CHUNK_SIZE):
+        chunk = dirs32[start : start + _DIR_CHUNK_SIZE]
+        ext_parts.append(np.argmin(hv32 @ chunk.T, axis=0))
+    extremes = np.unique(np.concatenate(ext_parts))
     cand_hv = hv[extremes]
-    proj = cand_hv @ dirs.T  # (C, N_dir) float64 exact
-    s_min = np.min(proj, axis=0)
-    cover = proj <= (s_min[None, :] + float(eps_m))
+    # Exact float64 minimum support values over all hull candidates, computed in chunks.
+    s_min = np.empty(n_d, dtype=np.float64)
+    for start in range(0, n_d, _DIR_CHUNK_SIZE):
+        end = min(start + _DIR_CHUNK_SIZE, n_d)
+        s_min[start:end] = np.min(cand_hv @ dirs[start:end].T, axis=0)
 
-    uncovered = np.ones(dirs.shape[0], dtype=bool)
+    # Cap dense candidate sets (e.g. smooth high-poly spheres) via quantized deduplication
+    # before allocating the (C, N_dir) boolean cover matrix so memory stays < ~32 MB.
+    if cand_hv.shape[0] > 2048:
+        step = max(eps * 0.25, 1e-4)
+        _, keep = np.unique(np.round(cand_hv / step).astype(np.int64), axis=0, return_index=True)
+        cand_hv = cand_hv[np.sort(keep)]
+        if cand_hv.shape[0] > 2048:
+            # Deterministic stride subsample preserving spatial spread.
+            pick = np.linspace(0, cand_hv.shape[0] - 1, 2048, dtype=np.int64)
+            cand_hv = cand_hv[pick]
+
+    cover = np.empty((cand_hv.shape[0], n_d), dtype=bool)
+    for start in range(0, n_d, _DIR_CHUNK_SIZE):
+        end = min(start + _DIR_CHUNK_SIZE, n_d)
+        proj_c = cand_hv @ dirs[start:end].T
+        cover[:, start:end] = proj_c <= (s_min[None, start:end] + eps)
+
+    uncovered = np.ones(n_d, dtype=bool)
     counts = np.count_nonzero(cover, axis=1).astype(np.int64)
     selected: list[int] = []
 
@@ -223,9 +260,10 @@ def fit_floor_support_points(
     sel_arr = np.asarray(selected, dtype=np.int64)
     if sel_arr.size == 0:
         sel_arr = np.array([0], dtype=np.int64)
-    sel_min = np.min(proj[sel_arr], axis=0)
+    sel_pts = cand_hv[sel_arr]
+    sel_min = np.min(sel_pts @ dirs.T, axis=0)
     max_err = float(np.max(sel_min - s_min))
-    return cand_hv[sel_arr].copy(), max(0.0, max_err)
+    return sel_pts.copy(), max(0.0, max_err)
 
 
 # ---------------------------------------------------------------------------
@@ -303,13 +341,17 @@ def _fit_single_capsule_raw(
         r = float(np.max(_points_to_segment_dist(hv_opt, a, b)))
         return _capsule_volume(a, b, r)
 
-    # Refine 6-DoF endpoints with Nelder-Mead on extreme hull vertices (EMR Eq. 4).
+    # Refine 6-DoF endpoints with translation-invariant Nelder-Mead simplex (EMR Eq. 4).
     z_init = np.concatenate([best_a, best_b])
+    step = max(0.05 * (t_max - t_min), 5e-3)
+    simplex = np.tile(z_init, (7, 1))
+    for k in range(6):
+        simplex[k + 1, k] += step
     res = minimize(
         _cost,
         z_init,
         method="Nelder-Mead",
-        options={"maxiter": 350, "xatol": 2e-4, "fatol": 1e-9},
+        options={"initial_simplex": simplex, "maxiter": 350, "xatol": 2e-4, "fatol": 1e-9},
     )
     a_opt, b_opt = res.x[:3], res.x[3:]
     r_opt = float(np.max(_points_to_segment_dist(hv_opt, a_opt, b_opt)))
@@ -317,6 +359,88 @@ def _fit_single_capsule_raw(
         best_a, best_b = a_opt, b_opt
     r_final = max(float(np.max(_points_to_segment_dist(hv, best_a, best_b))), 1e-3)
     return best_a, best_b, r_final
+
+
+def _make_capsule_spec(
+    a: NDArray[np.float64],
+    b: NDArray[np.float64],
+    r_raw: float,
+    shrink_m: float,
+) -> CapsuleSpec:
+    """Build a ``CapsuleSpec`` with the safe radius shrink floor."""
+    r_eff = max(float(r_raw) - float(shrink_m), 0.5 * float(r_raw), 1e-3)
+    return CapsuleSpec(
+        p0=(float(a[0]), float(a[1]), float(a[2])),
+        p1=(float(b[0]), float(b[1]), float(b[2])),
+        radius=float(r_eff),
+    )
+
+
+def _hull_cut_section_and_samples(
+    hv: NDArray[np.float64],
+    u: NDArray[np.float64],
+    cut: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Intersect convex-hull edges with plane ``u = cut`` and return dense verification samples.
+
+    Including the cut-plane cross-section in both split halves guarantees that
+    ``conv(lo) union conv(hi) == conv(hv)``, preventing interior gaps on sparse
+    hulls such as box corners or low-poly flat torso plates.
+    """
+    from scipy.spatial import ConvexHull, QhullError
+
+    simplices: NDArray[np.intp] | None = None
+    if hv.shape[0] >= 4:
+        try:
+            simplices = ConvexHull(hv).simplices
+        except (QhullError, ValueError):
+            try:
+                simplices = ConvexHull(hv, qhull_options="QJ").simplices
+            except (QhullError, ValueError):
+                simplices = None
+
+    section_list: list[NDArray[np.float64]] = []
+    verify_chunks: list[NDArray[np.float64]] = [hv]
+
+    if simplices is not None and simplices.shape[0] > 0:
+        # Facet centroids
+        verify_chunks.append(np.mean(hv[simplices], axis=1))
+        # Unique undirected hull edges
+        edges_raw = np.vstack([simplices[:, [0, 1]], simplices[:, [1, 2]], simplices[:, [0, 2]]])
+        edges_sorted = np.sort(edges_raw, axis=1)
+        edges = np.unique(edges_sorted, axis=0)
+        ei, ej = edges[:, 0], edges[:, 1]
+        verify_chunks.append(0.5 * (hv[ei] + hv[ej]))
+        du_i = u[ei] - cut
+        du_j = u[ej] - cut
+        cross = (du_i * du_j) < 0.0
+        if np.any(cross):
+            ci, cj = ei[cross], ej[cross]
+            alpha = -du_i[cross] / (du_j[cross] - du_i[cross])
+            section_pts = hv[ci] + alpha[:, None] * (hv[cj] - hv[ci])
+            section_list.append(section_pts)
+            verify_chunks.append(section_pts)
+    else:
+        # Degenerate coplanar / low-rank hull: intersect all lo-hi vertex pairs.
+        lo_idx = np.flatnonzero(u < cut)
+        hi_idx = np.flatnonzero(u > cut)
+        if lo_idx.size > 0 and hi_idx.size > 0 and lo_idx.size * hi_idx.size <= 4096:
+            ii, jj = np.meshgrid(lo_idx, hi_idx, indexing="ij")
+            ci, cj = ii.ravel(), jj.ravel()
+            alpha = (cut - u[ci]) / (u[cj] - u[ci])
+            section_pts = hv[ci] + alpha[:, None] * (hv[cj] - hv[ci])
+            section_list.append(section_pts)
+            verify_chunks.append(section_pts)
+
+    on_plane = hv[np.abs(u - cut) <= 1e-9]
+    if on_plane.shape[0] > 0:
+        section_list.append(on_plane)
+
+    section = (
+        np.vstack(section_list) if section_list else np.zeros((0, 3), dtype=np.float64)
+    )
+    verify_pts = np.vstack(verify_chunks)
+    return section, verify_pts
 
 
 def _fit_single_capsule(
@@ -327,13 +451,7 @@ def _fit_single_capsule(
 ) -> CapsuleSpec:
     """Fit one tight bounding capsule along ``points`` with safe radius shrink floor."""
     a, b, r_raw = _fit_single_capsule_raw(points, is_hull=is_hull)
-    # Safe shrink floor prevents negative or vanished radii on thin/small links.
-    r_eff = max(r_raw - float(shrink_m), 0.5 * r_raw, 1e-3)
-    return CapsuleSpec(
-        p0=(float(a[0]), float(a[1]), float(a[2])),
-        p1=(float(b[0]), float(b[1]), float(b[2])),
-        radius=float(r_eff),
-    )
+    return _make_capsule_spec(a, b, r_raw, shrink_m)
 
 
 def fit_link_capsules(
@@ -346,9 +464,10 @@ def fit_link_capsules(
     """Fit 1 or 2 tight bounding capsules to a link's surface points (EMR Eq. 4).
 
     With ``n_capsules="auto"``, wide/flat links (e.g., palms, feet, flat torso
-    plates) are split into 2 capsules along the secondary principal axis when
-    the pair meaningfully reduces bounding volume (<= 90% of 1-capsule volume)
-    and meets the flat-plate aspect criterion.
+    plates) are split into 2 capsules along the secondary principal axis (with
+    exact cut-plane cross-section vertices included in both halves so the union
+    encloses the full convex hull) when the pair meaningfully reduces bounding
+    volume (<= 90% of 1-capsule volume) and passes full-hull coverage checks.
     """
     pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     if pts.shape[0] == 0:
@@ -368,19 +487,17 @@ def fit_link_capsules(
         extents = np.ptp(centered @ vt.T, axis=0)  # (e1, e2, e3)
         aspect_w = float(svals[1] / svals[0])
         flatness = float(svals[1] / max(float(svals[2]), 1e-6))
-        if aspect_w >= 0.40 and flatness >= 1.5 and float(extents[1]) >= 0.04:
+        if (
+            aspect_w >= _CAPSULE_SPLIT_ASPECT
+            and flatness >= _CAPSULE_SPLIT_FLATNESS
+            and float(extents[1]) >= _CAPSULE_SPLIT_MIN_WIDTH_M
+        ):
             try_two = True
 
     one_a, one_b, one_r = _fit_single_capsule_raw(hv, is_hull=True)
+    one_spec = (_make_capsule_spec(one_a, one_b, one_r, shrink_m),)
     if not try_two:
-        r_eff = max(one_r - float(shrink_m), 0.5 * one_r, 1e-3)
-        return (
-            CapsuleSpec(
-                p0=(float(one_a[0]), float(one_a[1]), float(one_a[2])),
-                p1=(float(one_b[0]), float(one_b[1]), float(one_b[2])),
-                radius=float(r_eff),
-            ),
-        )
+        return one_spec
 
     # Split along secondary axis vt[1] using 1D 2-means initialized at median.
     u = centered @ vt[1]
@@ -394,43 +511,34 @@ def fit_link_capsules(
         if abs(new_cut - cut) < 1e-9:
             break
         cut = new_cut
-    lo = hv[u <= cut]
-    hi = hv[u > cut]
-    if lo.shape[0] < 3 or hi.shape[0] < 3:
-        r_eff = max(one_r - float(shrink_m), 0.5 * one_r, 1e-3)
-        return (
-            CapsuleSpec(
-                p0=(float(one_a[0]), float(one_a[1]), float(one_a[2])),
-                p1=(float(one_b[0]), float(one_b[1]), float(one_b[2])),
-                radius=float(r_eff),
-            ),
-        )
+    lo_raw = hv[u <= cut]
+    hi_raw = hv[u > cut]
+    if lo_raw.shape[0] < 3 or hi_raw.shape[0] < 3:
+        return one_spec
+
+    # Include exact hull cross-section at u = cut in both halves so the two half-hulls
+    # cover 100% of the full convex hull with zero interior gap.
+    section_pts, verify_pts = _hull_cut_section_and_samples(hv, u, cut)
+    lo = np.vstack([lo_raw, section_pts]) if section_pts.shape[0] > 0 else lo_raw
+    hi = np.vstack([hi_raw, section_pts]) if section_pts.shape[0] > 0 else hi_raw
 
     a0, b0, r0 = _fit_single_capsule_raw(lo, is_hull=False)
     a1, b1, r1 = _fit_single_capsule_raw(hi, is_hull=False)
+
+    # Verify full-hull coverage BEFORE shrinking radii or comparing volumes.
+    d_union = np.minimum(
+        _points_to_segment_dist(verify_pts, a0, b0) - r0,
+        _points_to_segment_dist(verify_pts, a1, b1) - r1,
+    )
     v1 = _capsule_volume(one_a, one_b, one_r)
     v2 = _capsule_volume(a0, b0, r0) + _capsule_volume(a1, b1, r1)
-    if not force_two and v2 > 0.90 * v1:
-        r_eff = max(one_r - float(shrink_m), 0.5 * one_r, 1e-3)
-        return (
-            CapsuleSpec(
-                p0=(float(one_a[0]), float(one_a[1]), float(one_a[2])),
-                p1=(float(one_b[0]), float(one_b[1]), float(one_b[2])),
-                radius=float(r_eff),
-            ),
-        )
+    if float(np.max(d_union)) > 1e-3 or (not force_two and v2 > _CAPSULE_SPLIT_VOL_RATIO * v1):
+        return one_spec
 
-    out = []
-    for a, b, r_raw in ((a0, b0, r0), (a1, b1, r1)):
-        r_eff = max(r_raw - float(shrink_m), 0.5 * r_raw, 1e-3)
-        out.append(
-            CapsuleSpec(
-                p0=(float(a[0]), float(a[1]), float(a[2])),
-                p1=(float(b[0]), float(b[1]), float(b[2])),
-                radius=float(r_eff),
-            )
-        )
-    return tuple(out)
+    return (
+        _make_capsule_spec(a0, b0, r0, shrink_m),
+        _make_capsule_spec(a1, b1, r1, shrink_m),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -441,16 +549,22 @@ def fit_link_capsules(
 def _foot_descendant_links(robot: URDFRobotModel) -> tuple[str, ...]:
     """Foot links: declared contact/ankle links plus all kinematic descendants."""
     preset = robot.preset
-    feet = preset.feet if isinstance(getattr(preset, "feet", None), dict) else {}
+    raw_feet = getattr(preset, "feet", None)
+    feet = raw_feet if isinstance(raw_feet, Mapping) else {}
     ik_map = dict(preset.ik_map or {})
     children: dict[str, list[str]] = {}
     if preset.urdf_path is not None and Path(preset.urdf_path).is_file():
-        root = ET.parse(preset.urdf_path).getroot()
-        for joint in root.findall("joint"):
-            p = joint.find("parent")
-            c = joint.find("child")
-            if p is not None and c is not None:
-                children.setdefault(str(p.get("link")), []).append(str(c.get("link")))
+        try:
+            root = ET.parse(preset.urdf_path).getroot()
+        except (ET.ParseError, OSError):
+            _log.warning("failed to parse URDF %s while discovering foot links", preset.urdf_path)
+            root = None
+        if root is not None:
+            for joint in root.findall("joint"):
+                p = joint.find("parent")
+                c = joint.find("child")
+                if p is not None and c is not None:
+                    children.setdefault(str(p.get("link")), []).append(str(c.get("link")))
 
     def _ik_link(slot: str) -> str | None:
         spec = ik_map.get(slot)
@@ -553,8 +667,8 @@ def _collapsed_candidate_pairs(
 ) -> tuple[list[tuple[str, str]], dict[tuple[str, str], int]]:
     """Candidate self-collision link pairs on the collapsed active-body tree.
 
-    Zero-length / geometry-less intermediate bodies (such as 3-DoF hip or
-    shoulder gimbal carriers) are collapsed first. Then:
+    Intermediate bodies without geometry (such as empty 3-DoF hip or shoulder
+    gimbal carriers) are collapsed first. Then:
 
     * **Same-chain (ancestor-descendant) pairs** require graph distance >= 3
       (matching EMR's ``tree_distance >= 3`` on humanoid chains so single-link
@@ -694,23 +808,26 @@ def _filter_exclude_pairs(
     n_samples: int = DEFAULT_RANDOM_POSE_SAMPLES,
     seed: int = DEFAULT_RANDOM_SEED,
 ) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
-    """Filter permanent CAD seam overlaps and capsule-only cutout false contacts.
+    """Filter permanent CAD seam overlaps and rest-pose capsule-only false contacts.
 
-    Combines Opus P1-5 and EMR ``fit_collision_capsules.py``:
     * Only nearby link pairs (``tree_distance <= max_tree_distance``) can suffer
       CAD seam overlaps or capsule-only cutout false contacts; distant limb
       pairs are unconditionally kept.
-    * For nearby pairs whose capsules overlap at zero pose or in global samples,
-      samples the exact actuated joints on the shortest kinematic path between
-      the two links.
+    * For nearby pairs whose capsules overlap at the reference rest pose
+      (``qpos0`` clamped to joint limits), samples the exact actuated joints on
+      the shortest kinematic path between the two links.
     * Excludes a nearby pair iff:
-      (a) permanent CAD seam: real meshes intersect at zero pose (``< -2 mm``)
-          and in ``> 50%`` of sampled poses, OR
-      (b) capsule-only false contact (EMR rule): capsules overlap at zero pose
-          or along the path-joint sweep while real evaluation geoms **never**
-          penetrate (``min_mesh_d >= -1 mm``).
+      (a) permanent CAD seam: real meshes intersect at the reference pose
+          (``< -2 mm``) and in ``> 50%`` of sampled poses, OR
+      (b) rest-pose capsule-only false contact: capsules overlap at the
+          reference pose (``< -0.1 mm``) while real evaluation geoms **never**
+          penetrate across global and path-joint sweeps (``min_mesh_d >= -1 mm``).
+          Pairs that are separated at rest are never dropped by rule (b), so
+          sparse deep-flexion contacts (e.g. elbow-vs-torso) are preserved.
     * Pairs where real meshes CAN collide are **kept** and handled via per-pair
       ``zero_pose_clearance``.
+
+    Note: ``mujoco.mj_geomDistance`` operates on the convex hull of mesh geoms.
     """
     import mujoco
 
@@ -745,6 +862,12 @@ def _filter_exclude_pairs(
         eval_geoms[bid] = coll if coll else [int(g) for g in gids]
 
     mj_data = mujoco.MjData(mj_model)
+    qpos_ref = np.asarray(mj_model.qpos0, dtype=np.float64).copy()
+    has_free = mj_model.njnt > 0 and int(mj_model.jnt_type[0]) == int(mujoco.mjtJoint.mjJNT_FREE)
+    if has_free:
+        qpos_ref[:3] = 0.0
+        qpos_ref[3:7] = (1.0, 0.0, 0.0, 0.0)
+
     jnt_qpos_adrs: list[int] = []
     jnt_lo: list[float] = []
     jnt_hi: list[float] = []
@@ -756,6 +879,10 @@ def _filter_exclude_pairs(
         adr = int(mj_model.jnt_qposadr[jid])
         if bool(mj_model.jnt_limited[jid]):
             lo, hi = float(mj_model.jnt_range[jid, 0]), float(mj_model.jnt_range[jid, 1])
+            if math.isfinite(lo) and math.isfinite(hi) and lo <= hi:
+                qpos_ref[adr] = float(np.clip(qpos_ref[adr], lo, hi))
+        elif jtype == int(mujoco.mjtJoint.mjJNT_SLIDE):
+            lo, hi = -0.5, 0.5
         else:
             lo, hi = -math.pi, math.pi
         if math.isfinite(lo) and math.isfinite(hi) and lo < hi:
@@ -764,7 +891,6 @@ def _filter_exclude_pairs(
             jnt_hi.append(hi)
             jnt_range_by_id[jid] = (adr, lo, hi)
 
-    has_free = mj_model.njnt > 0 and int(mj_model.jnt_type[0]) == int(mujoco.mjtJoint.mjJNT_FREE)
     rng = np.random.default_rng(int(seed))
     n_act = len(jnt_qpos_adrs)
     n_rand = max(0, int(n_samples))
@@ -853,9 +979,7 @@ def _filter_exclude_pairs(
 
     total_poses = 1 + len(samples)
     for step in range(total_poses):
-        mj_data.qpos[:] = 0.0
-        if has_free:
-            mj_data.qpos[3] = 1.0
+        mj_data.qpos[:] = qpos_ref
         if step > 0 and n_act > 0:
             mj_data.qpos[adrs_arr] = samples[step - 1]
         mujoco.mj_kinematics(mj_model, mj_data)
@@ -902,8 +1026,11 @@ def _filter_exclude_pairs(
             excluded_set.add(pair)
             continue
 
-        cap_overlapped = (zero_cap_d[p_idx] < -1e-4) or (cap_overlap_hits[p_idx] > 0)
-        if not cap_overlapped or mesh_overlap_hits[p_idx] > 0 or zero_mesh_d[p_idx] < -1e-3:
+        # Rule (b): only drop capsule-only false contacts that ALREADY overlap at the
+        # reference rest pose (e.g. tight shoulder/hip cutouts). Pairs cleanly separated
+        # at rest are kept so sparse deep-flexion contacts (elbow-vs-torso) are never lost.
+        rest_cap_overlap = zero_cap_d[p_idx] < -1e-4
+        if not rest_cap_overlap or mesh_overlap_hits[p_idx] > 0 or zero_mesh_d[p_idx] < -1e-3:
             continue
 
         path_jids = [
@@ -918,9 +1045,7 @@ def _filter_exclude_pairs(
             p_hi = np.array([jnt_range_by_id[j][2] for j in path_jids], dtype=np.float64)
             p_samples = rng.uniform(p_lo, p_hi, size=(n_path_samples, len(path_jids)))
             for s_row in p_samples:
-                mj_data.qpos[:] = 0.0
-                if has_free:
-                    mj_data.qpos[3] = 1.0
+                mj_data.qpos[:] = qpos_ref
                 mj_data.qpos[p_adrs] = s_row
                 mujoco.mj_kinematics(mj_model, mj_data)
                 if _cap_dist_pair(la, lb) < 0.01 and _mesh_dist_pair(la, lb) < -1e-3:
@@ -975,34 +1100,56 @@ def _compute_content_hash(
 
     h = hashlib.sha256()
     preset = robot.preset
+    raw_feet = getattr(preset, "feet", None)
     header = {
         "schema_version": PROXY_SCHEMA_VERSION,
         "mujoco_version": str(getattr(mujoco, "__version__", "")),
         "ik_map": dict(preset.ik_map or {}),
-        "feet": dict(preset.feet or {}) if isinstance(preset.feet, Mapping) else {},
+        "feet": dict(raw_feet) if isinstance(raw_feet, Mapping) else {},
         "dof_order": list(robot.dof_names()),
         "eps_m": float(eps_m),
+        "body_eps_m": float(DEFAULT_BODY_FLOOR_EPS_M),
         "n_dirs": int(n_dirs),
+        "body_n_dirs": int(DEFAULT_BODY_FLOOR_DIRS),
         "foot_max_points": int(foot_max_points) if foot_max_points is not None else None,
         "body_max_points": int(body_max_points) if body_max_points is not None else None,
         "shrink_m": float(shrink_m),
         "n_random_poses": int(n_random_poses),
+        "exclude_max_tree_dist": int(DEFAULT_EXCLUDE_MAX_TREE_DIST),
+        "capsule_split": (
+            _CAPSULE_SPLIT_ASPECT,
+            _CAPSULE_SPLIT_FLATNESS,
+            _CAPSULE_SPLIT_MIN_WIDTH_M,
+            _CAPSULE_SPLIT_VOL_RATIO,
+        ),
         "seed": int(seed),
     }
     h.update(json.dumps(header, sort_keys=True, default=str).encode("utf-8"))
     if preset.urdf_path is not None and Path(preset.urdf_path).is_file():
         h.update(Path(preset.urdf_path).read_bytes())
-    # Include MuJoCo compiled geometry buffers directly so mesh edits always invalidate cache.
+    # Include all MuJoCo compiled geometry, contact, and kinematic buffers so any
+    # mesh, frame, limit, or contact-mask edit cleanly invalidates cached proxies.
     for arr in (
         mj_model.geom_type,
         mj_model.geom_bodyid,
+        mj_model.geom_dataid,
+        mj_model.geom_contype,
+        mj_model.geom_conaffinity,
         mj_model.geom_pos,
         mj_model.geom_quat,
         mj_model.geom_size,
+        mj_model.mesh_vertadr,
+        mj_model.mesh_vertnum,
         mj_model.mesh_vert,
         mj_model.body_parentid,
+        mj_model.body_pos,
+        mj_model.body_quat,
         mj_model.jnt_type,
+        mj_model.jnt_limited,
         mj_model.jnt_range,
+        mj_model.jnt_axis,
+        mj_model.jnt_pos,
+        mj_model.qpos0,
     ):
         h.update(np.ascontiguousarray(arr).tobytes())
     return h.hexdigest()[:32]
@@ -1072,7 +1219,7 @@ def _save_proxies_to_cache(cache_dir: Path, proxies: RobotGeometryProxies) -> No
         },
         "capsule_pairs": [list(p) for p in proxies.capsule_pairs],
         "exclude_pairs": [list(p) for p in proxies.exclude_pairs],
-        "meta": proxies.meta,
+        "meta": dict(proxies.meta),
     }
     _atomic_write_bytes(
         manifest_path, json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
@@ -1131,12 +1278,46 @@ def _load_proxies_from_cache(cache_dir: Path, digest: str) -> RobotGeometryProxi
 
 
 def _freeze_proxy_arrays(proxies: RobotGeometryProxies) -> RobotGeometryProxies:
-    """Mark all cached numpy point arrays read-only to prevent memo mutation."""
-    for arr in proxies.foot_floor_points.values():
-        arr.setflags(write=False)
-    for arr in proxies.body_floor_points.values():
-        arr.setflags(write=False)
-    return proxies
+    """Return an immutable view (read-only numpy arrays + MappingProxyType dicts)."""
+    foot_ro: dict[str, NDArray[np.float64]] = {}
+    for k, arr in proxies.foot_floor_points.items():
+        a = np.asarray(arr, dtype=np.float64)
+        a.setflags(write=False)
+        foot_ro[k] = a
+    body_ro: dict[str, NDArray[np.float64]] = {}
+    for k, arr in proxies.body_floor_points.items():
+        a = np.asarray(arr, dtype=np.float64)
+        a.setflags(write=False)
+        body_ro[k] = a
+    return replace(
+        proxies,
+        foot_floor_points=types.MappingProxyType(foot_ro),
+        body_floor_points=types.MappingProxyType(body_ro),
+        capsules=types.MappingProxyType(dict(proxies.capsules)),
+        meta=types.MappingProxyType(dict(proxies.meta)),
+    )
+
+
+def _with_cache_hit_meta(proxies: RobotGeometryProxies, *, hit: bool) -> RobotGeometryProxies:
+    if bool(proxies.meta.get("cache_hit", False)) == hit:
+        return proxies
+    return replace(proxies, meta=types.MappingProxyType({**dict(proxies.meta), "cache_hit": hit}))
+
+
+def _digest_lock(digest: str) -> threading.Lock:
+    with _BUILD_LOCKS_GUARD:
+        lock = _BUILD_LOCKS.get(digest)
+        if lock is None:
+            lock = threading.Lock()
+            _BUILD_LOCKS[digest] = lock
+            if len(_BUILD_LOCKS) > 128:
+                # Prune unlocked stale entries to keep lock table bounded.
+                for k in list(_BUILD_LOCKS):
+                    if k != digest and not _BUILD_LOCKS[k].locked():
+                        _BUILD_LOCKS.pop(k, None)
+                        if len(_BUILD_LOCKS) <= 64:
+                            break
+        return lock
 
 
 def build_robot_geometry_proxies(
@@ -1176,136 +1357,162 @@ def build_robot_geometry_proxies(
             hit = _MEMO.get(digest)
             if hit is not None:
                 _MEMO.move_to_end(digest)
-                return hit
+                return _with_cache_hit_meta(hit, hit=True)
 
-    resolved_cache = (
-        cache_dir if cache_dir is not None else (_proxy_cache_dir() if use_cache else None)
-    )
-    if use_cache and resolved_cache is not None:
-        disk_hit = _load_proxies_from_cache(resolved_cache, digest)
-        if disk_hit is not None:
-            _freeze_proxy_arrays(disk_hit)
+    with _digest_lock(digest):
+        if use_cache:
             with _MEMO_LOCK:
-                _MEMO[digest] = disk_hit
-                while len(_MEMO) > _MAX_MEMO:
-                    _MEMO.popitem(last=False)
-            return disk_hit
+                hit = _MEMO.get(digest)
+                if hit is not None:
+                    _MEMO.move_to_end(digest)
+                    return _with_cache_hit_meta(hit, hit=True)
 
-    t0 = time.perf_counter()
-    link_to_bid, _link_points, body_geoms, body_hulls, has_free = _urdf_link_geometry_in_mj_bodies(
-        robot, mj_model
-    )
+        resolved_cache = (
+            cache_dir if cache_dir is not None else (_proxy_cache_dir() if use_cache else None)
+        )
+        if use_cache and resolved_cache is not None:
+            disk_hit = _load_proxies_from_cache(resolved_cache, digest)
+            if disk_hit is not None:
+                frozen_hit = _freeze_proxy_arrays(disk_hit)
+                with _MEMO_LOCK:
+                    _MEMO[digest] = frozen_hit
+                    while len(_MEMO) > _MAX_MEMO:
+                        _MEMO.popitem(last=False)
+                return _with_cache_hit_meta(frozen_hit, hit=True)
 
-    # Sanity-check overall robot scale (detect mm-unit wild URDFs early).
-    import mujoco
+        t0 = time.perf_counter()
+        link_to_bid, _link_points, body_geoms, body_hulls, has_free = (
+            _urdf_link_geometry_in_mj_bodies(robot, mj_model)
+        )
 
-    mj_data = mujoco.MjData(mj_model)
-    mj_data.qpos[:] = 0.0
-    if has_free:
-        mj_data.qpos[3] = 1.0
-    mujoco.mj_kinematics(mj_model, mj_data)
-    all_world_z: list[NDArray[np.float64]] = []
-    xmat0 = np.asarray(mj_data.xmat, dtype=np.float64).reshape(-1, 3, 3)
-    xpos0 = np.asarray(mj_data.xpos, dtype=np.float64)
-    for lname, hv in body_hulls.items():
-        bid = link_to_bid[lname]
-        all_world_z.append(hv @ xmat0[bid, 2, :] + xpos0[bid, 2])
-    if all_world_z:
-        z_cat = np.concatenate(all_world_z)
-        height_m = float(np.max(z_cat) - np.min(z_cat))
-        if height_m < _MIN_ROBOT_HEIGHT_M or height_m > _MAX_ROBOT_HEIGHT_M:
+        # Sanity-check overall robot scale (detect mm-unit wild URDFs early).
+        import mujoco
+
+        mj_data = mujoco.MjData(mj_model)
+        mj_data.qpos[:] = mj_model.qpos0
+        if has_free:
+            mj_data.qpos[:3] = 0.0
+            mj_data.qpos[3:7] = (1.0, 0.0, 0.0, 0.0)
+        mujoco.mj_kinematics(mj_model, mj_data)
+        all_world_z: list[NDArray[np.float64]] = []
+        xmat0 = np.asarray(mj_data.xmat, dtype=np.float64).reshape(-1, 3, 3)
+        xpos0 = np.asarray(mj_data.xpos, dtype=np.float64)
+        for lname, hv in body_hulls.items():
+            bid = link_to_bid[lname]
+            all_world_z.append(hv @ xmat0[bid, 2, :] + xpos0[bid, 2])
+        if all_world_z:
+            z_cat = np.concatenate(all_world_z)
+            height_m = float(np.max(z_cat) - np.min(z_cat))
+            if height_m < _MIN_ROBOT_HEIGHT_M or height_m > _MAX_ROBOT_HEIGHT_M:
+                _log.warning(
+                    "robot %r has unusual vertical span %.4f m (expected [%.2f, %.1f] m; "
+                    "check URDF length units / mesh scale)",
+                    robot.preset.name,
+                    height_m,
+                    _MIN_ROBOT_HEIGHT_M,
+                    _MAX_ROBOT_HEIGHT_M,
+                )
+
+        from hhtools.robot.mj_geometry import urdf_link_to_mj_body as _urdf_link_to_mj_body
+
+        urdf_path = Path(robot.preset.urdf_path) if robot.preset.urdf_path else None
+        link_to_mj = _urdf_link_to_mj_body(mj_model, urdf_path)
+        foot_set = set(_foot_descendant_links(robot))
+        if not foot_set:
             _log.warning(
-                "robot %r has unusual vertical span %.4f m (expected [%.2f, %.1f] m; "
-                "check URDF length units / mesh scale)",
+                "robot %r has no declared feet.*_contact_link or ik_map.*_ankle links; "
+                "foot_floor_points will be empty",
                 robot.preset.name,
-                height_m,
-                _MIN_ROBOT_HEIGHT_M,
-                _MAX_ROBOT_HEIGHT_M,
+            )
+        foot_bids = {link_to_mj[k][0] for k in foot_set if k in link_to_mj}
+        foot_dirs = _fibonacci_directions(n_dirs)
+        body_dirs = _fibonacci_directions(min(n_dirs, DEFAULT_BODY_FLOOR_DIRS))
+        foot_floor_points: dict[str, NDArray[np.float64]] = {}
+        body_floor_points: dict[str, NDArray[np.float64]] = {}
+        capsules: dict[str, tuple[CapsuleSpec, ...]] = {}
+        max_foot_err_m = 0.0
+        max_body_err_m = 0.0
+
+        for lname, hv in sorted(body_hulls.items()):
+            is_foot = lname in foot_set or link_to_bid.get(lname, -1) in foot_bids
+            cap_pts = foot_max_points if is_foot else body_max_points
+            sel, err_m = fit_floor_support_points(
+                hv,
+                eps_m=eps_m if is_foot else max(eps_m, DEFAULT_BODY_FLOOR_EPS_M),
+                max_points=cap_pts,
+                directions=foot_dirs if is_foot else body_dirs,
+                is_hull=True,
+            )
+            if is_foot:
+                max_foot_err_m = max(max_foot_err_m, err_m)
+            else:
+                max_body_err_m = max(max_body_err_m, err_m)
+            if sel.shape[0] > 0:
+                if is_foot:
+                    foot_floor_points[lname] = sel
+                else:
+                    body_floor_points[lname] = sel
+            fitted_caps = fit_link_capsules(hv, n_capsules="auto", shrink_m=shrink_m, is_hull=True)
+            if fitted_caps:
+                capsules[lname] = fitted_caps
+
+        if max_foot_err_m > float(eps_m) + 1e-6:
+            _log.warning(
+                "robot %r foot floor support error %.3f mm exceeded eps %.3f mm "
+                "(foot_max_points=%r)",
+                robot.preset.name,
+                max_foot_err_m * 1e3,
+                float(eps_m) * 1e3,
+                foot_max_points,
             )
 
-    from hhtools.robot.mj_geometry import urdf_link_to_mj_body as _urdf_link_to_mj_body
-
-    urdf_path = Path(robot.preset.urdf_path) if robot.preset.urdf_path else None
-    link_to_mj = _urdf_link_to_mj_body(mj_model, urdf_path)
-    foot_set = set(_foot_descendant_links(robot))
-    foot_bids = {link_to_mj[k][0] for k in foot_set if k in link_to_mj}
-    foot_dirs = _fibonacci_directions(n_dirs)
-    body_dirs = _fibonacci_directions(min(n_dirs, DEFAULT_BODY_FLOOR_DIRS))
-    foot_floor_points: dict[str, NDArray[np.float64]] = {}
-    body_floor_points: dict[str, NDArray[np.float64]] = {}
-    capsules: dict[str, tuple[CapsuleSpec, ...]] = {}
-    max_foot_err_m = 0.0
-    max_body_err_m = 0.0
-
-    for lname, hv in sorted(body_hulls.items()):
-        is_foot = lname in foot_set or link_to_bid.get(lname, -1) in foot_bids
-        cap_pts = foot_max_points if is_foot else body_max_points
-        sel, err_m = fit_floor_support_points(
-            hv,
-            eps_m=eps_m if is_foot else max(eps_m, DEFAULT_BODY_FLOOR_EPS_M),
-            max_points=cap_pts,
-            directions=foot_dirs if is_foot else body_dirs,
-            is_hull=True,
+        candidates, pair_dists = _collapsed_candidate_pairs(mj_model, link_to_bid)
+        kept_pairs, exclude_pairs = _filter_exclude_pairs(
+            mj_model,
+            link_to_bid,
+            body_geoms,
+            capsules,
+            candidates,
+            pair_distances=pair_dists,
+            n_samples=n_random_poses,
+            seed=seed,
         )
-        if is_foot:
-            max_foot_err_m = max(max_foot_err_m, err_m)
-        else:
-            max_body_err_m = max(max_body_err_m, err_m)
-        if sel.shape[0] > 0:
-            if is_foot:
-                foot_floor_points[lname] = sel
-            else:
-                body_floor_points[lname] = sel
-        fitted_caps = fit_link_capsules(hv, n_capsules="auto", shrink_m=shrink_m, is_hull=True)
-        if fitted_caps:
-            capsules[lname] = fitted_caps
 
-    candidates, pair_dists = _collapsed_candidate_pairs(mj_model, link_to_bid)
-    kept_pairs, exclude_pairs = _filter_exclude_pairs(
-        mj_model,
-        link_to_bid,
-        body_geoms,
-        capsules,
-        candidates,
-        pair_distances=pair_dists,
-        n_samples=n_random_poses,
-        seed=seed,
-    )
+        elapsed_s = time.perf_counter() - t0
+        proxies = _freeze_proxy_arrays(
+            RobotGeometryProxies(
+                robot_name=str(robot.preset.name),
+                content_hash=digest,
+                foot_links=tuple(sorted(foot_floor_points)),
+                foot_floor_points=foot_floor_points,
+                body_floor_points=body_floor_points,
+                capsules=capsules,
+                capsule_pairs=kept_pairs,
+                exclude_pairs=exclude_pairs,
+                meta={
+                    "fit_seconds": round(elapsed_s, 4),
+                    "max_foot_floor_error_mm": round(max_foot_err_m * 1e3, 4),
+                    "max_body_floor_error_mm": round(max_body_err_m * 1e3, 4),
+                    "foot_point_count": int(sum(len(v) for v in foot_floor_points.values())),
+                    "body_point_count": int(sum(len(v) for v in body_floor_points.values())),
+                    "capsule_count": int(sum(len(v) for v in capsules.values())),
+                    "candidate_pair_count": len(candidates),
+                    "kept_pair_count": len(kept_pairs),
+                    "excluded_pair_count": len(exclude_pairs),
+                    "cache_hit": False,
+                },
+            )
+        )
 
-    elapsed_s = time.perf_counter() - t0
-    proxies = RobotGeometryProxies(
-        robot_name=str(robot.preset.name),
-        content_hash=digest,
-        foot_links=tuple(sorted(foot_floor_points)),
-        foot_floor_points=foot_floor_points,
-        body_floor_points=body_floor_points,
-        capsules=capsules,
-        capsule_pairs=kept_pairs,
-        exclude_pairs=exclude_pairs,
-        meta={
-            "fit_seconds": round(elapsed_s, 4),
-            "max_foot_floor_error_mm": round(max_foot_err_m * 1e3, 4),
-            "max_body_floor_error_mm": round(max_body_err_m * 1e3, 4),
-            "foot_point_count": int(sum(len(v) for v in foot_floor_points.values())),
-            "body_point_count": int(sum(len(v) for v in body_floor_points.values())),
-            "capsule_count": int(sum(len(v) for v in capsules.values())),
-            "candidate_pair_count": len(candidates),
-            "kept_pair_count": len(kept_pairs),
-            "excluded_pair_count": len(exclude_pairs),
-            "cache_hit": False,
-        },
-    )
+        if use_cache and resolved_cache is not None:
+            try:
+                _save_proxies_to_cache(resolved_cache, proxies)
+            except OSError:
+                _log.warning("failed to persist geometry proxy cache %s", digest, exc_info=True)
 
-    if use_cache and resolved_cache is not None:
-        try:
-            _save_proxies_to_cache(resolved_cache, proxies)
-        except OSError:
-            _log.warning("failed to persist geometry proxy cache %s", digest, exc_info=True)
-
-    _freeze_proxy_arrays(proxies)
-    if use_cache:
-        with _MEMO_LOCK:
-            _MEMO[digest] = proxies
-            while len(_MEMO) > _MAX_MEMO:
-                _MEMO.popitem(last=False)
-    return proxies
+        if use_cache:
+            with _MEMO_LOCK:
+                _MEMO[digest] = proxies
+                while len(_MEMO) > _MAX_MEMO:
+                    _MEMO.popitem(last=False)
+        return proxies
