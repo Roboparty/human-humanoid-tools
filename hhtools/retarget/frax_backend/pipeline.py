@@ -1849,26 +1849,10 @@ class FraxPipeline(IKPipelineBase):
                 is_r2r=self._is_r2r,
             )
             if ankle_pos is not None and n_real > 0 and ankle_pos.shape[0] == n_real:
-                from hhtools.core.grounding import R2R_SOURCE_SOLE_THICKNESS_META_KEY
-
-                raw_d_src = (
-                    motion.meta.get(R2R_SOURCE_SOLE_THICKNESS_META_KEY)
-                    if isinstance(getattr(motion, "meta", None), dict)
-                    else None
-                )
-                ground_z_ankle_arg: float | None = None
-                if raw_d_src is not None:
-                    try:
-                        d_src_val = float(raw_d_src)
-                    except (TypeError, ValueError):
-                        d_src_val = float("nan")
-                    if np.isfinite(d_src_val) and d_src_val >= 0.0:
-                        ground_z_ankle_arg = d_src_val
                 modes = detect_foot_contact_modes(
                     ankle_pos,
                     fps=float(motion.framerate),
                     toe_pos=toe_pos,
-                    ground_z_ankle=ground_z_ankle_arg,
                     floor_z=0.0,
                 )
                 any_contacts_real = modes.any_contact
