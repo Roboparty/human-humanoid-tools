@@ -132,6 +132,17 @@ class FraxConfig:
             0.0 < float(self.cbf_gain_dt_cap) <= 1.0
         ):
             raise ValueError("retarget.frax.cbf_gain_dt_cap must lie in (0, 1]")
+        if self.profile != "legacy":
+            from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
+
+            legacy_exp = PROFILE_EXPANSIONS["legacy"]
+            target_exp = PROFILE_EXPANSIONS[self.profile]
+            diff_keys = [k for k, v in target_exp.items() if legacy_exp.get(k) != v]
+            if diff_keys and all(getattr(self, k) == legacy_exp.get(k) for k in diff_keys):
+                raise ValueError(
+                    f"FraxConfig(profile={self.profile!r}) does not expand profile defaults; "
+                    f"use FraxConfig.from_profile({self.profile!r})"
+                )
 
     @classmethod
     def from_profile(cls, profile: FraxProfileName = "legacy", **overrides: Any) -> FraxConfig:

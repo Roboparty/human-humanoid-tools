@@ -1244,11 +1244,22 @@ class FraxPipeline(IKPipelineBase):
         if self._foot_ground_deficit_m > 1e-3:
             # Align all target heights uniformly with the true foot-descendant sole so the
             # floor barrier does not push feet upward against lower hip targets (leg folding),
-            # and keep returned result.ik_targets consistent with the solved targets.
+            # and lift both solver targets and exported trace positions consistently.
             pos[:, :, 2] += self._foot_ground_deficit_m
             lifted = targets.copy()
             lifted[:, :, 2] += self._foot_ground_deficit_m
-            eff_prepared = replace(prepared, ik_targets=lifted)
+            lifted_trace = (
+                np.asarray(prepared.solved_target_positions, dtype=np.float32).copy()
+                if prepared.solved_target_positions is not None
+                else None
+            )
+            if lifted_trace is not None:
+                lifted_trace[:, :, 2] += np.float32(self._foot_ground_deficit_m)
+            eff_prepared = replace(
+                prepared,
+                ik_targets=lifted,
+                solved_target_positions=lifted_trace,
+            )
         frames = {
             "pos": pos,
             "rmat": _rotation_matrices(targets[:, :, 3:7]),
@@ -1455,7 +1466,7 @@ def _foot_descendant_ground_deficit_m(
     for side in ("left", "right"):
         link = feet.get(f"{side}_contact_link") or ik_map.get(f"{side}_ankle")
         if isinstance(link, dict):
-            link = link.get("link") or link.get("body")
+            link = link.get("t_body") or link.get("link") or link.get("body")
         if link:
             contact_links.add(str(link))
     if not contact_links:

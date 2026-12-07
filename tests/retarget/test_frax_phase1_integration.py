@@ -399,6 +399,27 @@ def test_foot_descendant_ground_deficit_handles_lower_descendant_and_virtual_con
 
 
 def test_config_and_collision_input_validation(tmp_path: Path):
+    # Bare FraxConfig(profile="emr") must fail fast instead of creating a silent hybrid config.
+    with pytest.raises(ValueError, match="from_profile"):
+        FraxConfig(profile="emr")
+
+    # Dict-form ik_map using {"t_body": ...} resolves foot contact links in proxies & deficit.
+    from types import SimpleNamespace
+
+    from hhtools.retarget.frax_backend.proxies import _foot_descendant_links
+
+    fake_robot = SimpleNamespace(
+        preset=SimpleNamespace(
+            feet={},
+            ik_map={
+                "left_ankle": {"t_body": "l_foot", "r_body": "l_foot"},
+                "right_ankle": {"t_body": "r_foot"},
+            },
+            urdf_path=None,
+        )
+    )
+    assert _foot_descendant_links(fake_robot) == ("l_foot", "r_foot")
+
     # Boolean values must not silently coerce to integer config counts.
     with pytest.raises(ValueError, match="floor_body_rows_per_link"):
         FraxConfig(floor_body_rows_per_link=True)

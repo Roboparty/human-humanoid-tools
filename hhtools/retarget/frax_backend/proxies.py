@@ -598,7 +598,7 @@ def _foot_descendant_links(robot: URDFRobotModel) -> tuple[str, ...]:
         if isinstance(spec, str):
             return spec
         if isinstance(spec, Mapping):
-            v = spec.get("link") or spec.get("body")
+            v = spec.get("t_body") or spec.get("link") or spec.get("body")
             return str(v) if v is not None else None
         return None
 
