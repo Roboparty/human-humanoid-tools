@@ -516,6 +516,13 @@ class _Solver:
 
     def run_offline(
         self, frames_list: list[dict[str, NDArray]], bucket: int
+    ) -> tuple[list[NDArray], float, float]:
+        """Run batched retargeting across CPU devices and return ``(qs, compile_s, elapsed)``."""
+        qs, _diags, compile_s, elapsed = self.run_offline_with_diagnostics(frames_list, bucket)
+        return qs, compile_s, elapsed
+
+    def run_offline_with_diagnostics(
+        self, frames_list: list[dict[str, NDArray]], bucket: int
     ) -> tuple[list[NDArray], list[dict[str, object] | None], float, float]:
         """Run batched retargeting across CPU devices with full per-clip diagnostics."""
         if not frames_list:
@@ -2107,7 +2114,7 @@ class FraxPipeline(IKPipelineBase):
         for members in groups.values():
             first = members[0][1]
             solver = _solver_for(self, first.ik_mapping.entries, first.motion.framerate)
-            qs, clip_diags, compile_s, solve_s = solver.run_offline(
+            qs, clip_diags, compile_s, solve_s = solver.run_offline_with_diagnostics(
                 [job.frames for _, job in members],
                 int(self.frax_config.frame_bucket),
             )
