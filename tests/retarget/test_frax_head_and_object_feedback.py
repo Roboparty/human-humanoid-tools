@@ -277,6 +277,46 @@ def test_object_feedback_handoff_slow_motion_and_static_prop() -> None:
     assert float(res_rel.refined_pos[19, 0, 1]) < 0.015
     assert float(res_rel.refined_pos[19, 0, 1]) < float(res_rel.refined_pos[18, 0, 1])
 
+    # 1f. Hand-off during the acquisition ramp must carry pre-ramp correction (no double-ramp):
+    #     both disjoint (0-overlap) and bimanual-overlap hand-offs reach full 40 mm plateau.
+    hp_acq = np.zeros((T_rel, 2, 3), dtype=np.float64)
+    hp_acq[:, 0] = rp_rel[:, 0] + np.array([0.0, 0.1, 0.0])
+    hp_acq[:, 1] = rp_rel[:, 0] + np.array([0.0, -0.1, 0.0])
+    hp_acq[6:9, :, 1] += np.linspace(0.0, 0.04, 3)[:, None]
+    hp_acq[9:, :, 1] += 0.04
+    cm_disjoint = np.zeros((T_rel, 2, 1), dtype=bool)
+    cm_disjoint[4:9, 0, 0] = True
+    cm_disjoint[9:28, 1, 0] = True
+    cm_unint = np.zeros((T_rel, 2, 1), dtype=bool)
+    cm_unint[4:28, 0, 0] = True
+    cfg_acq = ObjectFeedbackConfig(rest_hold=False, ramp_s=0.30, max_pos_correction_m=0.08)
+    res_disjoint = refine_grasped_object_poses(
+        rp_rel, rr_c, hp_acq, hr_c, cm_disjoint, fps, config=cfg_acq
+    )
+    res_unint = refine_grasped_object_poses(
+        rp_rel, rr_c, hp_acq, hr_c, cm_unint, fps, config=cfg_acq
+    )
+    # Monotonic across frame-9 hand-off (no dip) and reaches full 40 mm plateau (frames 13..18).
+    assert float(res_disjoint.refined_pos[9, 0, 1]) > float(res_disjoint.refined_pos[8, 0, 1])
+    np.testing.assert_allclose(res_disjoint.refined_pos[13:19, 0, 1], 0.04, atol=1e-5)
+    np.testing.assert_allclose(res_disjoint.refined_pos, res_unint.refined_pos, atol=1e-5)
+
+    # Overlapping bimanual hand-off mid-motion during acquisition ramp also has exact parity.
+    hp_mid = np.zeros((T_rel, 2, 3), dtype=np.float64)
+    hp_mid[:, 0] = rp_rel[:, 0] + np.array([0.0, 0.1, 0.0])
+    hp_mid[:, 1] = rp_rel[:, 0] + np.array([0.0, -0.1, 0.0])
+    hp_mid[6:13, :, 1] += np.linspace(0.0, 0.04, 7)[:, None]
+    hp_mid[13:, :, 1] += 0.04
+    cm_ov = np.zeros((T_rel, 2, 1), dtype=bool)
+    cm_ov[4:11, 0, 0] = True
+    cm_ov[9:28, 1, 0] = True
+    res_ov = refine_grasped_object_poses(rp_rel, rr_c, hp_mid, hr_c, cm_ov, fps, config=cfg_acq)
+    res_ov_un = refine_grasped_object_poses(
+        rp_rel, rr_c, hp_mid, hr_c, cm_unint, fps, config=cfg_acq
+    )
+    np.testing.assert_allclose(res_ov.refined_pos[13:19, 0, 1], 0.04, atol=1e-5)
+    np.testing.assert_allclose(res_ov.refined_pos, res_ov_un.refined_pos, atol=1e-5)
+
     # 2. Sustained slow motion (0.04 m/s for 600 frames), 38 mm 30-frame slide, AND long
     #    1,920-frame tracks with 31 mm translation / 0.151 rad rotation must NOT trigger rest_hold.
     slide_pos = np.zeros((30, 1, 3), dtype=np.float64)

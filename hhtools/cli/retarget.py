@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -750,6 +751,7 @@ def interaction_mesh_run(
         output.mkdir(parents=True, exist_ok=True)
 
     used_destinations: set[str] = set()
+    used_paths: list[Path] = []
     for src in files:
         motion = _load_motion_any(src)
         ref = _calibration_reference_for_motion(motion, calibration_reference)
@@ -805,9 +807,17 @@ def interaction_mesh_run(
             cand_stem = base_stem
 
             def _dest_taken(s: str) -> bool:
-                csv_k = _export_path_key(output / f"{s}.csv")
-                dir_k = _export_path_key(output / f"{s}_objects")
-                return csv_k in used_destinations or dir_k in used_destinations
+                csv_p = output / f"{s}.csv"
+                dir_p = output / f"{s}_objects"
+                csv_k = _export_path_key(csv_p)
+                dir_k = _export_path_key(dir_p)
+                if csv_k in used_destinations or dir_k in used_destinations:
+                    return True
+                return any(
+                    cand.exists()
+                    and any(prev.exists() and os.path.samefile(cand, prev) for prev in used_paths)
+                    for cand in (csv_p, dir_p)
+                )
 
             if _dest_taken(cand_stem):
                 parent_tag = sanitize_export_stem(src.parent.name) if src.parent.name else ""
@@ -820,6 +830,7 @@ def interaction_mesh_run(
                     cand_stem = f"{base_stem}_{n_dup}"
             out_path = output / f"{cand_stem}.csv"
         used_destinations.add(_export_path_key(out_path))
+        used_paths.append(out_path)
 
         joint_q, lift = bake_export_root_z(robot_model, ret, source_motion=motion)
         # Keep only scalar feedback summaries in the robot CSV header; pose arrays
@@ -849,6 +860,7 @@ def interaction_mesh_run(
                     f"object sidecar destination {sidecar_dir} exists and is not a directory"
                 )
             used_destinations.add(_export_path_key(sidecar_dir))
+            used_paths.append(sidecar_dir)
             csv_raw_meta["object_tracks_dir"] = sidecar_dir.name
         meta_out = {
             "source": str(src),

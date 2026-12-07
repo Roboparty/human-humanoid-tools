@@ -281,10 +281,12 @@ def test_smoother_retraction_never_exceeds_saturated_velocity_limit() -> None:
     assert res_fb.retracted_frames == T
     np.testing.assert_allclose(res_fb.joint_q, q_pre, atol=0.0)
 
-    # Direct all-frame window retraction with project_fn=None also marks full_retraction_fallback.
+    # Direct all-frame window retraction with project_fn=None also marks full_retraction_fallback,
+    # even when candidate root quaternions have opposite signs (no SLERP round-off/sign drift).
     q_pre12 = np.zeros((12, 8), dtype=np.float32)
-    q_pre12[:, 6] = 1.0
+    q_pre12[:, 3:7] = np.array([0.0, 0.0, np.sin(0.3), np.cos(0.3)], dtype=np.float32)
     q_bad12 = q_pre12.copy()
+    q_bad12[:, 3:7] = -q_bad12[:, 3:7]  # antipodal quaternion representation
     q_bad12[:, 7] = -0.1
     res_all = gate_and_project_violated_windows(
         q_pre12, q_bad12, lambda jq: jq[:, 7:8].astype(np.float64), project_fn=None
@@ -293,7 +295,24 @@ def test_smoother_retraction_never_exceeds_saturated_velocity_limit() -> None:
     assert res_all.violated_frames_after == 0
     assert res_all.full_retraction_fallback is True
     assert res_all.applied is False
-    np.testing.assert_allclose(res_all.joint_q, q_pre12, atol=0.0)
+    assert np.array_equal(res_all.joint_q, q_pre12)
+
+    # 600-frame same-sign random unit-quaternion probe (guards against float32 SLERP round-off).
+    rng = np.random.default_rng(7)
+    q_pre600 = np.zeros((600, 8), dtype=np.float32)
+    q_rand = rng.standard_normal((600, 4))
+    q_rand /= np.linalg.norm(q_rand, axis=-1, keepdims=True)
+    q_pre600[:, 3:7] = q_rand.astype(np.float32)
+    q_bad600 = q_pre600.copy()
+    q_bad600[:, 7] = -0.1
+    res_all600 = gate_and_project_violated_windows(
+        q_pre600, q_bad600, lambda jq: jq[:, 7:8].astype(np.float64), project_fn=None
+    )
+    assert res_all600.retracted_frames == 600
+    assert res_all600.violated_frames_after == 0
+    assert res_all600.full_retraction_fallback is True
+    assert res_all600.applied is False
+    assert np.array_equal(res_all600.joint_q, q_pre600)
 
 
 def test_per_transition_velocity_guard_detects_middle_violation() -> None:

@@ -653,7 +653,9 @@ def _smooth_retract_to_pre(
         out = _blend_trajectories(qa, qb, alpha_smooth, euc_cols)
         still_bad = _worse_frame_mask(gap_pre, np.asarray(gap_fn(out), dtype=np.float64), tol)
         if not still_bad.any():
-            return out, still_bad, bool(np.all(alpha_smooth <= 1e-9))
+            if bool(np.all(alpha_smooth <= 1e-9)):
+                return q_pre.copy(), np.zeros(T, dtype=bool), True
+            return out, still_bad, False
         # Dilate violating mask by 1 frame so both endpoints of any violating transition
         # (e.g. velocity-limit step across t-1 -> t) retract together on the next pass.
         dilated = still_bad.copy()
@@ -743,6 +745,24 @@ def gate_and_project_violated_windows(
         )
 
     windows = extract_violation_windows(bad, pad_frames=pad_frames, merge_gap=merge_gap)
+    # Fast exact path: when projection is disabled and a single window spans the entire
+    # clip, return q_pre directly without SLERP round-off or quaternion sign drift.
+    if project_fn is None and windows == [(0, T)]:
+        return SmootherResult(
+            joint_q=q_pre.copy(),
+            applied=False,
+            chunks=chunks,
+            gn_iters=gn_iters,
+            violated_frames_before=viol_before,
+            projected_windows=0,
+            projected_frames=0,
+            violated_frames_after=0,
+            window_buckets_used=(),
+            retracted_windows=1,
+            retracted_frames=T,
+            full_retraction_fallback=True,
+        )
+
     out = q_sm.astype(np.float64, copy=True)
     bucket = max(1, int(window_bucket))
     buckets_used: list[int] = []
@@ -812,8 +832,6 @@ def gate_and_project_violated_windows(
         if full_fallback:
             retracted_windows = max(retracted_windows, 1)
             retracted_frames = T
-    elif project_fn is None and retracted_frames >= T and np.array_equal(out_f32, q_pre):
-        full_fallback = True
 
     return SmootherResult(
         joint_q=out_f32,

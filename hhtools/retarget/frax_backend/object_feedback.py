@@ -405,6 +405,9 @@ def refine_grasped_object_poses(
         for ea, eb, ep_segs in moving_episodes_segs:
             ep_weights = _episode_ramp_weights(ea, eb, T, ramp_frames)
             prev_seg_end = -1
+            prev_active_hands: tuple[int, ...] = ()
+            prev_unramped_p: NDArray[np.float64] | None = None
+            prev_unramped_r: NDArray[np.float64] | None = None
             for a, b, active_hands in ep_segs:
                 grasped_mask[a:b] = True
 
@@ -422,12 +425,42 @@ def refine_grasped_object_poses(
 
                 # Anchor rigid hand-to-object attachment at segment acquisition.
                 # On a direct hand-off (prev_seg_end == a), carry the previous frame's
-                # correction forward onto the current raw pose at frame ``a`` (deliberately
-                # transferring the single-frame raw carry step rp[a]-rp[a-1] so exact
-                # hand tracking incurs zero cumulative transition lag).
-                if prev_seg_end == a and a > 0:
-                    anchor_p = rp[a, k] + (ref_p[a - 1, k] - rp[a - 1, k])
-                    anchor_r = rr[a, k] @ (rr[a - 1, k].T @ ref_r[a - 1, k])
+                # PRE-RAMP correction forward onto frame ``a`` so the episode ramp weight
+                # is applied strictly once (preventing double attenuation during acquisition
+                # or release).  When at least one hand remains in continuous contact across
+                # ``a - 1 -> a``, propagate the un-ramped pose by that shared hand's rigid
+                # step; on a disjoint hand-off, carry the single-frame raw object delta.
+                if (
+                    prev_seg_end == a
+                    and a > 0
+                    and prev_unramped_p is not None
+                    and prev_unramped_r is not None
+                ):
+                    shared = tuple(h for h in active_hands if h in prev_active_hands)
+                    if len(shared) >= 2:
+                        p_o, p_r = _bimanual_frame(
+                            hp[a - 1, shared[0]],
+                            hr[a - 1, shared[0]],
+                            hp[a - 1, shared[1]],
+                            hr[a - 1, shared[1]],
+                        )
+                        c_o, c_r = _bimanual_frame(
+                            hp[a, shared[0]],
+                            hr[a, shared[0]],
+                            hp[a, shared[1]],
+                            hr[a, shared[1]],
+                        )
+                        d_rot = c_r @ p_r.T
+                        anchor_p = c_o + d_rot @ (prev_unramped_p - p_o)
+                        anchor_r = d_rot @ prev_unramped_r
+                    elif len(shared) == 1:
+                        hs = shared[0]
+                        d_rot = hr[a, hs] @ hr[a - 1, hs].T
+                        anchor_p = hp[a, hs] + d_rot @ (prev_unramped_p - hp[a - 1, hs])
+                        anchor_r = d_rot @ prev_unramped_r
+                    else:
+                        anchor_p = rp[a, k] + (prev_unramped_p - rp[a - 1, k])
+                        anchor_r = rr[a, k] @ (rr[a - 1, k].T @ prev_unramped_r)
                     p_rel = frame_r[0].T @ (anchor_p - frame_o[0])
                     r_rel = frame_r[0].T @ anchor_r
                 else:
@@ -455,11 +488,14 @@ def refine_grasped_object_poses(
                         cfg.max_pos_correction_m,
                         cfg.max_rot_correction_rad,
                     )
+                    prev_unramped_p = clamped_p
+                    prev_unramped_r = clamped_r
                     w = float(weights[i])
                     ref_p[t, k] = (1.0 - w) * rp[t, k] + w * clamped_p
                     ref_r[t, k] = _blend_rotation(rr[t, k], clamped_r, w)
                 grasp_frames += b - a
                 prev_seg_end = b
+                prev_active_hands = active_hands
 
         # 2. rest_hold stabilization on ungrasped stationary intervals
         # Evaluate speed within each contiguous ungrasped segment over a ~0.15 s

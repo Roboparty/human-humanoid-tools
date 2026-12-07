@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import csv
 import logging
+import os
 import pickle
 import shutil
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -533,10 +535,9 @@ def _save_object_track_csv(
 
 
 def _export_path_key(path: Path) -> str:
-    """Case-folded resolved path key so macOS/Windows case-insensitive aliases collide."""
-    import os
-
-    return os.path.normcase(str(Path(path).resolve())).casefold()
+    """Case-folded, Unicode-normalized resolved path key for cross-platform collision checks."""
+    resolved = os.path.normcase(str(Path(path).resolve()))
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", resolved).casefold())
 
 
 def _write_object_tracks(
@@ -556,7 +557,8 @@ def _write_object_tracks(
     """Write ``<prefix>object_<i>_<name>.{csv|pkl}`` sidecars in the robot frame."""
     written: list[str] = []
     use_csv = (fmt or "csv").lower() == "csv"
-    protected = {_export_path_key(Path(p)) for p in protected_paths}
+    protected_list = [Path(p) for p in protected_paths]
+    protected = {_export_path_key(p) for p in protected_list}
     written_keys: set[str] = set()
     blobs = _object_track_blobs(
         retargeted,
@@ -573,7 +575,10 @@ def _write_object_tracks(
         ext = "csv" if use_csv else "pkl"
         obj_path = clip_dir / f"{filename_prefix}object_{idx}_{safe_name}.{ext}"
         obj_key = _export_path_key(obj_path)
-        if obj_key in protected or obj_key in written_keys:
+        same_as_protected = obj_path.exists() and any(
+            p.exists() and os.path.samefile(obj_path, p) for p in protected_list
+        )
+        if obj_key in protected or obj_key in written_keys or same_as_protected:
             raise ValueError(
                 f"object track destination {obj_path} collides with protected or prior output path"
             )
