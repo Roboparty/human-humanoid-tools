@@ -58,7 +58,7 @@ __all__ = [
     "reduce_convex_hull_planes",
 ]
 
-CONVEX_PARTS_SCHEMA_VERSION = 3
+CONVEX_PARTS_SCHEMA_VERSION = 4
 DEFAULT_MAX_PARTS = 16
 DEFAULT_MAX_PLANES = 32
 MAX_PLANES_PER_PART = 32
@@ -428,25 +428,30 @@ def mark_internal_seam_planes(
     part_vertices: Sequence[NDArray[np.float64]],
     *,
     seam_probe_m: float = 0.002,
-    plane_tol_m: float = 0.003,
+    plane_tol_m: float = 1e-4,
 ) -> tuple[tuple[ConvexPart, ...], int]:
     """Identify fully-covered internal cut-seam planes between adjacent convex parts.
 
     A plane ``(n_i, d_i)`` of part ``k`` is marked non-exterior (internal seam)
-    ONLY when exact 2-D convex polygon subtraction proves that **100%** of its
-    face polygon (nudged outward by ``seam_probe_m``) is covered by the union of
-    other parts (within ``plane_tol_m``).
+    ONLY when exact 2-D convex polygon subtraction proves that the entire face
+    polygon, nudged strictly outward by ``seam_probe_m``, is covered by the union
+    of neighboring parts sliced with tolerance
+    ``slice_tol = min(plane_tol_m, 0.25 * seam_probe_m)``.
 
-    Any face with even a narrow exposed strip (e.g. an 80 mm gap between two
-    neighboring boxes) retains non-zero uncovered polygon area and stays marked
-    exterior so exposed portions return exact outward exit normals; local
-    per-query neighbor checks suppress only exit rays that enter a neighbor.
+    Clamping ``slice_tol < seam_probe_m`` guarantees that:
+    * A neighboring part lying *inside* part ``k`` and merely sharing face ``i``
+      cannot reach the outward-probed plane and never suppresses an exposed face.
+    * Narrow exposed strips (e.g. a 4 mm gap between two neighboring boxes) keep
+      non-zero uncovered polygon area and stay exterior; local per-query checks
+      suppress only exit rays that enter a neighbor.
     """
     _ = part_vertices  # retained in signature for API compatibility; faces come from half-spaces
     n_parts = len(parts)
     if n_parts <= 1:
         return tuple(parts), 0
 
+    probe_dist = max(float(seam_probe_m), 1e-5)
+    slice_tol = max(0.0, min(float(plane_tol_m), 0.25 * probe_dist))
     _MAX_SPLIT_PIECES = 64
     updated: list[ConvexPart] = []
     total_seams = 0
@@ -462,7 +467,7 @@ def mark_internal_seam_planes(
             if face_area <= 1e-10:
                 continue
 
-            p_probe = p0 + float(seam_probe_m) * ni
+            p_probe = p0 + probe_dist * ni
             verts_3d = (
                 p_probe[None, :]
                 + face_poly[:, 0:1] * e1[None, :]
@@ -476,16 +481,16 @@ def mark_internal_seam_planes(
             for m, other in enumerate(parts):
                 if m == k:
                     continue
-                if np.any(f_hi + plane_tol_m < other.bounds_min) or np.any(
-                    f_lo - plane_tol_m > other.bounds_max
+                if np.any(f_hi + slice_tol < other.bounds_min) or np.any(
+                    f_lo - slice_tol > other.bounds_max
                 ):
                     continue
-                # Project part m's inflated half-spaces onto the probed face plane.
+                # Project part m's half-spaces onto the strictly outward-probed plane.
                 halfplanes: list[tuple[NDArray[np.float64], float]] = []
                 empty_slice = False
                 for q in range(other.num_planes):
                     nmq = other.normals[q]
-                    dmq = float(other.offsets[q]) + float(plane_tol_m)
+                    dmq = float(other.offsets[q]) + slice_tol
                     aq = np.array([float(nmq @ e1), float(nmq @ e2)], dtype=np.float64)
                     bq = dmq - float(nmq @ p_probe)
                     an = float(np.linalg.norm(aq))

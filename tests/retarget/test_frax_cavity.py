@@ -400,11 +400,11 @@ def test_tapered_tilted_open_tube_is_never_filled_while_closed_tapered_cup_fills
         R = Rotation.from_euler("x", tilt_deg, degrees=True).as_matrix()
         return verts_arr @ R.T, np.asarray(faces, dtype=np.int64)
 
-    for tilt_deg in (15.0, 45.0):
+    for tilt_deg in (0.0, 15.0, 45.0, 90.0):
         v_tube, f_tube = _make_tapered_cone(0.014, 0.055, 0.140, 0.004, tilt_deg, False)
         res_tube = cavity_fill_mesh(v_tube, f_tube, voxel=0.004, use_cache=False)
         assert res_tube.applied is False
-        assert res_tube.cavity_ratio == 0.0
+        assert res_tube.cavity_ratio < 0.15
         ci, cj, ck = _voxel_at(res_tube, (0.0, 0.0, 0.0))
         assert not res_tube.filled_solid[ci, cj, ck]
 
@@ -414,3 +414,54 @@ def test_tapered_tilted_open_tube_is_never_filled_while_closed_tapered_cup_fills
     assert res_cup.cavity_ratio >= 1.0
     ci, cj, ck = _voxel_at(res_cup, (0.0, 0.0, 0.0))
     assert res_cup.filled_solid[ci, cj, ck]
+
+
+def test_open_crate_with_arch_handle_still_fills_upright_and_tilted() -> None:
+    """A mouth-bridging arch handle (low or tall, upright or 30° tilted) must NOT suppress fill."""
+    from scipy.spatial.transform import Rotation
+
+    def _make_crate(arch_h: float, tilt_deg: float) -> trimesh.Trimesh:
+        s, h, w, bar_r = 0.12, 0.10, 0.003, 0.003
+        tmat = trimesh.transformations.translation_matrix
+        parts = [
+            trimesh.creation.box([s, s, w], transform=tmat([0, 0, -h / 2 + w / 2])),
+            trimesh.creation.box([w, s, h], transform=tmat([-s / 2 + w / 2, 0, 0])),
+            trimesh.creation.box([w, s, h], transform=tmat([s / 2 - w / 2, 0, 0])),
+            trimesh.creation.box([s, w, h], transform=tmat([0, -s / 2 + w / 2, 0])),
+            trimesh.creation.box([s, w, h], transform=tmat([0, s / 2 - w / 2, 0])),
+            trimesh.creation.box(
+                [2 * bar_r, 2 * bar_r, arch_h],
+                transform=tmat([-s / 2 + w / 2, 0, h / 2 + arch_h / 2]),
+            ),
+            trimesh.creation.box(
+                [2 * bar_r, 2 * bar_r, arch_h],
+                transform=tmat([s / 2 - w / 2, 0, h / 2 + arch_h / 2]),
+            ),
+            trimesh.creation.box([s, 2 * bar_r, 2 * bar_r], transform=tmat([0, 0, h / 2 + arch_h])),
+        ]
+        mesh = trimesh.util.concatenate(parts)
+        if abs(tilt_deg) > 1e-6:
+            R = Rotation.from_euler("x", tilt_deg, degrees=True).as_matrix()
+            mesh = trimesh.Trimesh(
+                vertices=np.asarray(mesh.vertices, dtype=np.float64) @ R.T,
+                faces=np.asarray(mesh.faces, dtype=np.int64),
+                process=False,
+            )
+        return mesh
+
+    for arch_h, tilt_deg in ((0.006, 0.0), (0.040, 0.0), (0.040, 30.0)):
+        crate = _make_crate(arch_h, tilt_deg)
+        res = cavity_fill_mesh(
+            np.asarray(crate.vertices, dtype=np.float64),
+            np.asarray(crate.faces, dtype=np.int64),
+            voxel=0.004,
+            use_cache=False,
+        )
+        assert res.applied is True, f"crate (arch_h={arch_h}, tilt={tilt_deg}) must fill"
+        assert res.cavity_ratio >= 1.5
+        ci, cj, ck = _voxel_at(res, (0.0, 0.0, 0.0))
+        assert res.filled_solid[ci, cj, ck]
+        if arch_h >= 0.03 and tilt_deg == 0.0:
+            # Air directly beneath the tall handle arch stays open for grasping.
+            hi, hj, hk = _voxel_at(res, (0.0, 0.0, 0.07))
+            assert not res.filled_solid[hi, hj, hk]

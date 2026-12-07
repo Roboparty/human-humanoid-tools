@@ -54,7 +54,7 @@ __all__ = [
     "hand_free_solid",
 ]
 
-CAVITY_SCHEMA_VERSION = 3
+CAVITY_SCHEMA_VERSION = 4
 DEFAULT_CAVITY_RATIO_THRESHOLD = 1.0
 DEFAULT_HAND_CLEARANCE_M = 0.02
 DEFAULT_MAX_GRID_DIM = 160
@@ -84,17 +84,147 @@ class CavityFillResult:
     content_hash: str
 
 
-def _through_hole_mask_from_hull(solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
-    """Identify through-hole air regions whose 3-D convex-hull enclosure has >= 2 mouths.
+def _has_clear_los(
+    solid: NDArray[np.bool_], p0: NDArray[np.float64], target: NDArray[np.float64]
+) -> NDArray[np.bool_]:
+    """True for points in ``p0`` (M, 3) whose straight segment to ``target`` avoids ``solid``."""
+    n_pts = int(p0.shape[0])
+    if n_pts == 0:
+        return np.zeros(0, dtype=bool)
+    diff = target[None, :] - p0
+    dist = np.linalg.norm(diff, axis=1)
+    max_steps = int(math.ceil(float(dist.max()))) if dist.size else 0
+    if max_steps <= 0:
+        return np.ones(n_pts, dtype=bool)
+    step = diff / np.maximum(dist[:, None], 1e-12)
+    nx, ny, nz = solid.shape
+    clear = np.ones(n_pts, dtype=bool)
+    rem = np.arange(n_pts)
+    for k in range(1, max_steps + 1):
+        still = dist[rem] > (float(k) + 0.5)
+        if not still.any():
+            break
+        rem = rem[still]
+        pos = p0[rem] + float(k) * step[rem]
+        idx = np.rint(pos).astype(np.int32)
+        inb = (
+            (idx[:, 0] >= 0)
+            & (idx[:, 0] < nx)
+            & (idx[:, 1] >= 0)
+            & (idx[:, 1] < ny)
+            & (idx[:, 2] >= 0)
+            & (idx[:, 2] < nz)
+        )
+        rem = rem[inb]
+        idx = idx[inb]
+        if rem.size == 0:
+            break
+        hit = solid[idx[:, 0], idx[:, 1], idx[:, 2]]
+        if hit.any():
+            clear[rem[hit]] = False
+            rem = rem[~hit]
+            if rem.size == 0:
+                break
+    return clear
 
-    Unlike axial 6-ray casting alone (which can leave a partial straight-through air
-    chimney alongside a tilted or tapered bore and thus merge both openings into a single
-    mouth around the remaining candidate voxels), the 3-D convex hull of ``solid`` encloses
-    the entire bore cross-section wall-to-wall.  Every connected component of
-    ``convex_hull(solid) \\ solid`` that opens onto ``>= 2`` disjoint exterior air mouths
-    is therefore a topological through-hole / tunnel at any tilt angle or taper ratio.
+
+def _ray_escapes(
+    solid: NDArray[np.bool_], p0: NDArray[np.float64], direction: NDArray[np.float64]
+) -> NDArray[np.bool_]:
+    """True for points in ``p0`` (M, 3) whose ray along ``direction`` exits avoiding ``solid``."""
+    n_pts = int(p0.shape[0])
+    if n_pts == 0:
+        return np.zeros(0, dtype=bool)
+    max_comp = max(float(np.max(np.abs(direction))), 1e-12)
+    step = direction / max_comp
+    nx, ny, nz = solid.shape
+    max_steps = int(math.ceil(math.sqrt(nx * nx + ny * ny + nz * nz))) + 2
+    esc = np.ones(n_pts, dtype=bool)
+    rem = np.arange(n_pts)
+    pos = p0.copy()
+    for _ in range(max_steps):
+        pos += step
+        idx = np.rint(pos).astype(np.int32)
+        inb = (
+            (idx[:, 0] >= 0)
+            & (idx[:, 0] < nx)
+            & (idx[:, 1] >= 0)
+            & (idx[:, 1] < ny)
+            & (idx[:, 2] >= 0)
+            & (idx[:, 2] < nz)
+        )
+        if not inb.any():
+            break
+        rem = rem[inb]
+        pos = pos[inb]
+        idx = idx[inb]
+        hit = solid[idx[:, 0], idx[:, 1], idx[:, 2]]
+        if hit.any():
+            esc[rem[hit]] = False
+            keep = ~hit
+            if not keep.any():
+                break
+            rem = rem[keep]
+            pos = pos[keep]
+    return esc
+
+
+def _mouth_centroids_and_normals(
+    sub: NDArray[np.bool_], ext_air: NDArray[np.bool_]
+) -> tuple[list[NDArray[np.float64]], list[NDArray[np.float64]]]:
+    """Centroids and outward unit normals of 26-connected exterior mouth patches of ``sub``."""
+    from scipy.ndimage import binary_dilation, label
+
+    s6 = np.zeros((3, 3, 3), dtype=bool)
+    s6[1, 1, 1] = True
+    s6[0, 1, 1] = s6[2, 1, 1] = s6[1, 0, 1] = s6[1, 2, 1] = s6[1, 1, 0] = s6[1, 1, 2] = True
+    s26 = np.ones((3, 3, 3), dtype=bool)
+
+    mouth = binary_dilation(sub, structure=s6) & ext_air
+    ml, nm = label(mouth, structure=s26)
+    centroids: list[NDArray[np.float64]] = []
+    normals: list[NDArray[np.float64]] = []
+    for mid in range(1, int(nm) + 1):
+        m_mask = ml == mid
+        if int(m_mask.sum()) < 2:
+            continue
+        m_pts = np.argwhere(m_mask).astype(np.float64)
+        n_sum = np.zeros(3, dtype=np.float64)
+        for ax, sgn in ((0, 1), (0, -1), (1, 1), (1, -1), (2, 1), (2, -1)):
+            n_sum[ax] += float(sgn * int((m_mask & np.roll(sub, sgn, axis=ax)).sum()))
+        nn = float(np.linalg.norm(n_sum))
+        if nn < 1e-9:
+            continue
+        centroids.append(m_pts.mean(axis=0))
+        normals.append(n_sum / nn)
+    return centroids, normals
+
+
+def _has_opposing_mouths(normals: list[NDArray[np.float64]], max_same_cos: float = 0.25) -> bool:
+    """True iff at least one pair of mouth patches points in non-coplanar / opposing directions."""
+    for a in range(len(normals)):
+        for b in range(a + 1, len(normals)):
+            if float(np.dot(normals[a], normals[b])) <= max_same_cos:
+                return True
+    return False
+
+
+def _through_hole_mask_from_hull(solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
+    """Identify through-hole voxels lying between opposing exterior mouths of ``hull \\ solid``.
+
+    Unlike blanket component rejection (which can erase an open container whose top mouth
+    is bridged by an arch handle), this marks ONLY voxels that have unobstructed opposing
+    sightlines (``cos < -0.25``) to two non-coplanar / opposing exterior mouth patches
+    (``dot(u_a, u_b) <= 0.25``):
+
+    * Straight and tapered open tubes (at any tilt angle 0°–90°) have opposing top/bottom
+      mouths whose bore voxels see both openings along opposing sightlines → excluded.
+    * Open crates / baskets with low or tall arch handles keep their interior below the
+      rim (same-face mouth patches have ``dot > 0.25``; under-arch gable air above the rim
+      has opposing front/back sightlines and is excluded while the enclosed crate interior
+      below the rim stays filled).
     """
-    from scipy.ndimage import binary_dilation, find_objects, label
+    from scipy.ndimage import find_objects, label
     from scipy.spatial import ConvexHull, QhullError
 
     # Every vertex of ConvexHull(solid) lies at min_z or max_z of its (x, y) column.
@@ -151,7 +281,6 @@ def _through_hole_mask_from_hull(solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
     s6 = np.zeros((3, 3, 3), dtype=bool)
     s6[1, 1, 1] = True
     s6[0, 1, 1] = s6[2, 1, 1] = s6[1, 0, 1] = s6[1, 2, 1] = s6[1, 1, 0] = s6[1, 1, 2] = True
-    s26 = np.ones((3, 3, 3), dtype=bool)
 
     solid_pad = np.pad(solid, 1, mode="constant", constant_values=False)
     hull_pad = np.pad(hull_air, 1, mode="constant", constant_values=False)
@@ -166,10 +295,33 @@ def _through_hole_mask_from_hull(solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
             for ax, s in enumerate(slc)
         )
         sub_comp = comp_labels[exp] == cid
-        sub_mouth = binary_dilation(sub_comp, structure=s6) & ext_air_pad[exp]
-        _, n_mouths = label(sub_mouth, structure=s26)
-        if n_mouths >= 2:
-            through_pad[exp] |= sub_comp
+        m_centroids, m_normals = _mouth_centroids_and_normals(sub_comp, ext_air_pad[exp])
+        if not _has_opposing_mouths(m_normals):
+            continue
+        sub_pts = np.argwhere(sub_comp).astype(np.float64)
+        sub_solid_exp = solid_pad[exp]
+        los_c = [_has_clear_los(sub_solid_exp, sub_pts, c) for c in m_centroids]
+        esc_n = [_ray_escapes(sub_solid_exp, sub_pts, u) for u in m_normals]
+        unit_c = [
+            (c[None, :] - sub_pts)
+            / np.maximum(np.linalg.norm(c[None, :] - sub_pts, axis=1, keepdims=True), 1e-12)
+            for c in m_centroids
+        ]
+        is_thr = np.zeros(len(sub_pts), dtype=bool)
+        for a in range(len(m_centroids)):
+            for b in range(a + 1, len(m_centroids)):
+                if float(np.dot(m_normals[a], m_normals[b])) > 0.25:
+                    continue
+                cc = los_c[a] & los_c[b] & (np.sum(unit_c[a] * unit_c[b], axis=1) < -0.25)
+                uc = esc_n[a] & los_c[b] & ((unit_c[b] @ m_normals[a]) < -0.25)
+                cu = los_c[a] & esc_n[b] & ((unit_c[a] @ m_normals[b]) < -0.25)
+                uu = esc_n[a] & esc_n[b] & (float(np.dot(m_normals[a], m_normals[b])) < -0.25)
+                is_thr |= cc | uc | cu | uu
+        if is_thr.any():
+            tp = sub_pts[is_thr].astype(int)
+            sub_thr = np.zeros_like(sub_comp, dtype=bool)
+            sub_thr[tp[:, 0], tp[:, 1], tp[:, 2]] = True
+            through_pad[exp] |= sub_thr
     return through_pad[1:-1, 1:-1, 1:-1]
 
 
@@ -183,14 +335,15 @@ def detect_open_cavity_voxels(raw_solid: NDArray[np.bool_]) -> NDArray[np.bool_]
     * **Open corner / chair-seat preservation**: an open corner has 3 blocked
       rays, and an armchair seat with back + two armrests has at most 4 blocked
       rays, so neither enters the candidate mask.
-    * **Arbitrary-angle / tapered through-hole preservation**: any 6-connected
-      component of ``convex_hull(raw_solid) \\ raw_solid`` touching ``>= 2``
-      disjoint 26-connected exterior air mouths is rejected as a through-hole
-      (catching tilted straight and tapered tubes even when part of the bore
-      passes axial rays).  Each remaining candidate cavity component must also
-      touch at most **one** exterior mouth opening (``n_mouths <= 1``).
+    * **Arbitrary-angle / tapered through-hole preservation**: voxels of
+      ``convex_hull(raw_solid) \\ raw_solid`` with unobstructed opposing
+      sightlines to two non-coplanar / opposing exterior mouth patches are
+      excluded as through-holes (catching tilted straight and tapered tubes as
+      well as air under an arch handle while preserving open-container interiors
+      beneath rim-bridging handles).  Remaining candidate components with
+      opposing exterior mouths are likewise rejected.
     """
-    from scipy.ndimage import binary_dilation, find_objects, label
+    from scipy.ndimage import find_objects, label
 
     solid = np.asarray(raw_solid, dtype=bool)
     if solid.ndim != 3 or solid.size == 0 or not solid.any():
@@ -222,12 +375,12 @@ def detect_open_cavity_voxels(raw_solid: NDArray[np.bool_]) -> NDArray[np.bool_]
         if not cand.any():
             return cand
 
-    # Topological mouth check: reject any connected cavity component with >= 2
-    # disjoint exterior openings (rotated through-holes, tubes, handles).
+    # Topological mouth check: reject any remaining connected cavity component with
+    # opposing/non-coplanar exterior openings (bent tubes, handle loops), while preserving
+    # single-face mouths split into co-directional patches by a rim-bridging handle.
     s6 = np.zeros((3, 3, 3), dtype=bool)
     s6[1, 1, 1] = True
     s6[0, 1, 1] = s6[2, 1, 1] = s6[1, 0, 1] = s6[1, 2, 1] = s6[1, 1, 0] = s6[1, 1, 2] = True
-    s26 = np.ones((3, 3, 3), dtype=bool)
 
     solid_pad = np.pad(solid, 1, mode="constant", constant_values=False)
     cand_pad = np.pad(cand, 1, mode="constant", constant_values=False)
@@ -244,9 +397,8 @@ def detect_open_cavity_voxels(raw_solid: NDArray[np.bool_]) -> NDArray[np.bool_]
             for ax, s in enumerate(slc)
         )
         sub_comp = comp_labels[exp] == cid
-        sub_mouth = binary_dilation(sub_comp, structure=s6) & air_pad[exp]
-        _, n_mouths = label(sub_mouth, structure=s26)
-        if n_mouths <= 1:
+        _, m_normals = _mouth_centroids_and_normals(sub_comp, air_pad[exp])
+        if not _has_opposing_mouths(m_normals):
             out_pad[exp] |= sub_comp
 
     return out_pad[1:-1, 1:-1, 1:-1]

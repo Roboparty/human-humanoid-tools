@@ -391,6 +391,42 @@ def test_two_box_partial_coverage_with_80mm_strip_keeps_exposed_face() -> None:
     assert bool(marked_flush[0].exterior_mask[top_idx]) is False
     assert n_flush >= 3
 
+    # Narrow 4 mm exposed strip [0.498, 0.502] must STILL stay exterior (not closed by inflation).
+    l4 = trimesh.creation.box(extents=(0.498, 1.0, 0.3))
+    l4.apply_translation([0.249, 0.5, 1.15])
+    r4 = trimesh.creation.box(extents=(0.498, 1.0, 0.3))
+    r4.apply_translation([0.751, 0.5, 1.15])
+    marked_4mm, _ = mark_internal_seam_planes(
+        [
+            p_big,
+            reduce_convex_hull_planes(np.asarray(l4.vertices, dtype=np.float64)),
+            reduce_convex_hull_planes(np.asarray(r4.vertices, dtype=np.float64)),
+        ],
+        [np.zeros((1, 3))] * 3,
+    )
+    decomp_4mm = ConvexPartDecomposition(
+        parts=marked_4mm, source="coacd", max_planes_per_part=32, seam_planes_marked=0
+    )
+    d4, n4 = decomp_4mm.signed_distance_and_normal(np.array([[0.50, 0.50, 0.999]]))
+    assert float(d4[0]) == pytest.approx(-0.001, abs=1e-6)
+    np.testing.assert_allclose(n4[0], [0.0, 0.0, 1.0], atol=1e-6)
+
+    # A second box lying entirely INSIDE the cube and sharing z=1.0 must NOT suppress z=1.0.
+    inner = trimesh.creation.box(extents=(1.0, 1.0, 0.5))
+    inner.apply_translation([0.5, 0.5, 0.75])
+    marked_inner, _ = mark_internal_seam_planes(
+        [p_big, reduce_convex_hull_planes(np.asarray(inner.vertices, dtype=np.float64))],
+        [np.zeros((1, 3))] * 2,
+    )
+    top_idx_in = int(np.argmax(marked_inner[0].normals[:, 2]))
+    assert bool(marked_inner[0].exterior_mask[top_idx_in]) is True
+    decomp_in = ConvexPartDecomposition(
+        parts=marked_inner, source="coacd", max_planes_per_part=32, seam_planes_marked=0
+    )
+    d_in, n_in = decomp_in.signed_distance_and_normal(np.array([[0.50, 0.50, 0.999]]))
+    assert float(d_in[0]) == pytest.approx(-0.001, abs=1e-6)
+    np.testing.assert_allclose(n_in[0], [0.0, 0.0, 1.0], atol=1e-6)
+
 
 def test_convex_parts_distance_kernel_bounded_memory_and_numpy_parity() -> None:
     """Padded 16x32 convex-part batch kernel uses < 20 MB temp memory and matches NumPy."""
