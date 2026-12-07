@@ -62,8 +62,38 @@ def _preset_frax_overrides(label: str) -> dict[str, Any]:
     return parsed
 
 
-def _load_clip(path: Path, max_frames: int | None):
-    from hhtools.cli.retarget import _calibration_reference_for_motion, _load_motion_any
+def _infer_calibration_reference(motion, requested: str = "auto") -> str:
+    """Resolve an explicit calibration reference or infer one from ``motion``."""
+    from hhtools.cli.retarget import _bvh_dialect_reference, _calibration_reference_for_motion
+    from hhtools.io.bvh_detect import infer_bvh_dataset_from_joints
+
+    req = str(requested or "auto").strip().lower()
+    if req != "auto":
+        return _calibration_reference_for_motion(motion, req)
+    fmt = str(getattr(motion, "source_format", "") or "").lower()
+    meta = getattr(motion, "meta", {}) or {}
+    dataset = str(meta.get("dataset") or "").lower()
+    if fmt == "smplx" or "smplx" in dataset:
+        resolved = "smplx"
+    elif fmt in ("smpl", "smplh") or dataset in ("amass", "omomo"):
+        resolved = "smpl"
+    elif fmt == "glb":
+        resolved = "glb"
+    elif dataset == "gvhmr":
+        resolved = "gvhmr"
+    elif (
+        fmt == "bvh"
+        or dataset in ("lafan", "lafan1", "soma", "omnicontact", "xsens", "mocap")
+        or infer_bvh_dataset_from_joints(motion.hierarchy.bone_names)
+    ):
+        resolved = _bvh_dialect_reference(motion)
+    else:
+        resolved = "smpl"
+    return resolved
+
+
+def _load_clip(path: Path, max_frames: int | None, reference: str = "auto"):
+    from hhtools.cli.retarget import _load_motion_any
 
     motion = _load_motion_any(path)
     if max_frames and motion.num_frames > max_frames:
@@ -72,7 +102,7 @@ def _load_clip(path: Path, max_frames: int | None):
         for obj in getattr(motion, "objects", ()) or ():
             obj.positions = obj.positions[:max_frames]
             obj.quaternions = obj.quaternions[:max_frames]
-    ref = _calibration_reference_for_motion(motion, "auto")
+    ref = _infer_calibration_reference(motion, reference)
     return motion, ref
 
 
@@ -83,6 +113,7 @@ def _run_one(
     *,
     max_frames: int | None,
     self_collision_stride: int,
+    reference: str = "auto",
     raw_ik_targets=None,
 ) -> tuple[EMREvalResult, Any]:
     from hhtools.retarget.calibration import load_calibration, resolve_preset_calibration_file
@@ -99,20 +130,20 @@ def _run_one(
 
     preset = get_preset(robot_name)
     robot = load_robot(preset)
-    motion, reference = _load_clip(clip_path, max_frames)
-    human_height = default_human_height(preset, reference)
-    cal_path = resolve_preset_calibration_file(preset, reference)
+    motion, ref = _load_clip(clip_path, max_frames, reference=reference)
+    human_height = default_human_height(preset, ref)
+    cal_path = resolve_preset_calibration_file(preset, ref)
     calibration = load_calibration(cal_path) if cal_path is not None else None
     scaler_cfg = resolve_retarget_scaler_config(
         preset,
-        reference,
+        ref,
         calibration=calibration,
         model=robot,
         motion=motion,
         human_height=human_height,
     )
-    feet_cfg = build_feet_stabilizer_config(preset, reference)
-    pipe_cfg = build_pipeline_config_for_preset(preset, reference)
+    feet_cfg = build_feet_stabilizer_config(preset, ref)
+    pipe_cfg = build_pipeline_config_for_preset(preset, ref, ik_iterations=24)
     overrides = _preset_frax_overrides(profile_label)
     frax_cfg = frax_config_for_preset(preset, **overrides)
 
@@ -220,6 +251,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--clips", required=True, nargs="+", help="Motion clip file path(s).")
     parser.add_argument("--baseline", default="legacy", help="Baseline profile label or JSON.")
     parser.add_argument("--candidate", default=None, help="Optional candidate profile or JSON.")
+    parser.add_argument(
+        "--reference",
+        default="auto",
+        help="Calibration reference (auto, smpl, smplx, lafan_bvh, soma_bvh, ...).",
+    )
     parser.add_argument("--max-frames", type=int, default=None, help="Optional frame cap per clip.")
     parser.add_argument(
         "--sc-stride",
@@ -244,6 +280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.baseline,
                 max_frames=args.max_frames,
                 self_collision_stride=args.sc_stride,
+                reference=args.reference,
             )
             baseline_rows.append(base_ev)
             if args.candidate:
@@ -253,6 +290,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.candidate,
                     max_frames=args.max_frames,
                     self_collision_stride=args.sc_stride,
+                    reference=args.reference,
                     raw_ik_targets=base_raw_targets,
                 )
                 candidate_rows.append(cand_ev)
