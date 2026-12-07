@@ -237,6 +237,9 @@ class PairedMetricSummary:
     delta_median: float
     delta_p95: float
     worst_clips: tuple[tuple[str, float, float, float], ...]
+    baseline_p05: float = 0.0
+    candidate_p05: float = 0.0
+    delta_p05: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -509,7 +512,8 @@ def _pair_min_geom_distance(
     fromto = np.zeros(6, dtype=np.float64)
     for ga in geoms_a:
         for gb in geoms_b:
-            d = float(mujoco.mj_geomDistance(mj_model, mj_data, int(ga), int(gb), best, fromto))
+            cutoff = max(best, 1e-6)
+            d = float(mujoco.mj_geomDistance(mj_model, mj_data, int(ga), int(gb), cutoff, fromto))
             best = min(best, d)
     return best
 
@@ -571,6 +575,8 @@ def _eval_proxy_floor_gap(
     if not proxy_floor_points:
         return 0.0, 0.0
     t_len = body_world_pos.shape[0]
+    if t_len == 0:
+        return 0.0, 0.0
     proxy_z = np.full(t_len, np.inf, dtype=np.float64)
     for bid, pts in proxy_floor_points.items():
         if pts.shape[0] == 0:
@@ -672,6 +678,8 @@ def evaluate_retargeted_motion(
     body_hull_pts: dict[int, NDArray[np.float64]] = {}
     body_coll_hull_pts: dict[int, NDArray[np.float64]] = {}
     for gid in range(int(mj_model.ngeom)):
+        if int(mj_model.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_PLANE):
+            continue  # static floor/wall planes are never robot self-geometry
         bid = int(mj_model.geom_bodyid[gid])
         if has_free and bid == 0:
             continue  # static world geoms (e.g. floor plane)
@@ -771,22 +779,24 @@ def evaluate_retargeted_motion(
         body_world_rot[f] = rot_w
         body_world_pos[f] = pos_w
 
-        # Exact convex-hull vertical lower envelope per body.
+        # Exact convex-hull vertical lower envelope per body (pool multi-body foot links
+        # before taking the bearing centroid so articulated heel/toe sub-links never teleport).
         for side_idx, side_bids in enumerate((left_foot_bids, right_foot_bids)):
-            best_z = np.inf
-            best_xy = np.zeros(2, dtype=np.float64)
+            side_world_chunks: list[NDArray[np.float64]] = []
             for bid in side_bids:
                 pts = body_hull_pts.get(bid)
                 if pts is None or pts.shape[0] == 0:
                     continue
-                world_pts = pts @ rot_w[bid].T + pos_w[bid]
-                zs = world_pts[:, 2]
-                lo_z = float(np.min(zs))
-                if lo_z < best_z:
-                    best_z = lo_z
-                    # Bearing centroid within 1 cm of the lowest vertex for slide checks.
-                    near = zs <= lo_z + 0.01
-                    best_xy = np.mean(world_pts[near, :2], axis=0)
+                side_world_chunks.append(pts @ rot_w[bid].T + pos_w[bid])
+            if side_world_chunks:
+                pooled = np.vstack(side_world_chunks)
+                zs = pooled[:, 2]
+                best_z = float(np.min(zs))
+                near = zs <= best_z + 0.01
+                best_xy = np.mean(pooled[near, :2], axis=0)
+            else:
+                best_z = np.inf
+                best_xy = np.zeros(2, dtype=np.float64)
             foot_z_min[f, side_idx] = best_z
             foot_xy_low[f, side_idx] = best_xy
 
@@ -1103,7 +1113,7 @@ def _np_segment_distance(
         t = 0.0
         s = float(np.clip(-c / a, 0.0, 1.0))
     else:
-        s = float(np.clip((b * f - c * e) / denom, 0.0, 1.0)) if denom > eps else 0.0
+        s = float(np.clip((b * f - c * e) / denom, 0.0, 1.0)) if denom > eps * (a * e) else 0.0
         t = (b * s + f) / e
         if t < 0.0:
             t = 0.0
@@ -1314,7 +1324,6 @@ _DEFAULT_AB_METRICS: tuple[tuple[str, bool], ...] = (
     ("mpjpe_mm", True),
     ("g_mpjpe_mm", True),
     ("g_mpjpe_z_aligned_mm", True),
-    ("g_mpjpe_z_shift_mm", True),
     ("root_drift_mm", True),
     ("limb_dir_mean_deg", True),
     ("joint_jerk", True),
@@ -1355,6 +1364,7 @@ def summarize_ab_comparison(
         c_arr = np.array([t[2] for t in triples], dtype=np.float64)
         b_med, c_med = float(np.median(b_arr)), float(np.median(c_arr))
         b_p95, c_p95 = float(np.percentile(b_arr, 95)), float(np.percentile(c_arr, 95))
+        b_p05, c_p05 = float(np.percentile(b_arr, 5)), float(np.percentile(c_arr, 5))
         # Order worst regressions first (positive regression score = worse).
         scored = [
             (cid, bv, cv, (cv - bv) if lower_is_better else (bv - cv)) for cid, bv, cv in triples
@@ -1370,6 +1380,9 @@ def summarize_ab_comparison(
             delta_median=c_med - b_med,
             delta_p95=c_p95 - b_p95,
             worst_clips=tuple(scored[: max(1, int(worst_n))]),
+            baseline_p05=b_p05,
+            candidate_p05=c_p05,
+            delta_p05=c_p05 - b_p05,
         )
     return summaries
 
@@ -1399,6 +1412,8 @@ def check_pareto_gate(
 
     hard_failures: list[str] = []
     for r in candidate:
+        if r.num_frames <= 0:
+            hard_failures.append(f"{r.robot_name}:{r.clip_name} has 0 frames")
         if r.nonfinite_count > 0:
             hard_failures.append(f"{r.robot_name}:{r.clip_name} has {r.nonfinite_count} nonfinite")
         if r.nonfinite_fallback_frames > 0:
@@ -1431,14 +1446,19 @@ def check_pareto_gate(
         abs_tol = float(abs_tols.get(m, 0.0))
         applied_rel_tols[m] = rel_tol
         applied_abs_tols[m] = abs_tol
-        tol = max(abs_tol, abs(s.baseline_p95) * rel_tol)
         if s.lower_is_better:
+            tol = max(abs_tol, abs(s.baseline_p95) * rel_tol)
             if s.candidate_p95 > s.baseline_p95 + tol:
                 regressions.append(
                     f"{m} p95 regressed: {s.baseline_p95:.4g} -> {s.candidate_p95:.4g}"
                 )
-        elif s.candidate_p95 < s.baseline_p95 - tol:
-            regressions.append(f"{m} p95 regressed: {s.baseline_p95:.4g} -> {s.candidate_p95:.4g}")
+        else:
+            # For higher-is-better metrics (e.g. steady_fps), the worst-case tail is p05.
+            tol = max(abs_tol, abs(s.baseline_p05) * rel_tol)
+            if s.candidate_p05 < s.baseline_p05 - tol:
+                regressions.append(
+                    f"{m} p05 regressed: {s.baseline_p05:.4g} -> {s.candidate_p05:.4g}"
+                )
 
     # Significant improvement checks (aligned with Section 2.3 targets).
     improvement_rules: tuple[tuple[str, str, float], ...] = (

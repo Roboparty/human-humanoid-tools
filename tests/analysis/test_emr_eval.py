@@ -421,3 +421,30 @@ def test_source_contact_detection_and_pareto_gate():
     )
     assert gate_budgeted.passed is True
     assert gate_budgeted.applied_rel_tols["steady_fps"] == pytest.approx(0.50)
+
+    # Higher-is-better worst-tail check uses p05 (slowest 5%), catching slow outliers even
+    # when the fastest clip stays fast (Neon Chunk 1 P1-2).
+    tail_slow_cand = [
+        EMREvalResult(
+            **{
+                **r.to_dict(),
+                "steady_fps": 50.0 if idx == 0 else 220.0,
+                "proxy_diagnostic": None,
+            }
+        )
+        for idx, r in enumerate(good_cand)
+    ]
+    gate_tail = check_pareto_gate(
+        base, tail_slow_cand, p95_rel_tols={"steady_fps": 0.20}, min_improvements=1
+    )
+    assert gate_tail.passed is False
+    assert any("steady_fps p05" in msg for msg in gate_tail.regressions)
+
+    # Zero-frame candidate hard-fails even with all-zero error metrics.
+    empty_cand = [
+        EMREvalResult(**{**r.to_dict(), "num_frames": 0, "proxy_diagnostic": None})
+        for r in good_cand
+    ]
+    gate_empty = check_pareto_gate(base, empty_cand, min_improvements=1)
+    assert gate_empty.passed is False
+    assert any("0 frames" in msg for msg in gate_empty.hard_failures)

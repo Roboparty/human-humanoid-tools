@@ -41,15 +41,8 @@ def _preset_frax_overrides(label: str) -> dict[str, Any]:
     """Resolve a benchmark label to ``FraxConfig`` keyword overrides."""
     low = label.strip().lower()
     if low == "legacy":
-        return {}
-    if low in ("phase1", "proxies", "emr-phase1"):
-        return {
-            "floor_mode": "points",
-            "floor_body_points": True,
-            "self_collision_mode": "capsules",
-            "self_collision_zero_pose_clearance": True,
-        }
-    if low == "emr":
+        return {"profile": "legacy"}
+    if low in ("phase1", "proxies", "emr-phase1", "emr"):
         return {"profile": "emr"}
     try:
         parsed = json.loads(label)
@@ -95,8 +88,10 @@ def _infer_calibration_reference(motion, requested: str = "auto") -> str:
 def _load_clip(path: Path, max_frames: int | None, reference: str = "auto"):
     from hhtools.cli.retarget import _load_motion_any
 
+    if max_frames is not None and int(max_frames) <= 0:
+        raise ValueError(f"--max-frames must be a positive integer, got {max_frames!r}")
     motion = _load_motion_any(path)
-    if max_frames and motion.num_frames > max_frames:
+    if max_frames is not None and motion.num_frames > max_frames:
         motion.positions = motion.positions[:max_frames]
         motion.quaternions = motion.quaternions[:max_frames]
         for obj in getattr(motion, "objects", ()) or ():
