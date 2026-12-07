@@ -1,0 +1,1467 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 hhtools contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Metric definitions and evaluation thresholds adapted from EMR (Apache-2.0):
+# https://github.com/Beat-in-our-hearts/EMR
+"""Geometry-independent, mesh-accurate EMR kinematic evaluation suite.
+
+Provides reproducible A/B benchmarking metrics aligned with EMR Appendix B
+without sharing collision proxies with the solver (avoiding circular
+validation):
+
+* **Ground penetration** — exact lower-envelope height over real MuJoCo
+  collision + visual geometry vertices per body (split into foot vs non-foot
+  body links) at 1 / 2 / 3 / 5 / 10 mm thresholds plus peak penetration.
+* **Self-collision** — pairwise signed GJK/EPA distances via
+  ``mujoco.mj_geomDistance`` over an independently constructed non-adjacent
+  body-pair graph, measured differentially against the zero-pose baseline so
+  built-in CAD seam overlaps do not trigger false positives.
+* **Proxy vs mesh gap** — optional diagnostic comparing solver proxy geometry
+  (floor points / capsules) against true link meshes.
+* **Contact, float, slide** — source-referenced (H2R ankle+toe or R2R
+  ankle-only) contact intervals, ``Foot@2``, ``Float`` (> 3 cm), and
+  horizontal sole slide (both mm/frame and m/s).
+* **Fidelity & smoothness** — root-relative ``MPJPE`` and world ``g-MPJPE``
+  plus separate ``root_drift_mm`` evaluated against *pre-EMR raw scaled
+  targets*, limb direction errors (``upper_arm``, ``forearm``, ``thigh``,
+  ``shank``, ``spine``), fps-normalized joint jerk (``filter_mode="none"``),
+  unexplained single-frame joint jumps, URDF limit violations, and split
+  ``compile_s`` / ``steady_fps`` timing.
+* **Paired A/B & Pareto gate** — median, p95, worst-N paired clip summaries
+  and Pareto non-regression gate verification.
+"""
+
+from __future__ import annotations
+
+import math
+import xml.etree.ElementTree as ET
+from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from hhtools.core.motion import Motion
+    from hhtools.retarget.retarget_result import IKTargetTrace, RetargetedMotion
+    from hhtools.robot.loader import URDFRobotModel
+
+__all__ = [
+    "EMREvalResult",
+    "EMRProxyDiagnostic",
+    "ParetoGateResult",
+    "PairedMetricSummary",
+    "check_pareto_gate",
+    "detect_source_contacts",
+    "evaluate_retargeted_motion",
+    "summarize_ab_comparison",
+]
+
+# ---------------------------------------------------------------------------
+# Protocol thresholds (EMR Appendix B)
+# ---------------------------------------------------------------------------
+
+ROBOT_CONTACT_HEIGHT_M = 0.02
+FLOAT_HEIGHT_M = 0.03
+FLOOR_PEN_THRESHOLDS_MM: tuple[int, ...] = (1, 2, 3, 5, 10)
+SELF_PEN_THRESHOLDS_MM: tuple[int, ...] = (1, 10)
+LIMIT_TOL_RAD = 1e-3
+JUMP_RAD = 0.5
+JUMP_SOURCE_SLOW_RAD = 0.25
+
+DEFAULT_SOURCE_CONTACT_HEIGHT_M = 0.03
+DEFAULT_SOURCE_CONTACT_SPEED_MPS = 0.30
+DEFAULT_SOURCE_FLOOR_PERCENTILE = 5.0
+DEFAULT_SOURCE_MIN_FRAMES = 3
+
+# Limb direction pairs in canonical hhtools joint names.
+_LIMB_SEGMENTS: dict[str, tuple[str, str]] = {
+    "l_upper_arm": ("left_shoulder", "left_elbow"),
+    "r_upper_arm": ("right_shoulder", "right_elbow"),
+    "l_forearm": ("left_elbow", "left_wrist"),
+    "r_forearm": ("right_elbow", "right_wrist"),
+    "l_thigh": ("left_hip", "left_knee"),
+    "r_thigh": ("right_hip", "right_knee"),
+    "l_shank": ("left_knee", "left_ankle"),
+    "r_shank": ("right_knee", "right_ankle"),
+    "spine": ("hip_center", "shoulder_center"),
+}
+
+_LIMB_GROUPS: dict[str, tuple[str, ...]] = {
+    "upper_arm": ("l_upper_arm", "r_upper_arm"),
+    "forearm": ("l_forearm", "r_forearm"),
+    "thigh": ("l_thigh", "r_thigh"),
+    "shank": ("l_shank", "r_shank"),
+    "spine": ("spine",),
+}
+
+_REGION_TOKENS: dict[str, tuple[str, ...]] = {
+    "l_leg": ("left_hip", "left_knee", "left_ankle", "left_toe", "l_hip", "l_knee", "l_ankle"),
+    "r_leg": ("right_hip", "right_knee", "right_ankle", "right_toe", "r_hip", "r_knee", "r_ankle"),
+    "l_arm": ("left_shoulder", "left_elbow", "left_wrist", "l_shoulder", "l_elbow", "l_wrist"),
+    "r_arm": ("right_shoulder", "right_elbow", "right_wrist", "r_shoulder", "r_elbow", "r_wrist"),
+    "torso": ("waist", "torso", "spine", "chest", "pelvis"),
+    "head": ("neck", "head"),
+}
+
+_SOURCE_REGION_CANONICAL: dict[str, tuple[str, ...]] = {
+    "l_leg": ("left_hip", "left_knee", "left_ankle", "left_foot", "left_toe"),
+    "r_leg": ("right_hip", "right_knee", "right_ankle", "right_foot", "right_toe"),
+    "l_arm": ("left_shoulder", "left_elbow", "left_wrist", "left_hand"),
+    "r_arm": ("right_shoulder", "right_elbow", "right_wrist", "right_hand"),
+    "torso": ("hips", "pelvis", "spine", "spine1", "spine2", "spine3", "chest"),
+    "head": ("neck", "head"),
+}
+
+
+# ---------------------------------------------------------------------------
+# Result dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EMRProxyDiagnostic:
+    """Gap between solver proxy geometry and true evaluation meshes."""
+
+    proxy_vs_mesh_floor_max_gap_mm: float = 0.0
+    proxy_vs_mesh_floor_mean_gap_mm: float = 0.0
+    proxy_vs_mesh_self_max_gap_mm: float = 0.0
+    proxy_vs_mesh_self_mean_gap_mm: float = 0.0
+
+
+@dataclass(frozen=True)
+class EMREvalResult:
+    """Complete EMR-protocol kinematic evaluation of one retargeted clip."""
+
+    clip_name: str
+    robot_name: str
+    num_frames: int
+    fps: float
+    contact_source: str  # "source_h2r" | "source_r2r" | "explicit" | "robot_self"
+    raw_targets_provided: bool
+    jerk_filter_mode: str = "none"
+
+    # Ground penetration (overall, foot-only, non-foot body-only)
+    floor_pen_rate_1mm: float = 0.0
+    floor_pen_rate_2mm: float = 0.0
+    floor_pen_rate_3mm: float = 0.0
+    floor_pen_rate_5mm: float = 0.0
+    floor_pen_rate_10mm: float = 0.0
+    floor_pen_max_mm: float = 0.0
+
+    foot_floor_pen_rate_1mm: float = 0.0
+    foot_floor_pen_rate_2mm: float = 0.0
+    foot_floor_pen_rate_3mm: float = 0.0
+    foot_floor_pen_rate_5mm: float = 0.0
+    foot_floor_pen_rate_10mm: float = 0.0
+    foot_floor_pen_max_mm: float = 0.0
+
+    body_floor_pen_rate_1mm: float = 0.0
+    body_floor_pen_rate_2mm: float = 0.0
+    body_floor_pen_rate_3mm: float = 0.0
+    body_floor_pen_rate_5mm: float = 0.0
+    body_floor_pen_rate_10mm: float = 0.0
+    body_floor_pen_max_mm: float = 0.0
+
+    # Independent mesh self-collision (differential vs zero-pose baseline)
+    self_pen_rate_1mm: float = 0.0
+    self_pen_rate_10mm: float = 0.0
+    self_pen_max_mm: float = 0.0
+    eval_self_pair_count: int = 0
+
+    # Foot contact, floating, sliding
+    foot_contact_at_2cm: float = 0.0
+    float_rate: float = 0.0
+    foot_slide_mm: float = 0.0
+    foot_slide_mps: float = 0.0
+
+    # Tracking fidelity (against raw pre-EMR targets when provided)
+    mpjpe_mm: float | None = None
+    g_mpjpe_mm: float | None = None
+    root_drift_mm: float | None = None
+    limb_dir_deg: dict[str, float] = field(default_factory=dict)
+    limb_dir_mean_deg: float | None = None
+
+    # Smoothness, feasibility, solver telemetry
+    joint_jerk: float = 0.0
+    joint_jump_rate: float = 0.0
+    unexplained_jump_rate: float = 0.0
+    limit_violation_rad: float = 0.0
+    limit_violation_rate_1mrad: float = 0.0
+    nonfinite_count: int = 0
+    constraint_overflow_count: int = 0
+
+    # Timing (explicitly separated)
+    compile_s: float | None = None
+    solve_s: float | None = None
+    steady_fps: float | None = None
+
+    # Proxy-vs-mesh diagnostic (optional)
+    proxy_diagnostic: EMRProxyDiagnostic | None = None
+
+    # HOI / object placeholders (populated in Phase 3 / 4)
+    contact_at_2mm: float | None = None
+    contact_at_5mm: float | None = None
+    obj_pen_max_mm: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PairedMetricSummary:
+    """Paired baseline vs candidate distribution over matched clips."""
+
+    metric: str
+    lower_is_better: bool
+    baseline_median: float
+    candidate_median: float
+    baseline_p95: float
+    candidate_p95: float
+    delta_median: float
+    delta_p95: float
+    worst_clips: tuple[tuple[str, float, float, float], ...]
+
+
+@dataclass(frozen=True)
+class ParetoGateResult:
+    """Outcome of the Section 2.3 Pareto non-regression acceptance gate."""
+
+    passed: bool
+    hard_failures: tuple[str, ...]
+    regressions: tuple[str, ...]
+    improvements: tuple[str, ...]
+    summaries: dict[str, PairedMetricSummary]
+
+
+# ---------------------------------------------------------------------------
+# Pure geometry helpers (no MuJoCo required at import time)
+# ---------------------------------------------------------------------------
+
+
+def _quat_xyzw_to_rotmat(q: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Convert xyzw quaternion(s) ``(..., 4)`` to rotation matrix ``(..., 3, 3)``."""
+    arr = np.asarray(q, dtype=np.float64)
+    norm = np.linalg.norm(arr, axis=-1, keepdims=True)
+    safe = np.where(norm > 1e-12, arr / np.maximum(norm, 1e-12), np.array([0.0, 0.0, 0.0, 1.0]))
+    x, y, z, w = safe[..., 0], safe[..., 1], safe[..., 2], safe[..., 3]
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    row0 = np.stack([1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)], axis=-1)
+    row1 = np.stack([2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)], axis=-1)
+    row2 = np.stack([2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)], axis=-1)
+    return np.stack([row0, row1, row2], axis=-2)
+
+
+def _hull_vertices(points: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Return convex-hull vertices of ``points`` (exact for linear lower-envelope z)."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if pts.shape[0] <= 8:
+        return pts
+    from scipy.spatial import ConvexHull, QhullError
+
+    uniq = np.unique(np.round(pts, 7), axis=0)
+    if uniq.shape[0] <= 8:
+        return uniq
+    try:
+        hull = ConvexHull(uniq)
+        return uniq[hull.vertices]
+    except (QhullError, ValueError):
+        try:
+            hull = ConvexHull(uniq, qhull_options="QJ")
+            return uniq[hull.vertices]
+        except (QhullError, ValueError):
+            return uniq
+
+
+def _unit_sphere_points(n: int = 64) -> NDArray[np.float64]:
+    idx = np.arange(n, dtype=np.float64) + 0.5
+    phi = np.arccos(1.0 - 2.0 * idx / n)
+    theta = np.pi * (1.0 + math.sqrt(5.0)) * idx
+    return np.c_[np.cos(theta) * np.sin(phi), np.sin(theta) * np.sin(phi), np.cos(phi)]
+
+
+def _mj_geom_surface_points(mj_model: Any, gid: int) -> NDArray[np.float64]:
+    """Surface points of one MuJoCo geom expressed in its owning body frame."""
+    import mujoco
+
+    gtype = int(mj_model.geom_type[gid])
+    center = np.asarray(mj_model.geom_pos[gid], dtype=np.float64)
+    qw, qx, qy, qz = (float(v) for v in mj_model.geom_quat[gid])
+    rot = _quat_xyzw_to_rotmat(np.array([qx, qy, qz, qw], dtype=np.float64))
+    size = np.asarray(mj_model.geom_size[gid], dtype=np.float64)
+
+    if gtype == int(mujoco.mjtGeom.mjGEOM_MESH):
+        mid = int(mj_model.geom_dataid[gid])
+        start = int(mj_model.mesh_vertadr[mid])
+        count = int(mj_model.mesh_vertnum[mid])
+        local = np.asarray(mj_model.mesh_vert[start : start + count], dtype=np.float64)
+    elif gtype == int(mujoco.mjtGeom.mjGEOM_BOX):
+        corners = np.array(
+            [(sx, sy, sz) for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for sz in (-1.0, 1.0)],
+            dtype=np.float64,
+        )
+        local = corners * size[:3]
+    elif gtype in (int(mujoco.mjtGeom.mjGEOM_CAPSULE), int(mujoco.mjtGeom.mjGEOM_CYLINDER)):
+        radius, half_len = float(size[0]), float(size[1])
+        ang = np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False)
+        ring = np.c_[radius * np.cos(ang), radius * np.sin(ang)]
+        parts = [
+            np.c_[ring, np.full(len(ring), -half_len)],
+            np.c_[ring, np.full(len(ring), half_len)],
+        ]
+        if gtype == int(mujoco.mjtGeom.mjGEOM_CAPSULE):
+            cap = _unit_sphere_points(64) * radius
+            parts.append(cap[cap[:, 2] >= 0.0] + np.array([0.0, 0.0, half_len]))
+            parts.append(cap[cap[:, 2] <= 0.0] - np.array([0.0, 0.0, half_len]))
+        local = np.vstack(parts)
+    elif gtype in (int(mujoco.mjtGeom.mjGEOM_SPHERE), int(mujoco.mjtGeom.mjGEOM_ELLIPSOID)):
+        scale = size[:3] if gtype == int(mujoco.mjtGeom.mjGEOM_ELLIPSOID) else np.full(3, size[0])
+        local = _unit_sphere_points(96) * scale
+    else:
+        return np.zeros((0, 3), dtype=np.float64)
+
+    if local.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float64)
+    return center + local @ rot.T
+
+
+# ---------------------------------------------------------------------------
+# Source contact detection (H2R ankle+toe and R2R ankle-only)
+# ---------------------------------------------------------------------------
+
+
+def _contact_intervals(mask: NDArray[np.bool_], min_frames: int) -> list[tuple[int, int]]:
+    arr = np.concatenate([[False], np.asarray(mask, dtype=bool), [False]])
+    edges = np.flatnonzero(np.diff(arr.astype(np.int8)))
+    return [
+        (int(a), int(b))
+        for a, b in zip(edges[::2], edges[1::2], strict=True)
+        if b - a >= min_frames
+    ]
+
+
+def detect_source_contacts(
+    positions: NDArray[np.float64],
+    fps: float,
+    *,
+    ankle_indices: Sequence[int],
+    toe_indices: Sequence[int] = (),
+    height_margin: float = DEFAULT_SOURCE_CONTACT_HEIGHT_M,
+    speed_thresh: float = DEFAULT_SOURCE_CONTACT_SPEED_MPS,
+    floor_percentile: float = DEFAULT_SOURCE_FLOOR_PERCENTILE,
+    min_frames: int = DEFAULT_SOURCE_MIN_FRAMES,
+) -> NDArray[np.bool_]:
+    """Detect per-frame source foot contacts ``(T, F)`` per EMR Appendix B.
+
+    For each foot, a frame is in contact if the ankle (or optional toe) lies
+    within ``height_margin`` of the clip-wide ``floor_percentile`` height AND
+    has central-difference speed below ``speed_thresh``. Runs shorter than
+    ``min_frames`` are dropped.
+    """
+    pos = np.asarray(positions, dtype=np.float64)
+    n_frames = int(pos.shape[0])
+    n_feet = len(ankle_indices)
+    if n_frames == 0 or n_feet == 0:
+        return np.zeros((n_frames, n_feet), dtype=bool)
+
+    groups: list[NDArray[np.float64]] = [pos[:, list(ankle_indices), :]]
+    if len(toe_indices) == n_feet:
+        groups.append(pos[:, list(toe_indices), :])
+
+    raw = np.zeros((n_frames, n_feet), dtype=bool)
+    safe_fps = max(float(fps), 1e-6)
+    for pts in groups:
+        floor_z = float(np.percentile(pts[..., 2], floor_percentile))
+        vel = np.zeros((n_frames, n_feet), dtype=np.float64)
+        if n_frames > 1:
+            d = np.linalg.norm(np.diff(pts, axis=0), axis=-1) * safe_fps
+            if n_frames > 2:
+                vel[1:-1] = 0.5 * (d[1:] + d[:-1])
+            vel[0], vel[-1] = d[0], d[-1]
+        raw |= (pts[..., 2] < floor_z + float(height_margin)) & (vel < float(speed_thresh))
+
+    out = np.zeros_like(raw)
+    min_len = max(1, int(min_frames))
+    for f in range(n_feet):
+        for a, b in _contact_intervals(raw[:, f], min_len):
+            out[a:b, f] = True
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Robot kinematic / geometric evaluator helpers
+# ---------------------------------------------------------------------------
+
+
+def _foot_descendant_links(robot: URDFRobotModel) -> tuple[set[str], set[str]]:
+    """Return ``(left_foot_links, right_foot_links)`` including all URDF descendants."""
+    preset = robot.preset
+    feet = preset.feet if isinstance(getattr(preset, "feet", None), dict) else {}
+    ik_map = dict(preset.ik_map or {})
+    children: dict[str, list[str]] = {}
+    urdf_path = preset.urdf_path
+    if urdf_path is not None and Path(urdf_path).is_file():
+        root = ET.parse(urdf_path).getroot()
+        for joint in root.findall("joint"):
+            p = joint.find("parent")
+            c = joint.find("child")
+            if p is not None and c is not None:
+                children.setdefault(str(p.get("link")), []).append(str(c.get("link")))
+
+    def _descendants(seed: str | None) -> set[str]:
+        if not seed:
+            return set()
+        seen: set[str] = set()
+        stack = [str(seed)]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(children.get(cur, ()))
+        return seen
+
+    left_seed = feet.get("left_contact_link") or _resolve_ik_link_name(ik_map.get("left_ankle"))
+    right_seed = feet.get("right_contact_link") or _resolve_ik_link_name(ik_map.get("right_ankle"))
+    return _descendants(left_seed), _descendants(right_seed)
+
+
+def _resolve_ik_link_name(spec: Any) -> str | None:
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        return spec
+    if isinstance(spec, Mapping):
+        link = spec.get("link") or spec.get("body")
+        return str(link) if link is not None else None
+    return str(spec)
+
+
+def _urdf_link_to_mj_body(
+    mj_model: Any, urdf_path: Path | None
+) -> dict[str, tuple[int, NDArray[np.float64]]]:
+    """Map every URDF link name to ``(mj_body_id, T_body_link)`` (handles fixed-joint merging)."""
+    import mujoco
+
+    from hhtools.retarget.frax_backend._urdf import origin_transform
+
+    has_free = mj_model.njnt > 0 and int(mj_model.jnt_type[0]) == int(mujoco.mjtJoint.mjJNT_FREE)
+    out: dict[str, tuple[int, NDArray[np.float64]]] = {}
+    for bid in range(mj_model.nbody):
+        name = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, bid)
+        if name:
+            out[name] = (bid, np.eye(4, dtype=np.float64))
+
+    if urdf_path is None or not Path(urdf_path).is_file():
+        return out
+
+    urdf_root = ET.parse(urdf_path).getroot()
+    parent_joint: dict[str, ET.Element] = {}
+    child_links: set[str] = set()
+    for joint in urdf_root.findall("joint"):
+        c = joint.find("child")
+        if c is not None and c.get("link"):
+            cname = str(c.get("link"))
+            parent_joint[cname] = joint
+            child_links.add(cname)
+
+    root_links = [
+        str(el.get("name"))
+        for el in urdf_root.findall("link")
+        if el.get("name") and str(el.get("name")) not in child_links
+    ]
+    root_link = root_links[0] if len(root_links) == 1 else None
+
+    for link_el in urdf_root.findall("link"):
+        lname = link_el.get("name")
+        if not lname or lname in out:
+            continue
+        cur = str(lname)
+        tx = np.eye(4, dtype=np.float64)
+        hops = 0
+        found_bid = -1
+        while hops < 64:
+            bid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, cur)
+            if bid >= 0:
+                found_bid = int(bid)
+                break
+            if cur == root_link and not has_free:
+                found_bid = 0
+                break
+            joint = parent_joint.get(cur)
+            if joint is None:
+                break
+            p = joint.find("parent")
+            if p is None or not p.get("link"):
+                break
+            tx = origin_transform(joint) @ tx
+            cur = str(p.get("link"))
+            hops += 1
+        if found_bid >= 0:
+            out[str(lname)] = (found_bid, tx)
+    return out
+
+
+def _independent_body_pairs(
+    mj_model: Any, body_geoms: Mapping[int, list[int]]
+) -> list[tuple[int, int]]:
+    """Build non-adjacent body pairs strictly from MuJoCo kinematics (solver-independent).
+
+    Collapses geometry-less intermediate bodies (e.g., 3-DoF gimbal carriers)
+    before enforcing graph distance >= 2 so adjacent limbs across a zero-length
+    shoulder/hip gimbal are not spuriously tested as self-collision.
+    """
+    active = sorted(bid for bid, gids in body_geoms.items() if gids)
+    if len(active) < 2:
+        return []
+    active_set = set(active)
+
+    # Collapse geometry-less bodies: connect each active body to its nearest active ancestor.
+    adj: dict[int, set[int]] = {b: set() for b in active}
+    for b in active:
+        cur = int(mj_model.body_parentid[b])
+        hops = 0
+        while cur != b and hops < 64:
+            if cur in active_set:
+                adj[b].add(cur)
+                adj[cur].add(b)
+                break
+            nxt = int(mj_model.body_parentid[cur])
+            if nxt == cur:
+                break
+            cur = nxt
+            hops += 1
+
+    # Shortest-path distance on the collapsed active-body tree; keep distance >= 2.
+    pairs: list[tuple[int, int]] = []
+    for i, a in enumerate(active):
+        dist = {a: 0}
+        queue = deque([a])
+        while queue:
+            u = queue.popleft()
+            if dist[u] >= 2:
+                continue
+            for v in adj[u]:
+                if v not in dist:
+                    dist[v] = dist[u] + 1
+                    queue.append(v)
+        for b in active[i + 1 :]:
+            if dist.get(b, 999) >= 2:
+                pairs.append((a, b))
+    return pairs
+
+
+def _set_mj_pose(
+    mj_model: Any,
+    mj_data: Any,
+    *,
+    has_free: bool,
+    root7: NDArray[np.float64] | None,
+    dof_row: NDArray[np.float64],
+    dof_qpos_adrs: NDArray[np.int64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Apply one frame to MuJoCo ``mj_data`` and run ``mj_kinematics``.
+
+    Returns ``(R_ext, t_ext)`` — the external rigid root transform to compose on
+    top of MuJoCo body world poses (identity when ``has_free`` is True).
+    """
+    import mujoco
+
+    mj_data.qpos[:] = 0.0
+    if has_free:
+        if root7 is not None:
+            mj_data.qpos[0:3] = root7[0:3]
+            mj_data.qpos[3] = root7[6]  # w
+            mj_data.qpos[4:7] = root7[3:6]  # xyz
+        else:
+            mj_data.qpos[3] = 1.0
+        r_ext = np.eye(3, dtype=np.float64)
+        t_ext = np.zeros(3, dtype=np.float64)
+    elif root7 is not None:
+        r_ext = _quat_xyzw_to_rotmat(root7[3:7])
+        t_ext = root7[0:3].astype(np.float64, copy=False)
+    else:
+        r_ext = np.eye(3, dtype=np.float64)
+        t_ext = np.zeros(3, dtype=np.float64)
+
+    valid = dof_qpos_adrs >= 0
+    if np.any(valid):
+        mj_data.qpos[dof_qpos_adrs[valid]] = dof_row[valid]
+
+    mujoco.mj_kinematics(mj_model, mj_data)
+    return r_ext, t_ext
+
+
+def _pair_min_geom_distance(
+    mj_model: Any,
+    mj_data: Any,
+    geoms_a: Sequence[int],
+    geoms_b: Sequence[int],
+    distmax: float = 0.2,
+) -> float:
+    """Minimum exact signed GJK/EPA distance between two bodies' geoms."""
+    import mujoco
+
+    best = float(distmax)
+    fromto = np.zeros(6, dtype=np.float64)
+    for ga in geoms_a:
+        for gb in geoms_b:
+            d = float(mujoco.mj_geomDistance(mj_model, mj_data, int(ga), int(gb), best, fromto))
+            best = min(best, d)
+    return best
+
+
+def _joint_region(name: str) -> str | None:
+    low = str(name).lower()
+    for region, tokens in _REGION_TOKENS.items():
+        if any(tok in low for tok in tokens):
+            return region
+    return None
+
+
+def _source_region_max_rot_rad(
+    source_motion: Motion | None,
+    n_frames: int,
+) -> dict[str, NDArray[np.float64]]:
+    """Per-frame max geodesic rotation step (rad) of source joints per body region."""
+    if source_motion is None or n_frames < 2:
+        return {}
+    quats = getattr(source_motion, "quaternions", None)
+    hier = getattr(source_motion, "hierarchy", None)
+    if quats is None or hier is None:
+        return {}
+    q_arr = np.asarray(quats[:n_frames], dtype=np.float64)
+    if q_arr.ndim != 3 or q_arr.shape[0] < 2:
+        return {}
+
+    names = [str(b).lower() for b in hier.bone_names]
+    out: dict[str, NDArray[np.float64]] = {}
+    for region, canonicals in _SOURCE_REGION_CANONICAL.items():
+        idxs = [i for i, n in enumerate(names) if any(c in n for c in canonicals)]
+        if not idxs:
+            continue
+        sub = q_arr[:, idxs, :]
+        norms = np.linalg.norm(sub, axis=-1, keepdims=True)
+        sub = sub / np.maximum(norms, 1e-12)
+        dots = np.clip(np.abs(np.sum(sub[1:] * sub[:-1], axis=-1)), 0.0, 1.0)
+        angles = 2.0 * np.arccos(dots)  # (T-1, K)
+        out[region] = np.max(angles, axis=1)
+    return out
+
+
+def _direction_angle_deg(a: NDArray[np.float64], b: NDArray[np.float64]) -> NDArray[np.float64]:
+    na = np.linalg.norm(a, axis=-1, keepdims=True)
+    nb = np.linalg.norm(b, axis=-1, keepdims=True)
+    ua = a / np.maximum(na, 1e-12)
+    ub = b / np.maximum(nb, 1e-12)
+    cos = np.clip(np.sum(ua * ub, axis=-1), -1.0, 1.0)
+    return np.degrees(np.arccos(cos))
+
+
+def _eval_proxy_floor_gap(
+    robot_body_z_min: NDArray[np.float64],
+    proxy_floor_points: Mapping[int, NDArray[np.float64]] | None,
+    body_world_rot: NDArray[np.float64],
+    body_world_pos: NDArray[np.float64],
+) -> tuple[float, float]:
+    """Max and mean vertical gap (mm) where true mesh dips below proxy floor points."""
+    if not proxy_floor_points:
+        return 0.0, 0.0
+    t_len = body_world_pos.shape[0]
+    proxy_z = np.full(t_len, np.inf, dtype=np.float64)
+    for bid, pts in proxy_floor_points.items():
+        if pts.shape[0] == 0:
+            continue
+        z = np.einsum("tj,pj->tp", body_world_rot[:, bid, 2, :], pts) + body_world_pos[:, bid, 2:3]
+        proxy_z = np.minimum(proxy_z, np.min(z, axis=1))
+    if not np.all(np.isfinite(proxy_z)):
+        return 0.0, 0.0
+    gap_mm = np.maximum(0.0, (proxy_z - robot_body_z_min) * 1e3)
+    return float(np.max(gap_mm)), float(np.mean(gap_mm))
+
+
+# ---------------------------------------------------------------------------
+# Main evaluation entry point
+# ---------------------------------------------------------------------------
+
+
+def evaluate_retargeted_motion(
+    robot: URDFRobotModel,
+    retargeted: RetargetedMotion,
+    *,
+    source_motion: Motion | None = None,
+    source_contact: NDArray[np.bool_] | None = None,
+    raw_ik_targets: IKTargetTrace | None = None,
+    ground_z: float = 0.0,
+    is_r2r: bool = False,
+    compile_s: float | None = None,
+    solve_s: float | None = None,
+    proxy_floor_points: Mapping[str, NDArray[np.float64]] | None = None,
+    proxy_capsules: Mapping[str, Sequence[tuple[NDArray[np.float64], NDArray[np.float64], float]]]
+    | None = None,
+    self_collision_stride: int = 1,
+) -> EMREvalResult:
+    """Evaluate a retargeted trajectory with independent MuJoCo mesh geometry.
+
+    Args:
+        robot: Target robot model (MuJoCo model compiled lazily if needed).
+        retargeted: Retargeted trajectory to score.
+        source_motion: Optional source human/robot motion (used for contact
+            labels and unexplained-jump filtering).
+        source_contact: Optional explicit ``(T, 2)`` boolean contact mask
+            (left, right); overrides automatic source contact detection.
+        raw_ik_targets: Optional *pre-EMR* raw scaled target trace for MPJPE /
+            g-MPJPE / limb-direction fidelity. Falls back to
+            ``retargeted.ik_targets`` when omitted.
+        ground_z: Flat ground plane height (m).
+        is_r2r: True for Robot-to-Robot evaluation (ankle-only source contact).
+        compile_s / solve_s: Optional explicit timing override; otherwise read
+            from ``retargeted.meta.get("frax")``.
+        proxy_floor_points / proxy_capsules: Optional solver proxy geometry
+            (link name → arrays) for reporting proxy-vs-mesh discrepancy.
+        self_collision_stride: Evaluate self-collision every N frames (>= 1).
+    """
+    import mujoco
+
+    from hhtools.robot.loader import ensure_mujoco_model
+
+    mj_model = ensure_mujoco_model(robot)
+    mj_data = mujoco.MjData(mj_model)
+    has_free = mj_model.njnt > 0 and int(mj_model.jnt_type[0]) == int(mujoco.mjtJoint.mjJNT_FREE)
+
+    joint_q = np.asarray(retargeted.joint_q, dtype=np.float64)
+    n_frames = int(joint_q.shape[0])
+    fps = float(retargeted.sample_rate) if retargeted.sample_rate > 0 else 30.0
+    dt = 1.0 / fps
+    root_n = int(retargeted.root_coord_count)
+    root7 = joint_q[:, :root_n] if root_n >= 7 else None
+    dof_q = joint_q[:, root_n:] if joint_q.shape[1] > root_n else np.zeros((n_frames, 0))
+    dof_names = tuple(retargeted.dof_names)
+
+    nonfinite_count = int(np.count_nonzero(~np.isfinite(joint_q)))
+    safe_root7 = np.where(np.isfinite(root7), root7, 0.0) if root7 is not None else None
+    if safe_root7 is not None:
+        q_norm = np.linalg.norm(safe_root7[:, 3:7], axis=1)
+        bad_q = q_norm < 1e-9
+        safe_root7[bad_q, 3:7] = np.array([0.0, 0.0, 0.0, 1.0])
+    safe_dof_q = np.where(np.isfinite(dof_q), dof_q, 0.0)
+
+    # Map retargeted DOF columns to MuJoCo qpos addresses and URDF limits.
+    dof_qpos_adrs = np.full(len(dof_names), -1, dtype=np.int64)
+    urdf_lo = np.full(len(dof_names), -np.inf, dtype=np.float64)
+    urdf_hi = np.full(len(dof_names), np.inf, dtype=np.float64)
+    joint_info_by_name = {j.name: j for j in robot.joints}
+    for i, name in enumerate(dof_names):
+        jid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, name)
+        if jid >= 0:
+            dof_qpos_adrs[i] = int(mj_model.jnt_qposadr[jid])
+        info = joint_info_by_name.get(name)
+        if info is not None:
+            if info.limit_lower is not None and math.isfinite(info.limit_lower):
+                urdf_lo[i] = float(info.limit_lower)
+            if info.limit_upper is not None and math.isfinite(info.limit_upper):
+                urdf_hi[i] = float(info.limit_upper)
+
+    # Collect per-body evaluation geoms & exact convex-hull surface vertices
+    # (union of collision + visual geoms, matching true render/eval envelope).
+    body_geoms: dict[int, list[int]] = {}
+    body_hull_pts: dict[int, NDArray[np.float64]] = {}
+    for gid in range(int(mj_model.ngeom)):
+        bid = int(mj_model.geom_bodyid[gid])
+        if has_free and bid == 0:
+            continue  # static world geoms (e.g. floor plane)
+        body_geoms.setdefault(bid, []).append(gid)
+
+    for bid, gids in body_geoms.items():
+        chunks = [_mj_geom_surface_points(mj_model, gid) for gid in gids]
+        chunks = [c for c in chunks if c.shape[0] > 0]
+        if chunks:
+            body_hull_pts[bid] = _hull_vertices(np.vstack(chunks))
+
+    # Resolve foot body IDs (ankle + all kinematic descendants) and URDF link map.
+    urdf_path = Path(robot.preset.urdf_path) if robot.preset.urdf_path else None
+    link_to_mj = _urdf_link_to_mj_body(mj_model, urdf_path)
+    left_foot_links, right_foot_links = _foot_descendant_links(robot)
+    left_foot_bids = {link_to_mj[k][0] for k in left_foot_links if k in link_to_mj}
+    right_foot_bids = {link_to_mj[k][0] for k in right_foot_links if k in link_to_mj}
+    foot_bids = left_foot_bids | right_foot_bids
+    body_nonfoot_bids = {bid for bid in body_hull_pts if bid not in foot_bids}
+
+    # Independent non-adjacent self-collision pairs & zero-pose baseline d0.
+    sc_pairs = _independent_body_pairs(mj_model, body_geoms)
+    zero_dof = np.zeros(len(dof_names), dtype=np.float64)
+    _set_mj_pose(
+        mj_model,
+        mj_data,
+        has_free=has_free,
+        root7=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+        dof_row=zero_dof,
+        dof_qpos_adrs=dof_qpos_adrs,
+    )
+    pair_d0 = np.array(
+        [
+            _pair_min_geom_distance(mj_model, mj_data, body_geoms[a], body_geoms[b])
+            for a, b in sc_pairs
+        ],
+        dtype=np.float64,
+    )
+    # Baseline floor for each pair: built-in zero-pose overlaps do not count as new penetration.
+    pair_baseline = np.minimum(pair_d0, 0.0)
+
+    # Per-frame FK pass: body poses, exact floor envelopes, foot contact points, self-collision.
+    n_bodies = int(mj_model.nbody)
+    body_world_rot = np.zeros((n_frames, n_bodies, 3, 3), dtype=np.float64)
+    body_world_pos = np.zeros((n_frames, n_bodies, 3), dtype=np.float64)
+
+    foot_z_min = np.full((n_frames, 2), np.inf, dtype=np.float64)
+    foot_xy_low = np.zeros((n_frames, 2, 2), dtype=np.float64)
+    body_nonfoot_z_min = np.full(n_frames, np.inf, dtype=np.float64)
+    overall_z_min = np.full(n_frames, np.inf, dtype=np.float64)
+
+    stride = max(1, int(self_collision_stride))
+    sc_frames = list(range(0, n_frames, stride))
+    self_excess_pen = np.zeros(len(sc_frames), dtype=np.float64)
+    sc_frame_map = {f: idx for idx, f in enumerate(sc_frames)}
+
+    # Proxy capsule diagnostic setup (optional).
+    proxy_self_gaps: list[float] = []
+    mapped_proxy_caps: list[tuple[int, NDArray[np.float64], NDArray[np.float64], float]] = []
+    if proxy_capsules:
+        for lname, cap_list in proxy_capsules.items():
+            if lname not in link_to_mj:
+                continue
+            bid, tx = link_to_mj[lname]
+            for p0, p1, rad in cap_list:
+                q0 = tx[:3, :3] @ np.asarray(p0, dtype=np.float64) + tx[:3, 3]
+                q1 = tx[:3, :3] @ np.asarray(p1, dtype=np.float64) + tx[:3, 3]
+                mapped_proxy_caps.append((bid, q0, q1, float(rad)))
+
+    for f in range(n_frames):
+        r_ext, t_ext = _set_mj_pose(
+            mj_model,
+            mj_data,
+            has_free=has_free,
+            root7=safe_root7[f] if safe_root7 is not None else None,
+            dof_row=safe_dof_q[f],
+            dof_qpos_adrs=dof_qpos_adrs,
+        )
+        xmat = np.asarray(mj_data.xmat, dtype=np.float64).reshape(n_bodies, 3, 3)
+        xpos = np.asarray(mj_data.xpos, dtype=np.float64)
+        rot_w = np.einsum("ab,nbc->nac", r_ext, xmat)
+        pos_w = xpos @ r_ext.T + t_ext
+        body_world_rot[f] = rot_w
+        body_world_pos[f] = pos_w
+
+        # Exact convex-hull vertical lower envelope per body.
+        for side_idx, side_bids in enumerate((left_foot_bids, right_foot_bids)):
+            best_z = np.inf
+            best_xy = np.zeros(2, dtype=np.float64)
+            for bid in side_bids:
+                pts = body_hull_pts.get(bid)
+                if pts is None or pts.shape[0] == 0:
+                    continue
+                world_pts = pts @ rot_w[bid].T + pos_w[bid]
+                zs = world_pts[:, 2]
+                lo_z = float(np.min(zs))
+                if lo_z < best_z:
+                    best_z = lo_z
+                    # Bearing centroid within 1 cm of the lowest vertex for slide checks.
+                    near = zs <= lo_z + 0.01
+                    best_xy = np.mean(world_pts[near, :2], axis=0)
+            foot_z_min[f, side_idx] = best_z
+            foot_xy_low[f, side_idx] = best_xy
+
+        nonfoot_lo = np.inf
+        for bid in body_nonfoot_bids:
+            pts = body_hull_pts[bid]
+            z = pts @ rot_w[bid, 2, :] + pos_w[bid, 2]
+            lo_z = float(np.min(z))
+            nonfoot_lo = min(nonfoot_lo, lo_z)
+        body_nonfoot_z_min[f] = nonfoot_lo
+        overall_z_min[f] = min(float(np.min(foot_z_min[f])), nonfoot_lo)
+
+        # Independent GJK/EPA self-collision check.
+        sc_idx = sc_frame_map.get(f)
+        if sc_idx is not None and sc_pairs:
+            worst_excess = 0.0
+            for p_idx, (a, b) in enumerate(sc_pairs):
+                d = _pair_min_geom_distance(mj_model, mj_data, body_geoms[a], body_geoms[b])
+                excess = float(pair_baseline[p_idx] - d)
+                worst_excess = max(worst_excess, excess)
+                if mapped_proxy_caps and d < 0.02:
+                    cap_d = _min_capsule_distance_for_bodies(mapped_proxy_caps, rot_w, pos_w, a, b)
+                    if math.isfinite(cap_d):
+                        proxy_self_gaps.append(max(0.0, (cap_d - d) * 1e3))
+            self_excess_pen[sc_idx] = worst_excess
+
+    # Ground penetration statistics (meters -> mm).
+    foot_min_both = np.min(foot_z_min, axis=1)
+    foot_pen_m = np.where(
+        np.isfinite(foot_min_both), np.maximum(0.0, ground_z - foot_min_both), 0.0
+    )
+    body_pen_m = np.where(
+        np.isfinite(body_nonfoot_z_min), np.maximum(0.0, ground_z - body_nonfoot_z_min), 0.0
+    )
+    overall_pen_m = np.where(
+        np.isfinite(overall_z_min), np.maximum(0.0, ground_z - overall_z_min), 0.0
+    )
+
+    def _pen_rates(pen_m: NDArray[np.float64]) -> dict[int, float]:
+        if n_frames == 0:
+            return {mm: 0.0 for mm in FLOOR_PEN_THRESHOLDS_MM}
+        return {mm: float(np.mean(pen_m > mm * 1e-3)) for mm in FLOOR_PEN_THRESHOLDS_MM}
+
+    overall_rates = _pen_rates(overall_pen_m)
+    foot_rates = _pen_rates(foot_pen_m)
+    body_rates = _pen_rates(body_pen_m)
+
+    # Self-collision rates (excess penetration past zero-pose baseline).
+    self_rate_1mm = float(np.mean(self_excess_pen > 1e-3)) if self_excess_pen.size else 0.0
+    self_rate_10mm = float(np.mean(self_excess_pen > 1e-2)) if self_excess_pen.size else 0.0
+    self_max_mm = float(np.max(self_excess_pen) * 1e3) if self_excess_pen.size else 0.0
+
+    # Source contact resolution (H2R, R2R, explicit, or robot-self fallback).
+    contact_mask, contact_source = _resolve_contact_mask(
+        n_frames=n_frames,
+        fps=fps,
+        foot_z_min=foot_z_min,
+        ground_z=ground_z,
+        source_motion=source_motion,
+        source_contact=source_contact,
+        is_r2r=is_r2r,
+    )
+
+    # Foot@2, Float (>3cm), and Slide metrics.
+    foot_above = foot_z_min - ground_z
+    valid_contact = contact_mask & np.isfinite(foot_above)
+    if np.any(valid_contact):
+        foot_contact_at_2cm = float(np.mean(foot_above[valid_contact] < ROBOT_CONTACT_HEIGHT_M))
+        float_rate = float(np.mean(foot_above[valid_contact] > FLOAT_HEIGHT_M))
+    else:
+        foot_contact_at_2cm = 0.0
+        float_rate = 0.0
+
+    slide_steps_m: list[NDArray[np.float64]] = []
+    if n_frames > 1:
+        robot_contact = np.isfinite(foot_above) & (foot_above < ROBOT_CONTACT_HEIGHT_M)
+        both_contact = contact_mask & robot_contact
+        pair_contact = both_contact[1:] & both_contact[:-1]
+        disp = np.linalg.norm(np.diff(foot_xy_low, axis=0), axis=-1)  # (T-1, 2)
+        if np.any(pair_contact):
+            slide_steps_m.append(disp[pair_contact])
+    if slide_steps_m:
+        all_slides = np.concatenate(slide_steps_m)
+        foot_slide_mm = float(np.mean(all_slides) * 1e3)
+        foot_slide_mps = float(np.mean(all_slides) * fps)
+    else:
+        foot_slide_mm = 0.0
+        foot_slide_mps = 0.0
+
+    # Tracking fidelity (MPJPE, g-MPJPE, root drift, limb direction errors).
+    trace = raw_ik_targets if raw_ik_targets is not None else retargeted.ik_targets
+    raw_targets_provided = raw_ik_targets is not None
+    mpjpe_mm, g_mpjpe_mm, root_drift_mm, limb_dir_deg, limb_dir_mean_deg = _compute_fidelity(
+        trace=trace,
+        link_to_mj=link_to_mj,
+        body_world_rot=body_world_rot,
+        body_world_pos=body_world_pos,
+        n_frames=n_frames,
+    )
+
+    # Smoothness, jumps, joint limits.
+    if n_frames >= 4 and safe_dof_q.shape[1] > 0:
+        jerk_vec = np.diff(safe_dof_q, n=3, axis=0) / (dt**3)
+        joint_jerk = float(np.sqrt(np.mean(np.sum(jerk_vec**2, axis=1))))
+    else:
+        joint_jerk = 0.0
+
+    joint_jump_rate = 0.0
+    unexplained_jump_rate = 0.0
+    if n_frames >= 2 and safe_dof_q.shape[1] > 0:
+        dq = np.abs(np.diff(safe_dof_q, axis=0))  # (T-1, D)
+        jump_mask = dq > JUMP_RAD
+        joint_jump_rate = float(np.mean(np.any(jump_mask, axis=1)))
+        src_rot = _source_region_max_rot_rad(source_motion, n_frames)
+        if src_rot:
+            unexp = np.zeros(n_frames - 1, dtype=bool)
+            for j_idx, j_name in enumerate(dof_names):
+                j_jump = jump_mask[:, j_idx]
+                if not np.any(j_jump):
+                    continue
+                reg = _joint_region(j_name)
+                if reg is not None and reg in src_rot:
+                    unexp |= j_jump & (src_rot[reg] < JUMP_SOURCE_SLOW_RAD)
+                else:
+                    unexp |= j_jump
+            unexplained_jump_rate = float(np.mean(unexp))
+        else:
+            unexplained_jump_rate = joint_jump_rate
+
+    if safe_dof_q.size > 0:
+        viol_lo = np.maximum(0.0, urdf_lo[None, :] - safe_dof_q)
+        viol_hi = np.maximum(0.0, safe_dof_q - urdf_hi[None, :])
+        viol = np.maximum(viol_lo, viol_hi)
+        limit_violation_rad = float(np.max(viol))
+        limit_violation_rate_1mrad = float(np.mean(np.any(viol > LIMIT_TOL_RAD, axis=1)))
+    else:
+        limit_violation_rad = 0.0
+        limit_violation_rate_1mrad = 0.0
+
+    # Timing & overflow telemetry from metadata.
+    frax_meta = retargeted.meta.get("frax") if isinstance(retargeted.meta, Mapping) else None
+    if not isinstance(frax_meta, Mapping):
+        frax_meta = {}
+    overflow_count = int(frax_meta.get("constraint_overflow_count", 0) or 0)
+    eff_compile = (
+        float(compile_s)
+        if compile_s is not None
+        else (float(frax_meta["compile_s"]) if "compile_s" in frax_meta else None)
+    )
+    eff_solve = (
+        float(solve_s)
+        if solve_s is not None
+        else (
+            float(frax_meta["solve_s"])
+            if "solve_s" in frax_meta
+            else (float(frax_meta["batch_solve_s"]) if "batch_solve_s" in frax_meta else None)
+        )
+    )
+    steady_fps = (
+        float(n_frames / eff_solve)
+        if eff_solve is not None and eff_solve > 0.0 and n_frames > 0
+        else None
+    )
+
+    # Optional proxy-vs-mesh diagnostic.
+    proxy_diag = None
+    if proxy_floor_points is not None or proxy_capsules is not None:
+        mapped_floor: dict[int, NDArray[np.float64]] = {}
+        if proxy_floor_points:
+            for lname, pts in proxy_floor_points.items():
+                if lname not in link_to_mj:
+                    continue
+                bid, tx = link_to_mj[lname]
+                arr = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+                local_in_body = arr @ tx[:3, :3].T + tx[:3, 3]
+                if bid in mapped_floor:
+                    mapped_floor[bid] = np.vstack([mapped_floor[bid], local_in_body])
+                else:
+                    mapped_floor[bid] = local_in_body
+        fl_max, fl_mean = _eval_proxy_floor_gap(
+            overall_z_min, mapped_floor, body_world_rot, body_world_pos
+        )
+        sc_max = float(np.max(proxy_self_gaps)) if proxy_self_gaps else 0.0
+        sc_mean = float(np.mean(proxy_self_gaps)) if proxy_self_gaps else 0.0
+        proxy_diag = EMRProxyDiagnostic(
+            proxy_vs_mesh_floor_max_gap_mm=fl_max,
+            proxy_vs_mesh_floor_mean_gap_mm=fl_mean,
+            proxy_vs_mesh_self_max_gap_mm=sc_max,
+            proxy_vs_mesh_self_mean_gap_mm=sc_mean,
+        )
+
+    return EMREvalResult(
+        clip_name=str(retargeted.name),
+        robot_name=str(robot.preset.name),
+        num_frames=n_frames,
+        fps=fps,
+        contact_source=contact_source,
+        raw_targets_provided=raw_targets_provided,
+        jerk_filter_mode="none",
+        floor_pen_rate_1mm=overall_rates[1],
+        floor_pen_rate_2mm=overall_rates[2],
+        floor_pen_rate_3mm=overall_rates[3],
+        floor_pen_rate_5mm=overall_rates[5],
+        floor_pen_rate_10mm=overall_rates[10],
+        floor_pen_max_mm=float(np.max(overall_pen_m) * 1e3) if overall_pen_m.size else 0.0,
+        foot_floor_pen_rate_1mm=foot_rates[1],
+        foot_floor_pen_rate_2mm=foot_rates[2],
+        foot_floor_pen_rate_3mm=foot_rates[3],
+        foot_floor_pen_rate_5mm=foot_rates[5],
+        foot_floor_pen_rate_10mm=foot_rates[10],
+        foot_floor_pen_max_mm=float(np.max(foot_pen_m) * 1e3) if foot_pen_m.size else 0.0,
+        body_floor_pen_rate_1mm=body_rates[1],
+        body_floor_pen_rate_2mm=body_rates[2],
+        body_floor_pen_rate_3mm=body_rates[3],
+        body_floor_pen_rate_5mm=body_rates[5],
+        body_floor_pen_rate_10mm=body_rates[10],
+        body_floor_pen_max_mm=float(np.max(body_pen_m) * 1e3) if body_pen_m.size else 0.0,
+        self_pen_rate_1mm=self_rate_1mm,
+        self_pen_rate_10mm=self_rate_10mm,
+        self_pen_max_mm=self_max_mm,
+        eval_self_pair_count=len(sc_pairs),
+        foot_contact_at_2cm=foot_contact_at_2cm,
+        float_rate=float_rate,
+        foot_slide_mm=foot_slide_mm,
+        foot_slide_mps=foot_slide_mps,
+        mpjpe_mm=mpjpe_mm,
+        g_mpjpe_mm=g_mpjpe_mm,
+        root_drift_mm=root_drift_mm,
+        limb_dir_deg=limb_dir_deg,
+        limb_dir_mean_deg=limb_dir_mean_deg,
+        joint_jerk=joint_jerk,
+        joint_jump_rate=joint_jump_rate,
+        unexplained_jump_rate=unexplained_jump_rate,
+        limit_violation_rad=limit_violation_rad,
+        limit_violation_rate_1mrad=limit_violation_rate_1mrad,
+        nonfinite_count=nonfinite_count,
+        constraint_overflow_count=overflow_count,
+        compile_s=eff_compile,
+        solve_s=eff_solve,
+        steady_fps=steady_fps,
+        proxy_diagnostic=proxy_diag,
+    )
+
+
+def _min_capsule_distance_for_bodies(
+    caps: Sequence[tuple[int, NDArray[np.float64], NDArray[np.float64], float]],
+    rot_w: NDArray[np.float64],
+    pos_w: NDArray[np.float64],
+    bid_a: int,
+    bid_b: int,
+) -> float:
+    caps_a = [c for c in caps if c[0] == bid_a]
+    caps_b = [c for c in caps if c[0] == bid_b]
+    if not caps_a or not caps_b:
+        return math.inf
+    best = math.inf
+    for _, a0, a1, ra in caps_a:
+        wa0 = rot_w[bid_a] @ a0 + pos_w[bid_a]
+        wa1 = rot_w[bid_a] @ a1 + pos_w[bid_a]
+        for _, b0, b1, rb in caps_b:
+            wb0 = rot_w[bid_b] @ b0 + pos_w[bid_b]
+            wb1 = rot_w[bid_b] @ b1 + pos_w[bid_b]
+            d = _np_segment_distance(wa0, wa1, wb0, wb1) - ra - rb
+            best = min(best, d)
+    return best
+
+
+def _np_segment_distance(
+    a0: NDArray[np.float64],
+    a1: NDArray[np.float64],
+    b0: NDArray[np.float64],
+    b1: NDArray[np.float64],
+) -> float:
+    d1, d2, r = a1 - a0, b1 - b0, a0 - b0
+    a = float(np.dot(d1, d1))
+    e = float(np.dot(d2, d2))
+    f = float(np.dot(d2, r))
+    c = float(np.dot(d1, r))
+    b = float(np.dot(d1, d2))
+    denom = a * e - b * b
+    eps = 1e-12
+    if a <= eps and e <= eps:
+        return float(np.linalg.norm(r))
+    if a <= eps:
+        s = 0.0
+        t = float(np.clip(f / e, 0.0, 1.0))
+    elif e <= eps:
+        t = 0.0
+        s = float(np.clip(-c / a, 0.0, 1.0))
+    else:
+        s = float(np.clip((b * f - c * e) / denom, 0.0, 1.0)) if denom > eps else 0.0
+        t = (b * s + f) / e
+        if t < 0.0:
+            t = 0.0
+            s = float(np.clip(-c / a, 0.0, 1.0))
+        elif t > 1.0:
+            t = 1.0
+            s = float(np.clip((b - c) / a, 0.0, 1.0))
+    pa = a0 + s * d1
+    pb = b0 + t * d2
+    return float(np.linalg.norm(pb - pa))
+
+
+def _resolve_contact_mask(
+    *,
+    n_frames: int,
+    fps: float,
+    foot_z_min: NDArray[np.float64],
+    ground_z: float,
+    source_motion: Motion | None,
+    source_contact: NDArray[np.bool_] | None,
+    is_r2r: bool,
+) -> tuple[NDArray[np.bool_], str]:
+    if source_contact is not None:
+        arr = np.asarray(source_contact, dtype=bool)
+        if arr.shape != (n_frames, 2):
+            raise ValueError(f"source_contact must have shape ({n_frames}, 2), got {arr.shape}")
+        return arr, "explicit"
+
+    if source_motion is not None and source_motion.num_frames >= n_frames:
+        names = [str(b) for b in source_motion.hierarchy.bone_names]
+        low = [n.lower() for n in names]
+
+        def _find(candidates: Sequence[str]) -> int | None:
+            for c in candidates:
+                if c in low:
+                    return low.index(c)
+            for c in candidates:
+                for i, name in enumerate(low):
+                    if c in name:
+                        return i
+            return None
+
+        la = _find(("left_ankle", "leftfoot", "l_ankle", "lankle"))
+        ra = _find(("right_ankle", "rightfoot", "r_ankle", "rankle"))
+        if la is not None and ra is not None:
+            pos = np.asarray(source_motion.positions[:n_frames], dtype=np.float64)
+            toes: tuple[int, ...] = ()
+            if not is_r2r:
+                lt = _find(("left_toe", "lefttoebase", "left_foot", "l_toe"))
+                rt = _find(("right_toe", "righttoebase", "right_foot", "r_toe"))
+                if lt is not None and rt is not None and lt != la and rt != ra:
+                    toes = (lt, rt)
+            mask = detect_source_contacts(pos, fps, ankle_indices=(la, ra), toe_indices=toes)
+            return mask, ("source_r2r" if is_r2r or not toes else "source_h2r")
+
+    # Fallback when no source motion was provided: infer contact from solved robot feet.
+    above = foot_z_min - ground_z
+    return np.isfinite(above) & (above < ROBOT_CONTACT_HEIGHT_M), "robot_self"
+
+
+def _compute_fidelity(
+    *,
+    trace: IKTargetTrace | None,
+    link_to_mj: Mapping[str, tuple[int, NDArray[np.float64]]],
+    body_world_rot: NDArray[np.float64],
+    body_world_pos: NDArray[np.float64],
+    n_frames: int,
+) -> tuple[float | None, float | None, float | None, dict[str, float], float | None]:
+    if trace is None or n_frames == 0 or len(trace.canonical_names) == 0:
+        return None, None, None, {}, None
+
+    t_pos = np.asarray(trace.positions[:n_frames], dtype=np.float64)
+    offsets = np.asarray(trace.link_offsets, dtype=np.float64)
+    if t_pos.shape[0] != n_frames:
+        return None, None, None, {}, None
+
+    solved_by_name: dict[str, NDArray[np.float64]] = {}
+    target_by_name: dict[str, NDArray[np.float64]] = {}
+    global_errs: list[NDArray[np.float64]] = []
+    matched_names: list[str] = []
+
+    for i, (cname, link) in enumerate(zip(trace.canonical_names, trace.t_body_links, strict=True)):
+        entry = link_to_mj.get(link)
+        if entry is None:
+            continue
+        bid, tx = entry
+        off_in_body = tx[:3, :3] @ offsets[i] + tx[:3, 3]
+        world_p = (
+            np.einsum("tab,b->ta", body_world_rot[:, bid], off_in_body) + body_world_pos[:, bid]
+        )
+        tgt_p = t_pos[:, i]
+        if not (np.all(np.isfinite(world_p)) and np.all(np.isfinite(tgt_p))):
+            continue
+        solved_by_name[cname] = world_p
+        target_by_name[cname] = tgt_p
+        matched_names.append(cname)
+        global_errs.append(np.linalg.norm(world_p - tgt_p, axis=-1))
+
+    if not global_errs:
+        return None, None, None, {}, None
+
+    g_mpjpe_mm = float(np.mean(np.stack(global_errs, axis=1)) * 1e3)
+
+    # Root reference for root-relative MPJPE and separate root drift.
+    root_key = next((k for k in ("hips", "pelvis") if k in solved_by_name), None)
+    if root_key is not None:
+        r_sol = solved_by_name[root_key]
+        r_tgt = target_by_name[root_key]
+        root_drift_mm = float(np.mean(np.linalg.norm(r_sol - r_tgt, axis=-1)) * 1e3)
+        rel_errs = [
+            np.linalg.norm((solved_by_name[k] - r_sol) - (target_by_name[k] - r_tgt), axis=-1)
+            for k in matched_names
+        ]
+        mpjpe_mm = float(np.mean(np.stack(rel_errs, axis=1)) * 1e3)
+    else:
+        root_drift_mm = None
+        mpjpe_mm = g_mpjpe_mm
+
+    # Limb direction errors.
+    for d in (solved_by_name, target_by_name):
+        if "left_hip" in d and "right_hip" in d:
+            d["hip_center"] = 0.5 * (d["left_hip"] + d["right_hip"])
+        if "left_shoulder" in d and "right_shoulder" in d:
+            d["shoulder_center"] = 0.5 * (d["left_shoulder"] + d["right_shoulder"])
+
+    per_seg: dict[str, float] = {}
+    for seg, (a, b) in _LIMB_SEGMENTS.items():
+        if (
+            a in solved_by_name
+            and b in solved_by_name
+            and a in target_by_name
+            and b in target_by_name
+        ):
+            ang = _direction_angle_deg(
+                target_by_name[b] - target_by_name[a],
+                solved_by_name[b] - solved_by_name[a],
+            )
+            per_seg[seg] = float(np.mean(ang))
+
+    limb_dir_deg: dict[str, float] = {}
+    for grp, segs in _LIMB_GROUPS.items():
+        vals = [per_seg[s] for s in segs if s in per_seg]
+        if vals:
+            limb_dir_deg[grp] = float(np.mean(vals))
+    limb_dir_mean = float(np.mean(list(limb_dir_deg.values()))) if limb_dir_deg else None
+    return mpjpe_mm, g_mpjpe_mm, root_drift_mm, limb_dir_deg, limb_dir_mean
+
+
+# ---------------------------------------------------------------------------
+# Paired A/B statistics and Pareto non-regression gate
+# ---------------------------------------------------------------------------
+
+_DEFAULT_AB_METRICS: tuple[tuple[str, bool], ...] = (
+    ("floor_pen_rate_2mm", True),
+    ("floor_pen_max_mm", True),
+    ("foot_floor_pen_rate_2mm", True),
+    ("body_floor_pen_rate_2mm", True),
+    ("self_pen_rate_10mm", True),
+    ("self_pen_max_mm", True),
+    ("foot_contact_at_2cm", False),
+    ("float_rate", True),
+    ("foot_slide_mm", True),
+    ("mpjpe_mm", True),
+    ("g_mpjpe_mm", True),
+    ("root_drift_mm", True),
+    ("limb_dir_mean_deg", True),
+    ("joint_jerk", True),
+    ("unexplained_jump_rate", True),
+    ("limit_violation_rad", True),
+    ("steady_fps", False),
+)
+
+
+def summarize_ab_comparison(
+    baseline: Sequence[EMREvalResult],
+    candidate: Sequence[EMREvalResult],
+    *,
+    worst_n: int = 3,
+) -> dict[str, PairedMetricSummary]:
+    """Compute paired median, p95, and worst-N deltas across matched clips."""
+    base_by_key = {(r.robot_name, r.clip_name): r for r in baseline}
+    cand_by_key = {(r.robot_name, r.clip_name): r for r in candidate}
+    keys = sorted(set(base_by_key) & set(cand_by_key))
+    if not keys:
+        raise ValueError("baseline and candidate share no matched (robot_name, clip_name) clips")
+
+    summaries: dict[str, PairedMetricSummary] = {}
+    for metric, lower_is_better in _DEFAULT_AB_METRICS:
+        triples: list[tuple[str, float, float]] = []
+        for k in keys:
+            bv = getattr(base_by_key[k], metric)
+            cv = getattr(cand_by_key[k], metric)
+            if bv is None or cv is None:
+                continue
+            bf, cf = float(bv), float(cv)
+            if math.isfinite(bf) and math.isfinite(cf):
+                triples.append((f"{k[0]}:{k[1]}", bf, cf))
+        if not triples:
+            continue
+        b_arr = np.array([t[1] for t in triples], dtype=np.float64)
+        c_arr = np.array([t[2] for t in triples], dtype=np.float64)
+        b_med, c_med = float(np.median(b_arr)), float(np.median(c_arr))
+        b_p95, c_p95 = float(np.percentile(b_arr, 95)), float(np.percentile(c_arr, 95))
+        # Order worst regressions first (positive regression score = worse).
+        scored = [
+            (cid, bv, cv, (cv - bv) if lower_is_better else (bv - cv)) for cid, bv, cv in triples
+        ]
+        scored.sort(key=lambda item: -item[3])
+        summaries[metric] = PairedMetricSummary(
+            metric=metric,
+            lower_is_better=lower_is_better,
+            baseline_median=b_med,
+            candidate_median=c_med,
+            baseline_p95=b_p95,
+            candidate_p95=c_p95,
+            delta_median=c_med - b_med,
+            delta_p95=c_p95 - b_p95,
+            worst_clips=tuple(scored[: max(1, int(worst_n))]),
+        )
+    return summaries
+
+
+def check_pareto_gate(
+    baseline: Sequence[EMREvalResult],
+    candidate: Sequence[EMREvalResult],
+    *,
+    p95_rel_tol: float = 0.05,
+    p95_abs_tols: Mapping[str, float] | None = None,
+    min_improvements: int = 1,
+) -> ParetoGateResult:
+    """Verify the Section 2.3 Pareto non-regression gate over paired clips."""
+    summaries = summarize_ab_comparison(baseline, candidate)
+    abs_tols = {
+        "floor_pen_rate_2mm": 0.005,
+        "self_pen_rate_10mm": 0.005,
+        "mpjpe_mm": 2.0,
+        "g_mpjpe_mm": 3.0,
+        "joint_jerk": 50.0,
+        "unexplained_jump_rate": 0.005,
+        "steady_fps": 10.0,
+        **(dict(p95_abs_tols) if p95_abs_tols else {}),
+    }
+
+    hard_failures: list[str] = []
+    for r in candidate:
+        if r.nonfinite_count > 0:
+            hard_failures.append(f"{r.robot_name}:{r.clip_name} has {r.nonfinite_count} nonfinite")
+        if r.limit_violation_rad > LIMIT_TOL_RAD:
+            hard_failures.append(
+                f"{r.robot_name}:{r.clip_name} limit_violation_rad={r.limit_violation_rad:.4f}"
+            )
+
+    regressions: list[str] = []
+    gate_metrics = (
+        "floor_pen_rate_2mm",
+        "self_pen_rate_10mm",
+        "mpjpe_mm",
+        "g_mpjpe_mm",
+        "joint_jerk",
+        "unexplained_jump_rate",
+        "steady_fps",
+    )
+    for m in gate_metrics:
+        s = summaries.get(m)
+        if s is None:
+            continue
+        tol = max(abs_tols.get(m, 0.0), abs(s.baseline_p95) * float(p95_rel_tol))
+        if s.lower_is_better:
+            if s.candidate_p95 > s.baseline_p95 + tol:
+                regressions.append(
+                    f"{m} p95 regressed: {s.baseline_p95:.4g} -> {s.candidate_p95:.4g}"
+                )
+        elif s.candidate_p95 < s.baseline_p95 - tol:
+            regressions.append(f"{m} p95 regressed: {s.baseline_p95:.4g} -> {s.candidate_p95:.4g}")
+
+    # Significant improvement checks (aligned with Section 2.3 targets).
+    improvement_rules: tuple[tuple[str, str, float], ...] = (
+        ("floor_pen_rate_2mm", "p95", 0.50),
+        ("foot_slide_mm", "median", 0.30),
+        ("float_rate", "median", 0.30),
+        ("self_pen_rate_10mm", "p95", 0.40),
+        ("limb_dir_mean_deg", "median", 0.20),
+    )
+    improvements: list[str] = []
+    for metric, stat, frac in improvement_rules:
+        s = summaries.get(metric)
+        if s is None:
+            continue
+        bval = s.baseline_p95 if stat == "p95" else s.baseline_median
+        cval = s.candidate_p95 if stat == "p95" else s.candidate_median
+        if bval > 1e-9 and cval <= bval * (1.0 - frac):
+            improvements.append(f"{metric} {stat} improved: {bval:.4g} -> {cval:.4g}")
+
+    passed = not hard_failures and not regressions and len(improvements) >= int(min_improvements)
+    return ParetoGateResult(
+        passed=passed,
+        hard_failures=tuple(hard_failures),
+        regressions=tuple(regressions),
+        improvements=tuple(improvements),
+        summaries=summaries,
+    )

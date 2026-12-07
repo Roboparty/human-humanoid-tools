@@ -1,0 +1,386 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 hhtools contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Analytical ground-truth tests for ``hhtools.analysis.emr_eval``."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from hhtools.analysis.emr_eval import (
+    EMREvalResult,
+    check_pareto_gate,
+    detect_source_contacts,
+    evaluate_retargeted_motion,
+    summarize_ab_comparison,
+)
+from hhtools.core.hierarchy import Hierarchy
+from hhtools.core.motion import Motion
+from hhtools.retarget.retarget_result import IKTargetTrace, RetargetedMotion
+
+mujoco = pytest.importorskip("mujoco")
+
+
+_MINI_BIPED_URDF = """<?xml version="1.0"?>
+<robot name="mini_biped">
+  <link name="pelvis">
+    <inertial>
+      <origin xyz="0 0 0"/>
+      <mass value="5.0"/>
+      <inertia ixx="0.05" ixy="0" ixz="0" iyy="0.05" iyz="0" izz="0.05"/>
+    </inertial>
+    <collision>
+      <origin xyz="0 0 0"/>
+      <geometry><box size="0.16 0.24 0.16"/></geometry>
+    </collision>
+  </link>
+
+  <link name="left_hip_link">
+    <inertial><origin xyz="0 0 -0.15"/><mass value="2.0"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+    <collision>
+      <origin xyz="0 0 -0.15"/>
+      <geometry><box size="0.08 0.08 0.26"/></geometry>
+    </collision>
+  </link>
+  <joint name="left_hip_pitch" type="revolute">
+    <parent link="pelvis"/><child link="left_hip_link"/>
+    <origin xyz="0 0.10 -0.08"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.5" upper="1.5" effort="50" velocity="10"/>
+  </joint>
+
+  <link name="left_foot_link">
+    <inertial><origin xyz="0 0 -0.02"/><mass value="1.0"/>
+      <inertia ixx="0.005" ixy="0" ixz="0" iyy="0.005" iyz="0" izz="0.005"/>
+    </inertial>
+    <collision>
+      <origin xyz="0 0 -0.02"/>
+      <geometry><box size="0.20 0.10 0.04"/></geometry>
+    </collision>
+  </link>
+  <joint name="left_ankle_pitch" type="revolute">
+    <parent link="left_hip_link"/><child link="left_foot_link"/>
+    <origin xyz="0 0 -0.32"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.0" upper="1.0" effort="30" velocity="10"/>
+  </joint>
+
+  <link name="right_hip_link">
+    <inertial><origin xyz="0 0 -0.15"/><mass value="2.0"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+    <collision>
+      <origin xyz="0 0 -0.15"/>
+      <geometry><box size="0.08 0.08 0.26"/></geometry>
+    </collision>
+  </link>
+  <joint name="right_hip_pitch" type="revolute">
+    <parent link="pelvis"/><child link="right_hip_link"/>
+    <origin xyz="0 -0.10 -0.08"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.5" upper="1.5" effort="50" velocity="10"/>
+  </joint>
+
+  <link name="right_foot_link">
+    <inertial><origin xyz="0 0 -0.02"/><mass value="1.0"/>
+      <inertia ixx="0.005" ixy="0" ixz="0" iyy="0.005" iyz="0" izz="0.005"/>
+    </inertial>
+    <collision>
+      <origin xyz="0 0 -0.02"/>
+      <geometry><box size="0.20 0.10 0.04"/></geometry>
+    </collision>
+  </link>
+  <joint name="right_ankle_pitch" type="revolute">
+    <parent link="right_hip_link"/><child link="right_foot_link"/>
+    <origin xyz="0 0 -0.32"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.0" upper="1.0" effort="30" velocity="10"/>
+  </joint>
+
+  <link name="left_arm_link">
+    <inertial><origin xyz="0 0 -0.12"/><mass value="1.0"/>
+      <inertia ixx="0.005" ixy="0" ixz="0" iyy="0.005" iyz="0" izz="0.005"/>
+    </inertial>
+    <collision>
+      <origin xyz="0 0 -0.12"/>
+      <geometry><box size="0.06 0.06 0.20"/></geometry>
+    </collision>
+  </link>
+  <joint name="left_shoulder_roll" type="revolute">
+    <parent link="pelvis"/><child link="left_arm_link"/>
+    <origin xyz="0 0.22 0.04"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-2.0" upper="2.0" effort="30" velocity="10"/>
+  </joint>
+
+  <link name="left_hand_link">
+    <inertial><origin xyz="0 0 -0.04"/><mass value="0.5"/>
+      <inertia ixx="0.002" ixy="0" ixz="0" iyy="0.002" iyz="0" izz="0.002"/>
+    </inertial>
+    <collision>
+      <origin xyz="0 0 -0.04"/>
+      <geometry><box size="0.06 0.06 0.08"/></geometry>
+    </collision>
+  </link>
+  <joint name="left_elbow_roll" type="revolute">
+    <parent link="left_arm_link"/><child link="left_hand_link"/>
+    <origin xyz="0 0 -0.24"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-2.0" upper="2.0" effort="20" velocity="10"/>
+  </joint>
+</robot>
+"""
+
+
+@pytest.fixture()
+def mini_biped(tmp_path: Path):
+    from hhtools.robot.base import RobotPreset
+    from hhtools.robot.loader import load_robot
+
+    urdf_path = tmp_path / "mini_biped.urdf"
+    urdf_path.write_text(_MINI_BIPED_URDF, encoding="utf-8")
+    preset = RobotPreset(
+        name="mini_biped",
+        display_name="Mini Biped",
+        root_dir=tmp_path,
+        urdf_path=urdf_path,
+        dof_order=[
+            "left_hip_pitch",
+            "left_ankle_pitch",
+            "right_hip_pitch",
+            "right_ankle_pitch",
+            "left_shoulder_roll",
+            "left_elbow_roll",
+        ],
+        ik_map={
+            "hips": "pelvis",
+            "left_hip": "left_hip_link",
+            "left_ankle": "left_foot_link",
+            "right_hip": "right_hip_link",
+            "right_ankle": "right_foot_link",
+            "left_shoulder": "left_arm_link",
+            "left_elbow": "left_hand_link",
+        },
+        feet={
+            "left_contact_link": "left_foot_link",
+            "right_contact_link": "right_foot_link",
+            "ground_z": 0.0,
+            "foot_height": 0.04,
+        },
+    )
+    return load_robot(preset)
+
+
+def _standing_joint_q(n_frames: int, root_z: float = 0.44) -> np.ndarray:
+    """At zero DOFs, foot box bottom sits at root_z - 0.08 - 0.32 - 0.04 = root_z - 0.44."""
+    q = np.zeros((n_frames, 7 + 6), dtype=np.float32)
+    q[:, 2] = root_z
+    q[:, 6] = 1.0  # xyzw identity
+    return q
+
+
+def _wrap(q: np.ndarray, fps: float = 30.0, **kwargs) -> RetargetedMotion:
+    return RetargetedMotion(
+        name=kwargs.pop("name", "test_clip"),
+        joint_q=q,
+        sample_rate=fps,
+        dof_names=(
+            "left_hip_pitch",
+            "left_ankle_pitch",
+            "right_hip_pitch",
+            "right_ankle_pitch",
+            "left_shoulder_roll",
+            "left_elbow_roll",
+        ),
+        **kwargs,
+    )
+
+
+def test_floor_penetration_float_and_slide_exact(mini_biped):
+    n = 12
+    contact = np.ones((n, 2), dtype=bool)
+
+    # 1. Exact standing on z = 0: zero penetration, zero float, zero slide.
+    res_ok = evaluate_retargeted_motion(
+        mini_biped, _wrap(_standing_joint_q(n, root_z=0.44)), source_contact=contact
+    )
+    assert res_ok.floor_pen_max_mm == pytest.approx(0.0, abs=1e-4)
+    assert res_ok.foot_contact_at_2cm == pytest.approx(1.0)
+    assert res_ok.float_rate == pytest.approx(0.0)
+    assert res_ok.foot_slide_mm == pytest.approx(0.0, abs=1e-4)
+
+    # 2. Sink 10 mm into floor -> exact 10 mm penetration across all thresholds < 10 mm.
+    res_pen = evaluate_retargeted_motion(
+        mini_biped, _wrap(_standing_joint_q(n, root_z=0.43)), source_contact=contact
+    )
+    assert res_pen.foot_floor_pen_max_mm == pytest.approx(10.0, abs=0.05)
+    assert res_pen.foot_floor_pen_rate_5mm == pytest.approx(1.0)
+    assert res_pen.body_floor_pen_max_mm == pytest.approx(0.0, abs=1e-4)
+
+    # 3. Float 50 mm above floor during contact -> float_rate = 1.0, Foot@2 = 0.0.
+    res_flt = evaluate_retargeted_motion(
+        mini_biped, _wrap(_standing_joint_q(n, root_z=0.49)), source_contact=contact
+    )
+    assert res_flt.float_rate == pytest.approx(1.0)
+    assert res_flt.foot_contact_at_2cm == pytest.approx(0.0)
+
+    # 4. Slide horizontally at 20 mm/frame (0.6 m/s at 30 fps) on z = 0.
+    q_slide = _standing_joint_q(n, root_z=0.44)
+    q_slide[:, 0] = np.arange(n, dtype=np.float32) * 0.02
+    res_slide = evaluate_retargeted_motion(
+        mini_biped, _wrap(q_slide, fps=30.0), source_contact=contact
+    )
+    assert res_slide.foot_slide_mm == pytest.approx(20.0, abs=0.1)
+    assert res_slide.foot_slide_mps == pytest.approx(0.6, abs=1e-3)
+
+
+def test_independent_self_collision_and_proxy_gap(mini_biped):
+    n = 6
+    q = _standing_joint_q(n, root_z=0.44)
+    # Zero pose: non-adjacent links (hand vs pelvis/hip) are clear.
+    res_clear = evaluate_retargeted_motion(mini_biped, _wrap(q))
+    assert res_clear.eval_self_pair_count > 0
+    assert res_clear.self_pen_max_mm == pytest.approx(0.0, abs=1e-4)
+
+    # Swing left arm inward (-0.6 rad around +X moves -Z arm toward -Y into left_hip_link).
+    q_hit = q.copy()
+    q_hit[:, 7 + 4] = -0.6
+    res_hit = evaluate_retargeted_motion(mini_biped, _wrap(q_hit))
+    assert res_hit.self_pen_max_mm > 10.0
+    assert res_hit.self_pen_rate_10mm == pytest.approx(1.0)
+
+    # Proxy-vs-mesh floor gap: foot proxy points sit 5 mm above the real bottom (-0.035 vs -0.04).
+    proxy_pts = {
+        "left_foot_link": np.array([[0.0, 0.0, -0.035]]),
+        "right_foot_link": np.array([[0.0, 0.0, -0.035]]),
+    }
+    res_proxy = evaluate_retargeted_motion(mini_biped, _wrap(q), proxy_floor_points=proxy_pts)
+    assert res_proxy.proxy_diagnostic is not None
+    assert res_proxy.proxy_diagnostic.proxy_vs_mesh_floor_max_gap_mm == pytest.approx(5.0, abs=0.05)
+
+
+def test_jerk_jumps_limits_and_fidelity_exact(mini_biped):
+    fps = 50.0
+    dt = 1.0 / fps
+    n = 20
+    t = np.arange(n, dtype=np.float64) * dt
+
+    # Cubic trajectory on joint 0: q(t) = (1/6) * J * t^3 => constant third derivative = J.
+    jerk_true = 12.0
+    q = _standing_joint_q(n, root_z=0.44).astype(np.float64)
+    q[:, 7] = (1.0 / 6.0) * jerk_true * (t**3)
+    res_smooth = evaluate_retargeted_motion(
+        mini_biped,
+        _wrap(q.astype(np.float32), fps=fps, meta={"frax": {"compile_s": 1.25, "solve_s": 0.1}}),
+    )
+    assert res_smooth.joint_jerk == pytest.approx(jerk_true, rel=1e-3)
+    assert res_smooth.compile_s == pytest.approx(1.25)
+    assert res_smooth.solve_s == pytest.approx(0.1)
+    assert res_smooth.steady_fps == pytest.approx(200.0)
+
+    # Inject a 0.8 rad unexplained single-frame jump on left_hip_pitch while source is stationary.
+    q_jump = _standing_joint_q(n, root_z=0.44)
+    q_jump[5:, 7] = 0.8
+    # Also exceed upper limit (1.5 rad) on frame 10 by 0.2 rad.
+    q_jump[10, 7] = 1.7
+    hier = Hierarchy.from_parent_names(["hips", "left_hip"], [None, "hips"])
+    src = Motion(
+        name="static_src",
+        hierarchy=hier,
+        positions=np.zeros((n, 2, 3), dtype=np.float32),
+        quaternions=np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (n, 2, 1)),
+        framerate=fps,
+    )
+    res_jump = evaluate_retargeted_motion(mini_biped, _wrap(q_jump, fps=fps), source_motion=src)
+    assert res_jump.unexplained_jump_rate > 0.0
+    assert res_jump.limit_violation_rad == pytest.approx(0.2, abs=1e-4)
+    assert res_jump.limit_violation_rate_1mrad == pytest.approx(1.0 / n)
+
+    # Fidelity against raw IK targets: pelvis shifted by +30 mm in X relative to target.
+    q_fid = _standing_joint_q(n, root_z=0.44)
+    q_fid[:, 0] = 0.03
+    tgt_pos = np.zeros((n, 2, 3), dtype=np.float32)
+    tgt_pos[:, 0] = [0.0, 0.0, 0.44]  # pelvis target at x=0
+    tgt_pos[:, 1] = [0.0, 0.10, 0.04]  # left_foot_link origin at x=0, z=0.04
+    raw_trace = IKTargetTrace(
+        canonical_names=("hips", "left_ankle"),
+        t_body_links=("pelvis", "left_foot_link"),
+        link_offsets=np.zeros((2, 3), dtype=np.float32),
+        positions=tgt_pos,
+    )
+    res_fid = evaluate_retargeted_motion(
+        mini_biped, _wrap(q_fid, fps=fps), raw_ik_targets=raw_trace
+    )
+    assert res_fid.raw_targets_provided is True
+    assert res_fid.root_drift_mm == pytest.approx(30.0, abs=0.1)
+    assert res_fid.g_mpjpe_mm == pytest.approx(30.0, abs=0.1)
+    assert res_fid.mpjpe_mm == pytest.approx(0.0, abs=0.1)
+
+
+def test_source_contact_detection_and_pareto_gate():
+    n = 30
+    pos = np.zeros((n, 2, 3), dtype=np.float64)
+    # Foot 0 stays planted on ground; foot 1 lifts to 0.15 m for frames 10..20.
+    pos[10:20, 1, 2] = 0.15
+    mask = detect_source_contacts(pos, fps=30.0, ankle_indices=(0, 1), min_frames=3)
+    assert mask[:, 0].all()
+    assert not mask[10:20, 1].any()
+    assert mask[:9, 1].all()
+
+    base = [
+        EMREvalResult(
+            clip_name=f"c{i}",
+            robot_name="rp1",
+            num_frames=100,
+            fps=30.0,
+            contact_source="source_h2r",
+            raw_targets_provided=True,
+            floor_pen_rate_2mm=0.20,
+            self_pen_rate_10mm=0.10,
+            foot_slide_mm=10.0,
+            float_rate=0.15,
+            mpjpe_mm=30.0,
+            g_mpjpe_mm=40.0,
+            joint_jerk=500.0,
+            steady_fps=200.0,
+        )
+        for i in range(4)
+    ]
+    good_cand = [
+        EMREvalResult(
+            clip_name=f"c{i}",
+            robot_name="rp1",
+            num_frames=100,
+            fps=30.0,
+            contact_source="source_h2r",
+            raw_targets_provided=True,
+            floor_pen_rate_2mm=0.02,
+            self_pen_rate_10mm=0.02,
+            foot_slide_mm=4.0,
+            float_rate=0.05,
+            mpjpe_mm=30.5,
+            g_mpjpe_mm=40.5,
+            joint_jerk=450.0,
+            steady_fps=210.0,
+        )
+        for i in range(4)
+    ]
+    summary = summarize_ab_comparison(base, good_cand)
+    assert summary["floor_pen_rate_2mm"].delta_p95 == pytest.approx(-0.18)
+
+    gate_ok = check_pareto_gate(base, good_cand, min_improvements=3)
+    assert gate_ok.passed is True
+    assert len(gate_ok.improvements) >= 3
+
+    # Regress mpjpe by 10 mm -> gate must fail.
+    bad_cand = [
+        EMREvalResult(**{**r.to_dict(), "mpjpe_mm": 45.0, "proxy_diagnostic": None})
+        for r in good_cand
+    ]
+    gate_bad = check_pareto_gate(base, bad_cand, min_improvements=1)
+    assert gate_bad.passed is False
+    assert any("mpjpe_mm" in msg for msg in gate_bad.regressions)
