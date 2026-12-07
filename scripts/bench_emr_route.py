@@ -197,16 +197,17 @@ def _format_markdown(
         lines.append("")
         lines.append(
             "| Robot | Clip | Frames | Floor@2mm | FloorMax(mm) | Self@10mm | SelfMax(mm) | "
-            "Foot@2 | Float | Slide(mm) | MPJPE(mm) | gMPJPE(mm) | gMPJPE-Z(mm) | "
+            "Foot@2 | Float | Slide(mm) | MPJPE(mm) | gMPJPE(mm) | gMPJPE-Z(mm) | dZ*(mm) | "
             "Jerk | Compile(s) | SteadyFPS |"
         )
         lines.append(
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
         )
         for r in rows:
             mp = f"{r.mpjpe_mm:.1f}" if r.mpjpe_mm is not None else "N/A"
             gmp = f"{r.g_mpjpe_mm:.1f}" if r.g_mpjpe_mm is not None else "N/A"
             gmpz = f"{r.g_mpjpe_z_aligned_mm:.1f}" if r.g_mpjpe_z_aligned_mm is not None else "N/A"
+            dzs = f"{r.g_mpjpe_z_shift_mm:+.1f}" if r.g_mpjpe_z_shift_mm is not None else "N/A"
             cs = f"{r.compile_s:.2f}" if r.compile_s is not None else "N/A"
             sfps = f"{r.steady_fps:.1f}" if r.steady_fps is not None else "N/A"
             lines.append(
@@ -214,7 +215,7 @@ def _format_markdown(
                 f"{r.floor_pen_rate_2mm:.3f} | {r.floor_pen_max_mm:.2f} | "
                 f"{r.self_pen_rate_10mm:.3f} | {r.self_pen_max_mm:.2f} | "
                 f"{r.foot_contact_at_2cm:.3f} | {r.float_rate:.3f} | {r.foot_slide_mm:.2f} | "
-                f"{mp} | {gmp} | {gmpz} | {r.joint_jerk:.1f} | {cs} | {sfps} |"
+                f"{mp} | {gmp} | {gmpz} | {dzs} | {r.joint_jerk:.1f} | {cs} | {sfps} |"
             )
         lines.append("")
 

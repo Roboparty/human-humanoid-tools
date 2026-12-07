@@ -192,6 +192,7 @@ class EMREvalResult:
     mpjpe_mm: float | None = None
     g_mpjpe_mm: float | None = None
     g_mpjpe_z_aligned_mm: float | None = None
+    g_mpjpe_z_shift_mm: float | None = None
     root_drift_mm: float | None = None
     limb_dir_deg: dict[str, float] = field(default_factory=dict)
     limb_dir_mean_deg: float | None = None
@@ -887,6 +888,7 @@ def evaluate_retargeted_motion(
         mpjpe_mm,
         g_mpjpe_mm,
         g_mpjpe_z_aligned_mm,
+        g_mpjpe_z_shift_mm,
         root_drift_mm,
         limb_dir_deg,
         limb_dir_mean_deg,
@@ -1036,6 +1038,7 @@ def evaluate_retargeted_motion(
         mpjpe_mm=mpjpe_mm,
         g_mpjpe_mm=g_mpjpe_mm,
         g_mpjpe_z_aligned_mm=g_mpjpe_z_aligned_mm,
+        g_mpjpe_z_shift_mm=g_mpjpe_z_shift_mm,
         root_drift_mm=root_drift_mm,
         limb_dir_deg=limb_dir_deg,
         limb_dir_mean_deg=limb_dir_mean_deg,
@@ -1168,14 +1171,22 @@ def _compute_fidelity(
     body_world_rot: NDArray[np.float64],
     body_world_pos: NDArray[np.float64],
     n_frames: int,
-) -> tuple[float | None, float | None, float | None, float | None, dict[str, float], float | None]:
+) -> tuple[
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    dict[str, float],
+    float | None,
+]:
     if trace is None or n_frames == 0 or len(trace.canonical_names) == 0:
-        return None, None, None, None, {}, None
+        return None, None, None, None, None, {}, None
 
     t_pos = np.asarray(trace.positions[:n_frames], dtype=np.float64)
     offsets = np.asarray(trace.link_offsets, dtype=np.float64)
     if t_pos.shape[0] != n_frames:
-        return None, None, None, None, {}, None
+        return None, None, None, None, None, {}, None
 
     solved_by_name: dict[str, NDArray[np.float64]] = {}
     target_by_name: dict[str, NDArray[np.float64]] = {}
@@ -1203,16 +1214,33 @@ def _compute_fidelity(
         global_errs.append(np.linalg.norm(diff, axis=-1))
 
     if not global_errs:
-        return None, None, None, None, {}, None
+        return None, None, None, None, None, {}, None
 
     g_mpjpe_mm = float(np.mean(np.stack(global_errs, axis=1)) * 1e3)
-    # Remove single clip-wide scalar vertical datum shift (e.g. mis-specified foot contact link
-    # height in legacy targets) while preserving all horizontal drift and dynamic Z errors.
+    # Exact 1D convex minimization of mean Euclidean error f(dz) = mean(||e - dz * z_hat||_2),
+    # guaranteeing g_mpjpe_z_aligned_mm <= g_mpjpe_mm and returning optimal datum shift dz*.
     diffs = np.stack(diffs_list, axis=1)  # (T, M, 3)
-    dz_mean = float(np.mean(diffs[..., 2]))
-    diffs_z = diffs.copy()
-    diffs_z[..., 2] -= dz_mean
-    g_mpjpe_z_aligned_mm = float(np.mean(np.linalg.norm(diffs_z, axis=-1)) * 1e3)
+    xy2 = diffs[..., 0] ** 2 + diffs[..., 1] ** 2
+    ez = diffs[..., 2]
+    ez_lo, ez_hi = float(np.min(ez)), float(np.max(ez))
+
+    def _mean_err(dz: float) -> float:
+        return float(np.mean(np.sqrt(xy2 + (ez - dz) ** 2)))
+
+    if ez_hi - ez_lo <= 1e-12:
+        dz_star = ez_lo
+        min_err_m = _mean_err(dz_star)
+    else:
+        from scipy.optimize import minimize_scalar
+
+        opt = minimize_scalar(_mean_err, bounds=(ez_lo, ez_hi), method="bounded")
+        dz_star = float(opt.x)
+        min_err_m = float(opt.fun)
+        err0 = g_mpjpe_mm * 1e-3
+        if err0 < min_err_m:
+            dz_star, min_err_m = 0.0, err0
+    g_mpjpe_z_aligned_mm = float(min_err_m * 1e3)
+    g_mpjpe_z_shift_mm = float(dz_star * 1e3)
 
     # Root reference for root-relative MPJPE and separate root drift.
     root_key = next((k for k in ("hips", "pelvis") if k in solved_by_name), None)
@@ -1256,7 +1284,15 @@ def _compute_fidelity(
         if vals:
             limb_dir_deg[grp] = float(np.mean(vals))
     limb_dir_mean = float(np.mean(list(limb_dir_deg.values()))) if limb_dir_deg else None
-    return mpjpe_mm, g_mpjpe_mm, g_mpjpe_z_aligned_mm, root_drift_mm, limb_dir_deg, limb_dir_mean
+    return (
+        mpjpe_mm,
+        g_mpjpe_mm,
+        g_mpjpe_z_aligned_mm,
+        g_mpjpe_z_shift_mm,
+        root_drift_mm,
+        limb_dir_deg,
+        limb_dir_mean,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1278,6 +1314,7 @@ _DEFAULT_AB_METRICS: tuple[tuple[str, bool], ...] = (
     ("mpjpe_mm", True),
     ("g_mpjpe_mm", True),
     ("g_mpjpe_z_aligned_mm", True),
+    ("g_mpjpe_z_shift_mm", True),
     ("root_drift_mm", True),
     ("limb_dir_mean_deg", True),
     ("joint_jerk", True),

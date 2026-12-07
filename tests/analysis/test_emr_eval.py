@@ -322,11 +322,13 @@ def test_jerk_jumps_limits_and_fidelity_exact(mini_biped):
     assert res_fid.mpjpe_mm == pytest.approx(0.0, abs=0.1)
 
     # Constant clip-wide vertical Z datum offset (+50 mm): raw g_mpjpe shows 50 mm while
-    # Z-aligned g_mpjpe removes the constant vertical shift cleanly (~0 mm).
+    # Z-aligned g_mpjpe removes the constant vertical shift cleanly (~0 mm) with dZ* = +50 mm.
     q_z = _standing_joint_q(n, root_z=0.49)
     res_z = evaluate_retargeted_motion(mini_biped, _wrap(q_z, fps=fps), raw_ik_targets=raw_trace)
     assert res_z.g_mpjpe_mm == pytest.approx(50.0, abs=0.1)
     assert res_z.g_mpjpe_z_aligned_mm == pytest.approx(0.0, abs=0.1)
+    assert res_z.g_mpjpe_z_aligned_mm <= res_z.g_mpjpe_mm + 1e-9
+    assert res_z.g_mpjpe_z_shift_mm == pytest.approx(50.0, abs=0.1)
     assert res_z.mpjpe_mm == pytest.approx(0.0, abs=0.1)
 
 
