@@ -52,6 +52,7 @@ def _preset_frax_overrides(label: str) -> dict[str, Any]:
             "plant_weight": 0.0,
             "root_smooth_weight": 0.0,
             "sca_smooth_weight": 0.0,
+            "accel_weight": 0.0,
             "scale_normalize_weights": False,
         }
     if low in ("phase2", "emr-phase2", "emr"):
@@ -99,11 +100,16 @@ def _infer_calibration_reference(motion, requested: str = "auto") -> str:
 
 
 def _load_clip(path: Path, max_frames: int | None, reference: str = "auto"):
-    from hhtools.cli.retarget import _load_motion_any
+    from hhtools.cli.retarget import _load_input_motion, _load_motion_any
 
     if max_frames is not None and int(max_frames) <= 0:
         raise ValueError(f"--max-frames must be a positive integer, got {max_frames!r}")
-    motion = _load_motion_any(path)
+    try:
+        motion = _load_motion_any(path)
+    except Exception:
+        if path.suffix.lower() != ".npz":
+            raise
+        motion = _load_input_motion(path)
     if max_frames is not None and motion.num_frames > max_frames:
         motion.positions = motion.positions[:max_frames]
         motion.quaternions = motion.quaternions[:max_frames]

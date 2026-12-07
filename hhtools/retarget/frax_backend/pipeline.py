@@ -714,6 +714,7 @@ def _build_solver(
             rel_plant=float(config.plant_weight),
             rel_root_smooth=float(config.root_smooth_weight),
             rel_sca_smooth=float(config.sca_smooth_weight),
+            rel_accel_smooth=float(config.accel_weight),
         )
         scale_sq = (resolved_weights.task_scale / resolved_weights.reference_scale) ** 2
         eff_reg = _regularization(model, config, scale_sq=scale_sq)
@@ -723,6 +724,7 @@ def _build_solver(
         eff_plant = float(resolved_weights.plant_weight)
         eff_root_smooth = float(resolved_weights.root_smooth_weight)
         eff_sca_smooth = float(resolved_weights.sca_smooth_weight)
+        eff_accel = float(resolved_weights.accel_weight)
     else:
         eff_reg = _regularization(model, config, scale_sq=1.0)
         eff_damping = float(config.damping)
@@ -731,6 +733,7 @@ def _build_solver(
         eff_plant = float(config.plant_weight)
         eff_root_smooth = float(config.root_smooth_weight)
         eff_sca_smooth = float(config.sca_smooth_weight)
+        eff_accel = float(config.accel_weight)
 
     t_joints, t_offsets = _frame_offsets(
         model, [e.t_body_link for e in entries], [e.t_offset for e in entries]
@@ -1014,7 +1017,11 @@ def _build_solver(
             names.append("self_collision")
 
     use_accel_solver = (
-        k_steps > 1 or eff_root_smooth > 0.0 or eff_sca_smooth > 0.0 or has_no_slip_task
+        k_steps > 1
+        or eff_root_smooth > 0.0
+        or eff_sca_smooth > 0.0
+        or eff_accel > 0.0
+        or has_no_slip_task
     )
     if use_accel_solver:
         solver = make_accel_smooth_solver(
@@ -1026,6 +1033,7 @@ def _build_solver(
             solver_tol=float(config.solver_tol),
             root_smooth_weight=eff_root_smooth,
             sca_smooth_weight=eff_sca_smooth,
+            accel_weight=eff_accel,
         )
     else:
         solver = DiffIKSolver(
@@ -1060,7 +1068,7 @@ def _build_solver(
         if config.global_ik_init
         else None
     )
-    if eff_root_smooth > 0.0 or eff_sca_smooth > 0.0:
+    if eff_root_smooth > 0.0 or eff_sca_smooth > 0.0 or eff_accel > 0.0:
         retargeter = make_accel_smooth_retargeter(
             solver,
             lambda frame: frame,
@@ -1261,6 +1269,7 @@ class FraxPipeline(IKPipelineBase):
             or self.frax_config.plant_weight > 0.0
             or self.frax_config.root_smooth_weight > 0.0
             or self.frax_config.sca_smooth_weight > 0.0
+            or self.frax_config.accel_weight > 0.0
             or self.frax_config.scale_normalize_weights
         )
         self._frax_preprocess_policy = None
@@ -1303,6 +1312,9 @@ class FraxPipeline(IKPipelineBase):
         self._snap_lock = threading.Lock()
         self._foot_ground_deficit_m: float = _foot_descendant_ground_deficit_m(
             self.robot, self.frax_model, self.frax_config
+        )
+        self._ankle_target_to_sole_z_m: float | None = _ankle_target_to_sole_z_m(
+            self.robot, self.frax_model, self.ik_mapping.entries, self.frax_config
         )
         self._max_leg_reach: tuple[float | None, float | None] = (
             estimate_robot_max_leg_reach(self.robot)
@@ -1475,6 +1487,7 @@ class FraxPipeline(IKPipelineBase):
             "plant_weight": cfg.plant_weight,
             "root_smooth_weight": cfg.root_smooth_weight,
             "sca_smooth_weight": cfg.sca_smooth_weight,
+            "accel_weight": cfg.accel_weight,
             "sca_decay": cfg.sca_decay,
             "scale_normalize_weights": cfg.scale_normalize_weights,
             "constraints": list(self._last_stats.get("constraints", ())),
@@ -1563,7 +1576,16 @@ class FraxPipeline(IKPipelineBase):
 
         # Phase 2 stance contact detection & C^2 target locking (with leg-reach attenuation).
         contact_w_padded: NDArray[np.float64] | None = None
+        contacts_real: NDArray[np.bool_] | None = None
         targets_modified = False
+        la_col = next(
+            (i for i, e in enumerate(entries) if e.canonical_name == "left_ankle"),
+            None,
+        )
+        ra_col = next(
+            (i for i, e in enumerate(entries) if e.canonical_name == "right_ankle"),
+            None,
+        )
         if cfg.stance_contact:
             ankle_pos, toe_pos = extract_source_foot_positions(
                 motion,
@@ -1587,14 +1609,6 @@ class FraxPipeline(IKPipelineBase):
                     contact_w_padded = cw_real
 
                 if pre is not None and pre.enable_stance_target_lock:
-                    la_col = next(
-                        (i for i, e in enumerate(entries) if e.canonical_name == "left_ankle"),
-                        None,
-                    )
-                    ra_col = next(
-                        (i for i, e in enumerate(entries) if e.canonical_name == "right_ankle"),
-                        None,
-                    )
                     locked_real = lock_stance_targets(
                         targets[n_init : n_init + n_real],
                         foot_indices=(la_col, ra_col),
@@ -1612,15 +1626,53 @@ class FraxPipeline(IKPipelineBase):
             else:
                 contact_w_padded = np.zeros((n_total, 2), dtype=np.float64)
 
+        # Ground-datum Z alignment:
+        # * When FeetStabilizer is disabled (EMR Phase 2), align the stance ankle target height
+        #   directly against the robot's true zero-pose ankle-target-to-sole proxy distance so the
+        #   foot sole sits right on ``z = floor_margin`` during the QP solve (never double-lifting).
+        # * When FeetStabilizer ran (Phase 1 / legacy), keep the Phase 1 sole-deficit lift.
+        z_shift = 0.0
+        feet_stab_skipped = pre is not None and not pre.enable_feet_stabilizer
+        if (
+            feet_stab_skipped
+            and self._ankle_target_to_sole_z_m is not None
+            and n_real > 0
+            and (la_col is not None or ra_col is not None)
+        ):
+            real_slice = targets[n_init : n_init + n_real]
+            stance_zs: list[NDArray[np.float64]] = []
+            all_zs: list[NDArray[np.float64]] = []
+            for side_idx, col in enumerate((la_col, ra_col)):
+                if col is None:
+                    continue
+                col_z = real_slice[:, col, 2]
+                all_zs.append(col_z)
+                if contacts_real is not None and np.any(contacts_real[:, side_idx]):
+                    stance_zs.append(col_z[contacts_real[:, side_idx]])
+            pooled = (
+                np.concatenate(stance_zs)
+                if stance_zs and sum(len(a) for a in stance_zs) >= 3
+                else (np.concatenate(all_zs) if all_zs else np.empty(0, dtype=np.float64))
+            )
+            finite_z = pooled[np.isfinite(pooled)]
+            if finite_z.size > 0:
+                z_ankle_base = (
+                    float(np.percentile(finite_z, 5))
+                    if finite_z.size >= 5
+                    else float(np.min(finite_z))
+                )
+                z_shift = (
+                    float(cfg.floor_margin) + float(self._ankle_target_to_sole_z_m) - z_ankle_base
+                )
+        elif not feet_stab_skipped and self._foot_ground_deficit_m > 1e-3:
+            z_shift = float(self._foot_ground_deficit_m)
+
         pos = np.ascontiguousarray(targets[:, :, 0:3]).copy()
         eff_prepared = prepared
-        if self._foot_ground_deficit_m > 1e-3 or targets_modified:
-            if self._foot_ground_deficit_m > 1e-3:
-                # Align all target heights uniformly with the true foot-descendant sole so the
-                # floor barrier does not push feet upward against lower hip targets (leg folding),
-                # and lift both solver targets and exported trace positions consistently.
-                pos[:, :, 2] += self._foot_ground_deficit_m
-                targets[:, :, 2] += self._foot_ground_deficit_m
+        if abs(z_shift) > 1e-4 or targets_modified:
+            if abs(z_shift) > 1e-4:
+                pos[:, :, 2] += z_shift
+                targets[:, :, 2] += z_shift
             lifted_trace = (
                 pos[n_init : n_init + n_real].astype(np.float32, copy=True)
                 if prepared.solved_target_positions is not None and n_real > 0
@@ -1641,7 +1693,7 @@ class FraxPipeline(IKPipelineBase):
         if contact_w_padded is not None:
             frames["contact_w"] = contact_w_padded
             frames["plant_w"] = contact_w_padded
-        if cfg.root_smooth_weight > 0.0 or cfg.sca_smooth_weight > 0.0:
+        if cfg.root_smooth_weight > 0.0 or cfg.sca_smooth_weight > 0.0 or cfg.accel_weight > 0.0:
             root_vel_ref = np.zeros((n_total, 3), dtype=np.float64)
             if pelvis_col is not None and n_total > 1:
                 root_vel_ref[1:] = np.diff(pos[:, pelvis_col, :], axis=0) * float(motion.framerate)
@@ -1835,6 +1887,46 @@ class FraxPipeline(IKPipelineBase):
             r if r is not None else self._empty_result(m)
             for r, m in zip(results, motions, strict=True)
         ]
+
+
+def _ankle_target_to_sole_z_m(
+    robot: URDFRobotModel,
+    model: FraxRobotModel,
+    entries: tuple[IKMappingEntry, ...],
+    config: FraxConfig,
+) -> float | None:
+    """Zero-pose vertical height (m) of the tracked ankle IK target above the true proxy sole.
+
+    Used when EMR disables ``FeetStabilizer`` so scaled targets are grounded once
+    directly onto the robot's exact foot-descendant sole proxy at ``z = floor_margin``.
+    """
+    if not (config.floor and config.floor_mode == "points" and model.proxies is not None):
+        return None
+    sides = _foot_support_points_by_side(robot, model)
+    if sides is None:
+        return None
+    q0 = jnp.asarray(model.robot.default_configuration, dtype=jnp.float64)
+    tfs0 = np.asarray(model.robot.joint_to_world_transforms(q0), dtype=np.float64)
+    by_canon = {e.canonical_name: e for e in entries}
+    offsets: list[float] = []
+    for side_idx, side in enumerate(("left", "right")):
+        entry = by_canon.get(f"{side}_ankle")
+        if entry is None:
+            continue
+        frame = model.link_frames.get(entry.t_body_link)
+        if frame is None:
+            continue
+        j_t, T_t = frame
+        p_t_local = T_t[:3, :3] @ np.asarray(entry.t_offset, dtype=np.float64) + T_t[:3, 3]
+        z_ankle = float((tfs0[j_t, :3, :3] @ p_t_local + tfs0[j_t, :3, 3])[2])
+        fj, fp = sides[side_idx]
+        z_sole = float(np.min(np.einsum("nab,nb->na", tfs0[fj, :3, :3], fp)[:, 2] + tfs0[fj, 2, 3]))
+        diff = z_ankle - z_sole
+        if np.isfinite(diff):
+            offsets.append(diff)
+    if not offsets:
+        return None
+    return float(max(offsets))
 
 
 def _foot_descendant_ground_deficit_m(

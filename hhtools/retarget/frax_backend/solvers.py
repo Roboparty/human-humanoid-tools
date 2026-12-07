@@ -86,6 +86,7 @@ class ResolvedQPWeights:
     plant_weight: float
     root_smooth_weight: float
     sca_smooth_weight: float
+    accel_weight: float = 0.0
 
     def to_dict(self) -> dict[str, float]:
         return {
@@ -98,6 +99,7 @@ class ResolvedQPWeights:
             "plant_weight": self.plant_weight,
             "root_smooth_weight": self.root_smooth_weight,
             "sca_smooth_weight": self.sca_smooth_weight,
+            "accel_weight": self.accel_weight,
         }
 
 
@@ -146,6 +148,7 @@ def resolve_emr_qp_weights(
     rel_plant: float = 0.0,
     rel_root_smooth: float = 0.0,
     rel_sca_smooth: float = 0.0,
+    rel_accel_smooth: float = 0.0,
     abs_regularization: float | None = None,
     abs_damping: float | None = None,
     abs_penalty: float | None = None,
@@ -153,6 +156,7 @@ def resolve_emr_qp_weights(
     abs_plant: float | None = None,
     abs_root_smooth: float | None = None,
     abs_sca_smooth: float | None = None,
+    abs_accel_smooth: float | None = None,
 ) -> ResolvedQPWeights:
     """Resolve dimensionless EMR ratios to absolute ``frax.ik.DiffIKSolver`` QP values.
 
@@ -189,6 +193,11 @@ def resolve_emr_qp_weights(
         float(abs_root_smooth) if abs_root_smooth is not None else float(rel_root_smooth) * ratio2
     )
     sca_sm = float(abs_sca_smooth) if abs_sca_smooth is not None else float(rel_sca_smooth) * ratio2
+    acc_sm = (
+        float(abs_accel_smooth)
+        if abs_accel_smooth is not None
+        else float(rel_accel_smooth) * ratio2
+    )
 
     for name, val in (
         ("regularization", reg),
@@ -198,6 +207,7 @@ def resolve_emr_qp_weights(
         ("plant_weight", plant),
         ("root_smooth_weight", root_sm),
         ("sca_smooth_weight", sca_sm),
+        ("accel_weight", acc_sm),
     ):
         if not math.isfinite(val) or val < 0.0:
             raise ValueError(f"resolved {name} must be finite and non-negative, got {val!r}")
@@ -214,6 +224,7 @@ def resolve_emr_qp_weights(
         plant_weight=plant,
         root_smooth_weight=root_sm,
         sca_smooth_weight=sca_sm,
+        accel_weight=acc_sm,
     )
 
 
@@ -881,14 +892,17 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 )
 
             # Update per-DOF SCA activity once per frame with fps-invariant decay.
-            trig = self._sca_trigger(q_cur, ref_base, ws_cur)
-            decay = (
-                jnp.asarray(self.sca_decay, dtype=jnp.float64) ** (30.0 * dt)
-                if self.sca_decay > 0.0
-                else jnp.asarray(0.0, dtype=jnp.float64)
-            )
-            act_next = jnp.maximum(trig.astype(jnp.float64), decay * state.act)
-            act_next = act_next.at[:nv_f].set(0.0)
+            if self.solver.sca_smooth_weight > 0.0:
+                trig = self._sca_trigger(q_cur, ref_base, ws_cur)
+                decay = (
+                    jnp.asarray(self.sca_decay, dtype=jnp.float64) ** (30.0 * jnp.maximum(dt, 0.0))
+                    if self.sca_decay > 0.0
+                    else jnp.asarray(0.0, dtype=jnp.float64)
+                )
+                act_next = jnp.maximum(trig.astype(jnp.float64), decay * state.act)
+                act_next = act_next.at[:nv_f].set(0.0)
+            else:
+                act_next = jnp.zeros_like(state.act)
 
             next_state = SmoothState(
                 q=q_cur,

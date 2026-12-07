@@ -98,6 +98,9 @@ class FraxConfig:
             smoothing weight around source root velocity (substep 0) / 0 (substep >= 1).
         sca_smooth_weight: Relative or absolute self-collision-aware local-chain
             damping weight applied only to DOFs driving active self-collision pairs.
+        accel_weight: Relative or absolute baseline actuated-joint acceleration
+            smoothing weight ``||v - v_prev[k]||^2`` (damps 2-step jerk without
+            introducing constant-velocity tracking lag).
         sca_decay: Per-frame SCA activity decay at 30 Hz in ``[0, 1)``
             (fps-normalized via ``sca_decay ** (30 * dt)``).
         scale_normalize_weights: Normalize regularization, penalties, and Phase 2
@@ -134,6 +137,7 @@ class FraxConfig:
     plant_weight: float = 0.0
     root_smooth_weight: float = 0.0
     sca_smooth_weight: float = 0.0
+    accel_weight: float = 0.0
     sca_decay: float = 0.85
     scale_normalize_weights: bool = False
 
@@ -166,6 +170,7 @@ class FraxConfig:
             "plant_weight",
             "root_smooth_weight",
             "sca_smooth_weight",
+            "accel_weight",
         ):
             val = float(getattr(self, fname))
             if not math.isfinite(val) or val < 0.0:
@@ -244,6 +249,7 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "plant_weight": True,
         "root_smooth_weight": True,
         "sca_smooth_weight": True,
+        "accel_weight": True,
     }
     for key, allow_zero in scalar_floats.items():
         if key in block:
