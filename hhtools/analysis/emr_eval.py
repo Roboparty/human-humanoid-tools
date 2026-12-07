@@ -191,6 +191,7 @@ class EMREvalResult:
     # Tracking fidelity (against raw pre-EMR targets when provided)
     mpjpe_mm: float | None = None
     g_mpjpe_mm: float | None = None
+    g_mpjpe_z_aligned_mm: float | None = None
     root_drift_mm: float | None = None
     limb_dir_deg: dict[str, float] = field(default_factory=dict)
     limb_dir_mean_deg: float | None = None
@@ -246,6 +247,8 @@ class ParetoGateResult:
     regressions: tuple[str, ...]
     improvements: tuple[str, ...]
     summaries: dict[str, PairedMetricSummary]
+    applied_rel_tols: dict[str, float] = field(default_factory=dict)
+    applied_abs_tols: dict[str, float] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -686,8 +689,6 @@ def evaluate_retargeted_motion(
             c_chunks = [c for c in c_chunks if c.shape[0] > 0]
             if c_chunks:
                 body_coll_hull_pts[bid] = _hull_vertices(np.vstack(c_chunks))
-        elif bid in body_hull_pts:
-            body_coll_hull_pts[bid] = body_hull_pts[bid]
 
     # Resolve foot body IDs (ankle + all kinematic descendants) and URDF link map.
     urdf_path = Path(robot.preset.urdf_path) if robot.preset.urdf_path else None
@@ -879,10 +880,17 @@ def evaluate_retargeted_motion(
         foot_slide_mm = 0.0
         foot_slide_mps = 0.0
 
-    # Tracking fidelity (MPJPE, g-MPJPE, root drift, limb direction errors).
+    # Tracking fidelity (MPJPE, g-MPJPE, Z-aligned g-MPJPE, root drift, limb direction errors).
     trace = raw_ik_targets if raw_ik_targets is not None else retargeted.ik_targets
     raw_targets_provided = raw_ik_targets is not None
-    mpjpe_mm, g_mpjpe_mm, root_drift_mm, limb_dir_deg, limb_dir_mean_deg = _compute_fidelity(
+    (
+        mpjpe_mm,
+        g_mpjpe_mm,
+        g_mpjpe_z_aligned_mm,
+        root_drift_mm,
+        limb_dir_deg,
+        limb_dir_mean_deg,
+    ) = _compute_fidelity(
         trace=trace,
         link_to_mj=link_to_mj,
         body_world_rot=body_world_rot,
@@ -1027,6 +1035,7 @@ def evaluate_retargeted_motion(
         foot_slide_mps=foot_slide_mps,
         mpjpe_mm=mpjpe_mm,
         g_mpjpe_mm=g_mpjpe_mm,
+        g_mpjpe_z_aligned_mm=g_mpjpe_z_aligned_mm,
         root_drift_mm=root_drift_mm,
         limb_dir_deg=limb_dir_deg,
         limb_dir_mean_deg=limb_dir_mean_deg,
@@ -1159,18 +1168,19 @@ def _compute_fidelity(
     body_world_rot: NDArray[np.float64],
     body_world_pos: NDArray[np.float64],
     n_frames: int,
-) -> tuple[float | None, float | None, float | None, dict[str, float], float | None]:
+) -> tuple[float | None, float | None, float | None, float | None, dict[str, float], float | None]:
     if trace is None or n_frames == 0 or len(trace.canonical_names) == 0:
-        return None, None, None, {}, None
+        return None, None, None, None, {}, None
 
     t_pos = np.asarray(trace.positions[:n_frames], dtype=np.float64)
     offsets = np.asarray(trace.link_offsets, dtype=np.float64)
     if t_pos.shape[0] != n_frames:
-        return None, None, None, {}, None
+        return None, None, None, None, {}, None
 
     solved_by_name: dict[str, NDArray[np.float64]] = {}
     target_by_name: dict[str, NDArray[np.float64]] = {}
     global_errs: list[NDArray[np.float64]] = []
+    diffs_list: list[NDArray[np.float64]] = []
     matched_names: list[str] = []
 
     for i, (cname, link) in enumerate(zip(trace.canonical_names, trace.t_body_links, strict=True)):
@@ -1188,12 +1198,21 @@ def _compute_fidelity(
         solved_by_name[cname] = world_p
         target_by_name[cname] = tgt_p
         matched_names.append(cname)
-        global_errs.append(np.linalg.norm(world_p - tgt_p, axis=-1))
+        diff = world_p - tgt_p
+        diffs_list.append(diff)
+        global_errs.append(np.linalg.norm(diff, axis=-1))
 
     if not global_errs:
-        return None, None, None, {}, None
+        return None, None, None, None, {}, None
 
     g_mpjpe_mm = float(np.mean(np.stack(global_errs, axis=1)) * 1e3)
+    # Remove single clip-wide scalar vertical datum shift (e.g. mis-specified foot contact link
+    # height in legacy targets) while preserving all horizontal drift and dynamic Z errors.
+    diffs = np.stack(diffs_list, axis=1)  # (T, M, 3)
+    dz_mean = float(np.mean(diffs[..., 2]))
+    diffs_z = diffs.copy()
+    diffs_z[..., 2] -= dz_mean
+    g_mpjpe_z_aligned_mm = float(np.mean(np.linalg.norm(diffs_z, axis=-1)) * 1e3)
 
     # Root reference for root-relative MPJPE and separate root drift.
     root_key = next((k for k in ("hips", "pelvis") if k in solved_by_name), None)
@@ -1237,7 +1256,7 @@ def _compute_fidelity(
         if vals:
             limb_dir_deg[grp] = float(np.mean(vals))
     limb_dir_mean = float(np.mean(list(limb_dir_deg.values()))) if limb_dir_deg else None
-    return mpjpe_mm, g_mpjpe_mm, root_drift_mm, limb_dir_deg, limb_dir_mean
+    return mpjpe_mm, g_mpjpe_mm, g_mpjpe_z_aligned_mm, root_drift_mm, limb_dir_deg, limb_dir_mean
 
 
 # ---------------------------------------------------------------------------
@@ -1258,11 +1277,13 @@ _DEFAULT_AB_METRICS: tuple[tuple[str, bool], ...] = (
     ("foot_slide_mm", True),
     ("mpjpe_mm", True),
     ("g_mpjpe_mm", True),
+    ("g_mpjpe_z_aligned_mm", True),
     ("root_drift_mm", True),
     ("limb_dir_mean_deg", True),
     ("joint_jerk", True),
     ("unexplained_jump_rate", True),
     ("limit_violation_rad", True),
+    ("compile_s", True),
     ("steady_fps", False),
 )
 
@@ -1321,6 +1342,7 @@ def check_pareto_gate(
     candidate: Sequence[EMREvalResult],
     *,
     p95_rel_tol: float = 0.05,
+    p95_rel_tols: Mapping[str, float] | None = None,
     p95_abs_tols: Mapping[str, float] | None = None,
     min_improvements: int = 1,
 ) -> ParetoGateResult:
@@ -1336,6 +1358,7 @@ def check_pareto_gate(
         "steady_fps": 10.0,
         **(dict(p95_abs_tols) if p95_abs_tols else {}),
     }
+    rel_tols_override = {str(k): float(v) for k, v in (p95_rel_tols or {}).items()}
 
     hard_failures: list[str] = []
     for r in candidate:
@@ -1361,14 +1384,17 @@ def check_pareto_gate(
         "unexplained_jump_rate",
         "steady_fps",
     )
+    applied_rel_tols: dict[str, float] = {}
+    applied_abs_tols: dict[str, float] = {}
     for m in gate_metrics:
         s = summaries.get(m)
         if s is None:
             continue
-        # Steady FPS uses a wider relative budget (allow up to 50% throughput overhead when
-        # adding full-body floor + capsule constraints; still catches severe slowdowns).
-        rel_tol = 0.50 if m == "steady_fps" else float(p95_rel_tol)
-        tol = max(abs_tols.get(m, 0.0), abs(s.baseline_p95) * rel_tol)
+        rel_tol = float(rel_tols_override.get(m, p95_rel_tol))
+        abs_tol = float(abs_tols.get(m, 0.0))
+        applied_rel_tols[m] = rel_tol
+        applied_abs_tols[m] = abs_tol
+        tol = max(abs_tol, abs(s.baseline_p95) * rel_tol)
         if s.lower_is_better:
             if s.candidate_p95 > s.baseline_p95 + tol:
                 regressions.append(
@@ -1402,4 +1428,6 @@ def check_pareto_gate(
         regressions=tuple(regressions),
         improvements=tuple(improvements),
         summaries=summaries,
+        applied_rel_tols=applied_rel_tols,
+        applied_abs_tols=applied_abs_tols,
     )

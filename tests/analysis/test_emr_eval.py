@@ -318,7 +318,16 @@ def test_jerk_jumps_limits_and_fidelity_exact(mini_biped):
     assert res_fid.raw_targets_provided is True
     assert res_fid.root_drift_mm == pytest.approx(30.0, abs=0.1)
     assert res_fid.g_mpjpe_mm == pytest.approx(30.0, abs=0.1)
+    assert res_fid.g_mpjpe_z_aligned_mm == pytest.approx(30.0, abs=0.1)
     assert res_fid.mpjpe_mm == pytest.approx(0.0, abs=0.1)
+
+    # Constant clip-wide vertical Z datum offset (+50 mm): raw g_mpjpe shows 50 mm while
+    # Z-aligned g_mpjpe removes the constant vertical shift cleanly (~0 mm).
+    q_z = _standing_joint_q(n, root_z=0.49)
+    res_z = evaluate_retargeted_motion(mini_biped, _wrap(q_z, fps=fps), raw_ik_targets=raw_trace)
+    assert res_z.g_mpjpe_mm == pytest.approx(50.0, abs=0.1)
+    assert res_z.g_mpjpe_z_aligned_mm == pytest.approx(0.0, abs=0.1)
+    assert res_z.mpjpe_mm == pytest.approx(0.0, abs=0.1)
 
 
 def test_source_contact_detection_and_pareto_gate():
@@ -393,3 +402,20 @@ def test_source_contact_detection_and_pareto_gate():
     gate_fb = check_pareto_gate(base, nan_fb_cand, min_improvements=1)
     assert gate_fb.passed is False
     assert any("nonfinite_fallback_frames" in msg for msg in gate_fb.hard_failures)
+
+    # Explicit per-metric relative tolerances: default steady_fps rel_tol is 0.05 (strict);
+    # callers can pass p95_rel_tols={"steady_fps": 0.50} and inspect applied_rel_tols.
+    slower_cand = [
+        EMREvalResult(**{**r.to_dict(), "steady_fps": 140.0, "proxy_diagnostic": None})
+        for r in good_cand
+    ]
+    gate_strict = check_pareto_gate(base, slower_cand, min_improvements=1)
+    assert gate_strict.passed is False
+    assert gate_strict.applied_rel_tols["steady_fps"] == pytest.approx(0.05)
+    assert any("steady_fps" in msg for msg in gate_strict.regressions)
+
+    gate_budgeted = check_pareto_gate(
+        base, slower_cand, p95_rel_tols={"steady_fps": 0.50}, min_improvements=1
+    )
+    assert gate_budgeted.passed is True
+    assert gate_budgeted.applied_rel_tols["steady_fps"] == pytest.approx(0.50)

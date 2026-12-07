@@ -185,23 +185,28 @@ def _format_markdown(
     candidate: Sequence[EMREvalResult] | None = None,
     gate: ParetoGateResult | None = None,
 ) -> str:
-    lines: list[str] = [f"# EMR Route Benchmark (`{baseline_label}`", ""]
-    if candidate_label:
-        lines[0] = f"# EMR Route A/B Benchmark (`{baseline_label}` vs `{candidate_label}`)"
-    else:
-        lines[0] = f"# EMR Route Baseline (`{baseline_label}`)"
+    title = (
+        f"# EMR Route A/B Benchmark (`{baseline_label}` vs `{candidate_label}`)"
+        if candidate_label
+        else f"# EMR Route Baseline (`{baseline_label}`)"
+    )
+    lines: list[str] = [title, ""]
 
     def _table(label: str, rows: Sequence[EMREvalResult]) -> None:
         lines.append(f"## Per-Clip Results: `{label}`")
         lines.append("")
         lines.append(
             "| Robot | Clip | Frames | Floor@2mm | FloorMax(mm) | Self@10mm | SelfMax(mm) | "
-            "Foot@2 | Float | Slide(mm) | MPJPE(mm) | gMPJPE(mm) | Jerk | Compile(s) | SteadyFPS |"
+            "Foot@2 | Float | Slide(mm) | MPJPE(mm) | gMPJPE(mm) | gMPJPE-Z(mm) | "
+            "Jerk | Compile(s) | SteadyFPS |"
         )
-        lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        lines.append(
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        )
         for r in rows:
             mp = f"{r.mpjpe_mm:.1f}" if r.mpjpe_mm is not None else "N/A"
             gmp = f"{r.g_mpjpe_mm:.1f}" if r.g_mpjpe_mm is not None else "N/A"
+            gmpz = f"{r.g_mpjpe_z_aligned_mm:.1f}" if r.g_mpjpe_z_aligned_mm is not None else "N/A"
             cs = f"{r.compile_s:.2f}" if r.compile_s is not None else "N/A"
             sfps = f"{r.steady_fps:.1f}" if r.steady_fps is not None else "N/A"
             lines.append(
@@ -209,7 +214,7 @@ def _format_markdown(
                 f"{r.floor_pen_rate_2mm:.3f} | {r.floor_pen_max_mm:.2f} | "
                 f"{r.self_pen_rate_10mm:.3f} | {r.self_pen_max_mm:.2f} | "
                 f"{r.foot_contact_at_2cm:.3f} | {r.float_rate:.3f} | {r.foot_slide_mm:.2f} | "
-                f"{mp} | {gmp} | {r.joint_jerk:.1f} | {cs} | {sfps} |"
+                f"{mp} | {gmp} | {gmpz} | {r.joint_jerk:.1f} | {cs} | {sfps} |"
             )
         lines.append("")
 
@@ -240,6 +245,13 @@ def _format_markdown(
                 lines.append("- **Regressions**: " + "; ".join(gate.regressions))
             if gate.improvements:
                 lines.append("- **Improvements**: " + "; ".join(gate.improvements))
+            if gate.applied_rel_tols:
+                tol_desc = ", ".join(
+                    f"`{m}` rel={gate.applied_rel_tols[m]:.0%}"
+                    f"/abs={gate.applied_abs_tols.get(m, 0.0):g}"
+                    for m in sorted(gate.applied_rel_tols)
+                )
+                lines.append(f"- **Applied p95 tolerances**: {tol_desc}")
             lines.append("")
 
     return "\n".join(lines)
@@ -262,6 +274,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=int,
         default=2,
         help="Evaluate self-collision every N frames (default 2 for fast sweeps).",
+    )
+    parser.add_argument(
+        "--steady-fps-rel-tol",
+        type=float,
+        default=0.50,
+        help="Explicit relative p95 tolerance for steady_fps in check_pareto_gate (default 0.50).",
+    )
+    parser.add_argument(
+        "--fail-on-gate",
+        action="store_true",
+        help="Return non-zero exit code when the Pareto gate fails.",
     )
     parser.add_argument("--out-md", type=Path, default=None, help="Write Markdown report here.")
     parser.add_argument("--out-json", type=Path, default=None, help="Write JSON report here.")
@@ -295,7 +318,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 candidate_rows.append(cand_ev)
 
-    gate = check_pareto_gate(baseline_rows, candidate_rows) if candidate_rows else None
+    gate = (
+        check_pareto_gate(
+            baseline_rows,
+            candidate_rows,
+            p95_rel_tols={"steady_fps": float(args.steady_fps_rel_tol)},
+        )
+        if candidate_rows
+        else None
+    )
     md = _format_markdown(
         args.baseline,
         baseline_rows,
@@ -322,11 +353,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "hard_failures": list(gate.hard_failures),
                 "regressions": list(gate.regressions),
                 "improvements": list(gate.improvements),
+                "applied_rel_tols": dict(gate.applied_rel_tols),
+                "applied_abs_tols": dict(gate.applied_abs_tols),
             }
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(
             json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
         )
+    if args.fail_on_gate and gate is not None and not gate.passed:
+        return 1
     return 0
 
 
