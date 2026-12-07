@@ -318,3 +318,123 @@ def test_coplanar_square_is_bounded_and_max_planes_ceiling_is_enforced() -> None
         reduce_convex_hull_planes(sq, max_planes=64)
     with pytest.raises(ValueError, match="max_planes"):
         decompose_convex_parts(sq, max_planes=64, use_coacd=False, use_cache=False)
+
+
+def test_exact_boundedness_check_rejects_oblique_recession_ray() -> None:
+    """Exact origin-in-hull check rejects unbounded normal sets missed by 26-axis probes."""
+    from hhtools.retarget.frax_backend.convex_parts import _normals_are_bounded
+
+    ray = np.array([-0.4410, -0.8924, -0.0954], dtype=np.float64)
+    ray /= np.linalg.norm(ray)
+    rng = np.random.default_rng(7)
+    ns = rng.normal(size=(16, 3))
+    ns /= np.linalg.norm(ns, axis=1, keepdims=True)
+    # Force every normal to have negative dot product with ``ray`` (unbounded polytope!).
+    ns = np.where((ns @ ray)[:, None] > -0.02, -ns, ns)
+    assert float((ns @ ray).max()) < 0.0
+    assert _normals_are_bounded(ns) is False
+
+    # Regular 6-face axis normals are strictly bounded.
+    box_n = np.vstack([np.eye(3), -np.eye(3)])
+    assert _normals_are_bounded(box_n) is True
+
+
+def test_two_box_partial_coverage_with_80mm_strip_keeps_exposed_face() -> None:
+    """Two boxes leaving an 80 mm gap on a 1 m cube top must NOT suppress the top face."""
+    big = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    big.apply_translation([0.5, 0.5, 0.5])
+    left_box = trimesh.creation.box(extents=(0.46, 1.0, 0.3))
+    left_box.apply_translation([0.23, 0.5, 1.15])
+    right_box = trimesh.creation.box(extents=(0.46, 1.0, 0.3))
+    right_box.apply_translation([0.77, 0.5, 1.15])
+
+    p_big = reduce_convex_hull_planes(np.asarray(big.vertices, dtype=np.float64))
+    p_l = reduce_convex_hull_planes(np.asarray(left_box.vertices, dtype=np.float64))
+    p_r = reduce_convex_hull_planes(np.asarray(right_box.vertices, dtype=np.float64))
+    marked, _ = mark_internal_seam_planes(
+        [p_big, p_l, p_r],
+        [
+            np.asarray(big.vertices, dtype=np.float64),
+            np.asarray(left_box.vertices, dtype=np.float64),
+            np.asarray(right_box.vertices, dtype=np.float64),
+        ],
+    )
+    decomp = ConvexPartDecomposition(
+        parts=marked, source="coacd", max_planes_per_part=32, seam_planes_marked=0
+    )
+    # 1 mm below the 80 mm exposed center strip [0.46, 0.54] returns exact -1 mm and +Z normal.
+    d_exp, n_exp = decomp.signed_distance_and_normal(np.array([[0.50, 0.50, 0.999]]))
+    assert float(d_exp[0]) == pytest.approx(-0.001, abs=1e-6)
+    np.testing.assert_allclose(n_exp[0], [0.0, 0.0, 1.0], atol=1e-6)
+
+    # 1 mm below the covered region (x = 0.20) exits sideways, not up into left_box.
+    d_cov, n_cov = decomp.signed_distance_and_normal(np.array([[0.20, 0.50, 0.999]]))
+    assert float(d_cov[0]) < -0.05
+    assert float(n_cov[0, 2]) < 0.5
+
+    # Flush 0 mm cover (two halves [0, 0.5] and [0.5, 1.0]) IS proven 100% covered.
+    h1 = trimesh.creation.box(extents=(0.5, 1.0, 0.3))
+    h1.apply_translation([0.25, 0.5, 1.15])
+    h2 = trimesh.creation.box(extents=(0.5, 1.0, 0.3))
+    h2.apply_translation([0.75, 0.5, 1.15])
+    p_h1 = reduce_convex_hull_planes(np.asarray(h1.vertices, dtype=np.float64))
+    p_h2 = reduce_convex_hull_planes(np.asarray(h2.vertices, dtype=np.float64))
+    marked_flush, n_flush = mark_internal_seam_planes(
+        [p_big, p_h1, p_h2],
+        [
+            np.asarray(big.vertices, dtype=np.float64),
+            np.asarray(h1.vertices, dtype=np.float64),
+            np.asarray(h2.vertices, dtype=np.float64),
+        ],
+    )
+    top_idx = int(np.argmax(marked_flush[0].normals[:, 2]))
+    assert bool(marked_flush[0].exterior_mask[top_idx]) is False
+    assert n_flush >= 3
+
+
+def test_convex_parts_distance_kernel_bounded_memory_and_numpy_parity() -> None:
+    """Padded 16x32 convex-part batch kernel uses < 20 MB temp memory and matches NumPy."""
+    pytest.importorskip("frax")
+    import jax.numpy as jnp
+
+    from hhtools.retarget.frax_backend.objects import convex_parts_distance_rows
+    from hhtools.retarget.frax_backend.scene_pipeline import _compiled_object_dist_kernel
+
+    big = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    big.apply_translation([0.5, 0.5, 0.5])
+    top = trimesh.creation.box(extents=(0.46, 1.0, 0.3))
+    top.apply_translation([0.23, 0.5, 1.15])
+    p0 = reduce_convex_hull_planes(np.asarray(big.vertices, dtype=np.float64))
+    p1 = reduce_convex_hull_planes(np.asarray(top.vertices, dtype=np.float64))
+    marked, n_s = mark_internal_seam_planes(
+        [p0, p1],
+        [np.asarray(big.vertices, dtype=np.float64), np.asarray(top.vertices, dtype=np.float64)],
+    )
+    decomp = ConvexPartDecomposition(
+        parts=marked, source="coacd", max_planes_per_part=32, seam_planes_marked=n_s
+    )
+    ref_pad = decomp.as_ref(pad_parts=16, pad_planes=32)
+
+    # Exact parity on mixed outside, exposed-inside, and covered-seam-inside points.
+    pts = np.array(
+        [
+            [0.50, 0.50, 0.999],
+            [0.20, 0.50, 0.999],
+            [0.20, 0.50, 1.050],
+            [1.30, 0.50, 0.500],
+            [-0.20, -0.10, 0.40],
+        ],
+        dtype=np.float64,
+    )
+    d_np, _ = decomp.signed_distance_and_normal(pts)
+    d_jx, _ = convex_parts_distance_rows(ref_pad, pts, np.zeros(3), np.eye(3))
+    np.testing.assert_allclose(np.asarray(d_jx), d_np, atol=1e-12)
+
+    # 640 frames x 64 query points x 16x32 padded parts must stay well under 20 MB temp memory.
+    rng = np.random.default_rng(0)
+    pts_640 = jnp.asarray(rng.uniform(-0.2, 1.2, size=(640, 64, 3)), dtype=jnp.float64)
+    pos_640 = jnp.zeros((640, 3), dtype=jnp.float64)
+    rot_640 = jnp.broadcast_to(jnp.eye(3, dtype=jnp.float64), (640, 3, 3))
+    fn = _compiled_object_dist_kernel(ref_pad, pts_640, pos_640, rot_640, kind="parts")
+    mem = fn.memory_analysis()
+    assert mem.temp_size_in_bytes < 20_000_000

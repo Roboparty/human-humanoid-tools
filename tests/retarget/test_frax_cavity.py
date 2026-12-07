@@ -345,3 +345,72 @@ def test_sdf_hand_points_digest_preserves_full_precision() -> None:
     p1 = np.array([[0.010000, 0.0, 0.0]], dtype=np.float64)
     p2 = np.array([[0.010002, 0.0, 0.0]], dtype=np.float64)
     assert _hand_points_digest(p1) != _hand_points_digest(p2)
+
+
+def test_tapered_tilted_open_tube_is_never_filled_while_closed_tapered_cup_fills() -> None:
+    """A 140 mm open tapered tube tilted 15° or 45° stays hollow at default 4 mm pitch."""
+    from scipy.spatial.transform import Rotation
+
+    def _make_tapered_cone(
+        r0_in: float, r1_in: float, height: float, wall: float, tilt_deg: float, closed_bottom: bool
+    ) -> tuple[np.ndarray, np.ndarray]:
+        n_seg = 64
+        ang = np.linspace(0.0, 2.0 * np.pi, n_seg, endpoint=False)
+        ca, sa = np.cos(ang), np.sin(ang)
+
+        def ring(r: float, z: float) -> np.ndarray:
+            return np.column_stack([r * ca, r * sa, np.full(n_seg, z)])
+
+        verts = [
+            ring(r0_in, -0.5 * height),
+            ring(r1_in, 0.5 * height),
+            ring(r0_in + wall, -0.5 * height),
+            ring(r1_in + wall, 0.5 * height),
+        ]
+        faces = []
+        for a0, b0, flip in (
+            (0, n_seg, True),
+            (2 * n_seg, 3 * n_seg, False),
+            (n_seg, 3 * n_seg, True),
+        ):
+            for i in range(n_seg):
+                j = (i + 1) % n_seg
+                if flip:
+                    faces.append((a0 + i, b0 + j, a0 + j))
+                    faces.append((a0 + i, b0 + i, b0 + j))
+                else:
+                    faces.append((a0 + i, a0 + j, b0 + j))
+                    faces.append((a0 + i, b0 + j, b0 + i))
+        if closed_bottom:
+            c_in = 4 * n_seg
+            c_out = c_in + 1
+            verts_arr = np.vstack(
+                [*verts, np.array([[0.0, 0.0, -0.5 * height + wall], [0.0, 0.0, -0.5 * height]])]
+            )
+            for i in range(n_seg):
+                j = (i + 1) % n_seg
+                faces.append((c_in, i, j))
+                faces.append((c_out, 2 * n_seg + j, 2 * n_seg + i))
+        else:
+            verts_arr = np.vstack(verts)
+            for i in range(n_seg):
+                j = (i + 1) % n_seg
+                faces.append((i, j, 2 * n_seg + j))
+                faces.append((i, 2 * n_seg + j, 2 * n_seg + i))
+        R = Rotation.from_euler("x", tilt_deg, degrees=True).as_matrix()
+        return verts_arr @ R.T, np.asarray(faces, dtype=np.int64)
+
+    for tilt_deg in (15.0, 45.0):
+        v_tube, f_tube = _make_tapered_cone(0.014, 0.055, 0.140, 0.004, tilt_deg, False)
+        res_tube = cavity_fill_mesh(v_tube, f_tube, voxel=0.004, use_cache=False)
+        assert res_tube.applied is False
+        assert res_tube.cavity_ratio == 0.0
+        ci, cj, ck = _voxel_at(res_tube, (0.0, 0.0, 0.0))
+        assert not res_tube.filled_solid[ci, cj, ck]
+
+    v_cup, f_cup = _make_tapered_cone(0.014, 0.055, 0.140, 0.004, 15.0, True)
+    res_cup = cavity_fill_mesh(v_cup, f_cup, voxel=0.004, use_cache=False)
+    assert res_cup.applied is True
+    assert res_cup.cavity_ratio >= 1.0
+    ci, cj, ck = _voxel_at(res_cup, (0.0, 0.0, 0.0))
+    assert res_cup.filled_solid[ci, cj, ck]

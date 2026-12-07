@@ -805,15 +805,47 @@ def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
     use_ext = jnp.where(has_ext[:, None], exterior, True)  # (K, P)
     use_ext_n = jnp.broadcast_to(use_ext[None, :, :], r.shape)
     if K > 1:
-        step_out = jnp.maximum(-r, 0.0) + 1e-3  # (S, K, P)
-        x_exit = local[:, None, None, :] + step_out[:, :, :, None] * normals[None, :, :, :]
-        r_other = jnp.einsum("nkpi,mqi->nkpmq", x_exit, normals) - offsets[None, None, None, :, :]
-        max_r_other = jnp.max(r_other, axis=-1)  # (S, K, P, M)
-        other_mask = part_active[None, :] & (~jnp.eye(K, dtype=jnp.bool_))  # (K, M)
-        inside_other = jnp.any((max_r_other < -1e-4) & other_mask[None, :, None, :], axis=-1)
-        exposed = use_ext_n & (~inside_other)
-        has_exposed = jnp.any(exposed, axis=-1, keepdims=True)
-        use_ext_n = jnp.where(has_exposed, exposed, use_ext_n)
+        n_active = jnp.sum(part_active.astype(jnp.int32))
+        any_inside_multi = jnp.any((~outside_part) & part_active[None, :]) & (n_active > 1)
+
+        def _refine_exposed(_):
+            ks = jnp.arange(K, dtype=jnp.int32)
+
+            def _scan_k(_, k):
+                base_k = jnp.broadcast_to(use_ext[k][None, :], (local.shape[0], r.shape[2]))
+                k_needed = part_active[k] & jnp.any(~outside_part[:, k])
+
+                def _check_k(__):
+                    step_k = jnp.maximum(-r[:, k, :], 0.0) + 1e-3  # (S, P)
+                    x_exit_k = (
+                        local[:, None, :] + step_k[:, :, None] * normals[k][None, :, :]
+                    )  # (S, P, 3)
+
+                    def _scan_m(inside_acc, m):
+                        m_needed = part_active[m] & (m != k)
+
+                        def _check_m(___):
+                            # (S, P, P) — avoids 5-D (S, K, P, K, P) temporary explosion
+                            r_km = (
+                                jnp.einsum("npi,qi->npq", x_exit_k, normals[m])
+                                - offsets[m][None, None, :]
+                            )
+                            return inside_acc | (jnp.max(r_km, axis=-1) < -1e-4)
+
+                        return jax.lax.cond(m_needed, _check_m, lambda ___: inside_acc, None), None
+
+                    init_inside = jnp.zeros(step_k.shape, dtype=jnp.bool_)
+                    inside_other_k, _ = jax.lax.scan(_scan_m, init_inside, ks)
+                    exposed_k = base_k & (~inside_other_k)
+                    has_exposed_k = jnp.any(exposed_k, axis=-1, keepdims=True)
+                    return jnp.where(has_exposed_k, exposed_k, base_k)
+
+                return None, jax.lax.cond(k_needed, _check_k, lambda __: base_k, None)
+
+            _, per_k = jax.lax.scan(_scan_k, None, ks)  # (K, S, P)
+            return jnp.swapaxes(per_k, 0, 1)  # (S, K, P)
+
+        use_ext_n = jax.lax.cond(any_inside_multi, _refine_exposed, lambda _: use_ext_n, None)
 
     r_exit = jnp.where(use_ext_n, r, -1e30)
     exit_idx = jnp.argmax(r_exit, axis=-1)  # (S, K)

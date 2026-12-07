@@ -54,7 +54,7 @@ __all__ = [
     "hand_free_solid",
 ]
 
-CAVITY_SCHEMA_VERSION = 2
+CAVITY_SCHEMA_VERSION = 3
 DEFAULT_CAVITY_RATIO_THRESHOLD = 1.0
 DEFAULT_HAND_CLEARANCE_M = 0.02
 DEFAULT_MAX_GRID_DIM = 160
@@ -84,22 +84,111 @@ class CavityFillResult:
     content_hash: str
 
 
+def _through_hole_mask_from_hull(solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
+    """Identify through-hole air regions whose 3-D convex-hull enclosure has >= 2 mouths.
+
+    Unlike axial 6-ray casting alone (which can leave a partial straight-through air
+    chimney alongside a tilted or tapered bore and thus merge both openings into a single
+    mouth around the remaining candidate voxels), the 3-D convex hull of ``solid`` encloses
+    the entire bore cross-section wall-to-wall.  Every connected component of
+    ``convex_hull(solid) \\ solid`` that opens onto ``>= 2`` disjoint exterior air mouths
+    is therefore a topological through-hole / tunnel at any tilt angle or taper ratio.
+    """
+    from scipy.ndimage import binary_dilation, find_objects, label
+    from scipy.spatial import ConvexHull, QhullError
+
+    # Every vertex of ConvexHull(solid) lies at min_z or max_z of its (x, y) column.
+    any_xy = solid.any(axis=2)
+    if int(any_xy.sum()) < 3:
+        return np.zeros_like(solid, dtype=bool)
+    nz = int(solid.shape[2])
+    xs, ys = np.nonzero(any_xy)
+    cols = solid[xs, ys]  # (M, nz)
+    z_min = np.argmax(cols, axis=1)
+    z_max = (nz - 1) - np.argmax(cols[:, ::-1], axis=1)
+    pts_lo = np.column_stack([xs, ys, z_min])
+    pts_hi = np.column_stack([xs, ys, z_max])
+    diff_mask = z_max != z_min
+    extreme_pts = (
+        np.vstack([pts_lo, pts_hi[diff_mask]]).astype(np.float64)
+        if diff_mask.any()
+        else pts_lo.astype(np.float64)
+    )
+    if extreme_pts.shape[0] < 4:
+        return np.zeros_like(solid, dtype=bool)
+    span = extreme_pts.max(axis=0) - extreme_pts.min(axis=0)
+    if float(span.min()) < 1.0:
+        return np.zeros_like(solid, dtype=bool)
+    try:
+        hull = ConvexHull(extreme_pts)
+    except QhullError:
+        return np.zeros_like(solid, dtype=bool)
+
+    lo = extreme_pts.min(axis=0).astype(int)
+    hi = extreme_pts.max(axis=0).astype(int)
+    sub_shape = (hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1)
+    gx, gy, gz = np.mgrid[lo[0] : hi[0] + 1, lo[1] : hi[1] + 1, lo[2] : hi[2] + 1]
+    coords = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()]).astype(np.float64)
+    # Only test air voxels inside the solid AABB with active-index pruning for speed.
+    sub_solid_flat = solid[lo[0] : hi[0] + 1, lo[1] : hi[1] + 1, lo[2] : hi[2] + 1].ravel()
+    active = np.flatnonzero(~sub_solid_flat)
+    eqs = np.asarray(hull.equations, dtype=np.float64)
+    for eq in eqs:
+        if active.size == 0:
+            break
+        keep = (coords[active] @ eq[:3] + eq[3]) <= 1e-6
+        active = active[keep]
+    if active.size == 0:
+        return np.zeros_like(solid, dtype=bool)
+
+    hull_air = np.zeros_like(solid, dtype=bool)
+    sub_air_flat = np.zeros(sub_solid_flat.shape, dtype=bool)
+    sub_air_flat[active] = True
+    hull_air[lo[0] : hi[0] + 1, lo[1] : hi[1] + 1, lo[2] : hi[2] + 1] = sub_air_flat.reshape(
+        sub_shape
+    )
+
+    s6 = np.zeros((3, 3, 3), dtype=bool)
+    s6[1, 1, 1] = True
+    s6[0, 1, 1] = s6[2, 1, 1] = s6[1, 0, 1] = s6[1, 2, 1] = s6[1, 1, 0] = s6[1, 1, 2] = True
+    s26 = np.ones((3, 3, 3), dtype=bool)
+
+    solid_pad = np.pad(solid, 1, mode="constant", constant_values=False)
+    hull_pad = np.pad(hull_air, 1, mode="constant", constant_values=False)
+    ext_air_pad = (~solid_pad) & (~hull_pad)
+    comp_labels, _ = label(hull_pad, structure=s6)
+    through_pad = np.zeros_like(hull_pad, dtype=bool)
+    for cid, slc in enumerate(find_objects(comp_labels), start=1):
+        if slc is None:
+            continue
+        exp = tuple(
+            slice(max(0, s.start - 1), min(comp_labels.shape[ax], s.stop + 1))
+            for ax, s in enumerate(slc)
+        )
+        sub_comp = comp_labels[exp] == cid
+        sub_mouth = binary_dilation(sub_comp, structure=s6) & ext_air_pad[exp]
+        _, n_mouths = label(sub_mouth, structure=s26)
+        if n_mouths >= 2:
+            through_pad[exp] |= sub_comp
+    return through_pad[1:-1, 1:-1, 1:-1]
+
+
 def detect_open_cavity_voxels(raw_solid: NDArray[np.bool_]) -> NDArray[np.bool_]:
     """Detect one-sided open cavity voxels outside ``raw_solid``.
 
     Combines a fast 6-direction axial ray pass-through filter (requiring
-    ``>= 5`` blocked axial rays) with a rotation-invariant topological
-    single-mouth check:
+    ``>= 5`` blocked axial rays) with two rotation-invariant topological
+    single-mouth checks:
 
     * **Open corner / chair-seat preservation**: an open corner has 3 blocked
       rays, and an armchair seat with back + two armrests has at most 4 blocked
       rays, so neither enters the candidate mask.
-    * **Arbitrary-angle handle / ring / through-hole preservation**: each
-      6-connected candidate cavity component must touch at most **one**
-      26-connected exterior mouth opening (``n_mouths <= 1``).  Any open-ended
-      tube, handle loop, or ring hole — even rotated 45° or at an arbitrary
-      3-D Euler orientation — opens onto two disjoint exterior air mouths
-      separated by the solid wall and is therefore rejected.
+    * **Arbitrary-angle / tapered through-hole preservation**: any 6-connected
+      component of ``convex_hull(raw_solid) \\ raw_solid`` touching ``>= 2``
+      disjoint 26-connected exterior air mouths is rejected as a through-hole
+      (catching tilted straight and tapered tubes even when part of the bore
+      passes axial rays).  Each remaining candidate cavity component must also
+      touch at most **one** exterior mouth opening (``n_mouths <= 1``).
     """
     from scipy.ndimage import binary_dilation, find_objects, label
 
@@ -125,6 +214,13 @@ def detect_open_cavity_voxels(raw_solid: NDArray[np.bool_]) -> NDArray[np.bool_]
     cand = (~solid) & (hits >= 5)
     if not cand.any():
         return cand
+
+    # Exclude complete through-hole / tunnel regions identified from the 3-D convex hull.
+    through_holes = _through_hole_mask_from_hull(solid)
+    if through_holes.any():
+        cand = cand & (~through_holes)
+        if not cand.any():
+            return cand
 
     # Topological mouth check: reject any connected cavity component with >= 2
     # disjoint exterior openings (rotated through-holes, tubes, handles).

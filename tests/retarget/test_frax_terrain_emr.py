@@ -27,6 +27,22 @@ def test_sample_sole_edge_points_spacing_and_radius_tangent() -> None:
     assert float(dist_to_center.min()) <= 0.025
 
 
+def test_sample_sole_edge_points_rounded_ellipses_respect_max_spacing() -> None:
+    """Rounded / elliptical soles never exceed max_spacing between consecutive outline samples."""
+    for rx, ry, nv in ((0.10, 0.05, 24), (0.12, 0.05, 64), (0.12, 0.05, 40), (0.12, 0.05, 28)):
+        th = np.linspace(0.0, 2.0 * np.pi, nv, endpoint=False)
+        verts = np.column_stack([rx * np.cos(th), ry * np.sin(th), np.zeros(nv)])
+        pts = sample_sole_edge_points(
+            verts, max_spacing=0.02, radius=0.0, max_points=24, preserve_perimeter=True
+        )
+        on_perim = np.abs((pts[:, 0] / rx) ** 2 + (pts[:, 1] / ry) ** 2 - 1.0) < 0.05
+        perim = pts[on_perim, :2]
+        assert len(perim) >= 16
+        perim = perim[np.argsort(np.arctan2(perim[:, 1], perim[:, 0]))]
+        gaps = np.linalg.norm(np.roll(perim, -1, axis=0) - perim, axis=1)
+        assert float(gaps.max()) <= 0.02 + 1e-9
+
+
 def test_stair_edge_narrow_riser_blocked_by_dense_sole_edge_points(tmp_path: Path) -> None:
     """Plan acceptance test: dense sole-edge samples prevent a step edge from poking mid-sole."""
     pytest.importorskip("frax")

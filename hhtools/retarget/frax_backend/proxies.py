@@ -1678,24 +1678,37 @@ def sample_sole_edge_points(
         perim_list.append(last_pt)
         for i in range(n_poly):
             a = ordered[i]
-            b = ordered[(i + 1) % n_poly]
+            next_idx = (i + 1) % n_poly
+            b = ordered[next_idx]
             edge_len = float(np.linalg.norm(b - a))
-            n_seg = int(math.ceil(edge_len / spacing))
-            if n_seg >= 2:
+            if edge_len > spacing:
                 if float(np.linalg.norm(a - last_pt)) > 1e-6:
                     perim_list.append(a)
                     last_pt = a
+                n_seg = int(math.ceil(edge_len / spacing))
                 for k in range(1, n_seg):
                     t = float(k) / float(n_seg)
                     pt = (1.0 - t) * a + t * b
                     perim_list.append(pt)
                     last_pt = pt
-            next_idx = (i + 1) % n_poly
-            if next_idx != 0:
-                dist_from_last = float(np.linalg.norm(b - last_pt))
-                if dist_from_last >= 0.65 * spacing or next_idx in ext_shifted:
+                if next_idx != 0:
                     perim_list.append(b)
                     last_pt = b
+            else:
+                # Lookahead invariant: keep ``norm(cur_vertex - last_pt) <= spacing``.
+                # If advancing to ``b`` would exceed ``spacing`` from ``last_pt``,
+                # emit ``a`` first so every consecutive pair (including wrap-around)
+                # has Euclidean gap <= ``spacing``.
+                if float(np.linalg.norm(b - last_pt)) > spacing and (
+                    float(np.linalg.norm(a - last_pt)) > 1e-6
+                ):
+                    perim_list.append(a)
+                    last_pt = a
+                if next_idx != 0:
+                    dist_from_last = float(np.linalg.norm(b - last_pt))
+                    if dist_from_last >= 0.7 * spacing or next_idx in ext_shifted:
+                        perim_list.append(b)
+                        last_pt = b
         wrap_len = float(np.linalg.norm(ordered[0] - last_pt))
         if wrap_len > spacing:
             n_wrap = int(math.ceil(wrap_len / spacing))

@@ -58,7 +58,7 @@ __all__ = [
     "reduce_convex_hull_planes",
 ]
 
-CONVEX_PARTS_SCHEMA_VERSION = 2
+CONVEX_PARTS_SCHEMA_VERSION = 3
 DEFAULT_MAX_PARTS = 16
 DEFAULT_MAX_PLANES = 32
 MAX_PLANES_PER_PART = 32
@@ -179,21 +179,6 @@ def _box_part(lo: NDArray[np.float64], hi: NDArray[np.float64]) -> ConvexPart:
     )
 
 
-def _cube_sphere_dirs() -> NDArray[np.float64]:
-    dirs = [
-        (dx, dy, dz)
-        for dx in (-1.0, 0.0, 1.0)
-        for dy in (-1.0, 0.0, 1.0)
-        for dz in (-1.0, 0.0, 1.0)
-        if not (dx == 0.0 and dy == 0.0 and dz == 0.0)
-    ]
-    arr = np.asarray(dirs, dtype=np.float64)
-    return arr / np.linalg.norm(arr, axis=1, keepdims=True)
-
-
-_BOUND_DIRS_26 = _cube_sphere_dirs()
-
-
 def _obb_part(verts: NDArray[np.float64], *, min_half_thickness: float = 1e-3) -> ConvexPart:
     """Tight bounded 6-plane OBB enclosing ``verts`` (handles coplanar / rank-deficient meshes)."""
     center = verts.mean(axis=0)
@@ -236,12 +221,27 @@ def _obb_part(verts: NDArray[np.float64], *, min_half_thickness: float = 1e-3) -
     )
 
 
-def _normals_are_bounded(normals: NDArray[np.float64], min_support: float = 0.1) -> bool:
-    """True iff half-space normals positively span R^3 (so the polytope is bounded)."""
+def _normals_are_bounded(normals: NDArray[np.float64], min_support: float = 0.05) -> bool:
+    """True iff half-space normals positively span R^3 (so the polytope is bounded).
+
+    By Farkas' lemma, ``{x : n_i . x <= d_i}`` has zero recession cone iff the
+    origin lies strictly inside ``conv({n_1, ..., n_m})``.  For unit-normal
+    outward facet equations ``a_f . x + b_f <= 0`` of ``ConvexHull(normals)``,
+    the inscribed sphere radius around the origin is ``r = -max_f b_f``, so
+    every unit direction ``u`` satisfies ``max_i (u . n_i) >= r``.
+    """
+    from scipy.spatial import ConvexHull, QhullError
+
     if normals.shape[0] < 4:
         return False
-    support = np.max(_BOUND_DIRS_26 @ normals.T, axis=1)
-    return bool(float(support.min()) > float(min_support))
+    try:
+        hull = ConvexHull(normals)
+    except QhullError:
+        return False
+    eqs = np.asarray(hull.equations, dtype=np.float64)
+    if eqs.shape[0] < 4:
+        return False
+    return bool(float(-np.max(eqs[:, 3])) > float(min_support))
 
 
 def reduce_convex_hull_planes(
@@ -342,6 +342,87 @@ def reduce_convex_hull_planes(
     )
 
 
+def _tangent_basis(normal: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Deterministic right-handed orthonormal basis ``(e1, e2)`` orthogonal to ``normal``."""
+    axis = np.zeros(3, dtype=np.float64)
+    axis[int(np.argmin(np.abs(normal)))] = 1.0
+    e1 = np.cross(axis, normal)
+    e1 = e1 / max(float(np.linalg.norm(e1)), _TINY)
+    e2 = np.cross(normal, e1)
+    e2 = e2 / max(float(np.linalg.norm(e2)), _TINY)
+    return e1, e2
+
+
+def _poly_area_2d(poly: NDArray[np.float64]) -> float:
+    if poly.shape[0] < 3:
+        return 0.0
+    x, y = poly[:, 0], poly[:, 1]
+    return 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+
+
+def _clip_halfplane_2d(
+    poly: NDArray[np.float64], a: NDArray[np.float64], b: float, *, eps: float = 1e-11
+) -> NDArray[np.float64]:
+    """Clip 2-D convex polygon ``poly`` to the half-plane ``a . xy <= b``."""
+    n = int(poly.shape[0])
+    if n < 3:
+        return np.zeros((0, 2), dtype=np.float64)
+    vals = poly @ a - float(b)
+    if float(vals.max()) <= eps:
+        return poly
+    if float(vals.min()) >= -eps:
+        return np.zeros((0, 2), dtype=np.float64)
+    out: list[NDArray[np.float64]] = []
+    for idx in range(n):
+        p0 = poly[idx]
+        p1 = poly[(idx + 1) % n]
+        v0 = float(vals[idx])
+        v1 = float(vals[(idx + 1) % n])
+        in0 = v0 <= eps
+        in1 = v1 <= eps
+        if in0:
+            out.append(p0)
+        if in0 != in1:
+            denom = v0 - v1
+            if abs(denom) > 1e-15:
+                t = max(0.0, min(1.0, v0 / denom))
+                out.append(p0 + t * (p1 - p0))
+    if len(out) < 3:
+        return np.zeros((0, 2), dtype=np.float64)
+    return np.asarray(out, dtype=np.float64)
+
+
+def _part_face_polygon_2d(
+    part: ConvexPart,
+    face_idx: int,
+    p0: NDArray[np.float64],
+    e1: NDArray[np.float64],
+    e2: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Exact 2-D convex face polygon of plane ``face_idx`` in ``(p0, e1, e2)`` coordinates."""
+    span = float(np.linalg.norm(part.bounds_max - part.bounds_min))
+    half = max(2.0 * span, 1.0)
+    poly = np.array(
+        [[-half, -half], [half, -half], [half, half], [-half, half]], dtype=np.float64
+    )
+    for j in range(part.num_planes):
+        if j == face_idx:
+            continue
+        nj = part.normals[j]
+        dj = float(part.offsets[j])
+        a = np.array([float(nj @ e1), float(nj @ e2)], dtype=np.float64)
+        rhs = dj - float(nj @ p0)
+        an = float(np.linalg.norm(a))
+        if an <= 1e-12:
+            if rhs < -1e-9:
+                return np.zeros((0, 2), dtype=np.float64)
+            continue
+        poly = _clip_halfplane_2d(poly, a / an, (rhs + 1e-9) / an)
+        if poly.shape[0] < 3:
+            return np.zeros((0, 2), dtype=np.float64)
+    return poly
+
+
 def mark_internal_seam_planes(
     parts: Sequence[ConvexPart],
     part_vertices: Sequence[NDArray[np.float64]],
@@ -352,76 +433,107 @@ def mark_internal_seam_planes(
     """Identify fully-covered internal cut-seam planes between adjacent convex parts.
 
     A plane ``(n_i, d_i)`` of part ``k`` is marked non-exterior (internal seam)
-    ONLY when **every** sample point of its face polygon (centroid, every face
-    vertex, and midpoints between each vertex and the face centroid), nudged
-    outward by ``seam_probe_m``, is covered by the union of other parts
-    (``min_{m != k} max_j (n_{m,j} . p - d_{m,j}) <= plane_tol_m``).
+    ONLY when exact 2-D convex polygon subtraction proves that **100%** of its
+    face polygon (nudged outward by ``seam_probe_m``) is covered by the union of
+    other parts (within ``plane_tol_m``).
 
-    Partially-contacted faces (e.g. a small box attached to one strip of a
-    larger box's face) stay marked exterior so exposed portions of the face
-    retain exact outward exit normals; local per-query neighbor checks handle
-    the covered strip cleanly without suppressing the exposed face.
+    Any face with even a narrow exposed strip (e.g. an 80 mm gap between two
+    neighboring boxes) retains non-zero uncovered polygon area and stays marked
+    exterior so exposed portions return exact outward exit normals; local
+    per-query neighbor checks suppress only exit rays that enter a neighbor.
     """
+    _ = part_vertices  # retained in signature for API compatibility; faces come from half-spaces
     n_parts = len(parts)
     if n_parts <= 1:
         return tuple(parts), 0
 
-    face_samples: list[
-        list[tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]]
-    ] = []
-    for part, verts in zip(parts, part_vertices, strict=True):
-        v = np.asarray(verts, dtype=np.float64).reshape(-1, 3)
-        span = float(np.linalg.norm(part.bounds_max - part.bounds_min))
-        tol = max(1e-4, 2e-3 * span)
-        per_face = []
-        proj = v @ part.normals.T  # (V, M)
-        for i in range(part.num_planes):
-            on_face = np.abs(proj[:, i] - part.offsets[i]) <= tol
-            fv = v[on_face] if on_face.any() else v[np.argmax(proj[:, i])][None, :]
-            centroid = fv.mean(axis=0)
-            # Sample face centroid, all face vertices, and centroid-to-vertex midpoints.
-            if fv.shape[0] > 32:
-                # Keep deterministic extremes + uniform subset to bound probe cost.
-                idx_sub = np.linspace(0, fv.shape[0] - 1, 32, dtype=int)
-                fv_s = fv[idx_sub]
-            else:
-                fv_s = fv
-            mids = 0.5 * (fv_s + centroid[None, :])
-            samples = np.vstack([centroid[None, :], fv_s, mids])
-            per_face.append((samples, fv.min(axis=0), fv.max(axis=0)))
-        face_samples.append(per_face)
-
+    _MAX_SPLIT_PIECES = 64
     updated: list[ConvexPart] = []
     total_seams = 0
     for k, part in enumerate(parts):
         ext_mask = np.ones(part.num_planes, dtype=np.bool_)
         for i in range(part.num_planes):
             ni = part.normals[i]
-            samples, f_lo, f_hi = face_samples[k][i]
-            # Slight inward pull toward centroid avoids false misses right on boundary bevels.
-            c = samples[0]
-            shrunk = c[None, :] + 0.96 * (samples - c[None, :])
-            probes = shrunk + float(seam_probe_m) * ni[None, :]
+            di = float(part.offsets[i])
+            p0 = part.centroid + (di - float(ni @ part.centroid)) * ni
+            e1, e2 = _tangent_basis(ni)
+            face_poly = _part_face_polygon_2d(part, i, p0, e1, e2)
+            face_area = _poly_area_2d(face_poly)
+            if face_area <= 1e-10:
+                continue
 
-            # Collect candidate neighboring parts whose AABB touches this face's probes.
-            p_lo = probes.min(axis=0)
-            p_hi = probes.max(axis=0)
-            covered = np.zeros(probes.shape[0], dtype=bool)
+            p_probe = p0 + float(seam_probe_m) * ni
+            verts_3d = (
+                p_probe[None, :]
+                + face_poly[:, 0:1] * e1[None, :]
+                + face_poly[:, 1:2] * e2[None, :]
+            )
+            f_lo = verts_3d.min(axis=0)
+            f_hi = verts_3d.max(axis=0)
+
+            remaining: list[NDArray[np.float64]] = [face_poly]
+            bailed = False
             for m, other in enumerate(parts):
                 if m == k:
                     continue
-                if np.any(p_hi + plane_tol_m < other.bounds_min) or np.any(
-                    p_lo - plane_tol_m > other.bounds_max
+                if np.any(f_hi + plane_tol_m < other.bounds_min) or np.any(
+                    f_lo - plane_tol_m > other.bounds_max
                 ):
                     continue
-                # Probe point is covered by other part m iff max_j(n_{m,j} . p - d_{m,j}) <= tol
-                res_m = np.max(probes @ other.normals.T - other.offsets[None, :], axis=1)
-                covered |= res_m <= float(plane_tol_m)
-                if covered.all():
+                # Project part m's inflated half-spaces onto the probed face plane.
+                halfplanes: list[tuple[NDArray[np.float64], float]] = []
+                empty_slice = False
+                for q in range(other.num_planes):
+                    nmq = other.normals[q]
+                    dmq = float(other.offsets[q]) + float(plane_tol_m)
+                    aq = np.array([float(nmq @ e1), float(nmq @ e2)], dtype=np.float64)
+                    bq = dmq - float(nmq @ p_probe)
+                    an = float(np.linalg.norm(aq))
+                    if an <= 1e-12:
+                        if bq < -1e-12:
+                            empty_slice = True
+                            break
+                        continue
+                    halfplanes.append((aq / an, bq / an))
+                if empty_slice:
+                    continue
+                if not halfplanes:
+                    # Every half-space of part m contains the entire probed plane.
+                    remaining = []
                     break
-            if covered.all():
-                ext_mask[i] = False
-                total_seams += 1
+
+                next_remaining: list[NDArray[np.float64]] = []
+                for piece in remaining:
+                    inter = piece
+                    for aq, bq in halfplanes:
+                        inter = _clip_halfplane_2d(inter, aq, bq)
+                        if inter.shape[0] < 3:
+                            break
+                    if _poly_area_2d(inter) <= 1e-10:
+                        next_remaining.append(piece)
+                        continue
+                    cur = piece
+                    for aq, bq in halfplanes:
+                        outside = _clip_halfplane_2d(cur, -aq, -bq)
+                        if _poly_area_2d(outside) > 1e-10:
+                            next_remaining.append(outside)
+                        cur = _clip_halfplane_2d(cur, aq, bq)
+                        if _poly_area_2d(cur) <= 1e-10:
+                            break
+                    if len(next_remaining) > _MAX_SPLIT_PIECES:
+                        bailed = True
+                        break
+                if bailed:
+                    break
+                remaining = next_remaining
+                if not remaining:
+                    break
+
+            if not bailed:
+                uncovered_area = sum(_poly_area_2d(p) for p in remaining)
+                if uncovered_area <= 1e-6 * face_area:
+                    ext_mask[i] = False
+                    total_seams += 1
         updated.append(
             ConvexPart(
                 normals=part.normals,
@@ -468,19 +580,26 @@ def _eval_parts_distance_numpy(
     has_ext = np.any(exterior, axis=-1)  # (K,)
     use_ext = np.where(has_ext[:, None], exterior, True)  # (K, P)
     use_ext_n = np.broadcast_to(use_ext[None, :, :], r.shape).copy()
-    if K > 1 and np.any((~outside_part) & part_active[None, :]):
-        # Candidate exit points nudged 1 mm past each plane: x_exit = x + (-r + 1e-3) * n
-        step_out = np.maximum(-r, 0.0) + 1e-3  # (N, K, P)
-        x_exit = pts[:, None, None, :] + step_out[:, :, :, None] * normals[None, :, :, :]
-        # Evaluate each candidate exit against every other active part m != k
-        # r_other[n, k, p, m, q] = normals[m, q] . x_exit[n, k, p] - offsets[m, q]
-        r_other = np.einsum("nkpi,mqi->nkpmq", x_exit, normals) - offsets[None, None, None, :, :]
-        max_r_other = np.max(r_other, axis=-1)  # (N, K, P, M)
-        other_mask = part_active[None, :] & (~np.eye(K, dtype=bool))  # (K, M)
-        inside_other = np.any((max_r_other < -1e-4) & other_mask[None, :, None, :], axis=-1)
-        exposed = use_ext_n & (~inside_other)
-        has_exposed = np.any(exposed, axis=-1, keepdims=True)
-        use_ext_n = np.where(has_exposed, exposed, use_ext_n)
+    active_ks = np.flatnonzero(part_active)
+    if active_ks.size > 1:
+        for k in active_ks:
+            in_k = np.flatnonzero(~outside_part[:, k])
+            if in_k.size == 0:
+                continue
+            step_k = np.maximum(-r[in_k, k, :], 0.0) + 1e-3  # (Nk, P)
+            x_exit_k = (
+                pts[in_k, None, :] + step_k[:, :, None] * normals[k][None, :, :]
+            )  # (Nk, P, 3)
+            inside_other_k = np.zeros(step_k.shape, dtype=bool)
+            for m in active_ks:
+                if m == k:
+                    continue
+                # (Nk, P, Q) — avoids 5-D (N, K, P, M, Q) allocation
+                r_km = np.einsum("npi,qi->npq", x_exit_k, normals[m]) - offsets[m][None, None, :]
+                inside_other_k |= np.max(r_km, axis=-1) < -1e-4
+            exposed_k = use_ext_n[in_k, k, :] & (~inside_other_k)
+            has_exposed_k = np.any(exposed_k, axis=-1, keepdims=True)
+            use_ext_n[in_k, k, :] = np.where(has_exposed_k, exposed_k, use_ext_n[in_k, k, :])
 
     r_exit = np.where(use_ext_n, r, -1e30)
     exit_idx = np.argmax(r_exit, axis=-1)  # (N, K)
