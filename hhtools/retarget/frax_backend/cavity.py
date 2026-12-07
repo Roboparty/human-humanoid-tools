@@ -54,7 +54,7 @@ __all__ = [
     "hand_free_solid",
 ]
 
-CAVITY_SCHEMA_VERSION = 5
+CAVITY_SCHEMA_VERSION = 6
 DEFAULT_CAVITY_RATIO_THRESHOLD = 1.0
 DEFAULT_HAND_CLEARANCE_M = 0.02
 DEFAULT_MAX_GRID_DIM = 160
@@ -169,14 +169,73 @@ def _ray_escapes(
     return esc
 
 
+def _dominant_normal_axes_3d(
+    n: NDArray[np.float64], w: NDArray[np.float64], vecs: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """Resolve a 3-fold degenerate covariance frame from observed 3-D face-normal clusters."""
+    flip = (n[:, 2] < -1e-9) | (
+        (np.abs(n[:, 2]) <= 1e-9)
+        & ((n[:, 1] < -1e-9) | ((np.abs(n[:, 1]) <= 1e-9) & (n[:, 0] < 0.0)))
+    )
+    nc = np.where(flip[:, None], -n, n)
+    q_keys = np.rint(nc * 20.0).astype(np.int64)
+    uniq_keys, inv = np.unique(q_keys, axis=0, return_inverse=True)
+    n_bins = int(uniq_keys.shape[0])
+    bin_area = np.bincount(inv, weights=w, minlength=n_bins)
+    bin_vec = np.zeros((n_bins, 3), dtype=np.float64)
+    for ax in range(3):
+        bin_vec[:, ax] = np.bincount(inv, weights=w * nc[:, ax], minlength=n_bins)
+    bin_norm = np.linalg.norm(bin_vec, axis=1, keepdims=True)
+    valid_b = bin_norm[:, 0] > 1e-12
+    if not valid_b.any():
+        return np.ascontiguousarray(vecs.T, dtype=np.float64)
+    bin_dirs = bin_vec[valid_b] / bin_norm[valid_b]
+    bin_w = bin_area[valid_b]
+
+    order = np.argsort(-bin_w)[:64]
+    cand_dirs = bin_dirs[order]
+    align = np.abs(cand_dirs @ bin_dirs.T) >= 0.996
+    scores = align @ bin_w
+    d1 = cand_dirs[int(np.argmax(scores))]
+    dot1 = nc @ d1
+    w1_mask = np.abs(dot1) >= 0.996
+    v1 = np.sum((w[w1_mask] * np.where(dot1[w1_mask] >= 0.0, 1.0, -1.0))[:, None] * nc[w1_mask], 0)
+    a1 = v1 / max(float(np.linalg.norm(v1)), 1e-12)
+
+    orth_cand = np.flatnonzero(np.abs(cand_dirs @ a1) <= 0.15)
+    a2: NDArray[np.float64] | None = None
+    if orth_cand.size > 0:
+        d2 = cand_dirs[int(orth_cand[int(np.argmax(scores[orth_cand]))])]
+        dot2 = nc @ d2
+        w2_mask = np.abs(dot2) >= 0.996
+        v2 = np.sum(
+            (w[w2_mask] * np.where(dot2[w2_mask] >= 0.0, 1.0, -1.0))[:, None] * nc[w2_mask], 0
+        )
+        v2 = v2 - float(np.dot(v2, a1)) * a1
+        n2 = float(np.linalg.norm(v2))
+        if n2 > 1e-9:
+            a2 = v2 / n2
+    if a2 is None:
+        proj = vecs.T - (vecs.T @ a1)[:, None] * a1[None, :]
+        norms = np.linalg.norm(proj, axis=1)
+        a2 = proj[int(np.argmax(norms))]
+        a2 = a2 / max(float(np.linalg.norm(a2)), 1e-12)
+
+    a3 = np.cross(a1, a2)
+    a3 = a3 / max(float(np.linalg.norm(a3)), 1e-12)
+    return np.ascontiguousarray(np.vstack([a1, a2, a3]), dtype=np.float64)
+
+
 def _dominant_surface_normal_frame(
     verts: NDArray[np.float64], faces: NDArray[np.int64]
 ) -> NDArray[np.float64]:
-    """Orthonormal 3x3 row-frame from eigenvectors of area-weighted face normal covariance.
+    """Orthonormal 3x3 row-frame aligned with the mesh's dominant orthogonal face normals.
 
-    Because ``sum(A_f * n_f n_f^T)`` depends solely on triangle orientations (not L-shape
-    vertex positions), it recovers the exact local wall axes of arbitrary 3-D rotated crates,
-    chairs, and symmetric cups/tubes without the 45° diagonal bias of vertex PCA on L-shapes.
+    Starts from the area-weighted face-normal covariance eigenvectors (exact for any
+    asymmetric box/chair/L-shape and for the symmetry axis of curved cups/tubes).
+    Whenever two or all three eigenvalues are nearly equal (e.g., a symmetric square
+    tray or cube where ``eigh`` can pick oblique axes inside a degenerate eigenspace),
+    resolves the ambiguous subspace from clustered observed face-normal directions.
     """
     if faces.size == 0 or verts.size == 0:
         return np.eye(3, dtype=np.float64)
@@ -188,8 +247,44 @@ def _dominant_surface_normal_frame(
     if not ok.any():
         return np.eye(3, dtype=np.float64)
     n = cr[ok] / (2.0 * area[ok, None])
-    cov = (n * area[ok, None]).T @ n
-    _, vecs = np.linalg.eigh(cov)
+    w = area[ok]
+
+    cov = (n * w[:, None]).T @ n
+    evals, vecs = np.linalg.eigh(cov)
+    tr = max(float(evals.sum()), 1e-12)
+    deg_tol = 0.05 * tr
+    deg01 = (evals[1] - evals[0]) <= deg_tol
+    deg12 = (evals[2] - evals[1]) <= deg_tol
+    if deg01 and deg12:
+        return _dominant_normal_axes_3d(n, w, vecs)
+    if deg01 != deg12:
+        a1 = vecs[:, 0] if deg12 else vecs[:, 2]
+        b1, b2 = (vecs[:, 1], vecs[:, 2]) if deg12 else (vecs[:, 0], vecs[:, 1])
+        u, v = n @ b1, n @ b2
+        rad = np.hypot(u, v)
+        use = rad > 0.25
+        if use.any():
+            ang = np.mod(np.arctan2(v[use], u[use]), np.pi)
+            n_ang = 60  # 3-degree bins over [0, pi)
+            bins = np.floor(ang / np.pi * n_ang).astype(np.int64) % n_ang
+            hist = np.bincount(bins, weights=w[use], minlength=n_ang)
+            smooth_h = hist + np.roll(hist, 1) + np.roll(hist, -1)
+            peak_ang = (int(np.argmax(smooth_h)) + 0.5) * (np.pi / n_ang)
+            nu, nv = u[use] / rad[use], v[use] / rad[use]
+            dot_p = nu * np.cos(peak_ang) + nv * np.sin(peak_ang)
+            near = np.abs(dot_p) >= 0.99
+            if near.any():
+                sgn = np.where(dot_p[near] >= 0.0, 1.0, -1.0)
+                mu = float(np.sum(w[use][near] * sgn * nu[near]))
+                mv = float(np.sum(w[use][near] * sgn * nv[near]))
+                mn = float(np.hypot(mu, mv))
+                if mn > 1e-12:
+                    a2 = (mu / mn) * b1 + (mv / mn) * b2
+                    a2 = a2 - float(np.dot(a2, a1)) * a1
+                    a2 = a2 / max(float(np.linalg.norm(a2)), 1e-12)
+                    a3 = np.cross(a1, a2)
+                    a3 = a3 / max(float(np.linalg.norm(a3)), 1e-12)
+                    return np.ascontiguousarray(np.vstack([a1, a2, a3]), dtype=np.float64)
     return np.ascontiguousarray(vecs.T, dtype=np.float64)
 
 

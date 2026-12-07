@@ -528,3 +528,30 @@ def test_u_shaped_tube_with_two_upward_openings_is_never_filled() -> None:
     for probe in ((-bend_r, 0.0, 0.04), (0.0, 0.0, -bend_r), (bend_r, 0.0, 0.04)):
         pi, pj, pk = _voxel_at(res, probe)
         assert not res.filled_solid[pi, pj, pk]
+
+
+def test_symmetric_open_tray_fills_centerline_when_tilted_30_deg() -> None:
+    """A 160x160x84 mm open square tray (equal eigenvalues) fills all center probes at 30°."""
+    from scipy.spatial.transform import Rotation
+
+    s, h, w = 0.160, 0.084, 0.004
+    tmat = trimesh.transformations.translation_matrix
+    tray = trimesh.util.concatenate(
+        [
+            trimesh.creation.box([s, s, w], transform=tmat([0, 0, -h / 2 + w / 2])),
+            trimesh.creation.box([w, s, h], transform=tmat([-s / 2 + w / 2, 0, 0])),
+            trimesh.creation.box([w, s, h], transform=tmat([s / 2 - w / 2, 0, 0])),
+            trimesh.creation.box([s, w, h], transform=tmat([0, -s / 2 + w / 2, 0])),
+            trimesh.creation.box([s, w, h], transform=tmat([0, s / 2 - w / 2, 0])),
+        ]
+    )
+    R30 = Rotation.from_euler("x", 30.0, degrees=True).as_matrix()
+    verts_rot = np.asarray(tray.vertices, dtype=np.float64) @ R30.T
+    res = cavity_fill_mesh(
+        verts_rot, np.asarray(tray.faces, dtype=np.int64), voxel=0.004, use_cache=False
+    )
+    assert res.applied is True
+    for z_loc in (-0.030, -0.015, 0.0, 0.015, 0.030):
+        wp = R30 @ np.array([0.0, 0.0, z_loc])
+        ci, cj, ck = _voxel_at(res, tuple(wp))
+        assert res.filled_solid[ci, cj, ck], f"tray centerline z={z_loc} must stay filled at 30°"

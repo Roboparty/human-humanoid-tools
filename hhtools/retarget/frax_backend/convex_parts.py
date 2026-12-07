@@ -592,17 +592,23 @@ def _eval_parts_distance_numpy(
             in_k = np.flatnonzero(~outside_part[:, k])
             if in_k.size == 0:
                 continue
-            step_k = np.maximum(-r[in_k, k, :], 0.0) + 1e-3  # (Nk, P)
-            x_exit_k = (
-                pts[in_k, None, :] + step_k[:, :, None] * normals[k][None, :, :]
+            step_face_k = np.maximum(-r[in_k, k, :], 0.0)  # (Nk, P)
+            x_face_k = (
+                pts[in_k, None, :] + step_face_k[:, :, None] * normals[k][None, :, :]
             )  # (Nk, P, 3)
-            inside_other_k = np.zeros(step_k.shape, dtype=bool)
+            inside_other_k = np.zeros(step_face_k.shape, dtype=bool)
             for m in active_ks:
                 if m == k:
                     continue
-                # (Nk, P, Q) — avoids 5-D (N, K, P, M, Q) allocation
-                r_km = np.einsum("npi,qi->npq", x_exit_k, normals[m]) - offsets[m][None, None, :]
-                inside_other_k |= np.max(r_km, axis=-1) < -1e-4
+                # Two-plane runtime check (exact face contact AND 1 mm outward coverage) so
+                # narrow real air gaps (e.g. 0.5 mm) between boxes never suppress exposed faces.
+                r_face_km = (
+                    np.einsum("npi,qi->npq", x_face_k, normals[m]) - offsets[m][None, None, :]
+                )
+                r_exit_km = r_face_km + 1e-3 * (normals[k] @ normals[m].T)[None, :, :]
+                inside_other_k |= (np.max(r_face_km, axis=-1) < 1e-4) & (
+                    np.max(r_exit_km, axis=-1) < -1e-4
+                )
             exposed_k = use_ext_n[in_k, k, :] & (~inside_other_k)
             has_exposed_k = np.any(exposed_k, axis=-1, keepdims=True)
             use_ext_n[in_k, k, :] = np.where(has_exposed_k, exposed_k, use_ext_n[in_k, k, :])

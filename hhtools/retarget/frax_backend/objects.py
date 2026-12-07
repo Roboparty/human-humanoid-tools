@@ -816,25 +816,34 @@ def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
                 k_needed = part_active[k] & jnp.any(~outside_part[:, k])
 
                 def _check_k(__):
-                    step_k = jnp.maximum(-r[:, k, :], 0.0) + 1e-3  # (S, P)
-                    x_exit_k = (
-                        local[:, None, :] + step_k[:, :, None] * normals[k][None, :, :]
+                    step_face_k = jnp.maximum(-r[:, k, :], 0.0)  # (S, P)
+                    x_face_k = (
+                        local[:, None, :] + step_face_k[:, :, None] * normals[k][None, :, :]
                     )  # (S, P, 3)
 
                     def _scan_m(inside_acc, m):
                         m_needed = part_active[m] & (m != k)
 
                         def _check_m(___):
-                            # (S, P, P) — avoids 5-D (S, K, P, K, P) temporary explosion
-                            r_km = (
-                                jnp.einsum("npi,qi->npq", x_exit_k, normals[m])
+                            # Two-plane runtime check: require contact at the face plane AND
+                            # strict interior coverage 1 mm outward (avoids jumping 0.5 mm gaps
+                            # while reusing one (S, P, P) einsum + (P, P) normal product).
+                            r_face_km = (
+                                jnp.einsum("npi,qi->npq", x_face_k, normals[m])
                                 - offsets[m][None, None, :]
                             )
-                            return inside_acc | (jnp.max(r_km, axis=-1) < -1e-4)
+                            r_exit_km = (
+                                r_face_km
+                                + 1e-3 * jnp.einsum("pi,qi->pq", normals[k], normals[m])[None, :, :]
+                            )
+                            hit_m = (jnp.max(r_face_km, axis=-1) < 1e-4) & (
+                                jnp.max(r_exit_km, axis=-1) < -1e-4
+                            )
+                            return inside_acc | hit_m
 
                         return jax.lax.cond(m_needed, _check_m, lambda ___: inside_acc, None), None
 
-                    init_inside = jnp.zeros(step_k.shape, dtype=jnp.bool_)
+                    init_inside = jnp.zeros(step_face_k.shape, dtype=jnp.bool_)
                     inside_other_k, _ = jax.lax.scan(_scan_m, init_inside, ks)
                     exposed_k = base_k & (~inside_other_k)
                     has_exposed_k = jnp.any(exposed_k, axis=-1, keepdims=True)
