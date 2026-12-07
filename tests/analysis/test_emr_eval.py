@@ -521,6 +521,77 @@ def test_source_contact_detection_and_pareto_gate():
     assert gate_nan_datum.passed is False
     assert any("g_mpjpe_z_aligned_mm" in msg for msg in gate_nan_datum.hard_failures)
 
+    # Baseline invalid datum fields on sunken clips MUST hard-fail (never skip or substitute raw):
+    # (a) baseline raw g_mpjpe_mm=None with invalid candidate aligned/shift or 500 mm shift;
+    for bad_cand_overrides in (
+        {"g_mpjpe_z_aligned_mm": None},
+        {"g_mpjpe_z_shift_mm": float("nan")},
+        {"g_mpjpe_z_shift_mm": 500.0},
+    ):
+        g_raw_none = check_pareto_gate(
+            [
+                EMREvalResult(
+                    **{**sunken_base[0].to_dict(), "g_mpjpe_mm": None, "proxy_diagnostic": None}
+                )
+            ],
+            [
+                EMREvalResult(
+                    **{**lifted_ok[0].to_dict(), **bad_cand_overrides, "proxy_diagnostic": None}
+                )
+            ],
+            min_improvements=1,
+            allow_underground_baseline_datum=True,
+        )
+        assert g_raw_none.passed is False
+        assert g_raw_none.hard_failures
+
+    # (b) baseline g_mpjpe_z_aligned_mm=None or NaN must hard-fail, never substitute raw g_mpjpe_mm;
+    for bad_base_aligned in (None, float("nan")):
+        g_base_aligned = check_pareto_gate(
+            [
+                EMREvalResult(
+                    **{
+                        **sunken_base[0].to_dict(),
+                        "g_mpjpe_mm": 51.5,
+                        "g_mpjpe_z_aligned_mm": bad_base_aligned,
+                        "proxy_diagnostic": None,
+                    }
+                )
+            ],
+            [lifted_ok[0]],
+            min_improvements=1,
+            allow_underground_baseline_datum=True,
+        )
+        assert g_base_aligned.passed is False
+        assert any("baseline g_mpjpe_z_aligned_mm" in msg for msg in g_base_aligned.hard_failures)
+
+    # (c) baseline floor_pen_max_mm=+inf or NaN must hard-fail, never create an infinite shift cap.
+    for bad_floor_pen in (float("inf"), float("nan")):
+        g_inf_floor = check_pareto_gate(
+            [
+                EMREvalResult(
+                    **{
+                        **sunken_base[0].to_dict(),
+                        "floor_pen_max_mm": bad_floor_pen,
+                        "proxy_diagnostic": None,
+                    }
+                )
+            ],
+            [
+                EMREvalResult(
+                    **{
+                        **lifted_ok[0].to_dict(),
+                        "g_mpjpe_z_shift_mm": 500.0,
+                        "proxy_diagnostic": None,
+                    }
+                )
+            ],
+            min_improvements=1,
+            allow_underground_baseline_datum=True,
+        )
+        assert g_inf_floor.passed is False
+        assert any("baseline floor_pen_max_mm" in msg for msg in g_inf_floor.hard_failures)
+
     # Dropping foot_slide_mm on one clip must NOT earn improvement credit from the remaining clip.
     base_slide_only = [
         EMREvalResult(

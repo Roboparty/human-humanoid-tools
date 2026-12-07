@@ -1610,13 +1610,15 @@ def check_pareto_gate(
         "unexplained_jump_rate",
         "steady_fps",
     )
-    # Missing or non-finite candidate values for any baseline-present gated metric hard-fail
-    # so dropping a failing metric can never turn a gate FAIL into PASS.
+    # Missing or non-finite values on gated metrics must hard-fail so corrupted or dropped
+    # metrics can never silently skip a regression or turn a gate FAIL into PASS.
     for m in gate_metrics:
         for k in matched_keys:
             bv = getattr(base_by_key[k], m)
             cv = getattr(cand_by_key[k], m)
-            if (
+            if bv is not None and not math.isfinite(float(bv)):
+                hard_failures.append(f"{k[0]}:{k[1]} nonfinite baseline {m}")
+            elif (
                 bv is not None
                 and math.isfinite(float(bv))
                 and (cv is None or not math.isfinite(float(cv)))
@@ -1635,12 +1637,24 @@ def check_pareto_gate(
             datum_valid = True
             for k in matched_keys:
                 br, cr = base_by_key[k], cand_by_key[k]
-                if br.g_mpjpe_mm is None or not math.isfinite(float(br.g_mpjpe_mm)):
-                    continue
-                if cr.g_mpjpe_mm is None or not math.isfinite(float(cr.g_mpjpe_mm)):
+                if br.floor_pen_max_mm is None or not math.isfinite(float(br.floor_pen_max_mm)):
+                    hard_failures.append(
+                        f"{k[0]}:{k[1]} missing/nonfinite baseline floor_pen_max_mm "
+                        "required for underground-baseline datum check"
+                    )
                     datum_valid = False
                     continue
-                if br.floor_pen_max_mm > 5.0:
+                base_floor_pen = float(br.floor_pen_max_mm)
+                if base_floor_pen > 5.0:
+                    clip_ok = True
+                    if br.g_mpjpe_z_aligned_mm is None or not math.isfinite(
+                        float(br.g_mpjpe_z_aligned_mm)
+                    ):
+                        hard_failures.append(
+                            f"{k[0]}:{k[1]} missing/nonfinite baseline g_mpjpe_z_aligned_mm "
+                            "required for underground-baseline datum check"
+                        )
+                        clip_ok = False
                     if cr.g_mpjpe_z_aligned_mm is None or not math.isfinite(
                         float(cr.g_mpjpe_z_aligned_mm)
                     ):
@@ -1648,8 +1662,7 @@ def check_pareto_gate(
                             f"{k[0]}:{k[1]} missing/nonfinite candidate g_mpjpe_z_aligned_mm "
                             "required for underground-baseline datum check"
                         )
-                        datum_valid = False
-                        continue
+                        clip_ok = False
                     if cr.g_mpjpe_z_shift_mm is None or not math.isfinite(
                         float(cr.g_mpjpe_z_shift_mm)
                     ):
@@ -1657,31 +1670,36 @@ def check_pareto_gate(
                             f"{k[0]}:{k[1]} missing/nonfinite candidate g_mpjpe_z_shift_mm "
                             "required for underground-baseline datum cap"
                         )
+                        clip_ok = False
+                    else:
+                        max_shift = base_floor_pen + 5.0
+                        dz = float(cr.g_mpjpe_z_shift_mm)
+                        if abs(dz) > max_shift:
+                            hard_failures.append(
+                                f"{k[0]}:{k[1]} vertical datum shift |dZ*|={abs(dz):.1f} mm "
+                                f"exceeds underground baseline cap {max_shift:.1f} mm"
+                            )
+                            clip_ok = False
+                    if not clip_ok:
                         datum_valid = False
                         continue
-                    b_eff = (
-                        float(br.g_mpjpe_z_aligned_mm)
-                        if (
-                            br.g_mpjpe_z_aligned_mm is not None
-                            and math.isfinite(float(br.g_mpjpe_z_aligned_mm))
-                        )
-                        else float(br.g_mpjpe_mm)
-                    )
+                    b_eff = float(br.g_mpjpe_z_aligned_mm)
                     c_eff = float(cr.g_mpjpe_z_aligned_mm)
-                    max_shift = float(br.floor_pen_max_mm) + 5.0
                     dz = float(cr.g_mpjpe_z_shift_mm)
-                    if abs(dz) > max_shift:
-                        hard_failures.append(
-                            f"{k[0]}:{k[1]} vertical datum shift |dZ*|={abs(dz):.1f} mm "
-                            f"exceeds underground baseline cap {max_shift:.1f} mm"
-                        )
                     datum_adjusted_clips.append(
-                        f"{k[0]}:{k[1]} (base_floor_pen={br.floor_pen_max_mm:.1f} mm, "
-                        f"dZ*={dz:+.1f} mm)"
+                        f"{k[0]}:{k[1]} (base_floor_pen={base_floor_pen:.1f} mm, dZ*={dz:+.1f} mm)"
                     )
                     b_vals.append(b_eff)
                     c_vals.append(c_eff)
                 else:
+                    if br.g_mpjpe_mm is None:
+                        continue
+                    if not math.isfinite(float(br.g_mpjpe_mm)):
+                        datum_valid = False
+                        continue
+                    if cr.g_mpjpe_mm is None or not math.isfinite(float(cr.g_mpjpe_mm)):
+                        datum_valid = False
+                        continue
                     b_vals.append(float(br.g_mpjpe_mm))
                     c_vals.append(float(cr.g_mpjpe_mm))
             if b_vals and datum_valid:
@@ -1727,14 +1745,18 @@ def check_pareto_gate(
     )
     improvements: list[str] = []
     for metric, stat, frac in improvement_rules:
-        # Require finite candidate values on every clip where baseline is finite so
-        # dropping a clip's metric can never manufacture improvement credit.
-        complete = all(
+        # Require finite candidate values on every clip where baseline is present, and
+        # refuse improvement credit if any baseline value for this metric is non-finite.
+        has_nonfinite_base = any(
+            getattr(base_by_key[k], metric) is not None
+            and not math.isfinite(float(getattr(base_by_key[k], metric)))
+            for k in matched_keys
+        )
+        complete = (not has_nonfinite_base) and all(
             (getattr(cand_by_key[k], metric) is not None)
             and math.isfinite(float(getattr(cand_by_key[k], metric)))
             for k in matched_keys
-            if (getattr(base_by_key[k], metric) is not None)
-            and math.isfinite(float(getattr(base_by_key[k], metric)))
+            if getattr(base_by_key[k], metric) is not None
         )
         if not complete:
             continue
