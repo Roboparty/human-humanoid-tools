@@ -489,3 +489,34 @@ def test_init_fallback_diagnostics_on_single_frame_clip(tmp_path):
     assert np.all(np.isfinite(np.asarray(q_all)))
     assert int(init_fb) == 1
     assert infos.nonfinite_fallback.shape == (0,)
+
+    # Astra R2 P1-4: finite pelvis initial_q + NaN non-pelvis target on a 1-frame clip
+    # MUST report init_fb == 1 (never silently report init_fb == 0 / init_converged == True)
+    # for BOTH AccelSmoothRetargeter and MultiStepRetargeter!
+    lf_j, _ = model.link_frame("left_foot_link")
+    tfs0 = np.asarray(robot.joint_to_world_transforms(jnp.asarray(q_def)))
+    task_two = FrameTask(
+        robot,
+        [pelvis_j, lf_j],
+        gain_pos=30.0,
+        weight_pos=np.array([5.0, 5.0]),
+        pos_key="pos",
+        rot_key=None,
+    )
+    bad_pos = np.stack([tfs0[pelvis_j, :3, 3], np.array([np.nan, 0.0, 0.0])], axis=0)[None]
+    frames_bad_tgt = {"pos": jnp.asarray(bad_pos), "root_vel_ref": jnp.zeros((1, 3))}
+    for make_ret in (
+        lambda s: make_accel_smooth_retargeter(
+            s, lambda f: f, lambda _f: jnp.asarray(q_def), steps_per_frame=2
+        ),
+        lambda s: make_multi_step_retargeter(
+            s, lambda f: f, lambda _f: jnp.asarray(q_def), steps_per_frame=2
+        ),
+    ):
+        s_bad = make_accel_smooth_solver(robot, [task_two], regularization=0.1, accel_weight=0.1)
+        r_bad = make_ret(s_bad)
+        q_b, _inf_b, _it_b, fb_b, _ov_b = r_bad.retarget_clip_with_diagnostics(
+            frames_bad_tgt, 1.0 / 30.0
+        )
+        assert np.all(np.isfinite(np.asarray(q_b)))
+        assert int(fb_b) == 1

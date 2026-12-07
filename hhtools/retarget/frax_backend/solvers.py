@@ -647,6 +647,84 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             )
             return v_out, ws_out, info
 
+    def _converge_with_diagnostics(
+        solver: Any,
+        state: Any,
+        ref: Any,
+        max_iters: int,
+        dt_max: float,
+        tol: float,
+        overflow_constraints: tuple[Any, ...],
+    ):
+        """Run differential IK convergence while preserving QP fallback & overflow diagnostics."""
+        from frax.ik import solver as _frax_solver
+
+        min_step_ratio = float(getattr(_frax_solver, "MIN_STEP_RATIO", 1e-3))
+        state, ref = jax.lax.stop_gradient((state, ref))
+        robot = solver.robot
+        zero_ws = _zero_warm_start(solver)
+        ov0 = _count_pose_overflow(robot, overflow_constraints, state.q)
+        v0, ws0, info0 = solver.solve(state.q, ref, state.qp_warm_start)
+        fb0 = getattr(info0, "nonfinite_fallback", jnp.asarray(0, dtype=jnp.int32))
+        step0_ok = (
+            (fb0 == 0) & jnp.all(jnp.isfinite(v0)) & _ws_is_finite(ws0) & jnp.isfinite(info0.cost)
+        )
+        dt_min = min_step_ratio * float(dt_max)
+
+        def cond(carry):
+            *_, i, done, any_fb, _max_ov = carry
+            return (~done) & (~any_fb) & (i < max_iters)
+
+        def body(carry):
+            q, v, qp_warm_start, cost, dt, i, _, any_fb, max_ov = carry
+            q_new = robot.integrate(q, v, dt)
+            ov_new = _count_pose_overflow(robot, overflow_constraints, q_new)
+            v_new, qp_warm_start_new, info = solver.solve(q_new, ref, qp_warm_start)
+            fb_new = getattr(info, "nonfinite_fallback", jnp.asarray(0, dtype=jnp.int32))
+            step_ok = (
+                (fb_new == 0)
+                & jnp.all(jnp.isfinite(q_new))
+                & jnp.all(jnp.isfinite(v_new))
+                & _ws_is_finite(qp_warm_start_new)
+                & jnp.isfinite(info.cost)
+            )
+            accept = step_ok & (info.cost < cost)
+            q, v, qp_warm_start, cost = jax.tree.map(
+                lambda new, old: jnp.where(accept, new, old),
+                (q_new, v_new, qp_warm_start_new, info.cost),
+                (q, v, qp_warm_start, cost),
+            )
+            dt = jnp.where(accept, jnp.minimum(2.0 * dt, dt_max), 0.5 * dt)
+            done = (accept & (jnp.max(jnp.abs(v)) <= tol)) | (dt < dt_min) | (~step_ok)
+            return (
+                q,
+                v,
+                qp_warm_start,
+                cost,
+                dt,
+                i + 1,
+                done,
+                any_fb | (~step_ok),
+                jnp.maximum(max_ov, ov_new),
+            )
+
+        carry0 = (
+            state.q,
+            jnp.where(step0_ok, v0, jnp.zeros_like(v0)),
+            jax.tree.map(lambda a, z: jnp.where(step0_ok, a, z), ws0, zero_ws),
+            jnp.where(step0_ok, info0.cost, jnp.asarray(jnp.inf, dtype=state.q.dtype)),
+            jnp.asarray(dt_max, dtype=state.q.dtype),
+            jnp.asarray(0, dtype=jnp.int32),
+            (~step0_ok) | (jnp.max(jnp.abs(v0)) <= tol),
+            ~step0_ok,
+            ov0,
+        )
+        q, _, qp_warm_start, _, _, iters, _, any_fb, max_ov = jax.lax.while_loop(cond, body, carry0)
+        conv_ok = (~any_fb) & jnp.all(jnp.isfinite(q)) & _ws_is_finite(qp_warm_start)
+        q_out = jnp.where(conv_ok, q, state.q)
+        ws_out = jax.tree.map(lambda a, z: jnp.where(conv_ok, a, z), qp_warm_start, zero_ws)
+        return type(state)(q=q_out, qp_warm_start=ws_out), iters, conv_ok, max_ov
+
     @jax.tree_util.register_static
     class MultiStepRetargeter(Retargeter):
         """Semantic B multi-substep retargeter (``K`` re-linearized steps per frame).
@@ -697,26 +775,21 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 q_gik = self.global_ik_init.solve(q_safe, ref, key).q
                 gik_ok = jnp.all(jnp.isfinite(q_gik))
                 q_safe = jnp.where(gik_ok, q_gik, q_safe)
-            state, iters = self.solver.converge(
+            state, iters, conv_ok, init_ov = _converge_with_diagnostics(
+                self.solver,
                 self.solver.init(q_safe),
                 ref,
                 self.converge_max_iters,
                 self.converge_dt,
                 self.converge_tol,
-            )
-            conv_ok = jnp.all(jnp.isfinite(state.q)) & _ws_is_finite(state.qp_warm_start)
-            q_out = jnp.where(conv_ok, state.q, q_safe)
-            ws_out = jax.tree.map(
-                lambda a, z: jnp.where(conv_ok, a, z),
-                state.qp_warm_start,
-                _zero_warm_start(self.solver),
+                self._overflow_constraints,
             )
             init_ok = guess_ok & gik_ok & conv_ok
             init_fb = jnp.where(
                 init_ok, jnp.asarray(0, dtype=jnp.int32), jnp.asarray(1, dtype=jnp.int32)
             )
-            init_ov = _count_pose_overflow(self.solver.robot, self._overflow_constraints, q_out)
-            return type(state)(q=q_out, qp_warm_start=ws_out), iters, init_fb, init_ov
+            end_ov = _count_pose_overflow(self.solver.robot, self._overflow_constraints, state.q)
+            return state, iters, init_fb, jnp.maximum(init_ov, end_ov)
 
         def init(self, frame: Any):
             state, iters, _init_fb, _init_ov = self._init_with_diagnostics(frame)
@@ -803,11 +876,14 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
         through ``lax.scan`` (fully compatible with ``frax.ik.OfflineRetargeter``'s
         ``device_vmap``):
 
-        * Substep ``k = 0`` tracks ``ref["root_vel_ref"]`` (or ``v_prev[0, :3]``) on
-          floating-base translation; substeps ``k >= 1`` track ``0`` (pure correction,
-          Invariant 3).
+        * Floating-base translation tracks residual velocity ``(root_vel_ref - v_sum[:3])``
+          (or ``v_prev[:3] - v_sum[:3]``) across substeps ``k = 0..K-1``, where
+          ``v_sum`` is the cumulative velocity applied in earlier substeps of the
+          current frame so total frame velocity ``sum_k v_k`` matches the reference
+          independently of ``K``.
         * Actuated DOFs receive local acceleration damping
-          ``accel_weight + sca_smooth_weight * act`` against ``v_prev[k]``, where
+          ``accel_weight + sca_smooth_weight * act`` against residual previous-frame
+          net velocity ``v_prev[nv_f:] - v_sum[nv_f:]`` (shape ``(nv,)``), where
           ``act`` decays as ``sca_decay ** (30 * dt)`` (exact ``0.85`` at 30 Hz,
           time-invariant across 30 / 60 / 120 Hz) and triggers strictly on the
           kinematic chain ``velocity_mask[ja] ^ velocity_mask[jb]`` of active
@@ -888,29 +964,26 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 q_gik = self.global_ik_init.solve(q_safe, ref, key).q
                 gik_ok = jnp.all(jnp.isfinite(q_gik))
                 q_safe = jnp.where(gik_ok, q_gik, q_safe)
-            base_state, iters = self.solver.converge(
+            base_state, iters, conv_ok, init_ov = _converge_with_diagnostics(
+                self.solver,
                 self.solver.init(q_safe),
                 ref,
                 self.converge_max_iters,
                 self.converge_dt,
                 self.converge_tol,
-            )
-            conv_ok = jnp.all(jnp.isfinite(base_state.q)) & _ws_is_finite(base_state.qp_warm_start)
-            q_out = jnp.where(conv_ok, base_state.q, q_safe)
-            ws_out = jax.tree.map(
-                lambda a, z: jnp.where(conv_ok, a, z),
-                base_state.qp_warm_start,
-                _zero_warm_start(self.solver),
+                self._overflow_constraints,
             )
             init_ok = guess_ok & gik_ok & conv_ok
             init_fb = jnp.where(
                 init_ok, jnp.asarray(0, dtype=jnp.int32), jnp.asarray(1, dtype=jnp.int32)
             )
-            init_ov = _count_pose_overflow(robot, self._overflow_constraints, q_out)
+            end_ov = _count_pose_overflow(robot, self._overflow_constraints, base_state.q)
             v_prev = jnp.zeros((robot.nv,), dtype=jnp.float64)
             act = jnp.zeros((robot.nv,), dtype=jnp.float64)
-            state0 = SmoothState(q=q_out, qp_warm_start=ws_out, v_prev=v_prev, act=act)
-            return state0, iters, init_fb, init_ov
+            state0 = SmoothState(
+                q=base_state.q, qp_warm_start=base_state.qp_warm_start, v_prev=v_prev, act=act
+            )
+            return state0, iters, init_fb, jnp.maximum(init_ov, end_ov)
 
         def init(self, frame: Any) -> tuple[SmoothState, Any]:
             state0, iters, _init_fb, _init_ov = self._init_with_diagnostics(frame)

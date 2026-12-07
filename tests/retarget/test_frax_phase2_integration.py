@@ -371,6 +371,22 @@ def test_phase2_flight_preservation_and_single_vs_batch_fallback_parity(tmp_path
     unique_poses = np.unique(np.round(res_nan_ank.joint_q, 4), axis=0)
     assert len(unique_poses) >= motion_walk.num_frames - 2
 
+    # 1d. 1-frame clip with finite pelvis + NaN non-pelvis target reports init failure.
+    one_pos = motion_walk.positions[:1].copy()
+    one_pos[0, 5, 0] = np.nan  # LeftHand X is NaN while pelvis & rest stay finite
+    motion_one_bad = Motion(
+        name="one_frame_bad_hand",
+        hierarchy=motion_walk.hierarchy,
+        positions=one_pos,
+        quaternions=motion_walk.quaternions[:1].copy(),
+        framerate=30.0,
+    )
+    res_one_bad = pipe.run(motion_one_bad)
+    assert np.all(np.isfinite(res_one_bad.joint_q))
+    assert res_one_bad.meta["frax"]["init_fallback"] == 1
+    assert res_one_bad.meta["frax"]["init_converged"] is False
+    assert res_one_bad.meta["frax"]["nonfinite_fallback_frames"] >= 1
+
     # 2. Single-clip vs run_batch NaN fallback diagnostic parity (Astra P1-7).
     poison_pos = motion_walk.positions.copy()
     poison_pos[6, 0, :] = np.nan

@@ -2048,7 +2048,8 @@ class FraxPipeline(IKPipelineBase):
             "solver_frames": n,
             "padded_frames": int(padded["pos"].shape[0]),
             "init_iterations": init_iters,
-            "init_converged": init_iters < int(self.frax_config.converge_max_iters),
+            "init_converged": (init_fb_int == 0)
+            and (init_iters < int(self.frax_config.converge_max_iters)),
             "init_fallback": init_fb_int,
             "qp_converged_ratio": float(converged.mean()) if converged.size else 1.0,
             "qp_max_iterations": int(np.asarray(infos.qp_iters)[:real_steps].max(initial=0)),
@@ -2179,8 +2180,8 @@ class FraxPipeline(IKPipelineBase):
                 if diag is not None:
                     batch_stats["padded_frames"] = diag["padded_frames"]
                     batch_stats["init_iterations"] = diag["init_iterations"]
-                    batch_stats["init_converged"] = int(diag["init_iterations"]) < int(
-                        self.frax_config.converge_max_iters
+                    batch_stats["init_converged"] = (int(diag["init_fallback"]) == 0) and (
+                        int(diag["init_iterations"]) < int(self.frax_config.converge_max_iters)
                     )
                     batch_stats["init_fallback"] = diag["init_fallback"]
                     batch_stats["qp_converged_ratio"] = diag["qp_converged_ratio"]
