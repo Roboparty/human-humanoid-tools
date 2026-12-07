@@ -174,15 +174,15 @@ def resolve_emr_qp_weights(
         else float(damping_unit) / (safe_gain * safe_gain)
     )
     pen = float(abs_penalty) if abs_penalty is not None else float(base_penalty) * ratio2
-    no_slip = float(abs_no_slip) if abs_no_slip is not None else float(rel_no_slip) * s_w
-    plant = float(abs_plant) if abs_plant is not None else float(rel_plant) * s_w
+    no_slip = float(abs_no_slip) if abs_no_slip is not None else float(rel_no_slip) * ratio
+    plant = float(abs_plant) if abs_plant is not None else float(rel_plant) * ratio
     root_sm = (
         float(abs_root_smooth)
         if abs_root_smooth is not None
-        else float(rel_root_smooth) * (s_w * s_w)
+        else float(rel_root_smooth) * ratio2
     )
     sca_sm = (
-        float(abs_sca_smooth) if abs_sca_smooth is not None else float(rel_sca_smooth) * (s_w * s_w)
+        float(abs_sca_smooth) if abs_sca_smooth is not None else float(rel_sca_smooth) * ratio2
     )
 
     for name, val in (
@@ -284,22 +284,39 @@ def _get_capped_constraint_cls() -> Any:
             self.inner = wrapped
             self.robot = wrapped.robot
             self.num_rows = wrapped.num_rows
-            self.penalty = wrapped.penalty
             self.fixed_dt = fixed_dt
             self.cap_eta = cap_eta
             raw_gain = float(getattr(wrapped, "gain", 1.0))
             self.inner_gain = max(raw_gain, 1e-12)
+            # Informational effective static gain; frax.ik.DiffIKSolver calls rows() directly
+            # and never multiplies by .gain, so scaling happens in exactly one place (rows()).
             self.gain = (
                 min(self.inner_gain, cap_eta / fixed_dt)
                 if fixed_dt is not None
                 else self.inner_gain
             )
 
+        @property
+        def penalty(self) -> Any:
+            return self.inner.penalty
+
+        def __getattr__(self, name: str) -> Any:
+            if name.startswith("__") and name.endswith("__"):
+                raise AttributeError(name)
+            return getattr(self.inner, name)
+
         def rows(self, q: Any, ref: Any):
             g, h = self.inner.rows(q, ref)
             step_dt = None
-            if isinstance(ref, dict) and "dt" in ref:
-                step_dt = ref["dt"]
+            has_ref_dt = isinstance(ref, dict) and "dt" in ref
+            if has_ref_dt and self.fixed_dt is not None:
+                # Tighter cap wins: larger dt -> smaller cap_eta / dt.
+                step_dt = jnp.maximum(
+                    jnp.asarray(ref["dt"], dtype=h.dtype),
+                    jnp.asarray(self.fixed_dt, dtype=h.dtype),
+                )
+            elif has_ref_dt:
+                step_dt = jnp.asarray(ref["dt"], dtype=h.dtype)
             elif self.fixed_dt is not None:
                 step_dt = jnp.asarray(self.fixed_dt, dtype=h.dtype)
             if step_dt is None:

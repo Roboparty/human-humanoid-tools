@@ -200,6 +200,8 @@ def test_invariant3_semantic_b_and_capped_gain_constraint(frax_two_link):
     assert lim2.cbf_gain_cap * lim2.dt == pytest.approx(0.8)
 
     # _CappedGainConstraint caps an excessive gain (120 1/s at dt=1/30 s) down to 0.8 / dt = 24 1/s.
+    from frax.ik import DiffIKSolver
+
     robot = frax_two_link
     raw = JointLimits(robot, gain=120.0)
     capped = make_capped_gain_constraint(raw, dt=1.0 / 30.0, max_gain_dt=0.8)
@@ -207,7 +209,54 @@ def test_invariant3_semantic_b_and_capped_gain_constraint(frax_two_link):
     _, h_raw = raw.rows(q, {})
     _, h_cap = capped.rows(q, {})
     np.testing.assert_allclose(np.asarray(h_cap), np.asarray(h_raw) * (24.0 / 120.0), rtol=1e-12)
+    assert capped.gain == pytest.approx(24.0)
 
-    # Dynamic ref["dt"] overrides static dt cleanly for variable-rate streaming.
-    _, h_dyn = capped.rows(q, {"dt": jnp.asarray(1.0 / 60.0, dtype=jnp.float64)})
+    # Verify inside DiffIKSolver._qp that no double-capping occurs (RHS == min(g, eta/dt) * h_raw).
+    from frax.ik import FrameTask
+
+    dummy_task = FrameTask(
+        robot, [robot.nv_floating - 1], gain_pos=1.0, gain_rot=1.0, weight_pos=1.0, weight_rot=1.0
+    )
+    dummy_ref = {
+        "frame_pos": jnp.zeros((1, 3), dtype=jnp.float64),
+        "frame_rmat": jnp.eye(3, dtype=jnp.float64)[None, :, :],
+    }
+    solver_raw = DiffIKSolver(robot, tasks=[dummy_task], constraints=[raw])
+    solver_cap = DiffIKSolver(robot, tasks=[dummy_task], constraints=[capped])
+    qp_raw = solver_raw._qp(q, dummy_ref)
+    qp_cap = solver_cap._qp(q, dummy_ref)
+    np.testing.assert_allclose(
+        np.asarray(qp_cap[3]), np.asarray(qp_raw[3]) * (24.0 / 120.0), rtol=1e-12
+    )
+
+    # Tighter cap wins when both fixed dt (1/30) and ref["dt"] are present:
+    # - ref["dt"] = 1/60 (cap 48) is looser than static 1/30 (cap 24) -> keeps 24.
+    # - ref["dt"] = 1/15 (cap 12) is tighter than static 1/30 (cap 24) -> tightens to 12.
+    _, h_looser = capped.rows(q, {"dt": jnp.asarray(1.0 / 60.0, dtype=jnp.float64)})
+    np.testing.assert_allclose(np.asarray(h_looser), np.asarray(h_raw) * (24.0 / 120.0), rtol=1e-12)
+    _, h_tighter = capped.rows(q, {"dt": jnp.asarray(1.0 / 15.0, dtype=jnp.float64)})
+    np.testing.assert_allclose(
+        np.asarray(h_tighter), np.asarray(h_raw) * (12.0 / 120.0), rtol=1e-12
+    )
+
+    # Dynamic-only wrapper (dt=None) uses ref["dt"] directly.
+    capped_dyn = make_capped_gain_constraint(raw, dt=None, max_gain_dt=0.8)
+    _, h_dyn = capped_dyn.rows(q, {"dt": jnp.asarray(1.0 / 60.0, dtype=jnp.float64)})
     np.testing.assert_allclose(np.asarray(h_dyn), np.asarray(h_raw) * (48.0 / 120.0), rtol=1e-12)
+
+    # Consistent ratio scaling across all parameters when reference_scale != 1.0.
+    w_ref = resolve_emr_qp_weights(
+        [4.0, 4.0],
+        gain=30.0,
+        reference_scale=4.0,
+        rel_regularization=0.1,
+        rel_no_slip=2.0,
+        rel_plant=3.0,
+        rel_root_smooth=0.5,
+        rel_sca_smooth=0.25,
+    )
+    assert w_ref.regularization == pytest.approx(0.1)
+    assert w_ref.no_slip_weight == pytest.approx(2.0)
+    assert w_ref.plant_weight == pytest.approx(3.0)
+    assert w_ref.root_smooth_weight == pytest.approx(0.5)
+    assert w_ref.sca_smooth_weight == pytest.approx(0.25)

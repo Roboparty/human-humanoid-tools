@@ -345,6 +345,35 @@ def test_overflow_counts_and_coincident_capsule_rows_finite(tmp_path: Path):
     assert np.all(np.isfinite(np.asarray(h)))
     assert float(h[0]) == pytest.approx(-1.0, abs=1e-9)  # gain=10 * (0 - 0.10)
 
+    # LinkPointFloorConstraint with mixed point counts (1 pt on left_arm, 6 pts on right_arm)
+    # preserves rows_per_link=3 instead of shrinking to 1 and keeps padded slots finite.
+    from hhtools.retarget.frax_backend.constraints import LinkPointFloorConstraint
+
+    lp_mixed = LinkPointFloorConstraint(
+        robot,
+        joint_idx=[j_left, j_right],
+        points=[
+            np.array([[0.0, 0.0, -0.02]], dtype=np.float64),
+            np.array(
+                [
+                    [0.0, 0.0, -0.05],
+                    [0.01, 0.0, -0.04],
+                    [-0.01, 0.0, -0.03],
+                    [0.0, 0.01, -0.02],
+                    [0.0, -0.01, -0.01],
+                    [0.0, 0.0, 0.0],
+                ],
+                dtype=np.float64,
+            ),
+        ],
+        rows_per_link=3,
+        gain=10.0,
+    )
+    assert lp_mixed.num_rows == 6  # 2 links * 3 rows_per_link
+    Gm, hm = lp_mixed.rows(q0, {})
+    assert np.all(np.isfinite(np.asarray(Gm)))
+    assert np.all(np.isfinite(np.asarray(hm)))
+
 
 def test_program_cache_lru_linux_budget_and_block_programs(monkeypatch: pytest.MonkeyPatch):
     # 1. macOS/Windows fallback (map_count -> None): evicts down to max_droppable.
@@ -381,6 +410,13 @@ def test_program_cache_lru_linux_budget_and_block_programs(monkeypatch: pytest.M
     assert "p0" not in cache_linux and "p1" not in cache_linux
     assert len(cache_linux) == 4
     assert cleared["n"] == 2
+
+    # 2b. setdefault / update / pop / popitem work cleanly under RLock without deadlocking.
+    assert cache_linux.setdefault("only", -1) == 99
+    assert cache_linux.setdefault("new_k", 123) == 123
+    cache_linux.update({"u1": 1, "u2": 2})
+    assert cache_linux.pop("u1") == 1
+    assert "u2" in cache_linux and "new_k" in cache_linux
 
     # 3. RowProgram / MapProgram / ScanProgram match exact reference on non-multiple length.
     from hhtools.retarget.frax_backend._jax_env import import_frax
