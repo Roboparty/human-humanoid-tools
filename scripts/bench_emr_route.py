@@ -507,52 +507,106 @@ def _run_one(
     return ev, result.ik_targets, cfg_dict, scene_cfg_dict, scene_tel
 
 
+def _has_matching_object_mesh(csv_path: Path) -> bool:
+    """Return True only when a sibling ``.obj`` matches ``csv_path``'s object name."""
+    from hhtools.io.r2r_scene import _object_display_name_from_stem
+
+    folder = csv_path.parent
+    stem = csv_path.stem
+    display = _object_display_name_from_stem(
+        stem[len("track_") :] if stem.lower().startswith("track_") else stem
+    )
+    preferred = (
+        folder / f"{display}.obj",
+        folder / f"{display}_cleaned_simplified.obj",
+        folder / f"{stem}.obj",
+    )
+    if any(p.is_file() for p in preferred):
+        return True
+    if any(p.is_file() for p in folder.glob("*_cleaned_simplified.obj")):
+        return True
+    display_l = display.lower()
+    if not display_l:
+        return False
+    for p in folder.glob("*.obj"):
+        if not p.is_file() or "_terrain" in p.name.lower():
+            continue
+        stem_l = p.stem.lower()
+        if display_l in stem_l or stem_l in display_l:
+            return True
+    return False
+
+
 def _is_object_track_csv(path: Path) -> bool:
     """Return True when ``path`` looks like an exported object track CSV, not a robot CSV."""
+    import csv
     import re
 
-    from hhtools.io.r2r_scene import _looks_like_object_header, resolve_object_mesh_path
+    from hhtools.io.r2r_scene import _looks_like_object_header
 
     indexed_sidecar = bool(re.match(r"^(?:track_)?object_\d+_", path.stem, re.IGNORECASE))
-    matched = False
+    numeric_rows: list[list[float]] = []
+    header_verdict: bool | None = None
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                stripped = line.strip()
-                if not stripped:
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            for raw in csv.reader(fh):
+                if not raw or all(not c.strip() for c in raw):
                     continue
-                if stripped.startswith("#"):
-                    body = stripped.lstrip("#").strip()
+                first = raw[0].strip()
+                if first.startswith("#"):
+                    body = first.lstrip("#").strip()
                     key = body.split(":", 1)[0].split("=", 1)[0].strip().lower()
                     if key in ("object", "object_poses_source", "mesh_filename"):
-                        matched = True
+                        header_verdict = True
                         break
                     continue
-                cols = [c.strip().lower() for c in stripped.split(",")]
-                if any(c.startswith(("root_", "dof_")) for c in cols):
-                    matched = False
-                elif _looks_like_object_header(cols) or cols[:4] == [
-                    "t",
-                    "pos_x",
-                    "pos_y",
-                    "pos_z",
-                ]:
-                    matched = True
-                elif len(cols) in (8, 11):
-                    try:
-                        vals = [float(c) for c in cols]
-                    except ValueError:
-                        vals = []
-                    if vals:
-                        if indexed_sidecar or resolve_object_mesh_path(path) is not None:
-                            matched = True
-                        elif len(vals) == 8:
-                            qnorm = math.sqrt(sum(v * v for v in vals[4:8]))
-                            matched = 0.9 <= qnorm <= 1.1
-                break
+                cols = [c.strip().lower() for c in raw]
+                if not numeric_rows:
+                    if any(c.startswith(("root_", "dof_")) for c in cols):
+                        header_verdict = False
+                        break
+                    if _looks_like_object_header(cols) or cols[:4] == [
+                        "t",
+                        "pos_x",
+                        "pos_y",
+                        "pos_z",
+                    ]:
+                        header_verdict = True
+                        break
+                if len(cols) not in (8, 11):
+                    header_verdict = False
+                    break
+                try:
+                    vals = [float(c) for c in cols]
+                except ValueError:
+                    header_verdict = False
+                    break
+                if not all(math.isfinite(v) for v in vals):
+                    header_verdict = False
+                    break
+                numeric_rows.append(vals)
+                if len(numeric_rows) >= 3:
+                    break
     except OSError:
         return False
-    return matched
+
+    if header_verdict is not None:
+        return header_verdict
+    if not numeric_rows or any(len(r) != len(numeric_rows[0]) for r in numeric_rows):
+        return False
+    width = len(numeric_rows[0])
+    if indexed_sidecar or _has_matching_object_mesh(path):
+        return True
+    qnorm = math.sqrt(sum(v * v for v in numeric_rows[0][4:8]))
+    if not (0.9 <= qnorm <= 1.1):
+        return False
+    ext0 = numeric_rows[0][8:11]
+    return width == 8 or (
+        all(e > 0.0 for e in ext0)
+        and all(
+            all(abs(r[8 + j] - ext0[j]) <= 1e-5 for j in range(3)) for r in numeric_rows[1:]
+        )
+    )
 
 
 def _csv_has_scene_sidecars(csv_path: Path) -> bool:

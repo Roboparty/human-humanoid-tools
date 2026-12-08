@@ -70,16 +70,19 @@ def _fk_link_distance(
     *,
     joint_q: dict[str, float] | None,
 ) -> float | None:
+    from hhtools.robot.foot_geometry import model_pose_lock, snapshot_configuration
+
     q = dict(joint_q) if joint_q is not None else model.zero_configuration()
-    saved = model.zero_configuration()
-    try:
-        model.apply_configuration(q)
-        t_sh = np.asarray(model.urdf.get_transform(shoulder_link), dtype=np.float64)
-        t_wr = np.asarray(model.urdf.get_transform(wrist_link), dtype=np.float64)
-    except Exception:
-        return None
-    finally:
-        model.apply_configuration(saved)
+    with model_pose_lock(model):
+        saved = snapshot_configuration(model)
+        try:
+            model.apply_configuration(q)
+            t_sh = np.asarray(model.urdf.get_transform(shoulder_link), dtype=np.float64)
+            t_wr = np.asarray(model.urdf.get_transform(wrist_link), dtype=np.float64)
+        except Exception:
+            return None
+        finally:
+            model.apply_configuration(saved)
     return float(np.linalg.norm(t_sh[:3, 3] - t_wr[:3, 3]))
 
 

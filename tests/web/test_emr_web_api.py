@@ -1047,6 +1047,51 @@ def test_batch_sequential_resolver_failure_clears_stale_has_scene(
     assert failures[0]["stage"] == "load"
 
 
+def test_clip_ground_snap_acquires_model_pose_lock(monkeypatch) -> None:
+    import threading
+    import time
+
+    from hhtools.retarget import clip_ground_snap as cgs
+    from hhtools.robot.foot_geometry import model_pose_lock
+
+    class _FakeRobot:
+        def __init__(self) -> None:
+            self.active_dof = 0.7
+
+        def dof_names(self) -> list[str]:
+            return ["j0"]
+
+        def zero_configuration(self) -> dict[str, float]:
+            return {"j0": 0.0}
+
+        def apply_configuration(self, cfg: dict[str, float]) -> None:
+            self.active_dof = float(cfg["j0"])
+
+    robot = _FakeRobot()
+    monkeypatch.setattr(cgs, "_foot_link_parts", lambda r: [("left_foot", ())])
+    monkeypatch.setattr(cgs, "snapshot_configuration", lambda r: {"j0": r.active_dof})
+    monkeypatch.setattr(cgs, "frame_min_foot_world_z", lambda r, root, foot_parts: 0.0)
+
+    observed_during_lock: list[float] = []
+    snap_started = threading.Event()
+
+    def _snap_worker() -> None:
+        snap_started.set()
+        q = np.array([[0.0, 0.0, 0.9, 0.0, 0.0, 0.0, 1.0, -0.4]], dtype=np.float64)
+        cgs._collect_clip_foot_world_zs(robot, q, root_coord_count=7, upright_only=False)
+
+    t = threading.Thread(target=_snap_worker)
+    with model_pose_lock(robot):
+        t.start()
+        snap_started.wait()
+        time.sleep(0.03)
+        # While we hold model_pose_lock(robot), floor-snap must NOT overwrite active_dof.
+        observed_during_lock.append(robot.active_dof)
+    t.join()
+    assert observed_during_lock == [pytest.approx(0.7)]
+    assert robot.active_dof == pytest.approx(0.7)
+
+
 def test_r2r_flat_whitespace_frax_profile_normalizes_to_none(monkeypatch, tmp_path: Path) -> None:
     from hhtools.retarget import frax_backend
     from hhtools.retarget import robot_to_robot as r2r

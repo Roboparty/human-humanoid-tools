@@ -1630,19 +1630,26 @@ def align_retargeted_ankles_to_scaled_source(
     from hhtools.robot.foot_geometry import (
         apply_retarget_dof,
         lowest_ankle_z,
+        model_pose_lock,
         quat_xyzw_to_rotmat,
+        snapshot_configuration,
     )
 
     f_ret = int(np.clip(f0, 0, q.shape[0] - 1))
     root = np.asarray(retargeted.root_trajectory[f_ret], dtype=np.float64)
     dof = np.asarray(retargeted.dof_trajectory[f_ret], dtype=np.float64)
-    apply_retarget_dof(target_model, list(retargeted.dof_names), dof)
     ik_map = dict(target_model.preset.ik_map) if target_model.preset.ik_map else {}
-    ankle_local = lowest_ankle_z(
-        target_model,
-        ik_map,
-        quat_xyzw_to_rotmat(root[3:7]),
-    )
+    with model_pose_lock(target_model):
+        saved = snapshot_configuration(target_model)
+        try:
+            apply_retarget_dof(target_model, list(retargeted.dof_names), dof)
+            ankle_local = lowest_ankle_z(
+                target_model,
+                ik_map,
+                quat_xyzw_to_rotmat(root[3:7]),
+            )
+        finally:
+            target_model.apply_configuration(saved)
     if ankle_local is None:
         return retargeted
 

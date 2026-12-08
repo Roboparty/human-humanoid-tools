@@ -112,8 +112,9 @@ def estimate_robot_standing_height(
     ``preset.length_scale``. This is the same vertical span used by the Web
     Stage after lifting the lowest visual vertex to ``z = 0``.
     """
+    from hhtools.robot.foot_geometry import model_pose_lock, snapshot_configuration
+
     q = dict(joint_q) if joint_q is not None else model.zero_configuration()
-    saved_q = model.zero_configuration()
     # Exact mesh-vertex bounds (visual / collision) are the source of truth.
     # MuJoCo geom bounds use per-geom *bounding spheres*, which add the sphere
     # radius above the head and below the feet (over-estimating stature by
@@ -124,44 +125,46 @@ def estimate_robot_standing_height(
     mesh_bounds: list[tuple[float, float]] = []
     mj_bounds: list[tuple[float, float]] = []
 
-    try:
-        model.apply_configuration(q)
-
+    with model_pose_lock(model):
+        saved_q = snapshot_configuration(model)
         try:
-            b = _trimesh_scene_z_bounds(model.trimesh_scene(collision=False))
-            if b is not None:
-                mesh_bounds.append(b)
-        except Exception as exc:
-            _log.debug("visual mesh z-bounds failed for %r: %s", model.preset.name, exc)
+            model.apply_configuration(q)
 
-        try:
-            coll_scene = model.urdf.collision_scene
-            if coll_scene is not None:
-                b = _trimesh_scene_z_bounds(coll_scene)
+            try:
+                b = _trimesh_scene_z_bounds(model.trimesh_scene(collision=False))
                 if b is not None:
                     mesh_bounds.append(b)
-        except Exception as exc:
-            _log.debug("collision mesh z-bounds failed for %r: %s", model.preset.name, exc)
-
-        if not mesh_bounds:
-            try:
-                from hhtools.retarget.interaction_mesh.mujoco_scene import (
-                    require_mujoco_model,
-                )
-
-                mj_model = require_mujoco_model(model)
-                import mujoco
-
-                mj_data = mujoco.MjData(mj_model)
-                _set_mujoco_joint_q(mj_model, mj_data, q)
-                b = _mujoco_geom_z_bounds(mj_model, mj_data)
-                if b is not None:
-                    mj_bounds.append(b)
             except Exception as exc:
-                _log.debug("MuJoCo geom z-bounds failed for %r: %s", model.preset.name, exc)
+                _log.debug("visual mesh z-bounds failed for %r: %s", model.preset.name, exc)
 
-    finally:
-        model.apply_configuration(saved_q)
+            try:
+                coll_scene = model.urdf.collision_scene
+                if coll_scene is not None:
+                    b = _trimesh_scene_z_bounds(coll_scene)
+                    if b is not None:
+                        mesh_bounds.append(b)
+            except Exception as exc:
+                _log.debug("collision mesh z-bounds failed for %r: %s", model.preset.name, exc)
+
+            if not mesh_bounds:
+                try:
+                    from hhtools.retarget.interaction_mesh.mujoco_scene import (
+                        require_mujoco_model,
+                    )
+
+                    mj_model = require_mujoco_model(model)
+                    import mujoco
+
+                    mj_data = mujoco.MjData(mj_model)
+                    _set_mujoco_joint_q(mj_model, mj_data, q)
+                    b = _mujoco_geom_z_bounds(mj_model, mj_data)
+                    if b is not None:
+                        mj_bounds.append(b)
+                except Exception as exc:
+                    _log.debug("MuJoCo geom z-bounds failed for %r: %s", model.preset.name, exc)
+
+        finally:
+            model.apply_configuration(saved_q)
 
     bounds = mesh_bounds if mesh_bounds else mj_bounds
     if not bounds:

@@ -252,21 +252,22 @@ def pelvis_offset_in_link_frame(
     if not ik:
         return None
     link = link or model.base_link
-    model.apply_configuration(model.zero_configuration())
-    names = {link}
-    for canonical in ("left_hip", "right_hip", "left_ankle", "right_ankle"):
-        name = _resolve_ik_link(ik, canonical)
-        if name:
-            names.add(name)
-    transforms: dict[str, np.ndarray] = {}
-    for name in names:
-        if name == model.base_link:
-            transforms[name] = np.eye(4, dtype=np.float64)
-            continue
-        try:
-            transforms[name] = np.asarray(model.urdf.get_transform(name), dtype=np.float64)
-        except Exception:
-            continue
+    with model_pose_lock(model):
+        model.apply_configuration(model.zero_configuration())
+        names = {link}
+        for canonical in ("left_hip", "right_hip", "left_ankle", "right_ankle"):
+            name = _resolve_ik_link(ik, canonical)
+            if name:
+                names.add(name)
+        transforms: dict[str, np.ndarray] = {}
+        for name in names:
+            if name == model.base_link:
+                transforms[name] = np.eye(4, dtype=np.float64)
+                continue
+            try:
+                transforms[name] = np.asarray(model.urdf.get_transform(name), dtype=np.float64)
+            except Exception:
+                continue
     return pelvis_offset_from_link_transforms(transforms, ik, link)
 
 
@@ -289,52 +290,53 @@ def foot_sole_points_in_ankle_frames(
 
     ik = dict(model.preset.ik_map or {})
     contact = _foot_contact_link_map(model)
-    model.apply_configuration(model.zero_configuration())
-    scene = model.urdf.scene
-    try:
-        parents = dict(scene.graph.transforms.parents)
-    except Exception:
-        parents = {}
     out: dict[str, np.ndarray] = {}
-    for side in ("left", "right"):
-        ankle = _resolve_ik_link(ik, f"{side}_ankle")
-        foot = contact.get(side) or ankle
-        if not ankle or not foot:
-            continue
+    with model_pose_lock(model):
+        model.apply_configuration(model.zero_configuration())
+        scene = model.urdf.scene
         try:
-            ankle_T = np.asarray(model.urdf.get_transform(ankle), dtype=np.float64)
+            parents = dict(scene.graph.transforms.parents)
         except Exception:
-            continue
-        to_ankle = np.linalg.inv(ankle_T)
-        chunks: list[np.ndarray] = []
-        # Geometry nodes hanging off the foot link.  Some URDF scenes name
-        # their nodes after the mesh file (ASIMOV 1), which the name match in
-        # ``_foot_mesh_node_parts`` misses; it stays the fallback.
-        parts = [
-            (node, scene.graph[node][1])
-            for node in scene.graph.nodes_geometry
-            if parents.get(node) == foot
-        ] or list(_foot_mesh_node_parts(model, foot))
-        for node, geom_name in parts:
-            if not geom_name:
+            parents = {}
+        for side in ("left", "right"):
+            ankle = _resolve_ik_link(ik, f"{side}_ankle")
+            foot = contact.get(side) or ankle
+            if not ankle or not foot:
                 continue
-            vertices = _cached_geom_vertices(model, geom_name)
-            if vertices is None or vertices.shape[0] == 0:
+            try:
+                ankle_T = np.asarray(model.urdf.get_transform(ankle), dtype=np.float64)
+            except Exception:
                 continue
-            node_T = to_ankle @ np.asarray(scene.graph.get(node)[0], dtype=np.float64)
-            chunks.append(vertices @ node_T[:3, :3].T + node_T[:3, 3])
-        if not chunks:
-            continue
-        points = np.concatenate(chunks, axis=0)
-        try:
-            import trimesh
+            to_ankle = np.linalg.inv(ankle_T)
+            chunks: list[np.ndarray] = []
+            # Geometry nodes hanging off the foot link.  Some URDF scenes name
+            # their nodes after the mesh file (ASIMOV 1), which the name match in
+            # ``_foot_mesh_node_parts`` misses; it stays the fallback.
+            parts = [
+                (node, scene.graph[node][1])
+                for node in scene.graph.nodes_geometry
+                if parents.get(node) == foot
+            ] or list(_foot_mesh_node_parts(model, foot))
+            for node, geom_name in parts:
+                if not geom_name:
+                    continue
+                vertices = _cached_geom_vertices(model, geom_name)
+                if vertices is None or vertices.shape[0] == 0:
+                    continue
+                node_T = to_ankle @ np.asarray(scene.graph.get(node)[0], dtype=np.float64)
+                chunks.append(vertices @ node_T[:3, :3].T + node_T[:3, 3])
+            if not chunks:
+                continue
+            points = np.concatenate(chunks, axis=0)
+            try:
+                import trimesh
 
-            hull = trimesh.convex.convex_hull(points)
-            if len(hull.vertices) >= 4:
-                points = np.asarray(hull.vertices, dtype=np.float64)
-        except Exception:
-            pass
-        out[side] = points
+                hull = trimesh.convex.convex_hull(points)
+                if len(hull.vertices) >= 4:
+                    points = np.asarray(hull.vertices, dtype=np.float64)
+            except Exception:
+                pass
+            out[side] = points
     return out
 
 
@@ -465,35 +467,40 @@ def robot_rest_sole_depths_by_side(
     ):
         return {}
     ik = dict(getattr(getattr(model, "preset", None), "ik_map", None) or {})
-    saved = snapshot_configuration(model)
-    pose = dict(joint_q) if joint_q is not None else model.zero_configuration()
     out: dict[str, float] = {}
-    try:
-        contact = _foot_contact_link_map(model)
-        model.apply_configuration(pose)
-        vis_scene = getattr(model.urdf, "scene", None)
-        col_scene = getattr(model.urdf, "collision_scene", None)
-        for side in ("left", "right"):
-            ankle = _resolve_ik_link(ik, f"{side}_ankle")
-            foot = contact.get(side) or ankle
-            if not ankle or not foot:
-                continue
-            try:
-                ankle_T = np.asarray(model.urdf.get_transform(ankle), dtype=np.float64)
-            except Exception as exc:
-                _log.debug("ankle transform lookup failed for %s (%s): %s", ankle, side, exc)
-                continue
-            ankle_z = float(ankle_T[2, 3])
-            sole_z = _scene_foot_world_min_z(model, vis_scene, foot, use_visual_cache=True)
-            if sole_z is None:
-                sole_z = _scene_foot_world_min_z(model, col_scene, foot, use_visual_cache=False)
-            if sole_z is None:
-                sole_z = _urdf_link_collision_world_min_z(model, foot)
-            if sole_z is None or sole_z > ankle_z + 1e-6:
-                continue
-            out[side] = max(0.0, ankle_z - sole_z)
-    finally:
-        model.apply_configuration(saved)
+    with model_pose_lock(model):
+        saved = snapshot_configuration(model)
+        pose = dict(joint_q) if joint_q is not None else model.zero_configuration()
+        try:
+            contact = _foot_contact_link_map(model)
+            model.apply_configuration(pose)
+            vis_scene = getattr(model.urdf, "scene", None)
+            col_scene = getattr(model.urdf, "collision_scene", None)
+            for side in ("left", "right"):
+                ankle = _resolve_ik_link(ik, f"{side}_ankle")
+                foot = contact.get(side) or ankle
+                if not ankle or not foot:
+                    continue
+                try:
+                    ankle_T = np.asarray(model.urdf.get_transform(ankle), dtype=np.float64)
+                except Exception as exc:
+                    _log.debug(
+                        "ankle transform lookup failed for %s (%s): %s", ankle, side, exc
+                    )
+                    continue
+                ankle_z = float(ankle_T[2, 3])
+                sole_z = _scene_foot_world_min_z(model, vis_scene, foot, use_visual_cache=True)
+                if sole_z is None:
+                    sole_z = _scene_foot_world_min_z(
+                        model, col_scene, foot, use_visual_cache=False
+                    )
+                if sole_z is None:
+                    sole_z = _urdf_link_collision_world_min_z(model, foot)
+                if sole_z is None or sole_z > ankle_z + 1e-6:
+                    continue
+                out[side] = max(0.0, ankle_z - sole_z)
+        finally:
+            model.apply_configuration(saved)
     return out
 
 
@@ -522,42 +529,49 @@ def robot_rest_hip_above_ankle_m(
     ):
         return None
     ik = dict(getattr(getattr(model, "preset", None), "ik_map", None) or {})
-    saved = snapshot_configuration(model)
-    pose = dict(joint_q) if joint_q is not None else model.zero_configuration()
-    try:
-        model.apply_configuration(pose)
-        hip_zs: list[float] = []
-        for canon in ("left_hip", "right_hip"):
-            link = _resolve_ik_link(ik, canon)
-            if not link:
-                continue
-            try:
-                tf = np.asarray(model.urdf.get_transform(link), dtype=np.float64)
-                hip_zs.append(float(tf[2, 3]))
-            except Exception:
-                continue
-        if not hip_zs:
-            pelvis = _resolve_ik_link(ik, "hips") or _resolve_ik_link(ik, "pelvis")
-            if pelvis:
+    with model_pose_lock(model):
+        saved = snapshot_configuration(model)
+        pose = dict(joint_q) if joint_q is not None else model.zero_configuration()
+        try:
+            model.apply_configuration(pose)
+            hip_zs: list[float] = []
+            for canon in ("left_hip", "right_hip"):
+                link = _resolve_ik_link(ik, canon)
+                if not link:
+                    continue
                 try:
-                    hip_zs.append(
-                        float(np.asarray(model.urdf.get_transform(pelvis), dtype=np.float64)[2, 3])
+                    tf = np.asarray(model.urdf.get_transform(link), dtype=np.float64)
+                    hip_zs.append(float(tf[2, 3]))
+                except Exception:
+                    continue
+            if not hip_zs:
+                pelvis = _resolve_ik_link(ik, "hips") or _resolve_ik_link(ik, "pelvis")
+                if pelvis:
+                    try:
+                        hip_zs.append(
+                            float(
+                                np.asarray(model.urdf.get_transform(pelvis), dtype=np.float64)[
+                                    2, 3
+                                ]
+                            )
+                        )
+                    except Exception:
+                        pass
+            ankle_zs: list[float] = []
+            for canon in ("left_ankle", "right_ankle"):
+                link = _resolve_ik_link(ik, canon)
+                if not link:
+                    continue
+                try:
+                    ankle_zs.append(
+                        float(
+                            np.asarray(model.urdf.get_transform(link), dtype=np.float64)[2, 3]
+                        )
                     )
                 except Exception:
-                    pass
-        ankle_zs: list[float] = []
-        for canon in ("left_ankle", "right_ankle"):
-            link = _resolve_ik_link(ik, canon)
-            if not link:
-                continue
-            try:
-                ankle_zs.append(
-                    float(np.asarray(model.urdf.get_transform(link), dtype=np.float64)[2, 3])
-                )
-            except Exception:
-                continue
-    finally:
-        model.apply_configuration(saved)
+                    continue
+        finally:
+            model.apply_configuration(saved)
     if not hip_zs or not ankle_zs:
         return None
     height = float(np.mean(hip_zs) - min(ankle_zs))
@@ -824,26 +838,27 @@ def foot_mesh_lateral_inner_gap(
         lat_vec = _root_lateral_direction(model.preset, root_xyzw)
     if lat_i is None and lat_vec is None:
         lat_i = _lateral_axis_idx(model.preset)
-    saved = model.zero_configuration()
-    try:
-        model.apply_configuration(joint_q)
-        T_world = _root_transform(root_xyzw)
-        span_kw: dict = {"T_world": T_world}
-        if lat_vec is not None:
-            span_kw["lat_vec"] = lat_vec
-        else:
-            span_kw["lat_i"] = int(lat_i)
-        l_span = _link_mesh_lateral_span_fast(model, left_link, **span_kw)
-        r_span = _link_mesh_lateral_span_fast(model, right_link, **span_kw)
-    except Exception as exc:
-        _log.debug(
-            "foot mesh inner gap failed for %r: %s",
-            model.preset.name,
-            exc,
-        )
-        return None
-    finally:
-        model.apply_configuration(saved)
+    with model_pose_lock(model):
+        saved = snapshot_configuration(model)
+        try:
+            model.apply_configuration(joint_q)
+            T_world = _root_transform(root_xyzw)
+            span_kw: dict = {"T_world": T_world}
+            if lat_vec is not None:
+                span_kw["lat_vec"] = lat_vec
+            else:
+                span_kw["lat_i"] = int(lat_i)
+            l_span = _link_mesh_lateral_span_fast(model, left_link, **span_kw)
+            r_span = _link_mesh_lateral_span_fast(model, right_link, **span_kw)
+        except Exception as exc:
+            _log.debug(
+                "foot mesh inner gap failed for %r: %s",
+                model.preset.name,
+                exc,
+            )
+            return None
+        finally:
+            model.apply_configuration(saved)
 
     if l_span is None or r_span is None:
         return None
@@ -861,20 +876,21 @@ def _ankle_lateral_separation(
     right = ik.get("right_ankle")
     if not left or not right:
         return None
-    saved = model.zero_configuration()
-    try:
-        model.apply_configuration(joint_q)
-        T_root = _root_transform(root_xyzw)
-        lat_vec = _root_lateral_direction(model.preset, root_xyzw)
-        ys: list[float] = []
-        for link in (left, right):
-            T = T_root @ np.asarray(model.urdf.get_transform(link), dtype=np.float64)
-            ys.append(float(T[:3, 3] @ lat_vec))
-        return float(ys[0] - ys[1])
-    except Exception:
-        return None
-    finally:
-        model.apply_configuration(saved)
+    with model_pose_lock(model):
+        saved = snapshot_configuration(model)
+        try:
+            model.apply_configuration(joint_q)
+            T_root = _root_transform(root_xyzw)
+            lat_vec = _root_lateral_direction(model.preset, root_xyzw)
+            ys: list[float] = []
+            for link in (left, right):
+                T = T_root @ np.asarray(model.urdf.get_transform(link), dtype=np.float64)
+                ys.append(float(T[:3, 3] @ lat_vec))
+            return float(ys[0] - ys[1])
+        except Exception:
+            return None
+        finally:
+            model.apply_configuration(saved)
 
 
 def estimate_min_lateral_foot_separation(
@@ -922,22 +938,23 @@ def _estimate_min_lateral_foot_separation_legacy(
     if not left_link or not right_link:
         return None
 
-    saved = model.zero_configuration()
     lat_i = _lateral_axis_idx(model.preset)
-    try:
-        model.apply_configuration(joint_q)
-        scene = model.trimesh_scene(collision=False)
-        l_span = _link_mesh_lateral_span(scene, left_link, lat_i=lat_i)
-        r_span = _link_mesh_lateral_span(scene, right_link, lat_i=lat_i)
-    except Exception as exc:
-        _log.debug(
-            "foot lateral span failed for %r: %s",
-            model.preset.name,
-            exc,
-        )
-        return None
-    finally:
-        model.apply_configuration(saved)
+    with model_pose_lock(model):
+        saved = snapshot_configuration(model)
+        try:
+            model.apply_configuration(joint_q)
+            scene = model.trimesh_scene(collision=False)
+            l_span = _link_mesh_lateral_span(scene, left_link, lat_i=lat_i)
+            r_span = _link_mesh_lateral_span(scene, right_link, lat_i=lat_i)
+        except Exception as exc:
+            _log.debug(
+                "foot lateral span failed for %r: %s",
+                model.preset.name,
+                exc,
+            )
+            return None
+        finally:
+            model.apply_configuration(saved)
 
     if l_span is None or r_span is None:
         return None

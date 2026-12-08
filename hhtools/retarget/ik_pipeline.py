@@ -1110,93 +1110,100 @@ class IKPipelineBase:
         if n_dof <= 0:
             return out
 
-        rest_cfg = {dof_names[i]: 0.0 for i in range(n_dof)}
-        self.robot.apply_configuration(rest_cfg)
-        root_rot0 = quat_xyzw_to_rotmat(out[0, 3:7])
-        rest_ankle = lowest_ankle_z(self.robot, ik_map, root_rot0)
-        rest_foot_z = float(rest_ankle) if rest_ankle is not None else 0.0
+        from hhtools.robot.foot_geometry import model_pose_lock, snapshot_configuration
 
-        # Signed root-Z correction carried across frames
-        # base up to clear ground penetration, negative pushes it down to kill
-        # float).  Both directions are rate-limited so neither can teleport the
-        # whole body in a single frame: the unbounded penetration lift was the
-        # source of the "robot suddenly jumps up/down in Z" artefact on flips,
-        # where the lowest-ankle estimate swings rapidly frame to frame.
-        #
-        # The limit applies to *changes* only.  The first corrected frame seeds
-        # the carry with its own target, because a standing clip on a robot whose
-        # feet are thicker than the source's needs the same offset on every frame
-        # — ramping it in from zero left the opening frames lower than the rest,
-        # and ``snap_joint_q_clip_floor`` then grounded those and left the body
-        # of the clip floating by the ramp height.
-        _max_lift_rate = float(self.config.foot_clamp_max_lift_rate)
-        rate_up = _max_lift_rate if _max_lift_rate > 0.0 else float("inf")
-        rate_down = _MAX_CORRECTION_RATE
-        prev_correction = 0.0
-        seeded = False
-        for f in range(out.shape[0]):
-            cfg = {
-                dof_names[i]: float(out[f, self._root_coord_count + i])
-                for i in range(n_dof)
-            }
-            self.robot.apply_configuration(cfg)
-            root_rot = quat_xyzw_to_rotmat(out[f, 3:7])
-            ankle_z = lowest_ankle_z(self.robot, ik_map, root_rot)
-            # Full-body ``trimesh_scene`` min-Z is only needed for the
-            # penetration lift.  When the user disables that path (batch CSV
-            # export often does), skip mesh entirely — otherwise a 77-clip
-            # GPU batch appears "stuck" at 帧 N/N while post-IK walks every
-            # vertex of every visual STL for tens of thousands of frames.
-            limb_z, mesh_z = ground_contact_zs(
-                self.robot,
-                ik_map,
-                root_rot,
-                include_mesh=bool(self.config.foot_clamp_anti_penetration),
-            )
-            if limb_z is None and mesh_z is None and ankle_z is None:
-                continue
-            root_z = float(out[f, 2])
-            if mesh_z is not None:
-                # Real contact surface: only the clearance margin is required.
-                world_contact_z = root_z + float(mesh_z)
-                min_contact_z = _GROUND_CLEARANCE
-            else:
-                # Mesh-free fallback: the link origin carries the foot-thickness
-                # proxy, so it must clear the floor by ``_MIN_ANKLE_Z``.
-                proxy_z = limb_z if limb_z is not None else ankle_z
-                world_contact_z = root_z + float(proxy_z)
-                min_contact_z = _MIN_ANKLE_Z
+        with model_pose_lock(self.robot):
+            saved_q = snapshot_configuration(self.robot)
+            try:
+                rest_cfg = {dof_names[i]: 0.0 for i in range(n_dof)}
+                self.robot.apply_configuration(rest_cfg)
+                root_rot0 = quat_xyzw_to_rotmat(out[0, 3:7])
+                rest_ankle = lowest_ankle_z(self.robot, ik_map, root_rot0)
+                rest_foot_z = float(rest_ankle) if rest_ankle is not None else 0.0
 
-            if world_contact_z < min_contact_z and self.config.foot_clamp_anti_penetration:
-                # Ground penetration: desired *upward* lift (>0).
-                desired = min_contact_z - world_contact_z
-            elif (
-                self.config.foot_clamp_anti_float
-                and ankle_z is not None
-                and float(ankle_z) > rest_foot_z + _FLOAT_TOL
-            ):
-                # Floating foot: desired *downward* correction (<0).
-                uprightness = max(
-                    0.0,
-                    min(
-                        1.0,
-                        (root_z - (root_z + float(ankle_z))) / _UPRIGHT_BLEND_RANGE,
-                    ),
-                )
-                desired = -min(
-                    (float(ankle_z) - rest_foot_z - _FLOAT_TOL) * uprightness,
-                    _MAX_FLOAT_CORRECTION,
-                )
-            else:
-                desired = 0.0
+                # Signed root-Z correction carried across frames
+                # base up to clear ground penetration, negative pushes it down to kill
+                # float).  Both directions are rate-limited so neither can teleport the
+                # whole body in a single frame: the unbounded penetration lift was the
+                # source of the "robot suddenly jumps up/down in Z" artefact on flips,
+                # where the lowest-ankle estimate swings rapidly frame to frame.
+                #
+                # The limit applies to *changes* only.  The first corrected frame seeds
+                # the carry with its own target, because a standing clip on a robot whose
+                # feet are thicker than the source's needs the same offset on every frame
+                # — ramping it in from zero left the opening frames lower than the rest,
+                # and ``snap_joint_q_clip_floor`` then grounded those and left the body
+                # of the clip floating by the ramp height.
+                _max_lift_rate = float(self.config.foot_clamp_max_lift_rate)
+                rate_up = _max_lift_rate if _max_lift_rate > 0.0 else float("inf")
+                rate_down = _MAX_CORRECTION_RATE
+                prev_correction = 0.0
+                seeded = False
+                for f in range(out.shape[0]):
+                    cfg = {
+                        dof_names[i]: float(out[f, self._root_coord_count + i])
+                        for i in range(n_dof)
+                    }
+                    self.robot.apply_configuration(cfg)
+                    root_rot = quat_xyzw_to_rotmat(out[f, 3:7])
+                    ankle_z = lowest_ankle_z(self.robot, ik_map, root_rot)
+                    # Full-body ``trimesh_scene`` min-Z is only needed for the
+                    # penetration lift.  When the user disables that path (batch CSV
+                    # export often does), skip mesh entirely — otherwise a 77-clip
+                    # GPU batch appears "stuck" at 帧 N/N while post-IK walks every
+                    # vertex of every visual STL for tens of thousands of frames.
+                    limb_z, mesh_z = ground_contact_zs(
+                        self.robot,
+                        ik_map,
+                        root_rot,
+                        include_mesh=bool(self.config.foot_clamp_anti_penetration),
+                    )
+                    if limb_z is None and mesh_z is None and ankle_z is None:
+                        continue
+                    root_z = float(out[f, 2])
+                    if mesh_z is not None:
+                        # Real contact surface: only the clearance margin is required.
+                        world_contact_z = root_z + float(mesh_z)
+                        min_contact_z = _GROUND_CLEARANCE
+                    else:
+                        # Mesh-free fallback: the link origin carries the foot-thickness
+                        # proxy, so it must clear the floor by ``_MIN_ANKLE_Z``.
+                        proxy_z = limb_z if limb_z is not None else ankle_z
+                        world_contact_z = root_z + float(proxy_z)
+                        min_contact_z = _MIN_ANKLE_Z
 
-            if seeded:
-                delta = max(-rate_down, min(rate_up, desired - prev_correction))
-                prev_correction += delta
-            else:
-                prev_correction = desired
-                seeded = True
-            out[f, 2] += np.float32(prev_correction)
+                    if world_contact_z < min_contact_z and self.config.foot_clamp_anti_penetration:
+                        # Ground penetration: desired *upward* lift (>0).
+                        desired = min_contact_z - world_contact_z
+                    elif (
+                        self.config.foot_clamp_anti_float
+                        and ankle_z is not None
+                        and float(ankle_z) > rest_foot_z + _FLOAT_TOL
+                    ):
+                        # Floating foot: desired *downward* correction (<0).
+                        uprightness = max(
+                            0.0,
+                            min(
+                                1.0,
+                                (root_z - (root_z + float(ankle_z))) / _UPRIGHT_BLEND_RANGE,
+                            ),
+                        )
+                        desired = -min(
+                            (float(ankle_z) - rest_foot_z - _FLOAT_TOL) * uprightness,
+                            _MAX_FLOAT_CORRECTION,
+                        )
+                    else:
+                        desired = 0.0
+
+                    if seeded:
+                        delta = max(-rate_down, min(rate_up, desired - prev_correction))
+                        prev_correction += delta
+                    else:
+                        prev_correction = desired
+                        seeded = True
+                    out[f, 2] += np.float32(prev_correction)
+            finally:
+                self.robot.apply_configuration(saved_q)
         return out
 
     def _clamp_solved_foot_lateral(self, joint_q: NDArray) -> NDArray:

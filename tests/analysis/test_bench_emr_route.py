@@ -288,13 +288,15 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
             "rp1", cli_csv, max_frames=None, reference="auto", extra_robot_dirs=()
         )
 
-    # 5. Canonical time,pos_x headered track & 8-column headerless track without extents.
+    # 5. Canonical time,pos_x headered track (including quoted headers), 8-column headerless
+    #    track, and unindexed meshless 11-column track with constant positive extents.
     canon_dir = tmp_path / "canon_hdr"
     canon_dir.mkdir()
     canon_csv = canon_dir / "carry.csv"
     canon_csv.write_text("root_x,root_y,root_z\n0,0,0\n", encoding="utf-8")
     (canon_dir / "object_box.csv").write_text(
-        "time,pos_x,pos_y,pos_z,quat_x,quat_y,quat_z,quat_w\n0,0,0,0.5,0,0,0,1\n",
+        '"time","pos_x","pos_y","pos_z","quat_x","quat_y","quat_z","quat_w"\n'
+        "0,0,0,0.5,0,0,0,1\n",
         encoding="utf-8",
     )
     assert bench._csv_has_scene_sidecars(canon_csv) is True
@@ -306,8 +308,18 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
     (hl8_dir / "object_box.csv").write_text("0,0,0,0.5,0,0,0,1\n", encoding="utf-8")
     assert bench._csv_has_scene_sidecars(hl8_csv) is True
 
-    # 6. Standalone flat trajectory named object_avoidance.csv (both headered AND headerless
-    #    11-col time+root7+3dof) sharing a directory with walk.csv must NOT trigger false positive.
+    hl11_dir = tmp_path / "hl11_dir"
+    hl11_dir.mkdir()
+    hl11_csv = hl11_dir / "carry.csv"
+    hl11_csv.write_text("root_x,root_y,root_z\n0,0,0\n", encoding="utf-8")
+    (hl11_dir / "object_box.csv").write_text(
+        "0,0,0,0.5,0,0,0,1,0.2,0.3,0.4\n0.033333,0.1,0,0.5,0,0,0,1,0.2,0.3,0.4\n",
+        encoding="utf-8",
+    )
+    assert bench._csv_has_scene_sidecars(hl11_csv) is True
+
+    # 6. Standalone flat trajectory named object_avoidance.csv (headerless 11-col time+root7+3dof)
+    #    sharing a directory with walk.csv AND an unrelated robot_visual.obj must NOT trigger.
     flat_dir = tmp_path / "flat_export"
     flat_dir.mkdir()
     robot_csv_txt = "root_x,root_y,root_z,qx,qy,qz,qw,dof_0\n0,0,0,0,0,0,1,0\n"
@@ -318,5 +330,6 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
     )
     walk_csv = flat_dir / "walk.csv"
     walk_csv.write_text(robot_csv_txt, encoding="utf-8")
+    (flat_dir / "robot_visual.obj").write_text("v 0 0 0\n", encoding="utf-8")
     assert bench._csv_has_scene_sidecars(flat_csv) is False
     assert bench._csv_has_scene_sidecars(walk_csv) is False
