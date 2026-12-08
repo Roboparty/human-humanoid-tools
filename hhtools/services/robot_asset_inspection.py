@@ -482,7 +482,15 @@ def _analyse_urdf(root: ElementTree.Element) -> _UrdfFacts:
         if mimic_elements:
             if joint_type in _ACTUATED_JOINT_TYPES:
                 mimic_joint_count += 1
-            for mimic in mimic_elements:
+            if len(mimic_elements) > 1:
+                errors.append(
+                    _api_error(
+                        "ROBOT_URDF_INVALID",
+                        "A joint cannot declare multiple <mimic> elements.",
+                        details={"joint": name, "count": len(mimic_elements)},
+                    )
+                )
+            for idx_m, mimic in enumerate(mimic_elements):
                 target_joint = (mimic.get("joint") or "").strip()
                 if not target_joint or target_joint not in declared_joint_names:
                     errors.append(
@@ -512,7 +520,8 @@ def _analyse_urdf(root: ElementTree.Element) -> _UrdfFacts:
                             },
                         )
                     )
-                else:
+                elif idx_m == 0:
+                    # Match runtime URDF parser (joint.find("mimic")) by recording the first one.
                     mimic_target_by_name[name] = target_joint
                 _float_attribute(
                     mimic,

@@ -780,19 +780,46 @@ def _load_npz_trajectory(
             if "hhtools_export" in keys and "meta_json" in keys:
                 import json
 
-                raw_mj = np.asarray(data["meta_json"])
-                if raw_mj.size >= 1:
-                    mj_str = str(raw_mj.reshape(-1)[0])
-                    if len(mj_str.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES:
-                        try:
-                            parsed_meta = json.loads(mj_str)
-                        except json.JSONDecodeError:
-                            parsed_meta = None
-                        if isinstance(parsed_meta, dict):
-                            for mk, mv in parsed_meta.items():
-                                if isinstance(mv, (bool, int, float, str)):
-                                    meta[str(mk)] = mv
-            if "robot_name" in keys and "robot" not in meta:
+                # Check uncompressed member size BEFORE decompressing into memory.
+                meta_size_ok = True
+                zip_obj = getattr(data, "zip", None)
+                if zip_obj is not None:
+                    try:
+                        info = zip_obj.getinfo("meta_json.npy")
+                        # Allow small .npy header overhead on top of UTF-8 JSON limit.
+                        if int(info.file_size) > _MAX_R2R_CALIBRATION_BYTES * 4 + 4096:
+                            meta_size_ok = False
+                    except KeyError:
+                        pass
+                if meta_size_ok:
+                    raw_mj = np.asarray(data["meta_json"])
+                    if raw_mj.size >= 1:
+                        mj_str = str(raw_mj.reshape(-1)[0])
+                        if len(mj_str.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES:
+                            try:
+                                parsed_meta = json.loads(mj_str)
+                            except json.JSONDecodeError:
+                                parsed_meta = None
+                            if isinstance(parsed_meta, dict):
+                                for mk, mv in parsed_meta.items():
+                                    if isinstance(mv, (bool, int, float, str)):
+                                        meta[str(mk)] = mv
+            # Dedicated top-level grounding flags are authoritative even if meta_json is large.
+            for flag_k in (
+                "flight_preserved",
+                "sole_grounded",
+                "terrain_grounded",
+                "objects_grounded",
+            ):
+                if flag_k in keys:
+                    arr_f = np.asarray(data[flag_k]).reshape(-1)
+                    if arr_f.size >= 1:
+                        flag_val = bool(arr_f[0])
+                        if flag_val:
+                            meta[flag_k] = True
+                        elif flag_k in meta:
+                            meta[flag_k] = False
+            if "robot_name" in keys:
                 rn = str(np.asarray(data["robot_name"]).reshape(-1)[0]).strip()
                 if rn:
                     meta["robot"] = rn

@@ -441,6 +441,7 @@ class ContactAnchoredRetargeter:
         self.hand = hand
         self.settings = settings or ContactSolverSettings()
         self._compiled: dict[tuple[int, int, int, int, bool], Any] = {}
+        self._metric_compiled: dict[tuple[int, int], Any] = {}
 
     def _get_solver(
         self,
@@ -923,6 +924,71 @@ class ContactAnchoredRetargeter:
         self._compiled[key] = run_scan
         return run_scan
 
+    def _get_metric_evaluator(self, n_obj_parts: int, n_obj_planes: int):
+        """Return a JIT evaluator measuring contact error & penetration on final poses."""
+        key = (int(n_obj_parts), int(n_obj_planes))
+        if key in self._metric_compiled:
+            return self._metric_compiled[key]
+
+        from hhtools.retarget.frax_backend._jax_env import configure_jax
+
+        configure_jax()
+        import jax
+        import jax.numpy as jnp
+
+        hand = self.hand
+        geom = hand.geometry
+        coupled = hand.coupled
+        _, aa_to_quat, _, _, _, _ = _jax_helpers()
+
+        pad_lidx = jnp.asarray(hand.pad_link_index, dtype=jnp.int32)
+        pad_pts = jnp.asarray(geom.pad_points, dtype=jnp.float64)
+        pad_pts_sq = jnp.sum(pad_pts * pad_pts, axis=-1)
+        pad_valid = jnp.asarray(geom.pad_valid, dtype=jnp.bool_)
+        n_pads = int(pad_lidx.shape[0])
+        surf_pts = jnp.asarray(geom.surface_points, dtype=jnp.float64)
+        surf_lidx = jnp.asarray(geom.surface_link_idx, dtype=jnp.int32)
+        n_surf = int(surf_pts.shape[0])
+
+        def eval_frame(_carry, fr):
+            q_f = fr["q"]
+            x_f = jnp.concatenate([q_f[:3], aa_to_quat(q_f[3:6]), q_f[6:]])
+            P_f = coupled.link_poses(x_f)
+            Tp = P_f[pad_lidx]
+            Rp, pp = Tp[:, :3, :3], Tp[:, :3, 3]
+            c_tgt = fr["c"]
+            c_loc = jnp.einsum("fji,fj->fi", Rp, c_tgt - pp)
+            a = fr["alpha"][:, None]
+            aim = (c_loc + a * fr["psi"]) / (1.0 + a)
+            score = pad_pts_sq - 2.0 * jnp.einsum("fk,fsk->fs", aim, pad_pts)
+            score = jnp.where(pad_valid, score, jnp.inf)
+            idx_fin = jnp.argmin(score, axis=-1)
+            ar_f = jnp.arange(n_pads)
+            s_fin_w = jnp.einsum("fij,fj->fi", Rp, pad_pts[ar_f, idx_fin]) + pp
+            err_per = jnp.linalg.norm(s_fin_w - c_tgt, axis=-1) * _MM
+            act = fr["active"]
+            act_sum = jnp.sum(act)
+            mean_err = jnp.where(
+                act_sum > 0.5, jnp.sum(err_per * act) / jnp.maximum(act_sum, 1.0), 0.0
+            )
+            if n_surf > 0:
+                T_sf = P_f[surf_lidx]
+                X_sf = jnp.einsum("nij,nj->ni", T_sf[:, :3, :3], surf_pts) + T_sf[:, :3, 3]
+                vals_f = jnp.einsum("ni,phi->nph", X_sf, fr["obj_n"]) + fr["obj_b"][None, :, :]
+                min_sd_f = jnp.min(jnp.max(vals_f, axis=-1), axis=-1)
+                max_pen = jnp.maximum(jnp.max(-min_sd_f), 0.0) * _MM * fr["has_obj"]
+            else:
+                max_pen = jnp.zeros((), dtype=jnp.float64)
+            return None, (mean_err, max_pen)
+
+        @jax.jit
+        def eval_scan(eval_frames):
+            _, outs = jax.lax.scan(eval_frame, None, eval_frames)
+            return outs
+
+        self._metric_compiled[key] = eval_scan
+        return eval_scan
+
     def retarget(
         self,
         human: HumanHandData,
@@ -1073,6 +1139,25 @@ class ContactAnchoredRetargeter:
                     mode="interp",
                 )
         q_out[:, 6:] = np.clip(q_out[:, 6:], self.hand.spec.joint_lower, self.hand.spec.joint_upper)
+
+        # Re-evaluate contact error and penetration on the FINAL filtered/clipped pose q_out
+        # so diagnostics always match the exact returned trajectory.
+        if T > 0:
+            eval_scan = self._get_metric_evaluator(P_obj, H_obj)
+            err_j_out, pen_j_out = eval_scan(
+                {
+                    "q": jnp.asarray(q_out, dtype=jnp.float64),
+                    "active": frames["active"],
+                    "c": frames["c"],
+                    "psi": frames["psi"],
+                    "alpha": frames["alpha"],
+                    "obj_n": frames["obj_n"],
+                    "obj_b": frames["obj_b"],
+                    "has_obj": frames["has_obj"],
+                }
+            )
+            err_mm = np.asarray(err_j_out, dtype=np.float64)
+            pen_mm = np.asarray(pen_j_out, dtype=np.float64)
 
         palm_poses = np.broadcast_to(np.eye(4, dtype=np.float64), (T, 4, 4)).copy()
         palm_poses[:, :3, :3] = Rotation.from_rotvec(q_out[:, 3:6]).as_matrix()

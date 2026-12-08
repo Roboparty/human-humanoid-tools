@@ -435,6 +435,7 @@ class InteractionMeshSettings:
     w_smooth_theta: float = 0.25
     w_smooth_wrist_t: float = 2.0
     w_smooth_wrist_r: float = 0.5
+    w_pad_contact: float = 35.0
     reference_fps: float = 50.0
     reg: float = 1e-4
     pen_margin_m: float = 0.0005
@@ -635,8 +636,18 @@ class InteractionMeshRetargeter:
         fixed_palm: bool,
         n_other_caps: int,
         has_wrist_rows: bool,
+        has_pad_targets: bool = False,
     ):
-        key = (n_nodes, n_parts, n_planes, has_object, fixed_palm, n_other_caps, has_wrist_rows)
+        key = (
+            n_nodes,
+            n_parts,
+            n_planes,
+            has_object,
+            fixed_palm,
+            n_other_caps,
+            has_wrist_rows,
+            has_pad_targets,
+        )
         if key in self._compiled:
             return self._compiled[key]
         if len(self._compiled) >= _MAX_COMPILED:
@@ -658,6 +669,11 @@ class InteractionMeshRetargeter:
         kp_off = jnp.asarray(hm.kp_offsets_local, dtype=jnp.float64)
         e_parent = jnp.asarray(_CHAIN_EDGES_NP[:, 0], dtype=jnp.int32)
         e_child = jnp.asarray(_CHAIN_EDGES_NP[:, 1], dtype=jnp.int32)
+
+        pad_lidx = jnp.asarray(hm.pad_link_index, dtype=jnp.int32)
+        pad_pts = jnp.asarray(hm.geometry.pad_points, dtype=jnp.float64)
+        pad_valid = jnp.asarray(hm.geometry.pad_valid, dtype=jnp.bool_)
+        n_pads = int(pad_lidx.shape[0])
 
         q_lo = jnp.asarray(hm.spec.joint_lower, dtype=jnp.float64)
         q_hi = jnp.asarray(hm.spec.joint_upper, dtype=jnp.float64)
@@ -744,6 +760,22 @@ class InteractionMeshRetargeter:
                 J_lap = (float(st.w_lap) * jnp.einsum("nk,kij->nij", L_h, J_kp)).reshape(-1, nv)
                 res_list.append(r_lap)
                 jac_list.append(J_lap)
+
+            # Optional active pad contact-preservation residuals (Stage 3 refit / bimanual).
+            if not warmup and has_pad_targets and n_pads > 0:
+                Tp = P[pad_lidx]
+                Rp_pad, pp_pad = Tp[:, :3, :3], Tp[:, :3, 3]
+                tgt_loc = jnp.einsum("fji,fj->fi", Rp_pad, fr["pad_tgt"] - pp_pad)
+                d2_pad = jnp.sum((pad_pts - tgt_loc[:, None, :]) ** 2, axis=-1)
+                d2_pad = jnp.where(pad_valid, d2_pad, jnp.inf)
+                best_s = jnp.argmin(d2_pad, axis=-1)
+                s_loc = pad_pts[jnp.arange(n_pads), best_s]
+                s_w = jnp.einsum("fij,fj->fi", Rp_pad, s_loc) + pp_pad
+                w_p = float(st.w_pad_contact) * fr["pad_act"][:, None]
+                r_pad = (w_p * (s_w - fr["pad_tgt"])).reshape(-1)
+                J_pad = (w_p[:, :, None] * jpt(pad_lidx, s_w)).reshape(-1, nv)
+                res_list.append(r_pad)
+                jac_list.append(J_pad)
 
             # Wrist pose prior toward target palm frame (disabled when fixed_palm).
             if not fixed_palm:
@@ -874,10 +906,13 @@ class InteractionMeshRetargeter:
                 idx_c = jnp.arange(len(hm.capsule_link_index))
                 g_oh = gap_mat[idx_c, j_min]
                 d_oh = dist[idx_c, j_min]
+                fallback_oh = jnp.broadcast_to(
+                    jnp.array([1.0, 0.0, 0.0], dtype=jnp.float64), (len(hm.capsule_link_index), 3)
+                )
                 n_oh = jnp.where(
                     d_oh[:, None] > 1e-9,
                     diff[idx_c, j_min] / jnp.maximum(d_oh[:, None], 1e-9),
-                    0.0,
+                    fallback_oh,
                 )
                 J_oh = jpt(cap_lidx, pa[idx_c, j_min])
                 G_oh = -jnp.einsum("ki,kij->kj", n_oh, J_oh)
@@ -1012,6 +1047,8 @@ class InteractionMeshRetargeter:
         fixed_palm_poses: NDArray[np.float64] | None = None,
         other_hand_capsules: dict[str, NDArray[np.float64]] | None = None,
         wrist_rows: dict[str, NDArray[np.float64]] | None = None,
+        pad_active: NDArray[np.bool_] | None = None,
+        pad_target_pts: NDArray[np.float64] | None = None,
     ) -> tuple[dict[str, NDArray[np.float64]], int, int]:
         st = self.settings
         kp = np.asarray(keypoints, dtype=np.float64)
@@ -1082,12 +1119,26 @@ class InteractionMeshRetargeter:
         if other_hand_capsules is not None:
             frames["oh_p0"] = np.asarray(other_hand_capsules["p0"], dtype=np.float64)
             frames["oh_p1"] = np.asarray(other_hand_capsules["p1"], dtype=np.float64)
-            frames["oh_r"] = np.asarray(other_hand_capsules["r"], dtype=np.float64)
+            oh_r_arr = np.asarray(other_hand_capsules["r"], dtype=np.float64)
+            if oh_r_arr.ndim == 1:
+                oh_r_arr = np.broadcast_to(oh_r_arr[None, :], (T, oh_r_arr.shape[0])).copy()
+            frames["oh_r"] = oh_r_arr
         if wrist_rows is not None:
             frames["wrist_n"] = np.asarray(wrist_rows["n"], dtype=np.float64)
             frames["wrist_b"] = np.asarray(wrist_rows["b"], dtype=np.float64)
             frames["wrist_forearm"] = np.asarray(wrist_rows["forearm"], dtype=np.float64)
             frames["wrist_on"] = np.asarray(wrist_rows["on"], dtype=np.float64)
+        if pad_active is not None and pad_target_pts is not None:
+            n_pads = len(self.hand.pad_links)
+            p_act = np.asarray(pad_active, dtype=bool)
+            p_tgt = np.asarray(pad_target_pts, dtype=np.float64)
+            if p_act.shape != (T, n_pads) or p_tgt.shape != (T, n_pads, 3):
+                raise ValueError(
+                    f"pad_active {p_act.shape} and pad_target_pts {p_tgt.shape} must match "
+                    f"({T}, {n_pads}) and ({T}, {n_pads}, 3)"
+                )
+            frames["pad_act"] = p_act.astype(np.float64)
+            frames["pad_tgt"] = np.where(p_act[..., None], p_tgt, 0.0)
         return frames, int(all_pts.shape[1]), delaunay_runs
 
     def _compute_diagnostics(
@@ -1181,6 +1232,8 @@ class InteractionMeshRetargeter:
         other_hand_capsules: dict[str, NDArray[np.float64]] | None = None,
         wrist_rows: dict[str, NDArray[np.float64]] | None = None,
         init_fingers: NDArray[np.float64] | None = None,
+        pad_active: NDArray[np.bool_] | None = None,
+        pad_target_pts: NDArray[np.float64] | None = None,
     ) -> InteractionMeshResult:
         """Retarget ``(T, 21, 3)`` human hand keypoints onto ``self.hand``."""
         import jax.numpy as jnp
@@ -1193,6 +1246,7 @@ class InteractionMeshRetargeter:
         if T == 0:
             raise ValueError("keypoints has zero frames")
 
+        has_pad_tgt = pad_active is not None and pad_target_pts is not None
         frames_np, n_nodes, delaunay_runs = self._prepare_frame_inputs(
             kp,
             object_mesh=object_mesh,
@@ -1201,6 +1255,8 @@ class InteractionMeshRetargeter:
             fixed_palm_poses=fixed_palm_poses,
             other_hand_capsules=other_hand_capsules,
             wrist_rows=wrist_rows,
+            pad_active=pad_active if has_pad_tgt else None,
+            pad_target_pts=pad_target_pts if has_pad_tgt else None,
         )
         fixed = fixed_palm_poses is not None
         n_parts = object_parts.num_parts if object_parts is not None else 0
@@ -1215,6 +1271,7 @@ class InteractionMeshRetargeter:
             fixed,
             n_other,
             wrist_rows is not None,
+            has_pad_tgt,
         ) in self._compiled
         engine = self._compile_engine(
             n_nodes=n_nodes,
@@ -1224,6 +1281,7 @@ class InteractionMeshRetargeter:
             fixed_palm=fixed,
             n_other_caps=n_other,
             has_wrist_rows=wrist_rows is not None,
+            has_pad_targets=has_pad_tgt,
         )
 
         # Build initial state x0.
@@ -1312,7 +1370,10 @@ class InteractionMeshRetargeter:
         object_mesh: Any = None,
         object_poses: NDArray[np.float64] | None = None,
         object_parts: ObjectConvexParts | None = None,
+        other_hand_capsules: dict[str, NDArray[np.float64]] | None = None,
         init_fingers: NDArray[np.float64] | None = None,
+        pad_active: NDArray[np.bool_] | None = None,
+        pad_target_pts: NDArray[np.float64] | None = None,
     ) -> NDArray[np.float64]:
         """Re-solve actuated finger angles ``(T, n_act)`` with palm locked at target poses."""
         res = self.retarget(
@@ -1322,7 +1383,10 @@ class InteractionMeshRetargeter:
             object_poses=object_poses,
             object_parts=object_parts,
             fixed_palm_poses=fixed_palm_poses,
+            other_hand_capsules=other_hand_capsules,
             init_fingers=init_fingers,
+            pad_active=pad_active,
+            pad_target_pts=pad_target_pts,
         )
         return res.fingers
 

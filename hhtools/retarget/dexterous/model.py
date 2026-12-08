@@ -32,7 +32,7 @@ from hhtools.robot.base import JointInfo, LinkInfo
 
 _log = logging.getLogger(__name__)
 
-_HAND_CACHE_VERSION = 2
+_HAND_CACHE_VERSION = 3
 _MIN_FINGER_BRANCHES = 3
 
 _FINGER_TOKENS: dict[str, tuple[str, ...]] = {
@@ -548,22 +548,36 @@ def _intersect_coupled_driver_bounds(
                                 cuts.append(rv)
 
         pts = sorted(set(cuts))
+
+        def _is_feasible_point(
+            val_d: float,
+            active_constraints: list[tuple[JointCoupling, float, float]] = constraints,
+        ) -> bool:
+            for coup, f_lo, f_hi in active_constraints:
+                val = float(coup.value(val_d))
+                if val < f_lo - 1e-9 or val > f_hi + 1e-9:
+                    return False
+            return True
+
         feasible_segs: list[tuple[float, float]] = []
         for a, b in zip(pts[:-1], pts[1:], strict=False):
             if b - a <= 1e-12:
                 continue
             mid = 0.5 * (a + b)
-            ok = True
-            for coup, f_lo, f_hi in constraints:
-                val = float(coup.value(mid))
-                if val < f_lo - 1e-9 or val > f_hi + 1e-9:
-                    ok = False
-                    break
-            if ok:
+            if _is_feasible_point(mid):
                 if feasible_segs and abs(a - feasible_segs[-1][1]) <= 1e-9:
                     feasible_segs[-1] = (feasible_segs[-1][0], b)
                 else:
                     feasible_segs.append((a, b))
+
+        if not feasible_segs:
+            # Test exact boundary/intersection points for degenerate single-point intersections.
+            for p in pts:
+                if _is_feasible_point(p):
+                    if feasible_segs and abs(p - feasible_segs[-1][1]) <= 1e-9:
+                        feasible_segs[-1] = (feasible_segs[-1][0], p)
+                    else:
+                        feasible_segs.append((p, p))
 
         if feasible_segs:
             # Prefer a feasible segment containing 0 (rest pose) if available, else the widest.
@@ -572,8 +586,10 @@ def _intersect_coupled_driver_bounds(
             lo_out[di] = best[0]
             hi_out[di] = best[1]
         else:
-            # Fallback: shrink to minimum-violation point in [d_lo, d_hi].
-            grid = np.linspace(d_lo, d_hi, 65)
+            # Fallback: shrink to minimum-violation point in [d_lo, d_hi] (including cuts).
+            grid = np.unique(
+                np.concatenate([np.linspace(d_lo, d_hi, 65), np.asarray(pts, dtype=np.float64)])
+            )
             viol = np.zeros_like(grid)
             for coup, f_lo, f_hi in constraints:
                 vals = np.asarray(coup.value(grid), dtype=np.float64)
@@ -632,22 +648,23 @@ def _build_hand_spec_from_palm(
         ],
         dtype=np.float64,
     )
-    hi = np.maximum(hi, lo + 1e-6)
+    hi = np.maximum(hi, lo)
     moving_lo = np.array(
         [
-            -np.pi if joint_by_name[n].limit_lower is None else float(joint_by_name[n].limit_lower)
+            -np.inf if joint_by_name[n].limit_lower is None else float(joint_by_name[n].limit_lower)
             for n in moving_joints
         ],
         dtype=np.float64,
     )
     moving_hi = np.array(
         [
-            np.pi if joint_by_name[n].limit_upper is None else float(joint_by_name[n].limit_upper)
+            np.inf if joint_by_name[n].limit_upper is None else float(joint_by_name[n].limit_upper)
             for n in moving_joints
         ],
         dtype=np.float64,
     )
-    moving_hi = np.maximum(moving_hi, moving_lo + 1e-6)
+    finite_pair = np.isfinite(moving_lo) & np.isfinite(moving_hi)
+    moving_hi = np.where(finite_pair, np.maximum(moving_hi, moving_lo), moving_hi)
     lo, hi = _intersect_coupled_driver_bounds(actuated_joints, couplings, joint_by_name, lo, hi)
 
     # Finger chains: explicit or topology-discovered.
@@ -1224,6 +1241,7 @@ def _default_hand_cache_dir() -> Path:
 def _hand_geometry_hash(
     spec: DexterousHandSpec,
     *,
+    robot_model: Any | None = None,
     pad_samples: int = 128,
     centerline_nodes: int = 9,
     hull_samples: int = 96,
@@ -1233,6 +1251,8 @@ def _hand_geometry_hash(
     h.update(f"v{_HAND_CACHE_VERSION}:{spec.name}:{spec.side}:{spec.palm_link}".encode())
     h.update(repr(spec.all_links).encode())
     h.update(repr(spec.keypoint_map.links).encode())
+    h.update(repr(spec.keypoint_map.palm_links).encode())
+    h.update(np.asarray(spec.keypoint_map.tip_offsets_local, dtype=np.float64).tobytes())
     h.update(repr(spec.keypoint_map.collision_excluded).encode())
     h.update(
         repr(
@@ -1244,36 +1264,80 @@ def _hand_geometry_hash(
         ).encode()
     )
     h.update(f"args:{pad_samples}:{centerline_nodes}:{hull_samples}:{hull_planes}".encode())
+    urdf_obj = getattr(robot_model, "urdf", None) if robot_model is not None else None
+    fn_handler = getattr(urdf_obj, "_filename_handler", None) if urdf_obj is not None else None
+    mesh_files: set[Path] = set()
+    if urdf_obj is not None and isinstance(getattr(urdf_obj, "link_map", None), Mapping):
+        link_map = urdf_obj.link_map
+        for lname in sorted(spec.all_links):
+            link_obj = link_map.get(lname)
+            if link_obj is None:
+                continue
+            geoms = list(getattr(link_obj, "collisions", None) or ())
+            if not geoms:
+                geoms = list(getattr(link_obj, "visuals", None) or ())
+            for g in geoms:
+                geom = getattr(g, "geometry", None)
+                if geom is None:
+                    continue
+                origin = getattr(g, "origin", None)
+                if origin is not None:
+                    h.update(np.asarray(origin, dtype=np.float64).tobytes())
+                mesh_el = getattr(geom, "mesh", None)
+                if mesh_el is not None and getattr(mesh_el, "filename", None):
+                    raw_fn = str(mesh_el.filename)
+                    h.update(f"mesh:{lname}:{raw_fn}".encode())
+                    scale = getattr(mesh_el, "scale", None)
+                    if scale is not None:
+                        h.update(np.asarray(scale, dtype=np.float64).tobytes())
+                    if callable(fn_handler):
+                        try:
+                            resolved = Path(fn_handler(raw_fn)).resolve()
+                            if resolved.is_file():
+                                mesh_files.add(resolved)
+                        except Exception:
+                            pass
     if spec.urdf_path.is_file():
         urdf_bytes = spec.urdf_path.read_bytes()
         h.update(urdf_bytes)
-        try:
-            urdf_root = ET.fromstring(urdf_bytes)
-            hand_link_set = set(spec.all_links)
-            urdf_dir = spec.urdf_path.parent
-            mesh_files: set[Path] = set()
-            for link_el in urdf_root.findall("link"):
-                lname = (link_el.get("name") or "").strip()
-                if lname not in hand_link_set:
-                    continue
-                for mesh_el in link_el.iter("mesh"):
-                    fn = (mesh_el.get("filename") or "").strip()
-                    if not fn:
+        if not mesh_files:
+            try:
+                urdf_root = ET.fromstring(urdf_bytes)
+                hand_link_set = set(spec.all_links)
+                urdf_dir = spec.urdf_path.parent
+                for link_el in urdf_root.findall("link"):
+                    lname = (link_el.get("name") or "").strip()
+                    if lname not in hand_link_set:
                         continue
-                    rel = fn.removeprefix("package://")
-                    if fn.startswith("package://") and "/" in rel:
-                        rel = rel.split("/", 1)[1]
-                    cand = (urdf_dir / rel).resolve()
-                    if cand.is_file():
-                        mesh_files.add(cand)
-                    else:
-                        cand2 = (urdf_dir.parent / rel).resolve()
-                        if cand2.is_file():
-                            mesh_files.add(cand2)
-            for mf in sorted(mesh_files, key=lambda p: p.as_posix()):
-                h.update(mf.name.encode())
-                h.update(mf.read_bytes())
-        except Exception:
+                    for mesh_el in link_el.iter("mesh"):
+                        fn = (mesh_el.get("filename") or "").strip()
+                        if not fn:
+                            continue
+                        if callable(fn_handler):
+                            try:
+                                resolved = Path(fn_handler(fn)).resolve()
+                                if resolved.is_file():
+                                    mesh_files.add(resolved)
+                                    continue
+                            except Exception:
+                                pass
+                        rel = fn.removeprefix("package://")
+                        if fn.startswith("package://") and "/" in rel:
+                            rel = rel.split("/", 1)[1]
+                        cand = (urdf_dir / rel).resolve()
+                        if cand.is_file():
+                            mesh_files.add(cand)
+                        else:
+                            cand2 = (urdf_dir.parent / rel).resolve()
+                            if cand2.is_file():
+                                mesh_files.add(cand2)
+            except Exception:
+                pass
+    for mf in sorted(mesh_files, key=lambda p: p.as_posix()):
+        try:
+            h.update(mf.as_posix().encode())
+            h.update(mf.read_bytes())
+        except OSError:
             pass
     return h.hexdigest()[:20]
 
@@ -1391,6 +1455,7 @@ def derive_hand_geometry(
     """Derive pads, capsules, surface samples, and link convex hulls (with `.npz` cache)."""
     chash = _hand_geometry_hash(
         spec,
+        robot_model=robot_model,
         pad_samples=pad_samples,
         centerline_nodes=centerline_nodes,
         hull_samples=hull_samples,

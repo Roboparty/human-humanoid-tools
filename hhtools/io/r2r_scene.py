@@ -135,9 +135,7 @@ def _load_object_track_npz(path: Path) -> dict[str, Any] | None:
         with np.load(path, allow_pickle=False) as data:
             keys = set(data.files)
             # Never confuse a primary robot trajectory named ``object_0_<name>.npz`` with a track.
-            if "joint_q" in keys or "hhtools_export" in keys:
-                return None
-            if "positions" not in keys:
+            if "joint_q" in keys or "hhtools_export" in keys or "positions" not in keys:
                 return None
             positions = np.asarray(data["positions"], dtype=np.float32)
             if positions.ndim != 2 or positions.shape[1] != 3 or positions.shape[0] == 0:
@@ -215,19 +213,43 @@ def _load_object_track(path: Path) -> dict[str, Any] | None:
     return None
 
 
-def resolve_object_mesh_path(csv_path: Path, meta: dict[str, str] | None = None) -> Path | None:
-    """Locate the object ``.obj`` next to an ``object_*.csv`` track.
+_ALLOWED_OBJECT_MESH_EXTS: frozenset[str] = frozenset(
+    {".obj", ".stl", ".ply", ".glb", ".gltf", ".off", ".dae"}
+)
 
-    Mesh names are **not** restricted to ``*_cleaned_simplified.obj``.  Web
-    exports commonly ship ``Box_H_1.obj`` beside ``object_0_Box_H_1.csv``.
+
+def _is_confined_mesh_file(folder: Path, candidate: Path) -> bool:
+    """True iff ``candidate`` is a real mesh file strictly inside ``folder``."""
+    try:
+        root = folder.resolve()
+        resolved = candidate.resolve()
+        if not resolved.is_file():
+            return False
+        if resolved.suffix.lower() not in _ALLOWED_OBJECT_MESH_EXTS:
+            return False
+        return resolved.is_relative_to(root)
+    except OSError:
+        return False
+
+
+def resolve_object_mesh_path(csv_path: Path, meta: dict[str, str] | None = None) -> Path | None:
+    """Locate the object mesh next to an ``object_*.{csv|npz}`` track inside the clip folder.
+
+    Rejects path traversal, symlinks escaping the bundle folder, and non-mesh extensions.
     """
-    folder = Path(csv_path).parent
+    folder = Path(csv_path).parent.resolve()
     meta = meta or {}
     mesh_name = str(meta.get("mesh_filename") or "").strip()
-    if mesh_name:
+    if (
+        mesh_name
+        and "/" not in mesh_name
+        and "\\" not in mesh_name
+        and mesh_name not in {".", ".."}
+        and Path(mesh_name).name == mesh_name
+    ):
         cand = folder / mesh_name
-        if cand.is_file():
-            return cand
+        if _is_confined_mesh_file(folder, cand):
+            return cand.resolve()
 
     display = _object_display_name_from_stem(Path(csv_path).stem)
     preferred = [
@@ -236,15 +258,17 @@ def resolve_object_mesh_path(csv_path: Path, meta: dict[str, str] | None = None)
         folder / f"{Path(csv_path).stem}.obj",
     ]
     for cand in preferred:
-        if cand.is_file():
-            return cand
+        if _is_confined_mesh_file(folder, cand):
+            return cand.resolve()
 
     for cand in sorted(folder.glob("*_cleaned_simplified.obj")):
-        return cand
+        if _is_confined_mesh_file(folder, cand):
+            return cand.resolve()
 
     objs = [
-        p for p in sorted(folder.glob("*.obj"))
-        if "_terrain" not in p.name.lower()
+        p.resolve()
+        for p in sorted(folder.glob("*.obj"))
+        if "_terrain" not in p.name.lower() and _is_confined_mesh_file(folder, p)
     ]
     if len(objs) == 1:
         return objs[0]

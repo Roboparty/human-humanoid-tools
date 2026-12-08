@@ -34,8 +34,10 @@ from hhtools.io.export_bundle import (
     _robot_pkl_blob,
     _save_object_track_csv,
     _save_object_track_npz,
+    _validate_export_target_against_source,
     ensure_export_path,
     resolve_clip_export_dir,
+    resolve_export_frame_window,
     sanitize_export_stem,
     save_robot_npz,
 )
@@ -183,6 +185,79 @@ def _export_scaled_object_mesh(src: Path, dst: Path, ratio: float) -> bool:
         return False
 
 
+def _time_align_r2r_object_track(
+    positions: np.ndarray,
+    quat_xyzw: np.ndarray,
+    *,
+    ob_fps: float,
+    orig_sample_rate: float,
+    orig_num_frames: int | None,
+    dst_sample_rate: float,
+    dst_num_frames: int,
+    t_start: float | None = None,
+    t_end: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Window and resample an R2R object track to match the exported robot timeline."""
+    from hhtools.io.r2r_scene import _align_track_frames
+
+    pos = np.asarray(positions, dtype=np.float32)
+    quat = np.asarray(quat_xyzw, dtype=np.float32)
+    n_src = int(pos.shape[0])
+    if n_src <= 0:
+        return _align_track_frames(pos, quat, int(dst_num_frames))
+
+    src_rate = (
+        float(ob_fps)
+        if np.isfinite(ob_fps) and ob_fps > 0.0
+        else float(orig_sample_rate if orig_sample_rate > 0.0 else dst_sample_rate)
+    )
+    ref_rate = (
+        float(orig_sample_rate)
+        if np.isfinite(orig_sample_rate) and orig_sample_rate > 0.0
+        else src_rate
+    )
+
+    # 1. Apply export time window [t_start, t_end) on the pre-resample timeline.
+    if t_start is not None or t_end is not None:
+        if abs(src_rate - ref_rate) <= 1e-6 and orig_num_frames and int(orig_num_frames) > 0:
+            i0, i1 = resolve_export_frame_window(int(orig_num_frames), ref_rate, t_start, t_end)
+        else:
+            # Map wall-clock seconds onto the object track's native frame rate.
+            eff_n = n_src
+            if orig_num_frames and int(orig_num_frames) > 0 and ref_rate > 0.0:
+                eff_n = max(eff_n, int(round((int(orig_num_frames) / ref_rate) * src_rate)))
+            i0, i1 = resolve_export_frame_window(eff_n, src_rate, t_start, t_end)
+        idx = np.minimum(np.arange(i0, i1, dtype=np.int64), n_src - 1)
+        pos = pos[idx].copy()
+        quat = quat[idx].copy()
+    elif (
+        orig_num_frames
+        and int(orig_num_frames) > 0
+        and abs(src_rate - ref_rate) <= 1e-6
+        and n_src != int(orig_num_frames)
+    ):
+        pos, quat = _align_track_frames(pos, quat, int(orig_num_frames))
+
+    # 2. Resample from native object rate to exported robot sample_rate.
+    if abs(src_rate - float(dst_sample_rate)) > 1e-6 and int(pos.shape[0]) >= 2:
+        from hhtools.io.scene_serialize import resample_joint_q
+
+        q64 = np.asarray(quat, dtype=np.float64).copy()
+        for qi in range(1, len(q64)):
+            if float(q64[qi] @ q64[qi - 1]) < 0.0:
+                q64[qi] = -q64[qi]
+        track = resample_joint_q(
+            np.concatenate([pos.astype(np.float64), q64], axis=1),
+            float(src_rate),
+            float(dst_sample_rate),
+            root_coord_count=7,
+        )
+        pos = track[:, :3].astype(np.float32)
+        quat = track[:, 3:7].astype(np.float32)
+
+    return _align_track_frames(pos, quat, int(dst_num_frames))
+
+
 def _plan_r2r_object_tracks(
     clip_dir: Path,
     source_clip_dir: Path,
@@ -194,10 +269,13 @@ def _plan_r2r_object_tracks(
     fmt: str,
     primary_path: Path,
     source_robot_path: Path | None = None,
+    orig_sample_rate: float | None = None,
+    orig_num_frames: int | None = None,
+    t_start: float | None = None,
+    t_end: float | None = None,
 ) -> list[tuple[Path, dict[str, object]]]:
     """Plan collision-free R2R object sidecar paths before modifying disk."""
     from hhtools.io.r2r_scene import (
-        _align_track_frames,
         _iter_object_track_paths,
         _load_object_track,
     )
@@ -236,6 +314,7 @@ def _plan_r2r_object_tracks(
             sidecar_prefix = f"track_{suffix_n}_"
             suffix_n += 1
 
+    eff_orig_rate = float(orig_sample_rate) if orig_sample_rate is not None else float(sample_rate)
     planned: list[tuple[Path, dict[str, object]]] = []
     seen_keys: set[str] = {primary_key}
     seen_paths: list[Path] = [primary_path]
@@ -245,7 +324,18 @@ def _plan_r2r_object_tracks(
             positions[:, 2] -= np.float32(z_offset)
         positions *= np.float32(ratio)
         quat_xyzw = np.asarray(ob["quaternions"], dtype=np.float32)
-        positions, quat_xyzw = _align_track_frames(positions, quat_xyzw, int(num_frames))
+        ob_fps = float(ob.get("framerate") or eff_orig_rate)
+        positions, quat_xyzw = _time_align_r2r_object_track(
+            positions,
+            quat_xyzw,
+            ob_fps=ob_fps,
+            orig_sample_rate=eff_orig_rate,
+            orig_num_frames=orig_num_frames,
+            dst_sample_rate=float(sample_rate),
+            dst_num_frames=int(num_frames),
+            t_start=t_start,
+            t_end=t_end,
+        )
         extents = np.asarray(ob["extents"], dtype=np.float32) * np.float32(ratio)
         quat_wxyz = np.empty_like(quat_xyzw)
         quat_wxyz[..., 0] = quat_xyzw[..., 3]
@@ -265,12 +355,13 @@ def _plan_r2r_object_tracks(
             )
         seen_keys.add(out_key)
         seen_paths.append(out_path)
+        mesh_str = str(ob.get("mesh_path") or "").strip()
         blob: dict[str, object] = {
             "name": str(ob["name"]),
             "positions": positions,
             "quaternions": quat_wxyz,
             "extents": extents,
-            "mesh_filename": Path(str(ob.get("mesh_path") or "")).name,
+            "mesh_filename": Path(mesh_str).name if mesh_str else "",
             "sample_rate": float(sample_rate),
         }
         planned.append((out_path, blob))
@@ -329,6 +420,81 @@ def _write_r2r_object_tracks(
     return written
 
 
+def _plan_r2r_scene_meshes(
+    clip_dir: Path,
+    source_clip_dir: Path,
+    stem: str,
+    *,
+    protected_paths: tuple[Path, ...] | list[Path] = (),
+    source_robot_path: Path | None = None,
+) -> list[tuple[str, Path, Path]]:
+    """Plan confined scene mesh exports and verify zero collisions with reserved outputs.
+
+    Returns ``(kind, resolved_src_path, dst_path)`` where ``kind`` is ``"terrain"`` or
+    ``"object"``.  Every source mesh must be a real mesh file strictly inside
+    ``source_clip_dir`` with an allowlisted mesh extension.
+    """
+    from hhtools.io.r2r_scene import (
+        _is_confined_mesh_file,
+        _iter_object_track_paths,
+        _load_object_track,
+        _parse_comment_meta,
+        resolve_object_mesh_path,
+    )
+
+    protected_list = [Path(p) for p in protected_paths]
+    protected_keys = {_export_path_key(p) for p in protected_list}
+    planned: list[tuple[str, Path, Path]] = []
+    seen_dst_keys: set[str] = set()
+    seen_dst_paths: list[Path] = []
+    seen_src_keys: set[str] = set()
+
+    def _reserve(kind: str, src: Path, dst: Path) -> None:
+        if not _is_confined_mesh_file(source_clip_dir, src):
+            return
+        src_res = src.resolve()
+        src_key = _export_path_key(src_res)
+        if src_key in seen_src_keys:
+            return
+        if dst.exists() and dst.is_dir():
+            raise IsADirectoryError(f"mesh export destination {dst} exists and is a directory")
+        dst_key = _export_path_key(dst)
+        same_as_known = dst.exists() and any(
+            p.exists() and os.path.samefile(dst, p) for p in (*protected_list, *seen_dst_paths)
+        )
+        if dst_key in protected_keys or dst_key in seen_dst_keys or same_as_known:
+            raise ValueError(
+                f"R2R mesh export destination {dst} collides with primary or prior output"
+            )
+        seen_src_keys.add(src_key)
+        seen_dst_keys.add(dst_key)
+        seen_dst_paths.append(dst)
+        planned.append((kind, src_res, dst))
+
+    terrain_src = _terrain_src_path(source_clip_dir, stem)
+    if terrain_src is not None:
+        _reserve("terrain", terrain_src, clip_dir / f"{stem}_terrain.obj")
+
+    for src in sorted(source_clip_dir.glob("*_cleaned_simplified.obj")):
+        _reserve("object", src, clip_dir / src.name)
+
+    for track_path in _iter_object_track_paths(source_clip_dir, exclude_path=source_robot_path):
+        mesh: Path | None = None
+        if track_path.suffix.lower() == ".csv":
+            mesh = resolve_object_mesh_path(track_path, _parse_comment_meta(track_path))
+        else:
+            ob = _load_object_track(track_path)
+            if ob is not None and ob.get("mesh_path"):
+                mesh = Path(str(ob["mesh_path"]))
+            elif ob is not None:
+                mesh = resolve_object_mesh_path(track_path)
+        if mesh is None:
+            continue
+        _reserve("object", mesh, clip_dir / mesh.name)
+
+    return planned
+
+
 def _copy_r2r_scene_meshes(
     clip_dir: Path,
     source_clip_dir: Path,
@@ -336,48 +502,43 @@ def _copy_r2r_scene_meshes(
     *,
     ratio: float,
     z_terrain: float = 0.0,
+    planned_meshes: list[tuple[str, Path, Path]] | None = None,
+    protected_paths: tuple[Path, ...] | list[Path] = (),
+    source_robot_path: Path | None = None,
 ) -> list[str]:
+    from hhtools.io.r2r_scene import _is_confined_mesh_file
+
+    if planned_meshes is None:
+        planned_meshes = _plan_r2r_scene_meshes(
+            clip_dir,
+            source_clip_dir,
+            stem,
+            protected_paths=protected_paths,
+            source_robot_path=source_robot_path,
+        )
+    protected_list = [Path(p) for p in protected_paths]
+    written_paths: list[Path] = []
     copied: list[str] = []
-    terrain_src = _terrain_src_path(source_clip_dir, stem)
-    if terrain_src is not None:
-        dst = clip_dir / f"{stem}_terrain.obj"
-        if _export_scaled_terrain_obj(terrain_src, dst, ratio, z_offset=z_terrain):
-            copied.append(dst.name)
-
-    mesh_srcs: list[Path] = []
-    seen_mesh: set[str] = set()
-    for src in sorted(source_clip_dir.glob("*_cleaned_simplified.obj")):
-        key = str(src.resolve())
-        if key not in seen_mesh:
-            seen_mesh.add(key)
-            mesh_srcs.append(src)
-    from hhtools.io.r2r_scene import _iter_object_track_paths, _load_object_track, resolve_object_mesh_path
-
-    for track_path in _iter_object_track_paths(source_clip_dir):
-        mesh: Path | None = None
-        if track_path.suffix.lower() == ".csv":
-            mesh = resolve_object_mesh_path(track_path)
-        else:
-            ob = _load_object_track(track_path)
-            if ob is not None and ob.get("mesh_path"):
-                mesh = Path(str(ob["mesh_path"]))
-            elif ob is not None:
-                mesh = resolve_object_mesh_path(track_path)
-        if mesh is None or not mesh.is_file():
+    for kind, src, dst in planned_meshes:
+        if not _is_confined_mesh_file(source_clip_dir, src):
             continue
-        key = str(mesh.resolve())
-        if key in seen_mesh:
-            continue
-        seen_mesh.add(key)
-        mesh_srcs.append(mesh)
-
-    for src in mesh_srcs:
-        dst = clip_dir / src.name
-        if _export_scaled_object_mesh(src, dst, ratio):
+        if dst.exists() and any(
+            p.exists() and os.path.samefile(dst, p) for p in (*protected_list, *written_paths)
+        ):
+            raise ValueError(
+                f"R2R mesh export destination {dst} collides with primary or prior output"
+            )
+        if kind == "terrain":
+            if _export_scaled_terrain_obj(src, dst, ratio, z_offset=z_terrain):
+                written_paths.append(dst)
+                copied.append(dst.name)
+        elif _export_scaled_object_mesh(src, dst, ratio):
+            written_paths.append(dst)
             copied.append(dst.name)
         elif src.is_file():
             try:
                 shutil.copy2(src, dst)
+                written_paths.append(dst)
                 copied.append(dst.name)
             except OSError as exc:
                 _log.warning("object mesh copy failed %s: %s", src, exc)
@@ -413,6 +574,8 @@ def write_r2r_export_bundle(
 
     from hhtools.io.export_bundle import apply_export_time_window
 
+    orig_sample_rate = float(getattr(retargeted, "sample_rate", 30.0))
+    orig_num_frames = int(np.asarray(getattr(retargeted, "joint_q", np.zeros((0,)))).shape[0])
     retargeted, source_motion = apply_export_time_window(
         retargeted, source_motion, t_start=t_start, t_end=t_end,
     )
@@ -434,7 +597,8 @@ def write_r2r_export_bundle(
     stem = sanitize_export_stem(stem)
 
     source_path = entry.get("source_path")
-    source_clip_dir = resolve_r2r_source_clip_dir(entry) or out_root
+    resolved_source_clip_dir = resolve_r2r_source_clip_dir(entry)
+    source_clip_dir = resolved_source_clip_dir or out_root
     profile = str(entry.get("upload_profile") or "")
     has_scene = r2r_entry_has_scene(
         entry,
@@ -457,6 +621,13 @@ def write_r2r_export_bundle(
             f"primary export destination {primary_path} exists and is a directory"
         )
     source_robot_path = Path(source_path).expanduser().resolve() if source_path else None
+    _validate_export_target_against_source(
+        clip_dir,
+        primary_path,
+        source_path=source_robot_path,
+        source_dir=resolved_source_clip_dir,
+        will_wipe_clip_dir=bool(has_scene),
+    )
 
     meta["retarget_backend"] = "r2r"
     meta["r2r_scale_ratio"] = f"{ratio:.6f}"
@@ -496,6 +667,7 @@ def write_r2r_export_bundle(
     z_offset = 0.0
     z_terrain = 0.0
     planned_tracks: list[tuple[Path, dict[str, object]]] = []
+    planned_meshes: list[tuple[str, Path, Path]] = []
     if has_scene:
         z_offset, z_terrain = resolve_r2r_scene_z_offsets(source_motion, meta)
         planned_tracks = _plan_r2r_object_tracks(
@@ -507,6 +679,17 @@ def write_r2r_export_bundle(
             num_frames=int(joint_q.shape[0]),
             fmt=fmt,
             primary_path=primary_path,
+            source_robot_path=source_robot_path,
+            orig_sample_rate=orig_sample_rate,
+            orig_num_frames=orig_num_frames,
+            t_start=t_start,
+            t_end=t_end,
+        )
+        planned_meshes = _plan_r2r_scene_meshes(
+            clip_dir,
+            source_clip_dir,
+            stem,
+            protected_paths=[primary_path, *(p for p, _ in planned_tracks)],
             source_robot_path=source_robot_path,
         )
 
@@ -572,6 +755,9 @@ def write_r2r_export_bundle(
             stem,
             ratio=ratio,
             z_terrain=z_terrain,
+            planned_meshes=planned_meshes,
+            protected_paths=[primary_path, *(p for p, _ in planned_tracks)],
+            source_robot_path=source_robot_path,
         )
 
     if not has_scene:

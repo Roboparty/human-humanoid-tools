@@ -140,6 +140,7 @@ class HandPlan:
     hand_spheres_palm: dict[Side, NDArray[np.float64]]  # side -> (T, S, 4) in spec.palm_link frame
     object_parts_by_obj: list[ObjectConvexParts] = field(default_factory=list)
     object_meshes_by_obj: list[Any] = field(default_factory=list)
+    object_sdfs_by_obj: list[Any] = field(default_factory=list)
     solve_s: float = 0.0
     diagnostics: dict[str, Any] = field(default_factory=dict)
 
@@ -282,13 +283,18 @@ def merge_hand_joints_into_q(
             v = np.asarray(vals, dtype=np.float64)
             if jname in mov_bounds:
                 lo_m, hi_m = mov_bounds[jname]
-                if np.any(v < lo_m - 1e-4) or np.any(v > hi_m + 1e-4):
+                if (np.isfinite(lo_m) and np.any(v < lo_m - 1e-4)) or (
+                    np.isfinite(hi_m) and np.any(v > hi_m + 1e-4)
+                ):
                     raise ValueError(
                         f"expanded hand joint {jname!r} exceeds URDF limits "
                         f"[{lo_m:.6f}, {hi_m:.6f}]: "
                         f"got [{float(v.min()):.6f}, {float(v.max()):.6f}]"
                     )
-                v = np.clip(v, lo_m, hi_m)
+                if np.isfinite(lo_m):
+                    v = np.maximum(v, lo_m)
+                if np.isfinite(hi_m):
+                    v = np.minimum(v, hi_m)
             out[:, int(root_coord_count) + c] = v
     return out.astype(np.float32)
 
@@ -673,28 +679,45 @@ def make_two_stage_body_terms(
                     hand_sph_c: NDArray[np.float64],
                     hand_sph_r: NDArray[np.float64],
                 ) -> NDArray[np.float64]:
-                    """Evaluate per-pair signed clearance ``(T, H*S*B)`` for smoother gating."""
-                    tfs_all = np.asarray(
-                        jax.vmap(self.robot.joint_to_world_transforms)(
-                            jnp.asarray(q_frax_batch, dtype=jnp.float64)
-                        ),
-                        dtype=np.float64,
-                    )
-                    T_n = tfs_all.shape[0]
+                    """Evaluate bounded-memory per-sphere signed clearance ``(T, H*S + B)``."""
+                    q_arr = np.asarray(q_frax_batch, dtype=np.float64)
                     hc_arr = np.asarray(hand_sph_c, dtype=np.float64)
                     hr_arr = np.asarray(hand_sph_r, dtype=np.float64)
-                    Th = tfs_all[:, self.h_joints]  # (T, H, 4, 4)
-                    hw = (
-                        np.einsum("thij,thsj->thsi", Th[..., :3, :3], hc_arr) + Th[..., None, :3, 3]
-                    ).reshape(T_n, -1, 3)
-                    hr_flat = hr_arr.reshape(T_n, -1)
-                    Tb = tfs_all[:, self.b_frames]  # (T, B, 4, 4)
-                    bw = np.einsum("tbij,bj->tbi", Tb[..., :3, :3], self.b_loc) + Tb[..., :3, 3]
-                    diff = hw[:, :, None, :] - bw[:, None, :, :]
-                    dist = np.linalg.norm(diff, axis=-1)
-                    gap = dist - hr_flat[:, :, None] - self.b_rad[None, None, :] - self.margin
-                    gap = np.where(hr_flat[:, :, None] > 1e-6, gap, 10.0)
-                    return gap.reshape(T_n, -1)
+                    T_n = int(q_arr.shape[0])
+                    hs_n = int(hc_arr.shape[1] * hc_arr.shape[2]) if hc_arr.ndim == 4 else 0
+                    b_n = int(len(self.b_frames))
+                    if T_n == 0 or hs_n == 0 or b_n == 0:
+                        return np.zeros((T_n, hs_n + b_n), dtype=np.float64)
+
+                    # Cap each chunk so temporary (C, H*S, B, 3) float64 stays <= ~8 MiB.
+                    bytes_per_frame = max(1, hs_n * b_n * 3 * 8)
+                    chunk = max(1, min(64, int((8 * 1024 * 1024) // bytes_per_frame)))
+                    tfs_fn = jax.jit(jax.vmap(self.robot.joint_to_world_transforms))
+                    out = np.empty((T_n, hs_n + b_n), dtype=np.float64)
+                    for t0 in range(0, T_n, chunk):
+                        t1 = min(t0 + chunk, T_n)
+                        tfs_c = np.asarray(
+                            tfs_fn(jnp.asarray(q_arr[t0:t1], dtype=jnp.float64)),
+                            dtype=np.float64,
+                        )
+                        Th = tfs_c[:, self.h_joints]  # (C, H, 4, 4)
+                        hw = (
+                            np.einsum("thij,thsj->thsi", Th[..., :3, :3], hc_arr[t0:t1])
+                            + Th[..., None, :3, 3]
+                        ).reshape(t1 - t0, hs_n, 3)
+                        hr_flat = hr_arr[t0:t1].reshape(t1 - t0, hs_n)
+                        Tb = tfs_c[:, self.b_frames]  # (C, B, 4, 4)
+                        bw = (
+                            np.einsum("tbij,bj->tbi", Tb[..., :3, :3], self.b_loc)
+                            + Tb[..., :3, 3]
+                        )
+                        diff = hw[:, :, None, :] - bw[:, None, :, :]
+                        dist = np.linalg.norm(diff, axis=-1)
+                        gap = dist - hr_flat[:, :, None] - self.b_rad[None, None, :] - self.margin
+                        gap = np.where(hr_flat[:, :, None] > 1e-6, gap, 10.0)
+                        out[t0:t1, :hs_n] = gap.min(axis=2)
+                        out[t0:t1, hs_n:] = gap.min(axis=1)
+                    return out
 
             extra_constraints.append(
                 HandSpheresBodyConstraint(
@@ -1005,58 +1028,60 @@ class HandStage:
             proj_after = 0.0
             ran_polish = False
             ran_proj = False
-            for a, b, ko in episodes_by_side[side]:
-                if ko is None or object_pos is None or object_rot is None:
-                    continue
-                poses_seg = _object_poses_from_pos_rot(object_pos[a:b], object_rot[a:b], ko)
-                h_seg = _slice_human_hand(hdata, a, b)
-                pad_act, pad_tgt = _active_pad_targets_for_episode(
-                    dhm,
-                    q_s[a:b],
-                    h_seg,
-                    cfg.hm_settings,
-                    object_sdfs[ko],
-                    poses_seg,
-                    contact_map[side][a:b],
-                    reach_mm=max(
-                        float(cfg.polish_settings.reach_mm), float(cfg.parts_settings.reach_mm)
-                    ),
-                )
-                if cfg.enable_surface_polish:
-                    pol = polish_hand_trajectory(
+            if cfg.enable_surface_polish or cfg.enable_parts_projection:
+                for a, b, ko in episodes_by_side[side]:
+                    if ko is None or object_pos is None or object_rot is None:
+                        continue
+                    poses_seg = _object_poses_from_pos_rot(object_pos[a:b], object_rot[a:b], ko)
+                    h_seg = _slice_human_hand(hdata, a, b)
+                    pad_act, pad_tgt = _active_pad_targets_for_episode(
                         dhm,
                         q_s[a:b],
+                        h_seg,
+                        cfg.hm_settings,
                         object_sdfs[ko],
                         poses_seg,
-                        settings=cfg.polish_settings,
-                        pad_active=pad_act,
-                        pad_target_pts=pad_tgt,
+                        contact_map[side][a:b],
+                        reach_mm=max(
+                            float(cfg.polish_settings.reach_mm),
+                            float(cfg.parts_settings.reach_mm),
+                        ),
                     )
-                    q_s[a:b] = pol.q
-                    pol_before = max(
-                        pol_before, float(pol.diagnostics.get("max_depth_before_mm", 0.0))
-                    )
-                    pol_after = max(
-                        pol_after, float(pol.diagnostics.get("max_depth_after_mm", 0.0))
-                    )
-                    ran_polish = True
-                if cfg.enable_parts_projection:
-                    proj = project_parts_trajectory(
-                        dhm,
-                        q_s[a:b],
-                        obj_parts_list[ko].slice_frames(a, b),
-                        settings=cfg.parts_settings,
-                        pad_active=pad_act,
-                        pad_target_pts=pad_tgt,
-                    )
-                    q_s[a:b] = proj.q
-                    proj_before = max(
-                        proj_before, float(proj.diagnostics.get("max_pen_before_mm", 0.0))
-                    )
-                    proj_after = max(
-                        proj_after, float(proj.diagnostics.get("max_pen_after_mm", 0.0))
-                    )
-                    ran_proj = True
+                    if cfg.enable_surface_polish:
+                        pol = polish_hand_trajectory(
+                            dhm,
+                            q_s[a:b],
+                            object_sdfs[ko],
+                            poses_seg,
+                            settings=cfg.polish_settings,
+                            pad_active=pad_act,
+                            pad_target_pts=pad_tgt,
+                        )
+                        q_s[a:b] = pol.q
+                        pol_before = max(
+                            pol_before, float(pol.diagnostics.get("max_depth_before_mm", 0.0))
+                        )
+                        pol_after = max(
+                            pol_after, float(pol.diagnostics.get("max_depth_after_mm", 0.0))
+                        )
+                        ran_polish = True
+                    if cfg.enable_parts_projection:
+                        proj = project_parts_trajectory(
+                            dhm,
+                            q_s[a:b],
+                            obj_parts_list[ko].slice_frames(a, b),
+                            settings=cfg.parts_settings,
+                            pad_active=pad_act,
+                            pad_target_pts=pad_tgt,
+                        )
+                        q_s[a:b] = proj.q
+                        proj_before = max(
+                            proj_before, float(proj.diagnostics.get("max_pen_before_mm", 0.0))
+                        )
+                        proj_after = max(
+                            proj_after, float(proj.diagnostics.get("max_pen_after_mm", 0.0))
+                        )
+                        ran_proj = True
             if ran_polish:
                 diag[f"{side}_polish_depth_before_mm"] = pol_before
                 diag[f"{side}_polish_depth_after_mm"] = pol_after
@@ -1090,8 +1115,15 @@ class HandStage:
                     episodes_l=episodes_by_side["left"],
                     object_parts_by_obj=obj_parts_list,
                     object_meshes_by_obj=obj_meshes_list,
+                    object_sdfs_by_obj=object_sdfs,
                     object_pos=object_pos,
                     object_rot=object_rot,
+                    contact_r=contact_map["right"],
+                    contact_l=contact_map["left"],
+                    hm_settings=cfg.hm_settings,
+                    reach_mm=max(
+                        float(cfg.polish_settings.reach_mm), float(cfg.parts_settings.reach_mm)
+                    ),
                     margin_mm=float(cfg.bimanual_margin_mm),
                     max_rounds=int(cfg.bimanual_max_rounds),
                 )
@@ -1159,6 +1191,7 @@ class HandStage:
             hand_spheres_palm=spheres_palm_map,
             object_parts_by_obj=obj_parts_list,
             object_meshes_by_obj=obj_meshes_list,
+            object_sdfs_by_obj=list(object_sdfs),
             solve_s=time.perf_counter() - t0,
             diagnostics=diag,
         )
@@ -1217,7 +1250,11 @@ class HandStage:
             if cfg.enable_refit and n_refit > 0:
                 hdata = plan.human_hands[side]
                 retargeter = plan.retargeters[side]
-                refit_all = plan_f.copy()
+                dhm = plan.hand_models[side]
+                q_plan_side = _q_from_palms_and_fingers(plan.palm_poses[side], plan.fingers[side])
+                reach_mm = max(
+                    float(cfg.polish_settings.reach_mm), float(cfg.parts_settings.reach_mm)
+                )
                 for a, b, ko in episodes:
                     if not refit_mask[a:b].any():
                         continue
@@ -1230,7 +1267,29 @@ class HandStage:
                         if (ko is None or object_pos is None or object_rot is None)
                         else _object_poses_from_pos_rot(object_pos[a:b], object_rot[a:b], ko)
                     )
-                    refit_all[a:b] = retargeter.refit_fixed_palm(
+                    pad_act: NDArray[np.bool_] | None = None
+                    pad_tgt: NDArray[np.float64] | None = None
+                    h_seg = _slice_human_hand(hdata, a, b)
+                    if h_seg.anchors is not None:
+                        mapped = map_anchors_to_pads(dhm, h_seg.anchors, cfg.hm_settings)
+                        pad_act = np.asarray(mapped["active"] > 0.5, dtype=bool)
+                        pad_tgt = np.asarray(mapped["c"], dtype=np.float64)
+                    elif (
+                        ko is not None
+                        and ko < len(plan.object_sdfs_by_obj)
+                        and poses_k is not None
+                    ):
+                        pad_act, pad_tgt = _active_pad_targets_for_episode(
+                            dhm,
+                            q_plan_side[a:b],
+                            h_seg,
+                            cfg.hm_settings,
+                            plan.object_sdfs_by_obj[ko],
+                            poses_k,
+                            plan.contact[side][a:b],
+                            reach_mm=reach_mm,
+                        )
+                    refit_seg = retargeter.refit_fixed_palm(
                         hdata.keypoints[a:b],
                         ach_p[a:b],
                         fps=hdata.fps,
@@ -1238,8 +1297,14 @@ class HandStage:
                         object_poses=poses_k,
                         object_parts=parts_k,
                         init_fingers=plan_f[a],
+                        pad_active=pad_act,
+                        pad_target_pts=pad_tgt,
                     )
-                plan_f = refit_fingers(plan_f, refit_all, refit_mask, float(cfg.refit_sigma_frames))
+                    # Smooth each object episode independently so refit deltas never bleed
+                    # across object switches onto a neighboring episode.
+                    plan_f[a:b] = refit_fingers(
+                        plan_f[a:b], refit_seg, refit_mask[a:b], float(cfg.refit_sigma_frames)
+                    )
             spec = plan.hand_specs[side]
             final_fingers[side] = np.clip(plan_f, spec.joint_lower, spec.joint_upper)
 
@@ -1267,8 +1332,15 @@ class HandStage:
                     episodes_l=episodes_by_side["left"],
                     object_parts_by_obj=plan.object_parts_by_obj,
                     object_meshes_by_obj=plan.object_meshes_by_obj,
+                    object_sdfs_by_obj=plan.object_sdfs_by_obj,
                     object_pos=object_pos,
                     object_rot=object_rot,
+                    contact_r=plan.contact["right"],
+                    contact_l=plan.contact["left"],
+                    hm_settings=cfg.hm_settings,
+                    reach_mm=max(
+                        float(cfg.polish_settings.reach_mm), float(cfg.parts_settings.reach_mm)
+                    ),
                     margin_mm=float(cfg.bimanual_margin_mm),
                     max_rounds=int(cfg.bimanual_max_rounds),
                 )
@@ -1407,40 +1479,56 @@ def _active_pad_targets_for_episode(
     if T == 0 or n_pads == 0:
         return pad_active, pad_target_pts
 
+    active_frames = np.flatnonzero(np.asarray(contact_seg, dtype=np.float64) >= FULL_TARGET)
+    if len(active_frames) == 0:
+        return pad_active, pad_target_pts
+
     import jax
     import jax.numpy as jnp
 
-    rot_q = Rotation.from_rotvec(q_seg[:, 3:6]).as_quat()  # xyzw
-    x_arr = np.concatenate([q_seg[:, :3], rot_q[:, [3, 0, 1, 2]], q_seg[:, 6:]], axis=1)
-    P = np.asarray(
-        jax.vmap(hand_model.coupled.link_poses)(jnp.asarray(x_arr, dtype=jnp.float64)),
-        dtype=np.float64,
-    )
-    T_pad = P[:, hand_model.pad_link_index]  # (T, F, 4, 4)
     pad_pts = hand_model.geometry.pad_points  # (F, S, 3)
     pad_valid = hand_model.geometry.pad_valid  # (F, S)
-    pad_w = (
-        np.einsum("tfij,fsj->tfsi", T_pad[..., :3, :3], pad_pts) + T_pad[..., None, :3, 3]
-    )  # (T, F, S, 3)
-    R_o = poses_seg[:, :3, :3]  # (T, 3, 3)
-    t_o = poses_seg[:, :3, 3]  # (T, 3)
-    rel = pad_w - t_o[:, None, None, :]
-    loc = np.einsum("tfsi,tij->tfsj", rel, R_o)  # (T, F, S, 3)
-    sd = object_sdf.signed_distance(loc.reshape(-1, 3)).reshape(T, n_pads, pad_pts.shape[1])
-    sd = np.where(pad_valid[None, :, :], sd, 1e6)
-    best_s = np.argmin(sd, axis=-1)  # (T, F)
-    ar_t = np.arange(T)[:, None]
-    ar_f = np.arange(n_pads)[None, :]
-    sd_best = sd[ar_t, ar_f, best_s]
-    loc_best = loc[ar_t, ar_f, best_s]  # (T, F, 3)
-
+    n_samples = int(pad_pts.shape[1])
+    pts_per_frame = max(1, n_pads * n_samples)
+    # Keep each SDF lookup <= 32,768 points (~1.8 MiB of 7-probe stencils) even for long clips.
+    frame_chunk = max(1, min(32, 32_768 // pts_per_frame))
     reach_m = max(float(reach_mm) * 1e-3, 0.005)
-    pad_active = (contact_seg[:, None] >= FULL_TARGET) & (sd_best <= reach_m)
-    if np.any(pad_active):
-        sd_a, n_a = object_sdf.distance_and_normal(loc_best.reshape(-1, 3))
-        surf_loc = (loc_best.reshape(-1, 3) - sd_a[:, None] * n_a).reshape(T, n_pads, 3)
-        surf_w = np.einsum("tij,tfj->tfi", R_o, surf_loc) + t_o[:, None, :]
-        pad_target_pts = np.where(pad_active[..., None], surf_w, 0.0)
+    poses_fn = jax.jit(jax.vmap(hand_model.coupled.link_poses))
+
+    for c0 in range(0, len(active_frames), frame_chunk):
+        idx_c = active_frames[c0 : c0 + frame_chunk]
+        q_c = q_seg[idx_c]
+        rot_q = Rotation.from_rotvec(q_c[:, 3:6]).as_quat()  # xyzw
+        x_c = np.concatenate([q_c[:, :3], rot_q[:, [3, 0, 1, 2]], q_c[:, 6:]], axis=1)
+        P_c = np.asarray(poses_fn(jnp.asarray(x_c, dtype=jnp.float64)), dtype=np.float64)
+        T_pad = P_c[:, hand_model.pad_link_index]  # (C, F, 4, 4)
+        pad_w = (
+            np.einsum("tfij,fsj->tfsi", T_pad[..., :3, :3], pad_pts) + T_pad[..., None, :3, 3]
+        )  # (C, F, S, 3)
+        R_o = poses_seg[idx_c, :3, :3]  # (C, 3, 3)
+        t_o = poses_seg[idx_c, :3, 3]  # (C, 3)
+        rel = pad_w - t_o[:, None, None, :]
+        loc = np.einsum("tfsi,tij->tfsj", rel, R_o)  # (C, F, S, 3)
+        C = len(idx_c)
+        sd = object_sdf.signed_distance(loc.reshape(-1, 3)).reshape(C, n_pads, n_samples)
+        sd = np.where(pad_valid[None, :, :], sd, 1e6)
+        best_s = np.argmin(sd, axis=-1)  # (C, F)
+        ar_c = np.arange(C)[:, None]
+        ar_f = np.arange(n_pads)[None, :]
+        sd_best = sd[ar_c, ar_f, best_s]
+        loc_best = loc[ar_c, ar_f, best_s]  # (C, F, 3)
+
+        act_c = sd_best <= reach_m
+        pad_active[idx_c] = act_c
+        if np.any(act_c):
+            ci, fi = np.nonzero(act_c)
+            pts_act = loc_best[ci, fi]
+            sd_a, n_a = object_sdf.distance_and_normal(pts_act)
+            surf_loc = pts_act - sd_a[:, None] * n_a
+            surf_w = np.einsum("kij,kj->ki", R_o[ci], surf_loc) + t_o[ci]
+            tgt_c = np.zeros((C, n_pads, 3), dtype=np.float64)
+            tgt_c[ci, fi] = surf_w
+            pad_target_pts[idx_c] = tgt_c
     return pad_active, pad_target_pts
 
 
@@ -1464,15 +1552,22 @@ def _correct_bimanual_fixed_palm(
     object_rot: NDArray[np.float64] | None,
     margin_mm: float,
     max_rounds: int,
+    object_sdfs_by_obj: Sequence[Any] = (),
+    contact_r: NDArray[np.float64] | None = None,
+    contact_l: NDArray[np.float64] | None = None,
+    hm_settings: ContactSolverSettings | None = None,
+    reach_mm: float = 10.0,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
-    """Alternating fixed-palm clearance pass keeping both palms fixed."""
+    """Alternating fixed-palm clearance pass keeping both palms fixed and preserving contacts."""
     f_r = fingers_r.copy()
     f_l = fingers_l.copy()
     q_r = _q_from_palms_and_fingers(palms_r, f_r)
     q_l = _q_from_palms_and_fingers(palms_l, f_l)
     gap = hand_gap_mm(dhm_r, q_r, dhm_l, q_l)
+    eff_hm_settings = hm_settings or ContactSolverSettings()
 
     def _refit_one_side(
+        dhm: DexterousHandModel,
         ret: InteractionMeshRetargeter,
         hdata: HumanHandData,
         palms: NDArray[np.float64],
@@ -1480,8 +1575,10 @@ def _correct_bimanual_fixed_palm(
         episodes: Sequence[tuple[int, int, int | None]],
         obs_caps: dict[str, NDArray[np.float64]],
         bad_frames: NDArray[np.bool_],
+        contact_side: NDArray[np.float64] | None,
     ) -> NDArray[np.float64]:
         out_f = cur_f.copy()
+        q_cur = _q_from_palms_and_fingers(palms, cur_f)
         for a, b, ko in episodes:
             if not bad_frames[a:b].any():
                 continue
@@ -1492,6 +1589,29 @@ def _correct_bimanual_fixed_palm(
                 if (ko is None or object_pos is None or object_rot is None)
                 else _object_poses_from_pos_rot(object_pos[a:b], object_rot[a:b], ko)
             )
+            pad_act: NDArray[np.bool_] | None = None
+            pad_tgt: NDArray[np.float64] | None = None
+            h_seg = _slice_human_hand(hdata, a, b)
+            if h_seg.anchors is not None:
+                mapped = map_anchors_to_pads(dhm, h_seg.anchors, eff_hm_settings)
+                pad_act = np.asarray(mapped["active"] > 0.5, dtype=bool)
+                pad_tgt = np.asarray(mapped["c"], dtype=np.float64)
+            elif (
+                ko is not None
+                and ko < len(object_sdfs_by_obj)
+                and poses_k is not None
+                and contact_side is not None
+            ):
+                pad_act, pad_tgt = _active_pad_targets_for_episode(
+                    dhm,
+                    q_cur[a:b],
+                    h_seg,
+                    eff_hm_settings,
+                    object_sdfs_by_obj[ko],
+                    poses_k,
+                    contact_side[a:b],
+                    reach_mm=reach_mm,
+                )
             solved = ret.refit_fixed_palm(
                 hdata.keypoints[a:b],
                 palms[a:b],
@@ -1501,6 +1621,8 @@ def _correct_bimanual_fixed_palm(
                 object_parts=parts_k,
                 other_hand_capsules=_slice_caps(obs_caps, a, b),
                 init_fingers=cur_f[a],
+                pad_active=pad_act,
+                pad_target_pts=pad_tgt,
             )
             mask_seg = bad_frames[a:b]
             out_f[a:b] = np.where(mask_seg[:, None], solved, cur_f[a:b])
@@ -1511,7 +1633,9 @@ def _correct_bimanual_fixed_palm(
         if not bad.any():
             break
         obs_r = other_hand_capsules(dhm_r, q_r, dhm_l, q_l, margin_mm=margin_mm, overlap_split=0.5)
-        f_r = _refit_one_side(ret_r, hdata_r, palms_r, f_r, episodes_r, obs_r, bad)
+        f_r = _refit_one_side(
+            dhm_r, ret_r, hdata_r, palms_r, f_r, episodes_r, obs_r, bad, contact_r
+        )
         q_r = _q_from_palms_and_fingers(palms_r, f_r)
         gap = hand_gap_mm(dhm_r, q_r, dhm_l, q_l)
         bad_l = gap < float(margin_mm) - 0.5
@@ -1519,7 +1643,9 @@ def _correct_bimanual_fixed_palm(
             obs_l = other_hand_capsules(
                 dhm_l, q_l, dhm_r, q_r, margin_mm=margin_mm, overlap_split=0.0
             )
-            f_l = _refit_one_side(ret_l, hdata_l, palms_l, f_l, episodes_l, obs_l, bad_l)
+            f_l = _refit_one_side(
+                dhm_l, ret_l, hdata_l, palms_l, f_l, episodes_l, obs_l, bad_l, contact_l
+            )
             q_l = _q_from_palms_and_fingers(palms_l, f_l)
             gap = hand_gap_mm(dhm_r, q_r, dhm_l, q_l)
     return f_r, f_l, gap
@@ -1597,7 +1723,7 @@ def _align_keypoints_to_achieved_palms(
 ) -> NDArray[np.float64]:
     """Place human hand keypoints into each frame's achieved robot palm pose with span scaling."""
     aligned = _align_hand_to_achieved_palms(
-        HumanHandData(side=hand_model.spec.side, keypoints=kp_human, fps=30.0),
+        HumanHandData(side=hand_model.spec.side, keypoints=kp_human, fps=30.0, source="keypoints"),
         achieved_palms,
         hand_model,
     )

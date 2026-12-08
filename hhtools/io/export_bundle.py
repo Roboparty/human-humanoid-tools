@@ -374,6 +374,10 @@ def _export_meta_for_npz(meta: Mapping[str, Any] | None, *, backend: str) -> dic
 
 _RESERVED_NPZ_KEYS: frozenset[str] = frozenset(
     {
+        "file",
+        "allow_pickle",
+        "args",
+        "kwds",
         "hhtools_export",
         "format",
         "retarget_backend",
@@ -386,6 +390,10 @@ _RESERVED_NPZ_KEYS: frozenset[str] = frozenset(
         "sample_rate",
         "smpl_scale",
         "z_offset",
+        "flight_preserved",
+        "sole_grounded",
+        "terrain_grounded",
+        "objects_grounded",
         "meta_json",
         "object_names",
         "object_positions",
@@ -397,6 +405,7 @@ _RESERVED_NPZ_KEYS: frozenset[str] = frozenset(
         "terrain_dx",
     }
 )
+_MAX_NPZ_META_JSON_BYTES = 512 * 1024
 
 
 def _select_csv_scalar_meta(
@@ -500,6 +509,12 @@ def _robot_npz_arrays(
     if object_poses_source is not None:
         safe_meta["object_poses_source"] = str(object_poses_source)
 
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        is_meta_flag_true,
+    )
+
     clip_name = str(getattr(retargeted, "name", "") or "retargeted")
     resolved_robot = str(
         robot_name
@@ -508,8 +523,41 @@ def _robot_npz_arrays(
         or ""
     ).strip()
     if resolved_robot:
-        safe_meta.setdefault("robot", resolved_robot)
-    safe_meta.setdefault("clip_name", clip_name)
+        # Target robot preset identity is authoritative over any stale incoming metadata.
+        safe_meta["robot"] = resolved_robot
+    safe_meta["clip_name"] = clip_name
+
+    flight_preserved = bool(is_meta_flag_true(meta_dict, FLIGHT_PRESERVED_META_KEY))
+    sole_grounded = bool(is_meta_flag_true(meta_dict, SOLE_GROUNDED_META_KEY))
+    terrain_grounded = bool(is_meta_flag_true(meta_dict, "terrain_grounded"))
+    objects_grounded = bool(is_meta_flag_true(meta_dict, "objects_grounded"))
+
+    meta_json_str = json.dumps(safe_meta, ensure_ascii=False, allow_nan=False, sort_keys=True)
+    if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
+        compact_meta = {
+            k: v
+            for k, v in safe_meta.items()
+            if isinstance(v, (bool, int, float))
+            or (isinstance(v, str) and len(v) <= 2048)
+        }
+        compact_meta["meta_json_truncated"] = True
+        meta_json_str = json.dumps(
+            compact_meta, ensure_ascii=False, allow_nan=False, sort_keys=True
+        )
+        if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
+            minimal_meta = {
+                "retarget_backend": str(backend),
+                "robot": resolved_robot,
+                "clip_name": clip_name,
+                FLIGHT_PRESERVED_META_KEY: flight_preserved,
+                SOLE_GROUNDED_META_KEY: sole_grounded,
+                "terrain_grounded": terrain_grounded,
+                "objects_grounded": objects_grounded,
+                "meta_json_truncated": True,
+            }
+            meta_json_str = json.dumps(
+                minimal_meta, ensure_ascii=False, allow_nan=False, sort_keys=True
+            )
 
     arrays: dict[str, np.ndarray] = {
         "hhtools_export": np.array(str(export_schema)),
@@ -524,9 +572,11 @@ def _robot_npz_arrays(
         "sample_rate": np.array(float(sample_rate), dtype=np.float64),
         "smpl_scale": np.array(float(meta_dict.get("smpl_scale", 1.0)), dtype=np.float64),
         "z_offset": np.array(float(meta_dict.get("source_z_min", 0.0)), dtype=np.float64),
-        "meta_json": np.array(
-            json.dumps(safe_meta, ensure_ascii=False, allow_nan=False, sort_keys=True)
-        ),
+        "flight_preserved": np.array(flight_preserved, dtype=np.bool_),
+        "sole_grounded": np.array(sole_grounded, dtype=np.bool_),
+        "terrain_grounded": np.array(terrain_grounded, dtype=np.bool_),
+        "objects_grounded": np.array(objects_grounded, dtype=np.bool_),
+        "meta_json": np.array(meta_json_str),
     }
 
     if object_blobs:
@@ -569,6 +619,8 @@ def _robot_npz_arrays(
         reserved = set(arrays.keys()) | _RESERVED_NPZ_KEYS
         for key, arr in extra_arrays.items():
             k = str(key)
+            if not k or "/" in k or "\\" in k or ".." in k:
+                raise ValueError(f"invalid extra_arrays key {k!r}")
             if k in reserved:
                 raise ValueError(
                     f"extra_arrays key {k!r} collides with reserved NPZ schema key"
@@ -581,7 +633,9 @@ def _robot_npz_arrays(
             arrays[k] = a
     for k, a in arrays.items():
         if a.dtype.hasobject:
-            raise ValueError(f"NPZ member {k!r} has object dtype ({a.dtype}), which requires pickle")
+            raise ValueError(
+                f"NPZ member {k!r} has object dtype ({a.dtype}), which requires pickle"
+            )
     return arrays
 
 
@@ -600,7 +654,9 @@ def save_robot_npz(
     object_poses_source: str | None = None,
     extra_arrays: Mapping[str, np.ndarray] | None = None,
 ) -> Path:
-    """Write a portable, pickle-free compressed ``.npz`` robot trajectory archive."""
+    """Write a portable, pickle-free compressed ``.npz`` robot trajectory archive atomically."""
+    import tempfile
+
     arrays = _robot_npz_arrays(
         retargeted,
         joint_q,
@@ -616,8 +672,17 @@ def save_robot_npz(
     )
     dst = Path(path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    with dst.open("wb") as fp:
-        np.savez_compressed(fp, **arrays)
+    fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.stem}_", suffix=".tmp.npz")
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            np.savez_compressed(fp, **arrays)
+        os.replace(tmp_name, dst)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return dst
 
 
@@ -883,6 +948,55 @@ def _export_path_key(path: Path) -> str:
     """Case-folded, Unicode-normalized resolved path key for cross-platform collision checks."""
     resolved = os.path.normcase(str(Path(path).resolve()))
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", resolved).casefold())
+
+
+def _paths_same_or_alias(a: Path, b: Path) -> bool:
+    """True when ``a`` and ``b`` resolve to the same path or existing filesystem inode."""
+    if _export_path_key(a) == _export_path_key(b):
+        return True
+    try:
+        if a.exists() and b.exists() and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _validate_export_target_against_source(
+    clip_dir: Path,
+    primary_path: Path,
+    *,
+    source_path: str | Path | None = None,
+    source_dir: str | Path | None = None,
+    will_wipe_clip_dir: bool = False,
+) -> None:
+    """Reject export destinations that would overwrite or recursively delete source inputs."""
+    clip_res = Path(clip_dir).resolve()
+    if source_path is not None and str(source_path).strip():
+        src_file = Path(source_path).expanduser().resolve()
+        if _paths_same_or_alias(primary_path, src_file):
+            raise ValueError(
+                f"export primary destination {primary_path} aliases source file {src_file}; "
+                "choose a different output path"
+            )
+        if will_wipe_clip_dir and (
+            src_file.is_relative_to(clip_res) or _paths_same_or_alias(clip_res, src_file.parent)
+        ):
+            raise ValueError(
+                f"export directory {clip_dir} would overwrite or delete source input "
+                f"{src_file}; choose a different output directory"
+            )
+    if source_dir is not None and str(source_dir).strip() and will_wipe_clip_dir:
+        src_dir_res = Path(source_dir).expanduser().resolve()
+        if (
+            clip_res == src_dir_res
+            or src_dir_res.is_relative_to(clip_res)
+            or _paths_same_or_alias(clip_res, src_dir_res)
+        ):
+            raise ValueError(
+                f"export directory {clip_dir} would overwrite or delete source clip directory "
+                f"{src_dir_res}; choose a different output directory"
+            )
 
 
 def _plan_object_tracks(
@@ -1416,6 +1530,13 @@ def write_retarget_export_bundle(
         raise IsADirectoryError(
             f"primary export destination {primary_path} exists and is a directory"
         )
+    _validate_export_target_against_source(
+        clip_dir,
+        primary_path,
+        source_path=source_path,
+        source_dir=Path(source_path).expanduser().resolve().parent if source_path else None,
+        will_wipe_clip_dir=not flat_shared_dir,
+    )
     primary_key = _export_path_key(primary_path)
 
     # Reserve primary artifact path before touching disk: if any object sidecar filename

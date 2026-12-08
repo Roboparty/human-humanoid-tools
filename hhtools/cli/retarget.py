@@ -31,6 +31,35 @@ def _path_aliases_any(cand: Path, refs: list[Path], ref_keys: set[str]) -> bool:
     return False
 
 
+def _collect_protected_input_files(files: list[Path]) -> tuple[list[Path], set[str]]:
+    """Collect every file consumed by ``files``, expanding capture directories."""
+    from hhtools.io.export_bundle import _export_path_key
+    from hhtools.io.mimic_detect import is_omnicontact_capture
+
+    protected: list[Path] = []
+    keys: set[str] = set()
+
+    def _add(p: Path) -> None:
+        rp = p.resolve()
+        for cand in (p, rp):
+            k = _export_path_key(cand)
+            if k not in keys:
+                keys.add(k)
+        protected.append(rp)
+
+    for src in files:
+        _add(src)
+        if src.is_dir():
+            for child in src.rglob("*"):
+                if child.is_file():
+                    _add(child)
+        elif src.is_file() and is_omnicontact_capture(src.parent):
+            for child in src.parent.rglob("*"):
+                if child.is_file():
+                    _add(child)
+    return protected, keys
+
+
 def _validate_cli_output_against_inputs(
     files: list[Path],
     output: Path,
@@ -39,10 +68,9 @@ def _validate_cli_output_against_inputs(
     output_is_file: bool,
 ) -> tuple[list[Path], set[str]]:
     """Pre-validate CLI destinations against ALL input paths before touching disk."""
-    from hhtools.io.export_bundle import _export_path_key, sanitize_export_stem
+    from hhtools.io.export_bundle import sanitize_export_stem
 
-    input_paths = [Path(p).resolve() for p in files]
-    input_keys = {_export_path_key(p) for p in files} | {_export_path_key(p) for p in input_paths}
+    input_paths, input_keys = _collect_protected_input_files(files)
     if output_is_file:
         if _path_aliases_any(output, input_paths, input_keys):
             raise typer.BadParameter(
@@ -1074,6 +1102,14 @@ def interaction_mesh_run(
             save_robot_npz,
         )
 
+        for ob in getattr(motion, "objects", None) or ():
+            raw_mp = str(getattr(ob, "mesh_path", "") or "").strip()
+            if raw_mp:
+                mp = Path(raw_mp).resolve()
+                if mp.is_file():
+                    input_paths.append(mp)
+                    input_keys.add(_export_path_key(mp))
+
         out_path = _resolve_cli_output_path(
             output,
             src,
@@ -1107,6 +1143,11 @@ def interaction_mesh_run(
             if sidecar_dir.exists() and not sidecar_dir.is_dir():
                 raise typer.BadParameter(
                     f"object sidecar destination {sidecar_dir} exists and is not a directory"
+                )
+            if _path_aliases_any(sidecar_dir, input_paths, input_keys):
+                raise typer.BadParameter(
+                    f"object sidecar directory {sidecar_dir} aliases an input path; "
+                    "choose a different destination"
                 )
             used_destinations.add(_export_path_key(sidecar_dir))
             used_paths.append(sidecar_dir)

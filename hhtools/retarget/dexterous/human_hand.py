@@ -157,26 +157,33 @@ class HandContactAnchors:
         dst_times: NDArray[np.float64],
         idx_nn: NDArray[np.int64],
     ) -> HandContactAnchors:
-        from hhtools.core.hand_meta import _resample_linear_array
+        from hhtools.core.hand_meta import _resample_masked_array, _resample_masked_normals
 
-        pts = _resample_linear_array(self.points, src_times, dst_times)
-        nrm = _resample_linear_array(self.normals, src_times, dst_times)
-        norms = np.linalg.norm(nrm, axis=-1, keepdims=True)
-        nrm = np.where(norms > 1e-8, nrm / np.maximum(norms, 1e-8), nrm)
+        act_dst = self.active[idx_nn].copy()
+        pts = _resample_masked_array(
+            self.points, self.active, act_dst, src_times, dst_times, idx_nn, fill_value=0.0
+        )
+        nrm = _resample_masked_normals(
+            self.normals, self.active, act_dst, src_times, dst_times, idx_nn
+        )
         return HandContactAnchors(
             region_names=self.region_names,
-            active=self.active[idx_nn].copy(),
+            active=act_dst,
             points=pts,
             normals=nrm,
             weights=(
                 None
                 if self.weights is None
-                else _resample_linear_array(self.weights, src_times, dst_times)
+                else _resample_masked_array(
+                    self.weights, self.active, act_dst, src_times, dst_times, idx_nn, fill_value=0.0
+                )
             ),
             u_frac=(
                 None
                 if self.u_frac is None
-                else _resample_linear_array(self.u_frac, src_times, dst_times)
+                else _resample_masked_array(
+                    self.u_frac, self.active, act_dst, src_times, dst_times, idx_nn, fill_value=0.5
+                )
             ),
         )
 

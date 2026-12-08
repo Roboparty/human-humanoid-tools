@@ -99,24 +99,39 @@ def _chebyshev_interior_point(eq: NDArray[np.float64]) -> NDArray[np.float64] | 
     return np.asarray(res.x[:3], dtype=np.float64)
 
 
+def _polytope_vertices_from_planes(eq: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Reconstruct all vertices of a bounded convex polytope ``{x : n_i . x + b_i <= 0}``.
+
+    Returns an empty ``(0, 3)`` array if the half-space intersection is empty,
+    degenerate, or unbounded (i.e. outward normals do not positively span ``R^3``).
+    """
+    empty = np.zeros((0, 3), dtype=np.float64)
+    valid = np.linalg.norm(eq[:, :3], axis=1) > 1e-9
+    eq_v = eq[valid]
+    if len(eq_v) < 4:
+        return empty
+    # A non-empty polyhedron is compact iff 0 lies strictly inside conv(outward_normals).
+    try:
+        n_hull = ConvexHull(eq_v[:, :3])
+        if not np.all(n_hull.equations[:, 3] < -1e-7):
+            return empty
+        interior = _chebyshev_interior_point(eq_v)
+        if interior is None:
+            return empty
+        hs = HalfspaceIntersection(eq_v, interior)
+        verts = np.unique(np.asarray(hs.intersections, dtype=np.float64), axis=0)
+    except Exception:
+        return empty
+    return verts if (len(verts) >= 4 and np.all(np.isfinite(verts))) else empty
+
+
 def _sample_polytope_from_planes(
     eq: NDArray[np.float64],
     n_samples: int,
     seed: int = 0,
 ) -> NDArray[np.float64]:
     """Reconstruct boundary samples of a convex polytope from its half-spaces ``(M, 4)``."""
-    valid = np.linalg.norm(eq[:, :3], axis=1) > 1e-9
-    eq_v = eq[valid]
-    if len(eq_v) < 4:
-        return np.zeros((0, 3), dtype=np.float64)
-    interior = _chebyshev_interior_point(eq_v)
-    if interior is None:
-        return np.zeros((0, 3), dtype=np.float64)
-    try:
-        hs = HalfspaceIntersection(eq_v, interior)
-        verts = np.unique(np.asarray(hs.intersections, dtype=np.float64), axis=0)
-    except Exception:
-        return np.zeros((0, 3), dtype=np.float64)
+    verts = _polytope_vertices_from_planes(eq)
     if len(verts) < 4:
         return np.zeros((0, 3), dtype=np.float64)
     import trimesh
@@ -187,16 +202,22 @@ def ensure_object_part_geometry(
     o_cen = np.zeros((P, 3), dtype=np.float64)
     o_rad = np.zeros(P, dtype=np.float64)
     for pi in range(P):
-        pts_v = o_pts[pi, o_mask[pi]]
-        if len(pts_v) == 0:
-            if valid_p[pi]:
-                # Keep a conservative bound so broad-phase b2 never prunes Direction 1 checks.
-                o_rad[pi] = 1e6
+        if not valid_p[pi]:
             continue
-        cen = 0.5 * (pts_v.min(axis=0) + pts_v.max(axis=0))
-        rad = float(np.linalg.norm(pts_v - cen[None, :], axis=1).max())
-        o_cen[pi] = cen
-        o_rad[pi] = rad
+        pts_v = o_pts[pi, o_mask[pi]]
+        # Always enclose the FULL convex part reconstructed from planes_local so partial
+        # exposed-face sample sets (after sibling pruning or caller-provided subsets) can
+        # never shrink the broad-phase bounding sphere and discard valid Direction-1 checks.
+        poly_verts = _polytope_vertices_from_planes(eq_all[pi])
+        if len(poly_verts) >= 4:
+            bound_pts = np.vstack([poly_verts, pts_v]) if len(pts_v) > 0 else poly_verts
+            cen = 0.5 * (bound_pts.min(axis=0) + bound_pts.max(axis=0))
+            rad = float(np.linalg.norm(bound_pts - cen[None, :], axis=1).max())
+            o_cen[pi] = cen
+            o_rad[pi] = rad
+        else:
+            # Planes do not reconstruct a bounded polytope — disable b2 broad-phase pruning.
+            o_rad[pi] = np.inf
 
     return {
         "o_pts": o_pts,
@@ -285,8 +306,8 @@ def bidirectional_hull_rows(
         jnp.max(jnp.einsum("gpi,ghi->gph", oc_in_g, g_eq[:, :, :3]) + g_eq[:, None, :, 3], axis=-1)
         - o_rad[None, :]
     )
-    has_o_samples = jnp.any(o_mask, axis=-1)
-    b2 = jnp.where(has_o_samples[None, :], b2_raw, -jnp.inf)
+    has_safe_o_bound = jnp.isfinite(o_rad) & (o_rad > 0.0)
+    b2 = jnp.where(has_safe_o_bound[None, :], b2_raw, -jnp.inf)
     pbound = jnp.where(part_ok[None, :] > 0.5, jnp.maximum(b1, b2), jnp.inf)
     min_pbound = jnp.min(pbound)
 

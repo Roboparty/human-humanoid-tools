@@ -172,6 +172,96 @@ def _resample_linear_array(
     return interp.reshape((num_dst, *arr.shape[1:])).astype(arr.dtype, copy=False)
 
 
+def _resample_masked_array(
+    arr: NDArray,
+    active_src: NDArray[np.bool_],
+    active_dst: NDArray[np.bool_],
+    src_times: NDArray[np.float64],
+    dst_times: NDArray[np.float64],
+    idx_nn: NDArray[np.int64],
+    *,
+    fill_value: float = 0.0,
+) -> NDArray:
+    """Resample per-region contact fields using ONLY active source samples.
+
+    Inactive source frames (which may hold ``NaN`` or placeholder values) never
+    contribute to active target frames, preventing inactive NaNs from leaking
+    across contact transitions.
+    """
+    src_n = int(arr.shape[0])
+    num_dst = int(dst_times.shape[0])
+    if src_n == 0:
+        return arr[:0].copy()
+
+    act_s = np.asarray(active_src, dtype=bool)
+    act_d = np.asarray(active_dst, dtype=bool)
+    trailing = (1,) * (arr.ndim - act_s.ndim)
+    act_s_bc = act_s.reshape(act_s.shape + trailing)
+    act_d_bc = act_d.reshape(act_d.shape + trailing)
+
+    arr64 = np.asarray(arr, dtype=np.float64)
+    # Replace inactive entries BEFORE any arithmetic so 0 * NaN cannot occur.
+    safe_src = np.where(act_s_bc, arr64, float(fill_value))
+    if src_n == 1:
+        rep = np.repeat(safe_src[:1], num_dst, axis=0)
+        return np.where(act_d_bc, rep, float(fill_value)).astype(arr.dtype, copy=False)
+
+    i0 = np.clip(np.searchsorted(src_times, dst_times, side="right") - 1, 0, src_n - 2)
+    i1 = i0 + 1
+    dt = np.maximum(src_times[i1] - src_times[i0], 1e-12)
+    alpha = np.clip((dst_times - src_times[i0]) / dt, 0.0, 1.0)
+    alpha_bc = alpha.reshape((num_dst,) + (1,) * (arr.ndim - 1))
+
+    a0 = act_s[i0].reshape((num_dst, *act_s.shape[1:]) + trailing)
+    a1 = act_s[i1].reshape((num_dst, *act_s.shape[1:]) + trailing)
+    v0 = safe_src[i0]
+    v1 = safe_src[i1]
+    v_nn = safe_src[idx_nn]
+
+    both = a0 & a1
+    only0 = a0 & (~a1)
+    only1 = (~a0) & a1
+    interp = np.where(
+        both,
+        (1.0 - alpha_bc) * v0 + alpha_bc * v1,
+        np.where(only0, v0, np.where(only1, v1, v_nn)),
+    )
+    out = np.where(act_d_bc, interp, float(fill_value))
+    return out.astype(arr.dtype, copy=False)
+
+
+def _resample_masked_normals(
+    normals: NDArray,
+    active_src: NDArray[np.bool_],
+    active_dst: NDArray[np.bool_],
+    src_times: NDArray[np.float64],
+    dst_times: NDArray[np.float64],
+    idx_nn: NDArray[np.int64],
+) -> NDArray:
+    """Resample unit contact normals across active samples only and re-normalize."""
+    res = _resample_masked_array(
+        normals,
+        active_src,
+        active_dst,
+        src_times,
+        dst_times,
+        idx_nn,
+        fill_value=0.0,
+    )
+    if res.ndim >= 2 and res.shape[-1] == 3:
+        act_d = np.asarray(active_dst, dtype=bool)[..., None]
+        nrm64 = res.astype(np.float64, copy=False)
+        norms = np.linalg.norm(nrm64, axis=-1, keepdims=True)
+        # If two opposite active normals cancel at the midpoint, fall back to nearest active normal.
+        act_s = np.asarray(active_src, dtype=bool)[..., None]
+        nn_safe = np.where(act_s, np.asarray(normals, dtype=np.float64), 0.0)[idx_nn]
+        nn_norms = np.linalg.norm(nn_safe, axis=-1, keepdims=True)
+        nn_unit = np.where(nn_norms > 1e-8, nn_safe / np.maximum(nn_norms, 1e-8), 0.0)
+        unit = np.where(norms > 1e-8, nrm64 / np.maximum(norms, 1e-8), nn_unit)
+        res = np.where(act_d, unit, 0.0).astype(normals.dtype, copy=False)
+    return res
+
+
 def _resample_nearest_indices(
     src_n: int,
     src_fps: float,
@@ -231,16 +321,27 @@ def resample_motion_hand_meta(
                     int(act.shape[0]), src_fps, dst_fps, num_dst
                 )
                 res_d = dict(aval)
-                res_d["active"] = np.asarray(aval["active"], dtype=bool)[idx_nn].copy()
+                act_src = np.asarray(aval["active"], dtype=bool)
+                act_dst = act_src[idx_nn].copy()
+                res_d["active"] = act_dst
                 for field_k in ("points", "normals", "weights", "u_frac"):
                     if field_k in res_d and res_d[field_k] is not None:
-                        lin = _resample_linear_array(
-                            np.asarray(res_d[field_k]), src_times, dst_times
-                        )
-                        if field_k == "normals" and lin.ndim >= 2 and lin.shape[-1] == 3:
-                            nrm = np.linalg.norm(lin, axis=-1, keepdims=True)
-                            lin = np.where(nrm > 1e-8, lin / np.maximum(nrm, 1e-8), lin)
-                        res_d[field_k] = lin
+                        raw_f = np.asarray(res_d[field_k])
+                        if field_k == "normals":
+                            res_d[field_k] = _resample_masked_normals(
+                                raw_f, act_src, act_dst, src_times, dst_times, idx_nn
+                            )
+                        else:
+                            fv = 0.5 if field_k == "u_frac" else 0.0
+                            res_d[field_k] = _resample_masked_array(
+                                raw_f,
+                                act_src,
+                                act_dst,
+                                src_times,
+                                dst_times,
+                                idx_nn,
+                                fill_value=fv,
+                            )
                 out[akey] = res_d
     return out
 
