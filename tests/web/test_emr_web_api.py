@@ -1049,16 +1049,48 @@ def test_batch_sequential_resolver_failure_clears_stale_has_scene(
 
 def test_clip_ground_snap_acquires_model_pose_lock(monkeypatch) -> None:
     import threading
-    import time
 
     from hhtools.retarget import clip_ground_snap as cgs
     from hhtools.robot.foot_geometry import model_pose_lock
 
-    main_holding = False
-    events_while_locked: list[str] = []
+    class _InstrumentedRLock:
+        def __init__(self) -> None:
+            self._lock = threading.RLock()
+            self._owner: int | None = None
+            self._depth = 0
+            self.acquires = 0
+
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            ok = self._lock.acquire(blocking, timeout)
+            if ok:
+                self._owner = threading.get_ident()
+                self._depth += 1
+                self.acquires += 1
+            return ok
+
+        def release(self) -> None:
+            self._depth -= 1
+            if self._depth == 0:
+                self._owner = None
+            self._lock.release()
+
+        def __enter__(self) -> _InstrumentedRLock:
+            self.acquire()
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            self.release()
+
+        def owned_by_current_thread(self) -> bool:
+            return self._depth > 0 and self._owner == threading.get_ident()
+
+    lock = _InstrumentedRLock()
+    seen_events: list[str] = []
+    worker_errors: list[BaseException] = []
 
     class _FakeRobot:
         def __init__(self) -> None:
+            self._hhtools_pose_lock = lock
             self.active_dof = 0.7
 
         def dof_names(self) -> list[str]:
@@ -1068,38 +1100,76 @@ def test_clip_ground_snap_acquires_model_pose_lock(monkeypatch) -> None:
             return {"j0": 0.0}
 
         def apply_configuration(self, cfg: dict[str, float]) -> None:
-            if main_holding:
-                events_while_locked.append(f"apply:{cfg['j0']}")
+            assert lock.owned_by_current_thread(), "apply_configuration called without pose lock"
+            seen_events.append(f"apply:{cfg['j0']}")
             self.active_dof = float(cfg["j0"])
 
     robot = _FakeRobot()
+    assert model_pose_lock(robot) is lock
 
     def _snap(r):
-        if main_holding:
-            events_while_locked.append("snapshot")
+        assert lock.owned_by_current_thread(), "snapshot_configuration called without pose lock"
+        seen_events.append("snapshot")
         return {"j0": r.active_dof}
+
+    def _frame_z(r, root, foot_parts):
+        assert lock.owned_by_current_thread(), "frame_min_foot_world_z called without pose lock"
+        seen_events.append("frame_z")
+        return 0.0
 
     monkeypatch.setattr(cgs, "_foot_link_parts", lambda r: [("left_foot", ())])
     monkeypatch.setattr(cgs, "snapshot_configuration", _snap)
-    monkeypatch.setattr(cgs, "frame_min_foot_world_z", lambda r, root, foot_parts: 0.0)
-
-    snap_started = threading.Event()
+    monkeypatch.setattr(cgs, "frame_min_foot_world_z", _frame_z)
 
     def _snap_worker() -> None:
-        snap_started.set()
-        q = np.array([[0.0, 0.0, 0.9, 0.0, 0.0, 0.0, 1.0, -0.4]], dtype=np.float64)
-        cgs._collect_clip_foot_world_zs(robot, q, root_coord_count=7, upright_only=False)
+        try:
+            q = np.array([[0.0, 0.0, 0.9, 0.0, 0.0, 0.0, 1.0, -0.4]], dtype=np.float64)
+            cgs._collect_clip_foot_world_zs(robot, q, root_coord_count=7, upright_only=False)
+        except BaseException as exc:  # noqa: BLE001
+            worker_errors.append(exc)
 
     t = threading.Thread(target=_snap_worker)
-    with model_pose_lock(robot):
-        main_holding = True
-        t.start()
-        snap_started.wait()
-        time.sleep(0.03)
-        main_holding = False
+    t.start()
     t.join()
-    assert events_while_locked == []
+    assert not worker_errors, f"worker failed: {worker_errors[0]!r}"
+    assert seen_events == ["snapshot", "apply:-0.4", "frame_z", "apply:0.7"]
+    assert lock.acquires >= 1
+    assert lock._depth == 0
     assert robot.active_dof == pytest.approx(0.7)
+
+
+def test_calibration_builders_preserve_incoming_model_pose(tmp_path: Path) -> None:
+    from hhtools.retarget.calibration.calibration import (
+        RobotRetargetCalibration,
+        build_scaler_config_soma_style,
+        derive_calibration_params,
+    )
+    from hhtools.retarget.calibration.reference import load_reference_pose
+    from hhtools.retarget.newton_basic.rest_pose import rest_pose_from_reference
+    from hhtools.robot.foot_geometry import snapshot_configuration
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    model = write_toy_robot(tmp_path / "toy_cal_pose")
+    dof_names = list(model.dof_names())
+    assert dof_names
+    first_joint = dof_names[0]
+    incoming = dict(model.zero_configuration())
+    incoming[first_joint] = 0.7
+    model.apply_configuration(incoming)
+    assert snapshot_configuration(model)[first_joint] == pytest.approx(0.7)
+
+    cal = RobotRetargetCalibration(
+        robot=model.preset.name,
+        reference="smplx",
+        calibrated_joint_q=model.zero_configuration(),
+    )
+    derive_calibration_params(cal, model)
+    assert snapshot_configuration(model)[first_joint] == pytest.approx(0.7)
+
+    ref = load_reference_pose("smplx")
+    rest_pose = rest_pose_from_reference(ref)
+    build_scaler_config_soma_style(cal, model, rest_pose)
+    assert snapshot_configuration(model)[first_joint] == pytest.approx(0.7)
 
 
 def test_r2r_flat_whitespace_frax_profile_normalizes_to_none(monkeypatch, tmp_path: Path) -> None:

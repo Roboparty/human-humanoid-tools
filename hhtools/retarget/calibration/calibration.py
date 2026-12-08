@@ -2205,9 +2205,18 @@ def _robot_scale_anchor(
     ``hips`` link already sits at or above mid-leg.
     """
 
-    from hhtools.robot.foot_geometry import pelvis_offset_in_link_frame
+    from hhtools.robot.foot_geometry import (
+        model_pose_lock,
+        pelvis_offset_in_link_frame,
+        snapshot_configuration,
+    )
 
-    offset = pelvis_offset_in_link_frame(model, root_link)
+    with model_pose_lock(model):
+        saved_q = snapshot_configuration(model)
+        try:
+            offset = pelvis_offset_in_link_frame(model, root_link)
+        finally:
+            model.apply_configuration(saved_q)
     if offset is None:
         return None
     pose = np.asarray(root_transform, dtype=np.float64)

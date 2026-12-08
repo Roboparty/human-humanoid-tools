@@ -338,3 +338,41 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
     (flat_dir / "robot_visual_cleaned_simplified.obj").write_text("v 0 0 0\n", encoding="utf-8")
     assert bench._csv_has_scene_sidecars(flat_csv) is False
     assert bench._csv_has_scene_sidecars(walk_csv) is False
+
+    # 7. Unindexed flat stem object_walk_left.csv (changing on frame 4) next to
+    #    robot_left_foot_cleaned_simplified.obj must NOT match by substring.
+    overlap_dir = tmp_path / "overlap_export"
+    overlap_dir.mkdir()
+    overlap_walk = overlap_dir / "walk.csv"
+    overlap_walk.write_text(robot_csv_txt, encoding="utf-8")
+    overlap_flat = overlap_dir / "object_walk_left.csv"
+    overlap_flat.write_text(
+        "0.000,0,0,0,0,0,0,1,0.2,0.3,0.4\n"
+        "0.033,0,0,0,0,0,0,1,0.2,0.3,0.4\n"
+        "0.066,0,0,0,0,0,0,1,0.2,0.3,0.4\n"
+        "0.100,0,0,0,0,0,0,1,0.25,0.35,0.45\n",
+        encoding="utf-8",
+    )
+    (overlap_dir / "robot_left_foot_cleaned_simplified.obj").write_text(
+        "v 0 0 0\n", encoding="utf-8"
+    )
+    assert bench._has_matching_object_mesh(overlap_flat) is False
+    assert bench._is_object_track_csv(overlap_flat) is False
+    assert bench._csv_has_scene_sidecars(overlap_walk) is False
+
+    # 8. Malformed indexed object_0_box.csv (11-col row 1, 3-col row 2) must be
+    #    rejected even when the filename/mesh indicates an indexed sidecar.
+    bad_dir = tmp_path / "malformed_indexed"
+    bad_dir.mkdir()
+    bad_walk = bad_dir / "walk.csv"
+    bad_walk.write_text(robot_csv_txt, encoding="utf-8")
+    bad_obj = bad_dir / "object_0_box.csv"
+    bad_obj.write_text(
+        "0.000,0,0,0.5,0,0,0,1,0.2,0.3,0.4\n"
+        "0.033,0,0\n",
+        encoding="utf-8",
+    )
+    (bad_dir / "box.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    assert bench._has_matching_object_mesh(bad_obj) is True
+    assert bench._is_object_track_csv(bad_obj) is False
+    assert bench._csv_has_scene_sidecars(bad_walk) is False

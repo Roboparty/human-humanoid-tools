@@ -509,28 +509,22 @@ def _run_one(
 
 def _has_matching_object_mesh(csv_path: Path) -> bool:
     """Return True only when a sibling ``.obj`` matches ``csv_path``'s object name."""
-    from hhtools.io.r2r_scene import _object_display_name_from_stem
+    import re
 
     folder = csv_path.parent
     stem = csv_path.stem
-    display = _object_display_name_from_stem(
-        stem[len("track_") :] if stem.lower().startswith("track_") else stem
-    )
-    preferred = (
-        folder / f"{display}.obj",
-        folder / f"{display}_cleaned_simplified.obj",
-        folder / f"{stem}.obj",
-    )
-    if any(p.is_file() for p in preferred):
-        return True
-    display_l = display.lower()
-    if not display_l:
-        return False
+    m = re.match(r"^(?:track_)?object_\d+_(.+)$", stem, re.IGNORECASE)
+    display = m.group(1) if m else stem
+    expected_names = {
+        f"{display}.obj".lower(),
+        f"{display}_cleaned_simplified.obj".lower(),
+        f"{stem}.obj".lower(),
+        f"{stem}_cleaned_simplified.obj".lower(),
+    }
     for p in folder.glob("*.obj"):
         if not p.is_file() or "_terrain" in p.name.lower():
             continue
-        stem_l = p.stem.lower()
-        if display_l in stem_l or stem_l in display_l:
+        if p.name.lower() in expected_names:
             return True
     return False
 
@@ -543,7 +537,7 @@ def _is_object_track_csv(path: Path) -> bool:
     from hhtools.io.r2r_scene import _looks_like_object_header
 
     indexed_sidecar = bool(re.match(r"^(?:track_)?object_\d+_", path.stem, re.IGNORECASE))
-    has_mesh = indexed_sidecar or _has_matching_object_mesh(path)
+    known_object_sidecar = indexed_sidecar or _has_matching_object_mesh(path)
     header_verdict: bool | None = None
     width: int | None = None
     ext0: list[float] | None = None
@@ -587,10 +581,9 @@ def _is_object_track_csv(path: Path) -> bool:
                     break
                 width = len(vals)
                 row_count += 1
-                if has_mesh:
-                    # Indexed or name-matched mesh sidecar with valid 8/11-col numeric row.
-                    header_verdict = True
-                    break
+                if known_object_sidecar:
+                    # Keep streaming every row for consistent width and finite floats.
+                    continue
                 qnorm = math.sqrt(sum(v * v for v in vals[4:8]))
                 if not (0.9 <= qnorm <= 1.1):
                     header_verdict = False
