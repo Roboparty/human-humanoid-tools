@@ -133,10 +133,13 @@ def _align_scaled_preview_to_robot_playback(
     mesh_lift = float(frames[0].get("mesh_z_lift") or 0.0)
     ret_dof_names = list(retargeted.dof_names)
     dof0 = np.asarray(retargeted.dof_trajectory[f0], dtype=np.float64)
+    from hhtools.io.scene_serialize import _model_pose_lock
+
     cfg0 = {ret_dof_names[i]: float(dof0[i]) for i in range(len(ret_dof_names))}
-    target_model.apply_configuration(cfg0)
     root_rot = quat_xyzw_to_rotmat(root[3:7])
-    min_mesh_z = scene_min_mesh_z(target_model.trimesh_scene(), root_rot)
+    with _model_pose_lock(target_model):
+        target_model.apply_configuration(cfg0)
+        min_mesh_z = scene_min_mesh_z(target_model.trimesh_scene(), root_rot)
     robot_ref_z = float(root[2] + mesh_lift + min_mesh_z) if min_mesh_z is not None else 0.0
 
     dz = robot_ref_z - float(yellow_z)

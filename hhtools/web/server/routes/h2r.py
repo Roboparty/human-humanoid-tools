@@ -156,26 +156,29 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
         model = state.robots.get(robot)
         if model is None:
             raise HTTPException(status_code=404, detail="robot not loaded")
-        joint_q = {str(k): float(v) for k, v in (body.get("joint_q") or {}).items()}
-        try:
-            model.apply_configuration(joint_q)
-        except Exception as err:  # noqa: BLE001
-            raise HTTPException(status_code=400, detail=str(err)) from err
+        from hhtools.io.scene_serialize import _model_pose_lock
         from hhtools.web.analysis.calibration_session import _robot_ground_offset_z
 
-        ground_z = _robot_ground_offset_z(model)
-        links = [link.name for link in model.links]
-        link_T: dict[str, list[float]] = {}
-        for link in links:
+        joint_q = {str(k): float(v) for k, v in (body.get("joint_q") or {}).items()}
+        with _model_pose_lock(model):
             try:
-                T = model.urdf.get_transform(link)
-                link_T[link] = np.asarray(T, dtype=np.float32).flatten().tolist()
-            except Exception:
-                link_T[link] = np.eye(4, dtype=np.float32).flatten().tolist()
+                model.apply_configuration(joint_q)
+            except Exception as err:  # noqa: BLE001
+                raise HTTPException(status_code=400, detail=str(err)) from err
+            ground_z = _robot_ground_offset_z(model)
+            links = [link.name for link in model.links]
+            link_T: dict[str, list[float]] = {}
+            for link in links:
+                try:
+                    T = model.urdf.get_transform(link)
+                    link_T[link] = np.asarray(T, dtype=np.float32).flatten().tolist()
+                except Exception:
+                    link_T[link] = np.eye(4, dtype=np.float32).flatten().tolist()
+            joint_world = joint_world_payload(model)
         payload: dict = {
             "links": links,
             "link_transforms": link_T,
-            "joint_world": joint_world_payload(model),
+            "joint_world": joint_world,
             "ground_offset_z": round(ground_z, 5),
         }
         reference = body.get("reference")

@@ -234,16 +234,40 @@ def test_unique_clip_labels_and_duplicate_key_rejection(tmp_path: Path) -> None:
 
 def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> None:
     bench = _load_bench_module()
-    csv_path = tmp_path / "carry.csv"
-    csv_path.write_text("0\n", encoding="utf-8")
-    (tmp_path / "object_box.csv").write_text("0\n", encoding="utf-8")
     monkeypatch.setattr(
         bench, "_resolve_robot_preset", lambda *a, **kw: SimpleNamespace(name="rp1")
     )
     monkeypatch.setattr(
         "hhtools.robot.loader.load_robot", lambda preset: SimpleNamespace(preset=preset)
     )
+
+    # 1. Sibling web-export object_*.csv triggers rejection.
+    web_dir = tmp_path / "web_export"
+    web_dir.mkdir()
+    csv_path = web_dir / "carry.csv"
+    csv_path.write_text("0\n", encoding="utf-8")
+    (web_dir / "object_box.csv").write_text("0\n", encoding="utf-8")
     with pytest.raises(ValueError, match="scene-bearing source CSV"):
         bench._build_r2r_source_motion(
             "rp1", csv_path, max_frames=None, reference="auto", extra_robot_dirs=()
         )
+
+    # 2. CLI scene export layout (<stem>_objects/object_*.csv + object_tracks_dir header).
+    cli_dir = tmp_path / "cli_export"
+    cli_dir.mkdir()
+    cli_csv = cli_dir / "carry.csv"
+    cli_csv.write_text("# object_tracks_dir: carry_objects\n0\n", encoding="utf-8")
+    (cli_dir / "carry_objects").mkdir()
+    (cli_dir / "carry_objects" / "object_0_box.csv").write_text("0\n", encoding="utf-8")
+    assert bench._csv_has_scene_sidecars(cli_csv) is True
+    with pytest.raises(ValueError, match="scene-bearing source CSV"):
+        bench._build_r2r_source_motion(
+            "rp1", cli_csv, max_frames=None, reference="auto", extra_robot_dirs=()
+        )
+
+    # 3. Standalone flat trajectory named object_avoidance.csv must NOT match itself.
+    flat_dir = tmp_path / "flat_export"
+    flat_dir.mkdir()
+    flat_csv = flat_dir / "object_avoidance.csv"
+    flat_csv.write_text("0,0,0\n", encoding="utf-8")
+    assert bench._csv_has_scene_sidecars(flat_csv) is False

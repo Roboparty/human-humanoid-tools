@@ -203,48 +203,37 @@ class WebJobRuntime:
         if backend == "frax" and kind == "batch":
             recorded_routes = request.get("frax_routes")
             norm_routes = (
-                [r for r in recorded_routes if r in ("flat", "scene")]
+                [r for r in recorded_routes if r in ("flat", "scene", "unknown")]
                 if isinstance(recorded_routes, list)
                 else []
             )
-            if norm_routes:
-                unique_routes = set(norm_routes)
-                if len(unique_routes) > 1:
-                    return {
-                        "available": False,
-                        "command": None,
-                        "reason": (
-                            "该 FRAX 批次同时包含平地与场景动作，单条 CLI 命令无法区分求解路径，"
-                            "请分别运行。"
-                        ),
-                    }
-                has_scene = unique_routes == {"scene"}
-            elif isinstance(entries, list) and entries:
-                entry_routes: list[bool | None] = []
+            if "unknown" in norm_routes:
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": "无法确认该 FRAX 批次各条目的平地/场景求解路径，请分别运行。",
+                }
+            all_routes: set[str] = set(norm_routes)
+            if isinstance(entries, list) and entries:
+                batch_has_scene = (
+                    request.get("has_scene")
+                    if isinstance(request.get("has_scene"), bool)
+                    else None
+                )
                 for entry in entries:
                     if not isinstance(entry, dict):
                         continue
                     if isinstance(entry.get("has_scene"), bool):
-                        entry_routes.append(entry["has_scene"])
+                        all_routes.add("scene" if entry["has_scene"] else "flat")
                         continue
                     cat = str(entry.get("motion_category") or "").strip().lower()
                     if cat in ("object", "terrain"):
-                        entry_routes.append(True)
+                        all_routes.add("scene")
                     elif cat == "motion":
-                        entry_routes.append(False)
+                        all_routes.add("flat")
+                    elif batch_has_scene is not None:
+                        all_routes.add("scene" if batch_has_scene else "flat")
                     else:
-                        entry_routes.append(None)
-                if any(r is True for r in entry_routes) and any(r is False for r in entry_routes):
-                    return {
-                        "available": False,
-                        "command": None,
-                        "reason": (
-                            "该 FRAX 批次同时包含平地与场景动作，单条 CLI 命令无法区分求解路径，"
-                            "请分别运行。"
-                        ),
-                    }
-                if any(r is None for r in entry_routes):
-                    if not isinstance(request.get("has_scene"), bool):
                         return {
                             "available": False,
                             "command": None,
@@ -252,15 +241,25 @@ class WebJobRuntime:
                                 "无法确认该 FRAX 批次各条目的平地/场景求解路径，请分别运行。"
                             ),
                         }
-                    has_scene = bool(request["has_scene"])
+            elif not all_routes:
+                if isinstance(request.get("has_scene"), bool):
+                    all_routes.add("scene" if request["has_scene"] else "flat")
                 else:
-                    has_scene = bool(entry_routes) and all(r is True for r in entry_routes)
-            elif not isinstance(request.get("has_scene"), bool):
+                    return {
+                        "available": False,
+                        "command": None,
+                        "reason": "无法确认该 FRAX 批次各条目的平地/场景求解路径，请分别运行。",
+                    }
+            if len(all_routes) > 1:
                 return {
                     "available": False,
                     "command": None,
-                    "reason": "无法确认该 FRAX 批次各条目的平地/场景求解路径，请分别运行。",
+                    "reason": (
+                        "该 FRAX 批次同时包含平地与场景动作，单条 CLI 命令无法区分求解路径，"
+                        "请分别运行。"
+                    ),
                 }
+            has_scene = all_routes == {"scene"}
         frax_scene = backend == "frax" and has_scene
         if (
             backend in ("newton", "frax")
@@ -272,6 +271,7 @@ class WebJobRuntime:
                 "command": None,
                 "reason": "Newton / FRAX CLI 当前只直接接受 NPZ 输入。",
             }
+        resolved_batch_reference: str | None = None
         if kind == "batch" and isinstance(entries, list):
             references = {
                 str(entry.get("reference") or request.get("reference") or "smpl")
@@ -284,6 +284,8 @@ class WebJobRuntime:
                     "command": None,
                     "reason": "该批次包含多个校准参考，当前 CLI 需要按参考分别运行。",
                 }
+            if len(references) == 1:
+                resolved_batch_reference = next(iter(references))
         if request.get("csv_header") is False:
             return {
                 "available": False,
@@ -293,7 +295,7 @@ class WebJobRuntime:
         output = str(
             request.get("out_dir") or ("batch_export" if kind == "batch" else "retarget_output.csv")
         )
-        reference = str(request.get("reference") or "smpl")
+        reference = resolved_batch_reference or str(request.get("reference") or "smpl")
         human_height = float(request.get("human_height") or 1.7)
         ik_iterations = int(request.get("ik_iterations") or 24)
 

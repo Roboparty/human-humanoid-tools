@@ -75,6 +75,7 @@ def normalize_job_spec(payload: Any) -> dict[str, Any]:
     kind = candidate.get("kind")
     if not isinstance(kind, str) or not kind.strip():
         raise JobSpecError("配置缺少非空的 kind。")
+    kind = kind.strip()
     request = candidate.get("request")
     if not isinstance(request, dict):
         raise JobSpecError("配置缺少 request JSON 对象。")

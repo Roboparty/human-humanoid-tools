@@ -507,6 +507,57 @@ def _run_one(
     return ev, result.ik_targets, cfg_dict, scene_cfg_dict, scene_tel
 
 
+def _csv_has_scene_sidecars(csv_path: Path) -> bool:
+    """Detect terrain or object sidecars/headers for a robot CSV trajectory."""
+    csv_resolved = csv_path.resolve()
+    parent = csv_resolved.parent
+    stem = csv_resolved.stem
+
+    # 1. Inspect leading `#` metadata comment lines written by scene CLI/web exports.
+    try:
+        with csv_resolved.open("r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(64):
+                line = fh.readline()
+                if not line:
+                    break
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if not stripped.startswith("#"):
+                    break
+                body = stripped.lstrip("#").strip()
+                if ":" in body:
+                    key, val = body.split(":", 1)
+                elif "=" in body:
+                    key, val = body.split("=", 1)
+                else:
+                    continue
+                k = key.strip().lower()
+                v = val.strip().lower()
+                if (
+                    (k == "object_tracks_dir" and v)
+                    or (k in ("terrain_grounded", "objects_grounded") and v in ("true", "1", "yes"))
+                    or (k == "scene_solver" and v)
+                ):
+                    return True
+    except OSError:
+        pass
+
+    # 2. Check CLI object sidecar directory `<stem>_objects/` and sibling files (excluding self).
+    sidecar_dir = parent / f"{stem}_objects"
+    has_cli_sidecar = sidecar_dir.is_dir() and any(
+        p.is_file() and p.suffix.lower() in (".csv", ".obj", ".glb")
+        for p in sidecar_dir.iterdir()
+    )
+    has_sibling_sidecar = (
+        (parent / f"{stem}_terrain.obj").is_file()
+        or any(p.is_file() for p in parent.glob("*_terrain.obj"))
+        or any(p.is_file() and p.resolve() != csv_resolved for p in parent.glob("object_*.csv"))
+        or any(p.is_file() for p in parent.glob("*_cleaned_simplified.obj"))
+    )
+    return has_cli_sidecar or has_sibling_sidecar
+
+
 def _build_r2r_source_motion(
     src_robot_name: str,
     clip_path: Path,
@@ -517,31 +568,16 @@ def _build_r2r_source_motion(
     extra_robot_dirs: Sequence[Path],
 ):
     """Build a canonical source-robot Motion from a CSV trajectory or human clip."""
-    from hhtools.io.r2r_export_bundle import clip_has_export_scene
     from hhtools.retarget import robot_to_robot as r2r
-    from hhtools.retarget.calibration import (
-        RobotRetargetCalibration,
-        load_calibration,
-        resolve_preset_calibration_file,
-    )
-    from hhtools.retarget.frax_backend import FraxPipeline
-    from hhtools.retarget.frax_backend.config import frax_config_for_preset
     from hhtools.robot.loader import load_robot
-    from hhtools.robot.retarget_profile import (
-        build_feet_stabilizer_config,
-        build_pipeline_config_for_preset,
-        bundled_scaler_path,
-        default_human_height,
-        resolve_retarget_scaler_config,
-    )
 
     src_preset = _resolve_robot_preset(src_robot_name, extra_robot_dirs)
     src_robot = load_robot(src_preset)
     if clip_path.suffix.lower() == ".csv":
-        if clip_has_export_scene(clip_path.parent, stem=clip_path.stem):
+        if _csv_has_scene_sidecars(clip_path):
             raise ValueError(
                 f"R2R benchmark does not support scene-bearing source CSV {clip_path} "
-                "(terrain/object sidecars detected alongside CSV); use scene-free R2R clips"
+                "(terrain/object sidecars or headers detected); use scene-free R2R clips"
             )
         traj = r2r.load_source_trajectory(clip_path, source_model=src_robot)
         if max_frames is not None and traj.joint_q.shape[0] > max_frames:
@@ -554,6 +590,21 @@ def _build_r2r_source_motion(
             name=clip_label or clip_path.stem,
         )
         return src_robot, src_motion
+
+    from hhtools.retarget.calibration import (
+        RobotRetargetCalibration,
+        load_calibration,
+        resolve_preset_calibration_file,
+    )
+    from hhtools.retarget.frax_backend import FraxPipeline
+    from hhtools.retarget.frax_backend.config import frax_config_for_preset
+    from hhtools.robot.retarget_profile import (
+        build_feet_stabilizer_config,
+        build_pipeline_config_for_preset,
+        bundled_scaler_path,
+        default_human_height,
+        resolve_retarget_scaler_config,
+    )
 
     motion, ref = _load_clip(clip_path, max_frames, reference=reference)
     if motion.terrain is not None or getattr(motion, "objects", None):

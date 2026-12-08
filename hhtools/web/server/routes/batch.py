@@ -481,13 +481,20 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
 
             zip_path = zip_directory(out_dir, out_name, compress=False)
             gpu_note = _solver_mode_summary(solver_log)
-            frax_routes = sorted(
-                {
-                    "scene" if bool(item.get("has_scene")) else "flat"
-                    for item in solver_log
-                    if item.get("backend") == "frax" and isinstance(item.get("has_scene"), bool)
-                }
-            )
+            route_set: set[str] = {
+                "scene" if bool(item.get("has_scene")) else "flat"
+                for item in solver_log
+                if item.get("backend") == "frax" and isinstance(item.get("has_scene"), bool)
+            }
+            if backend == "frax":
+                for entry_dict in entries:
+                    if isinstance(entry_dict, dict):
+                        hs = entry_dict.get("has_scene")
+                        if isinstance(hs, bool):
+                            route_set.add("scene" if hs else "flat")
+                        else:
+                            route_set.add("unknown")
+            frax_routes = sorted(route_set)
             if frax_routes or source_root is None:
                 updated_request = dict(effective_request)
                 if source_root is None:

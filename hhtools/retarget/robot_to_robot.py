@@ -1749,8 +1749,6 @@ def retarget_robot_to_robot(
     :func:`~hhtools.io.r2r_scene.attach_r2r_clip_scene_to_motion`) make
     ``"frax"`` run the FRAX scene solver and ``"interaction_mesh"`` the MPC.
     """
-    if frax_config is not None and frax_profile is not None:
-        raise ValueError("pass either frax_config or frax_profile, not both")
     norm_profile: str | None = None
     if frax_profile is not None:
         if not isinstance(frax_profile, str):
@@ -1765,6 +1763,8 @@ def retarget_robot_to_robot(
                     f"got {frax_profile!r}"
                 )
             norm_profile = cleaned
+    if frax_config is not None and norm_profile is not None:
+        raise ValueError("pass either frax_config or frax_profile, not both")
     if not backend:
         from hhtools.retarget.frax_backend import default_ik_backend
 

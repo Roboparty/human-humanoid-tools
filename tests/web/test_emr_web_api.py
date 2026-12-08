@@ -554,11 +554,58 @@ def test_cli_reproduction_includes_emr_flags(tmp_path: Path) -> None:
             "robot": "rp1",
             "backend": "frax",
             "frax_routes": ["flat"],
-            "entries": [{"source_path": str(clip)}],
+            "entries": [{"source_path": str(clip), "has_scene": False}],
         },
     )
     assert all_flat["available"] is True
     assert "hhtools retarget run" in str(all_flat["command"])
+
+    # Partially failed batch: solver_log only recorded "flat", but a failed scene entry
+    # is still in entries -> must NOT emit a flat command for both clips.
+    partial_fail = runtime.cli_reproduction(
+        "batch",
+        {
+            "robot": "rp1",
+            "backend": "frax",
+            "frax_routes": ["flat"],
+            "entries": [
+                {"source_path": str(clip), "has_scene": False},
+                {"source_path": str(clip), "has_scene": True},
+            ],
+        },
+    )
+    assert partial_fail["available"] is False
+
+    # Known scene entry + unknown entry when batch-level has_scene is False -> conflict.
+    known_plus_unknown = runtime.cli_reproduction(
+        "batch",
+        {
+            "robot": "rp1",
+            "backend": "frax",
+            "has_scene": False,
+            "entries": [
+                {"source_path": str(clip), "has_scene": True},
+                {"source_path": str(clip)},
+            ],
+        },
+    )
+    assert known_plus_unknown["available"] is False
+
+    # Single-route OMOMO batch where entries resolved to smplx while request fallback is smpl
+    # must emit --calibration-reference smplx, not smpl.
+    omomo_batch = runtime.cli_reproduction(
+        "batch",
+        {
+            "robot": "rp1",
+            "backend": "frax",
+            "reference": "smpl",
+            "entries": [
+                {"source_path": str(clip), "motion_category": "object", "reference": "smplx"},
+            ],
+        },
+    )
+    assert omomo_batch["available"] is True
+    assert "--calibration-reference smplx" in str(omomo_batch["command"])
 
 
 def test_r2r_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
@@ -798,7 +845,7 @@ def test_legacy_job_spec_validation_rejects_string_bool_and_r2r_refined() -> Non
         normalize_job_spec(
             {
                 "schema_version": 1,
-                "kind": "r2r_retarget",
+                "kind": " r2r_retarget ",
                 "request": {
                     "backend": "frax",
                     "use_refined_object_poses": True,
@@ -822,19 +869,26 @@ def test_serialize_motion_handles_single_pose_prop() -> None:
 
 
 def test_mesh_playback_z_lift_serializes_concurrent_model_mutations(monkeypatch) -> None:
+    import dataclasses
+    import gc
     import threading
     import time
 
+    from hhtools.application.previews import _align_scaled_preview_to_robot_playback
     from hhtools.io import scene_serialize
 
     class _SharedModel:
         def __init__(self) -> None:
             self.active_dof = 0.0
 
+        def apply_configuration(self, cfg: dict[str, float]) -> None:
+            self.active_dof = float(cfg["j0"])
+
         def trimesh_scene(self):
+            # Sleep BEFORE reading active_dof so an unprotected concurrent writer
+            # reliably corrupts the pose between apply and mesh read.
+            time.sleep(0.03)
             val = self.active_dof
-            time.sleep(0.02)
-            # Without per-model locking, another thread would overwrite active_dof here.
             return SimpleNamespace(bounds=np.array([[0.0, 0.0, val], [0.0, 0.0, val + 1.0]]))
 
     model = _SharedModel()
@@ -848,27 +902,60 @@ def test_mesh_playback_z_lift_serializes_concurrent_model_mutations(monkeypatch)
         "scene_min_mesh_z",
         lambda scene, rot=None: float(scene.bounds[0, 2]),
     )
+    monkeypatch.setattr(
+        "hhtools.robot.foot_geometry.scene_min_mesh_z",
+        lambda scene, rot=None: float(scene.bounds[0, 2]),
+    )
 
-    results: dict[int, float] = {}
+    export_lifts: list[float] = []
+    preview_z: list[float] = []
+    preview_ready = threading.Event()
 
-    def _worker(idx: int, z_val: float) -> None:
-        results[idx] = scene_serialize._mesh_playback_z_lift(
+    def _export_worker() -> None:
+        preview_ready.set()
+        lift = scene_serialize._mesh_playback_z_lift(
             model,
             ["j0"],
-            np.array([z_val], dtype=np.float32),
+            np.array([-0.25], dtype=np.float32),
             np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32),
             sole_depth_ref=None,
             ik_map={},
         )
+        export_lifts.append(lift)
 
-    t1 = threading.Thread(target=_worker, args=(1, -0.25))
-    t2 = threading.Thread(target=_worker, args=(2, -0.75))
+    def _preview_worker() -> None:
+        preview_ready.wait()
+        time.sleep(0.005)
+        scaled = {"bone_names": ["left_foot"], "positions": [[[0.0, 0.0, 0.0]]]}
+        traj = {"frame_indices": [0], "frames": [{"mesh_z_lift": 0.0}]}
+        ret = SimpleNamespace(
+            root_trajectory=np.array([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32),
+            dof_names=["j0"],
+            dof_trajectory=np.array([[-0.75]], dtype=np.float32),
+        )
+        out = _align_scaled_preview_to_robot_playback(model, ret, scaled, traj)
+        preview_z.append(float(out["positions"][0][0][2]))
+
+    t1 = threading.Thread(target=_export_worker)
+    t2 = threading.Thread(target=_preview_worker)
     t1.start()
     t2.start()
     t1.join()
     t2.join()
-    assert results[1] == pytest.approx(0.25)
-    assert results[2] == pytest.approx(0.75)
+    assert export_lifts == [pytest.approx(0.25)]
+    assert preview_z == [pytest.approx(-0.75)]
+
+    # Verify model-bound locks do not leak entries for unhashable dataclass models.
+    @dataclasses.dataclass
+    class _UnhashableModel:
+        x: list[int] = dataclasses.field(default_factory=list)
+
+    before = len(scene_serialize._MODEL_LOCKS_BY_ID)
+    for _ in range(20):
+        m = _UnhashableModel()
+        _ = scene_serialize._model_pose_lock(m)
+    gc.collect()
+    assert len(scene_serialize._MODEL_LOCKS_BY_ID) == before
 
 
 def test_r2r_flat_whitespace_frax_profile_normalizes_to_none(monkeypatch, tmp_path: Path) -> None:
@@ -927,3 +1014,16 @@ def test_r2r_flat_whitespace_frax_profile_normalizes_to_none(monkeypatch, tmp_pa
         frax_profile="   ",
     )
     assert captured["frax_config"] is None
+
+    # Blank whitespace frax_profile must not conflict with an explicit frax_config.
+    explicit_cfg = SimpleNamespace(profile="emr")
+    r2r.retarget_robot_to_robot(
+        src_model,
+        tgt_model,
+        source_motion=motion,
+        calibrated_joint_q={"hip": 0.0},
+        backend="frax",
+        frax_config=explicit_cfg,
+        frax_profile="   ",
+    )
+    assert captured["frax_config"] is explicit_cfg

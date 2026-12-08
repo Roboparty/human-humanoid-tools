@@ -35,25 +35,32 @@ from hhtools.robot.foot_geometry import (
 )
 
 _MODEL_LOCKS_GUARD = threading.Lock()
-_MODEL_LOCKS: weakref.WeakKeyDictionary[object, threading.RLock] = weakref.WeakKeyDictionary()
-_MODEL_FALLBACK_LOCKS: dict[int, threading.RLock] = {}
+_MODEL_LOCKS_BY_ID: dict[int, threading.RLock] = {}
 
 
-def _model_pose_lock(model: object) -> threading.RLock:
-    """Return a re-entrant lock protecting mutable URDF pose/mesh state on ``model``."""
+def _model_pose_lock(model: object):
+    """Return a re-entrant lock with model-bound lifetime protecting mutable URDF pose state."""
+    lock = getattr(model, "_hhtools_pose_lock", None)
+    if lock is not None:
+        return lock
     with _MODEL_LOCKS_GUARD:
-        try:
-            lock = _MODEL_LOCKS.get(model)
-            if lock is None:
-                lock = threading.RLock()
-                _MODEL_LOCKS[model] = lock
+        lock = getattr(model, "_hhtools_pose_lock", None)
+        if lock is not None:
             return lock
-        except TypeError:
+        lock = threading.RLock()
+        try:
+            model._hhtools_pose_lock = lock  # type: ignore[attr-defined]
+            return lock
+        except (AttributeError, TypeError):
             key = id(model)
-            lock = _MODEL_FALLBACK_LOCKS.get(key)
-            if lock is None:
-                lock = threading.RLock()
-                _MODEL_FALLBACK_LOCKS[key] = lock
+            existing = _MODEL_LOCKS_BY_ID.get(key)
+            if existing is not None:
+                return existing
+            _MODEL_LOCKS_BY_ID[key] = lock
+            try:
+                weakref.finalize(model, _MODEL_LOCKS_BY_ID.pop, key, None)
+            except TypeError:
+                pass
             return lock
 
 # Playback frame cap for browser payloads.  ``0`` = send every source frame

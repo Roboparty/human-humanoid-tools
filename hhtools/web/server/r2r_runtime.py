@@ -67,24 +67,28 @@ def _build_r2r_calibration_session(target_model, source_model) -> dict:
                 if name in joint_q:
                     joint_q[name] = float(value)
 
+    from hhtools.io.scene_serialize import _model_pose_lock
+
     ref = r2r.build_source_reference_pose(source_model)
-    target_model.apply_configuration(joint_q)
-    ground_z = _robot_ground_offset_z(target_model, joint_q)
-    try:
-        heading = _reference_heading_rad(
-            target_model,
-            ref,
-            None,
-            ref.name,
-            current_q=joint_q,
-        )
-    except Exception:  # noqa: BLE001
-        heading = 0.0
+    with _model_pose_lock(target_model):
+        target_model.apply_configuration(joint_q)
+        ground_z = _robot_ground_offset_z(target_model, joint_q)
+        try:
+            heading = _reference_heading_rad(
+                target_model,
+                ref,
+                None,
+                ref.name,
+                current_q=joint_q,
+            )
+        except Exception:  # noqa: BLE001
+            heading = 0.0
+        joint_world = joint_world_payload(target_model)
     ref_payload = serialize_reference_skeleton(ref, heading_rad=heading)
     return {
         "joint_q": joint_q,
         "joint_limits": _joint_limits_payload(target_model),
-        "joint_world": joint_world_payload(target_model),
+        "joint_world": joint_world,
         "reference": ref_payload,
         "reference_name": ref.name,
         "ground_offset_z": ground_z,
