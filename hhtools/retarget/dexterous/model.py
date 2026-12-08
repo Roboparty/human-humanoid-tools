@@ -32,7 +32,7 @@ from hhtools.robot.base import JointInfo, LinkInfo
 
 _log = logging.getLogger(__name__)
 
-_HAND_CACHE_VERSION = 3
+_HAND_CACHE_VERSION = 4
 _MIN_FINGER_BRANCHES = 3
 
 _FINGER_TOKENS: dict[str, tuple[str, ...]] = {
@@ -490,6 +490,15 @@ def _classify_finger_branches(
     return assigned
 
 
+def _joint_position_limits(jinfo: JointInfo) -> tuple[float, float]:
+    """Return URDF position limits ``(lo, hi)``; ``continuous`` joints are always unbounded."""
+    if str(jinfo.joint_type).strip().lower() == "continuous":
+        return -np.inf, np.inf
+    f_lo = -np.inf if jinfo.limit_lower is None else float(jinfo.limit_lower)
+    f_hi = np.inf if jinfo.limit_upper is None else float(jinfo.limit_upper)
+    return f_lo, f_hi
+
+
 def _intersect_coupled_driver_bounds(
     actuated_joints: tuple[str, ...],
     couplings: Mapping[str, JointCoupling],
@@ -510,8 +519,7 @@ def _intersect_coupled_driver_bounds(
         jinfo = joint_by_name.get(fol_name)
         if di is None or jinfo is None:
             continue
-        f_lo = -np.inf if jinfo.limit_lower is None else float(jinfo.limit_lower)
-        f_hi = np.inf if jinfo.limit_upper is None else float(jinfo.limit_upper)
+        f_lo, f_hi = _joint_position_limits(jinfo)
         if not np.isfinite(f_lo) and not np.isfinite(f_hi):
             continue
         followers_by_driver.setdefault(di, []).append((coup, f_lo, f_hi))
@@ -634,35 +642,19 @@ def _build_hand_spec_from_palm(
         return None
 
     joint_by_name = {j.name: j for j in sub_joints}
+    act_lims = [_joint_position_limits(joint_by_name[n]) for n in actuated_joints]
     lo = np.array(
-        [
-            -np.pi if joint_by_name[n].limit_lower is None else float(joint_by_name[n].limit_lower)
-            for n in actuated_joints
-        ],
+        [-np.pi if not np.isfinite(a_lo) else a_lo for a_lo, _ in act_lims],
         dtype=np.float64,
     )
     hi = np.array(
-        [
-            np.pi if joint_by_name[n].limit_upper is None else float(joint_by_name[n].limit_upper)
-            for n in actuated_joints
-        ],
+        [np.pi if not np.isfinite(a_hi) else a_hi for _, a_hi in act_lims],
         dtype=np.float64,
     )
     hi = np.maximum(hi, lo)
-    moving_lo = np.array(
-        [
-            -np.inf if joint_by_name[n].limit_lower is None else float(joint_by_name[n].limit_lower)
-            for n in moving_joints
-        ],
-        dtype=np.float64,
-    )
-    moving_hi = np.array(
-        [
-            np.inf if joint_by_name[n].limit_upper is None else float(joint_by_name[n].limit_upper)
-            for n in moving_joints
-        ],
-        dtype=np.float64,
-    )
+    mov_lims = [_joint_position_limits(joint_by_name[n]) for n in moving_joints]
+    moving_lo = np.array([m_lo for m_lo, _ in mov_lims], dtype=np.float64)
+    moving_hi = np.array([m_hi for _, m_hi in mov_lims], dtype=np.float64)
     finite_pair = np.isfinite(moving_lo) & np.isfinite(moving_hi)
     moving_hi = np.where(finite_pair, np.maximum(moving_hi, moving_lo), moving_hi)
     lo, hi = _intersect_coupled_driver_bounds(actuated_joints, couplings, joint_by_name, lo, hi)
@@ -1333,11 +1325,29 @@ def _hand_geometry_hash(
                                 mesh_files.add(cand2)
             except Exception:
                 pass
+    from urllib.parse import unquote
+
     for mf in sorted(mesh_files, key=lambda p: p.as_posix()):
         try:
+            raw_bytes = mf.read_bytes()
             h.update(mf.as_posix().encode())
-            h.update(mf.read_bytes())
-        except OSError:
+            h.update(raw_bytes)
+            if mf.suffix.lower() == ".gltf":
+                doc = json.loads(raw_bytes.decode("utf-8"))
+                if isinstance(doc, dict):
+                    for buf in doc.get("buffers", ()) or ():
+                        if not isinstance(buf, Mapping):
+                            continue
+                        uri = str(buf.get("uri") or "").strip()
+                        if not uri or uri.startswith("data:"):
+                            continue
+                        buf_path = (mf.parent / unquote(uri)).resolve()
+                        if buf_path.is_file():
+                            h.update(f"gltf_buf:{buf_path.as_posix()}".encode())
+                            h.update(buf_path.read_bytes())
+                        else:
+                            h.update(f"gltf_buf_missing:{uri}".encode())
+        except Exception:
             pass
     return h.hexdigest()[:20]
 

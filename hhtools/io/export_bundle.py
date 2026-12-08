@@ -532,6 +532,12 @@ def _robot_npz_arrays(
     terrain_grounded = bool(is_meta_flag_true(meta_dict, "terrain_grounded"))
     objects_grounded = bool(is_meta_flag_true(meta_dict, "objects_grounded"))
 
+    def _utf8_truncate(text: str, max_bytes: int) -> str:
+        raw = text.encode("utf-8")
+        if len(raw) <= max_bytes:
+            return text
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+
     meta_json_str = json.dumps(safe_meta, ensure_ascii=False, allow_nan=False, sort_keys=True)
     if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
         compact_meta = {
@@ -540,15 +546,18 @@ def _robot_npz_arrays(
             if isinstance(v, (bool, int, float))
             or (isinstance(v, str) and len(v) <= 2048)
         }
+        if resolved_robot:
+            compact_meta["robot"] = resolved_robot
+        compact_meta["clip_name"] = clip_name
         compact_meta["meta_json_truncated"] = True
         meta_json_str = json.dumps(
             compact_meta, ensure_ascii=False, allow_nan=False, sort_keys=True
         )
         if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
             minimal_meta = {
-                "retarget_backend": str(backend),
-                "robot": resolved_robot,
-                "clip_name": clip_name,
+                "retarget_backend": _utf8_truncate(str(backend), 256),
+                "robot": _utf8_truncate(resolved_robot, 256 * 1024),
+                "clip_name": _utf8_truncate(clip_name, 64 * 1024),
                 FLIGHT_PRESERVED_META_KEY: flight_preserved,
                 SOLE_GROUNDED_META_KEY: sole_grounded,
                 "terrain_grounded": terrain_grounded,
@@ -558,6 +567,18 @@ def _robot_npz_arrays(
             meta_json_str = json.dumps(
                 minimal_meta, ensure_ascii=False, allow_nan=False, sort_keys=True
             )
+            if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
+                # Account for JSON escaping inflation (e.g. non-ASCII / quote escaping).
+                minimal_meta["clip_name"] = _utf8_truncate(clip_name, 1024)
+                minimal_meta["robot"] = _utf8_truncate(resolved_robot, 64 * 1024)
+                meta_json_str = json.dumps(
+                    minimal_meta, ensure_ascii=False, allow_nan=False, sort_keys=True
+                )
+                if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
+                    minimal_meta["robot"] = _utf8_truncate(resolved_robot, 4096)
+                    meta_json_str = json.dumps(
+                        minimal_meta, ensure_ascii=False, allow_nan=False, sort_keys=True
+                    )
 
     arrays: dict[str, np.ndarray] = {
         "hhtools_export": np.array(str(export_schema)),
@@ -968,12 +989,19 @@ def _validate_export_target_against_source(
     *,
     source_path: str | Path | None = None,
     source_dir: str | Path | None = None,
+    extra_source_files: tuple[str | Path, ...] | list[str | Path] = (),
     will_wipe_clip_dir: bool = False,
 ) -> None:
     """Reject export destinations that would overwrite or recursively delete source inputs."""
     clip_res = Path(clip_dir).resolve()
+    all_source_files: list[Path] = []
     if source_path is not None and str(source_path).strip():
-        src_file = Path(source_path).expanduser().resolve()
+        all_source_files.append(Path(source_path).expanduser().resolve())
+    for raw_extra in extra_source_files:
+        if raw_extra is not None and str(raw_extra).strip():
+            all_source_files.append(Path(raw_extra).expanduser().resolve())
+
+    for src_file in all_source_files:
         if _paths_same_or_alias(primary_path, src_file):
             raise ValueError(
                 f"export primary destination {primary_path} aliases source file {src_file}; "
@@ -1530,11 +1558,17 @@ def write_retarget_export_bundle(
         raise IsADirectoryError(
             f"primary export destination {primary_path} exists and is a directory"
         )
+    source_mesh_files = [
+        str(getattr(ob, "mesh_path", "") or "").strip()
+        for ob in (getattr(source_motion, "objects", None) or ())
+        if str(getattr(ob, "mesh_path", "") or "").strip()
+    ]
     _validate_export_target_against_source(
         clip_dir,
         primary_path,
         source_path=source_path,
         source_dir=Path(source_path).expanduser().resolve().parent if source_path else None,
+        extra_source_files=source_mesh_files,
         will_wipe_clip_dir=not flat_shared_dir,
     )
     primary_key = _export_path_key(primary_path)

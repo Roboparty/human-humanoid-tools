@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -46,7 +47,7 @@ def _mesh_bbox_extents(mesh_path: Path) -> np.ndarray:
     try:
         import trimesh
 
-        loaded = trimesh.load(str(mesh_path), force="mesh", process=False)
+        loaded = trimesh.load(str(mesh_path), force="mesh", process=False, skip_materials=True)
         verts = np.asarray(getattr(loaded, "vertices", np.zeros((0, 3))), dtype=np.float64)
         if verts.size == 0:
             return np.zeros(3, dtype=np.float32)
@@ -91,6 +92,16 @@ def _object_display_name_from_stem(stem: str) -> str:
     return name
 
 
+_TRACK_OBJECT_STEM_RE = re.compile(r"^track_(?:\d+_)?object_\d+_", re.IGNORECASE)
+
+
+def _is_object_track_stem(stem: str) -> bool:
+    low = stem.lower()
+    if low.startswith("object_"):
+        return True
+    return bool(_TRACK_OBJECT_STEM_RE.match(stem))
+
+
 def _iter_object_track_paths(
     clip_dir: Path,
     *,
@@ -112,7 +123,7 @@ def _iter_object_track_paths(
     by_stem: dict[str, Path] = {}
     for pat in patterns:
         for p in sorted(clip_dir.glob(pat)):
-            if not p.is_file():
+            if not p.is_file() or not _is_object_track_stem(p.stem):
                 continue
             if excl_resolved is not None:
                 try:
@@ -213,9 +224,9 @@ def _load_object_track(path: Path) -> dict[str, Any] | None:
     return None
 
 
-_ALLOWED_OBJECT_MESH_EXTS: frozenset[str] = frozenset(
-    {".obj", ".stl", ".ply", ".glb", ".gltf", ".off", ".dae"}
-)
+# Single-file self-contained mesh formats only (excludes multi-file .gltf / .dae which
+# reference external buffer/texture URIs and emit unreserved sibling .bin files on export).
+_ALLOWED_OBJECT_MESH_EXTS: frozenset[str] = frozenset({".obj", ".stl", ".ply", ".glb", ".off"})
 
 
 def _is_confined_mesh_file(folder: Path, candidate: Path) -> bool:
@@ -287,6 +298,10 @@ def _load_object_track_csv(path: Path) -> dict[str, Any] | None:
     default when ``csv_header=0``).  ``ext_*`` columns are optional.
     """
     meta = _parse_comment_meta(path)
+    meta_keys_low = {k.strip().lower() for k in meta}
+    # Never misparse a primary robot trajectory CSV as an object track.
+    if meta_keys_low & {"robot", "source_robot", "retarget_backend"}:
+        return None
     header: list[str] | None = None
     rows: list[list[str]] = []
     with path.open(encoding="utf-8") as fp:
@@ -309,7 +324,15 @@ def _load_object_track_csv(path: Path) -> dict[str, Any] | None:
             rows.append(list(raw))
     if header is None or not rows:
         return None
-    arr = np.asarray(rows, dtype=np.float64)
+    header_low = {h.lower() for h in header}
+    if "root_x" in header_low or any(h.startswith("dof_") for h in header_low):
+        return None
+    try:
+        arr = np.asarray(rows, dtype=np.float64)
+    except ValueError:
+        return None
+    if arr.ndim != 2 or arr.shape[1] < 8 or (not header and arr.shape[1] > 11):
+        return None
     col = {name: i for i, name in enumerate(header)} if header else {}
 
     def _cols(names: tuple[str, ...], fallback: tuple[int, ...]) -> list[int]:

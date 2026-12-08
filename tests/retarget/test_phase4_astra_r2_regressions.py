@@ -101,6 +101,35 @@ def test_coupling_bounds_preserve_exact_single_point_intersection() -> None:
     assert lo[0] == pytest.approx(0.123, abs=1e-12)
     assert hi[0] == pytest.approx(0.123, abs=1e-12)
 
+    # R3 P1-4: continuous follower with placeholder numeric limit lower=0 upper=0 must stay free!
+    cont_joints = {
+        "drv": JointInfo(
+            name="drv",
+            joint_type="revolute",
+            parent_link="palm",
+            child_link="l1",
+            limit_lower=-1.0,
+            limit_upper=1.0,
+        ),
+        "fol_cont": JointInfo(
+            name="fol_cont",
+            joint_type="continuous",
+            parent_link="l1",
+            child_link="l2",
+            limit_lower=0.0,
+            limit_upper=0.0,
+        ),
+    }
+    lo_c, hi_c = _intersect_coupled_driver_bounds(
+        ("drv",),
+        {"fol_cont": JointCoupling(source="drv", polycoef=(0.0, 1.0))},
+        cont_joints,
+        np.array([-1.0], dtype=np.float64),
+        np.array([1.0], dtype=np.float64),
+    )
+    assert lo_c[0] == pytest.approx(-1.0, abs=1e-12)
+    assert hi_c[0] == pytest.approx(1.0, abs=1e-12)
+
 
 def test_continuous_coupled_follower_not_rejected_at_pi_during_merge(tmp_path: Path) -> None:
     """Continuous (unbounded) coupled followers keep ±inf moving bounds and merge cleanly > pi."""
@@ -189,6 +218,36 @@ def test_hand_geometry_hash_uses_filename_handler_and_palm_links(tmp_path: Path)
     alt_spec = dataclasses.replace(spec, keypoint_map=alt_kmap)
     h3 = _hand_geometry_hash(alt_spec, robot_model=fake_robot)
     assert h3 != h2, "cache hash must include keypoint_map.palm_links"
+
+    # R3 P1-6: editing external .bin buffer of a .gltf hand link invalidates cache hash!
+    gltf_bin = ext_root / "palm_geo.bin"
+    gltf_bin.write_bytes(b"\x01\x02\x03\x04")
+    gltf_manifest = ext_root / "custom_palm.gltf"
+    gltf_manifest.write_text(
+        '{"asset":{"version":"2.0"},"buffers":[{"uri":"palm_geo.bin","byteLength":4}]}',
+        encoding="utf-8",
+    )
+    gltf_link = SimpleNamespace(
+        collisions=[
+            SimpleNamespace(
+                origin=np.eye(4),
+                geometry=SimpleNamespace(
+                    mesh=SimpleNamespace(filename="package://ext_pkg/custom_palm.gltf", scale=None)
+                ),
+            )
+        ],
+        visuals=[],
+    )
+    gltf_robot = SimpleNamespace(
+        urdf=SimpleNamespace(
+            link_map={spec.palm_link: gltf_link},
+            _filename_handler=lambda fn: str(ext_root / Path(fn).name),
+        )
+    )
+    hg1 = _hand_geometry_hash(spec, robot_model=gltf_robot)
+    gltf_bin.write_bytes(b"\xff\xfe\xfd\xfc")
+    hg2 = _hand_geometry_hash(spec, robot_model=gltf_robot)
+    assert hg1 != hg2, "cache hash must invalidate when external glTF .bin buffer changes"
 
 
 # --------------------------------------------------------------------------- R2 P1-16: NaN anchors
@@ -599,6 +658,28 @@ def test_stage3_bimanual_correction_runs_on_overlap_improves_gap_and_retains_con
     assert diag["bimanual_stage3_corrected"] is True
     assert float(diag["min_inter_hand_gap_mm"]) > gap_before + 0.5
 
+    # R3 P2-2: verify the final active right-thumb pad stayed near its contact anchor (no drop)!
+    import jax
+    import jax.numpy as jnp
+
+    dof_names = robot.dof_names()
+    r_act_cols = [7 + dof_names.index(j) for j in specs["right"].actuated_joints]
+    final_r_fingers = np.asarray(merged[:, r_act_cols], dtype=np.float64)
+    q_r_fin = _q_from_palms_and_fingers(p_r, final_r_fingers)
+    rot_xyzw = Rotation.from_rotvec(q_r_fin[:, 3:6]).as_quat()
+    x_r_fin = np.concatenate([q_r_fin[:, :3], rot_xyzw[:, [3, 0, 1, 2]], q_r_fin[:, 6:]], axis=1)
+    P_fin = np.asarray(
+        jax.vmap(dhm_r.coupled.link_poses)(jnp.asarray(x_r_fin, dtype=jnp.float64)),
+        dtype=np.float64,
+    )
+    thumb_pad_idx = int(np.flatnonzero(mapped_r["active"][0] > 0.5)[0])
+    Tp = P_fin[:, dhm_r.pad_link_index[thumb_pad_idx]]
+    pts_loc = dhm_r.geometry.pad_points[thumb_pad_idx][dhm_r.geometry.pad_valid[thumb_pad_idx]]
+    pts_w = np.einsum("tij,sj->tsi", Tp[:, :3, :3], pts_loc) + Tp[:, None, :3, 3]
+    anchor_c = mapped_r["c"][:, thumb_pad_idx : thumb_pad_idx + 1, :]
+    pad_err_mm = np.linalg.norm(pts_w - anchor_c, axis=-1).min(axis=1) * 1000.0
+    assert float(pad_err_mm.max()) < 15.0, f"active grasp pad drifted too far: {pad_err_mm}"
+
 
 # --------------------------------------------------------------------------- R2 P1-18: memory
 @pytest.mark.skipif(not frax_available(), reason="JAX/FRAX not installed")
@@ -662,6 +743,33 @@ def test_pad_target_pass_is_skipped_when_disabled_and_chunked_when_enabled(tmp_p
     )
     assert calls == 0
 
+    # R3 P1-3: even 1 single frame with > 32,768 total pad samples MUST split into <= 32,768 calls!
+    big_geom = dataclasses.replace(
+        dhm.geometry,
+        pad_points=np.zeros((16, 2049, 3), dtype=np.float64),
+        pad_valid=np.ones((16, 2049), dtype=bool),
+    )
+    big_dhm = SimpleNamespace(
+        pad_links=tuple(f"p{i}" for i in range(16)),
+        pad_link_index=np.zeros(16, dtype=np.int64),
+        geometry=big_geom,
+        coupled=dhm.coupled,
+    )
+    calls = 0
+    max_batch = 0
+    _active_pad_targets_for_episode(
+        big_dhm,  # type: ignore[arg-type]
+        q_seg[:1],
+        SimpleNamespace(anchors=None),  # type: ignore[arg-type]
+        ContactSolverSettings(),
+        _CountingSdf(),
+        poses_seg[:1],
+        np.array([FULL_TARGET], dtype=np.float64),
+        reach_mm=10.0,
+    )
+    assert calls >= 2, "16x2049=32784 samples on 1 frame must split across >= 2 SDF calls"
+    assert max_batch <= 32_768, f"single-frame SDF batch exceeded 32,768: {max_batch}"
+
     # Verify HandStage.solve skips _active_pad_targets_for_episode when polish & proj disabled.
     from hhtools.retarget.frax_backend import hoi_two_stage as h2s
 
@@ -701,15 +809,63 @@ def test_pad_target_pass_is_skipped_when_disabled_and_chunked_when_enabled(tmp_p
         model, plan, fps=30.0, config=stage.config
     )
     hb = next(c for c in extra_con if hasattr(c, "gap_per_frame"))
-    # Tile to 150 frames (> 64-frame chunk) and verify exact shape and finite output.
+    # Tile to 150 frames (> 64-frame chunk) and verify exact per-pair (T, HS*B) + (T, 1) margin!
     q_big = np.tile(model.robot.default_configuration[None, :], (150, 1))
     hc_big = np.repeat(extra_fr["hand_sph_c"][:1], 150, axis=0)
     hr_big = np.repeat(extra_fr["hand_sph_r"][:1], 150, axis=0)
     gaps = hb.gap_per_frame(q_big, hc_big, hr_big)
     hs_n = int(hc_big.shape[1] * hc_big.shape[2])
     b_n = len(hb.b_frames)
-    assert gaps.shape == (150, hs_n + b_n)
+    assert gaps.shape == (150, hs_n * b_n)
     assert np.all(np.isfinite(gaps))
+
+    # R3 P1-3: _chunk_dims unconditionally caps temp diff tensor to <= 8 MiB even for 1000x1000!
+    f_c, h_c, b_c = hb._chunk_dims(1000, 1000)
+    assert f_c * h_c * b_c * 3 * 8 <= 8 * 1024 * 1024
+
+    # R3 P1-1: pair-identity guard catches a new pair penetration even when both spheres already
+    # have deeper pre-existing overlaps with OTHER partners!
+    from hhtools.retarget.frax_backend.smoother import _worse_frame_mask
+
+    # Construct 2 hand spheres & 2 body spheres via direct monkeypatch on _world_spheres_chunk:
+    # Pre: (h0,b0)=-10mm, (h1,b1)=-10mm, (h0,b1)=+20mm, (h1,b0)=+20mm
+    # Cur: (h0,b0)=-10mm, (h1,b1)=-10mm, (h0,b1)=-5mm (NEW PEN!), (h1,b0)=+20mm
+    hb_tiny = type(hb)(
+        model.robot,
+        np.array([0], dtype=np.int32),
+        np.array([0, 1], dtype=np.int32),
+        np.zeros((2, 3), dtype=np.float64),
+        np.array([0.05, 0.05], dtype=np.float64),
+        4,
+        1.0,
+        0.0,
+        1e5,
+    )
+    hc_2 = np.zeros((1, 1, 2, 3), dtype=np.float64)
+    hr_2 = np.full((1, 1, 2), 0.05, dtype=np.float64)
+    q_dummy_pre = np.zeros((1, 1), dtype=np.float64)
+    q_dummy_cur = np.ones((1, 1), dtype=np.float64)
+
+    def _fake_world(_fn, q_sl, _hc, _hr):
+        # Sum of radii = 0.10 m.
+        if float(q_sl[0, 0]) == 0.0:
+            # Pre: h0-b0=-10mm and h1-b1=-10mm; h0-b1=+400mm.
+            hw = np.array([[[0.0, 0.0, 0.0], [0.0, 0.5, 0.0]]])
+            bw = np.array([[[0.09, 0.0, 0.0], [0.09, 0.5, 0.0]]])
+        else:
+            # Cur: move b1 close to h0 (0.095m away -> -5mm!), keep h0-b0=-10mm & h1-b1=-10mm!
+            hw = np.array([[[0.0, 0.0, 0.0], [0.095, 0.09, 0.0]]])
+            bw = np.array([[[0.09, 0.0, 0.0], [0.095, 0.0, 0.0]]])
+        return hw, np.array([[0.05, 0.05]]), bw
+
+    hb_tiny._world_spheres_chunk = _fake_world
+    g_pre = hb_tiny.gap_per_frame(q_dummy_pre, hc_2, hr_2)
+    g_cur = hb_tiny.gap_per_frame(q_dummy_cur, hc_2, hr_2)
+    assert bool(_worse_frame_mask(g_pre, g_cur, 1e-4)[0]) is True
+    m_pre = hb_tiny.pair_violation_margin_per_frame(q_dummy_pre, q_dummy_pre, hc_2, hr_2)
+    m_cur = hb_tiny.pair_violation_margin_per_frame(q_dummy_pre, q_dummy_cur, hc_2, hr_2)
+    assert m_pre.shape == (1, 1) and m_cur.shape == (1, 1)
+    assert bool(_worse_frame_mask(m_pre, m_cur, 1e-4)[0]) is True
 
 
 # --------------------------------------------------------------------------- R2 P2-2: helper

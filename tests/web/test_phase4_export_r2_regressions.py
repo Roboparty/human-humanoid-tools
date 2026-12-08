@@ -111,8 +111,19 @@ def test_cli_protects_omnicontact_actor_bvh_and_prop_tracks(tmp_path: Path) -> N
     with pytest.raises(typer.BadParameter, match="aliases"):
         _validate_cli_output_against_inputs([actor_bvh], prop_csv, "csv", output_is_file=True)
 
+    # R3 P0-1: external timestamps/timestamp_file declared in capture_meta.json must be protected.
+    shared_ts = tmp_path / "shared_timestamps.csv"
+    ts_sentinel = b"time\n0.0\n0.033\n"
+    shared_ts.write_bytes(ts_sentinel)
+    meta_json.write_text('{"timestamp_file": "../shared_timestamps.csv"}', encoding="utf-8")
+    with pytest.raises(typer.BadParameter, match="aliases"):
+        _validate_cli_output_against_inputs([cap_dir], shared_ts, "csv", output_is_file=True)
+    with pytest.raises(typer.BadParameter, match="aliases"):
+        _validate_cli_output_against_inputs([actor_bvh], shared_ts, "csv", output_is_file=True)
+
     assert actor_bvh.read_bytes() == actor_sentinel
     assert prop_csv.read_bytes() == prop_sentinel
+    assert shared_ts.read_bytes() == ts_sentinel
 
 
 # --------------------------------------------------------------------------- R2 P0-2: R2R overwrite
@@ -229,6 +240,61 @@ def test_r2r_scene_export_refuses_to_delete_or_overwrite_source_directory(tmp_pa
         )
     assert flat_src.read_bytes() == flat_bytes
 
+    # Case 4 (R3 P0-2): R2R upload_drop + sequence_id fallback without source_path protects primary.
+    with pytest.raises(ValueError, match="aliases source"):
+        write_r2r_export_bundle(
+            ret,
+            fake_target,
+            _dummy_motion("flat", 10),
+            scene_scale_ratio=1.0,
+            entry={
+                "upload_drop": str(tmp_path),
+                "sequence_id": "flat_only/flat.npz",
+                "upload_profile": "mimic",
+            },
+            out_root=flat_dir,
+            stem="flat",
+            fps=None,
+            fmt="npz",
+            resample_fn=identity_resample,
+            pack_scene=False,
+        )
+    assert flat_src.read_bytes() == flat_bytes
+
+    # Case 5 (R3 P0-2): H2R export protects source_motion.objects[*].mesh_path before rmtree.
+    from hhtools.core.scene import SceneObject
+    from hhtools.io.export_bundle import write_retarget_export_bundle
+
+    shared_dir = tmp_path / "h2r_clip"
+    shared_dir.mkdir()
+    shared_mesh = shared_dir / "chair.obj"
+    _write_unit_cube_obj(shared_mesh)
+    mesh_bytes = shared_mesh.read_bytes()
+    h2r_motion = _dummy_motion("h2r_clip", 10)
+    h2r_motion.objects = [
+        SceneObject(
+            name="chair",
+            positions=np.zeros((10, 3), dtype=np.float32),
+            quaternions=np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (10, 1)),
+            extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+            mesh_path=str(shared_mesh),
+        )
+    ]
+    with pytest.raises(ValueError, match="overwrite or delete"):
+        write_retarget_export_bundle(
+            ret,
+            fake_target,
+            h2r_motion,
+            out_root=tmp_path,
+            stem="h2r_clip",
+            fps=None,
+            fmt="npz",
+            backend="frax",
+            resample_fn=identity_resample,
+            pack_scene=False,
+        )
+    assert shared_mesh.read_bytes() == mesh_bytes
+
 
 # --------------------------------------------------------------------------- R2 P0-3: mesh safety
 def test_r2r_mesh_confinement_and_destination_reservation(tmp_path: Path) -> None:
@@ -264,6 +330,12 @@ def test_r2r_mesh_confinement_and_destination_reservation(tmp_path: Path) -> Non
     assert resolve_object_mesh_path(track_path, {"mesh_filename": "../secret.txt"}) is None
     assert resolve_object_mesh_path(track_path, {"mesh_filename": "clip.npz"}) is None
     assert _is_confined_mesh_file(src_dir, escape_sym) is False
+
+    # R3 P0-3: multi-file .gltf meshes are excluded (cannot read external buffers or emit .bin).
+    gltf_file = src_dir / "box.gltf"
+    gltf_file.write_text('{"asset":{"version":"2.0"}}', encoding="utf-8")
+    assert _is_confined_mesh_file(src_dir, gltf_file) is False
+    assert resolve_object_mesh_path(track_path, {"mesh_filename": "box.gltf"}) is None
 
     web_scene = load_r2r_clip_scene(
         src_dir,
@@ -421,6 +493,56 @@ def test_npz_large_meta_preserves_flight_flag_and_target_robot_is_authoritative(
     assert traj2.meta.get("flight_preserved") is True
     assert traj2.meta.get("robot") == "authoritative_bot"
 
+    # R3 P2-3: 2,049-char explicit robot_name survives compaction in BOTH robot_name & meta_json.
+    import json
+
+    long_robot = "r" * 2049
+    out_long = tmp_path / "long_robot.npz"
+    save_robot_npz(
+        out_long,
+        ret,
+        ret.joint_q,
+        ret.sample_rate,
+        ret.meta,
+        robot_name=long_robot,
+    )
+    with np.load(out_long, allow_pickle=False) as arc:
+        assert str(arc["robot_name"]) == long_robot
+        parsed = json.loads(str(arc["meta_json"]))
+        assert parsed["robot"] == long_robot
+
+    # R3 P1-22 writer: huge robot_name + clip_name STILL obeys 524,288-byte UTF-8 meta_json cap.
+    huge_robot = "R" * 400_000
+    ret_huge_name = _dummy_retargeted(name="C" * 400_000, meta=ret.meta)
+    out_capped = tmp_path / "capped_meta.npz"
+    save_robot_npz(
+        out_capped,
+        ret_huge_name,
+        ret_huge_name.joint_q,
+        ret_huge_name.sample_rate,
+        ret_huge_name.meta,
+        robot_name=huge_robot,
+    )
+    with np.load(out_capped, allow_pickle=False) as arc:
+        assert len(str(arc["meta_json"]).encode("utf-8")) <= 512 * 1024
+
+    # R3 P1-22 reader: string "False" / "0" grounding flags MUST reload as False, not True!
+    str_false = tmp_path / "str_false_flags.npz"
+    np.savez(
+        str_false,
+        hhtools_export=np.array("retarget_v1"),
+        joint_q=ret.joint_q,
+        dof_names=np.asarray(ret.dof_names, dtype=str),
+        sample_rate=np.array(30.0, dtype=np.float64),
+        root_quat_format=np.array("xyzw"),
+        flight_preserved=np.array("False"),
+        sole_grounded=np.array("0"),
+        meta_json=np.array('{"flight_preserved": true, "sole_grounded": true}'),
+    )
+    traj3 = load_source_trajectory(str_false)
+    assert traj3.meta.get("flight_preserved") is False
+    assert traj3.meta.get("sole_grounded") is False
+
 
 # --------------------------------------------------------------------------- R2 P1-24: auto upload
 def test_r2r_auto_upload_classifies_npz_only_object_folder_as_intermimic(tmp_path: Path) -> None:
@@ -461,6 +583,22 @@ def test_r2r_auto_upload_classifies_npz_only_object_folder_as_intermimic(tmp_pat
     solo_robot = solo_drop / "object_0_box.npz"
     save_robot_npz(solo_robot, ret, ret.joint_q, ret.sample_rate, ret.meta, robot_name="src_bot")
     assert detect_r2r_profile(solo_drop) == "mimic"
+
+    # R3 P1-24: standalone robot CSV named track_object_grasp.csv must NOT turn a flat folder
+    # into intermimic or hide sibling robot CSV primaries!
+    csv_drop = tmp_path / "csv_flat_drop"
+    csv_drop.mkdir()
+    csv_body = (
+        "# robot: g1\n"
+        "time,root_x,root_y,root_z,quat_x,quat_y,quat_z,quat_w,dof_0,dof_1\n"
+        "0.0,0,0,1,0,0,0,1,0.1,0.2\n"
+    )
+    (csv_drop / "walk.csv").write_text(csv_body, encoding="utf-8")
+    (csv_drop / "track_object_grasp.csv").write_text(csv_body, encoding="utf-8")
+    assert detect_r2r_profile(csv_drop) == "mimic"
+    csv_refs = enumerate_r2r_clips(csv_drop, profile="auto")
+    assert {r.path.name for r in csv_refs} == {"walk.csv", "track_object_grasp.csv"}
+    assert all(r.profile == "mimic" for r in csv_refs)
 
 
 # --------------------------------------------------------------------------- R2 P1-NEW: R2R timing
@@ -532,3 +670,70 @@ def test_r2r_export_time_window_and_fps_resample_aligns_object_tracks(tmp_path: 
         assert pos_out[1, 0] == pytest.approx(1.55, abs=1e-2)
         # Final frame corresponds to the end of [15, 30) -> x = 2.9!
         assert pos_out[-1, 0] == pytest.approx(2.9, abs=1e-2)
+
+    # R3 P1-2: mismatched native rates (30 Hz robot + 10 Hz object) with sub-frame windows!
+    mm_dir = tmp_path / "src_mismatch"
+    mm_dir.mkdir()
+    mm_src = mm_dir / "mm.npz"
+    save_robot_npz(mm_src, ret, ret.joint_q, 30.0, ret.meta, robot_name="src_bot")
+    # 10 Hz object: frame k at t = 0.1 * k has pos_x = k (so pos_x(t) = 10 * t).
+    n_ob = 10
+    ob_pos_10 = np.zeros((n_ob, 3), dtype=np.float32)
+    ob_pos_10[:, 0] = np.arange(n_ob, dtype=np.float32)
+    ob_quat_10 = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n_ob, 1))
+    _save_object_track_npz(
+        mm_dir / "object_0_box.npz",
+        {
+            "name": "box",
+            "positions": ob_pos_10,
+            "quaternions": ob_quat_10,
+            "extents": np.array([0.2, 0.2, 0.2], dtype=np.float32),
+            "mesh_filename": "",
+            "sample_rate": 10.0,
+        },
+    )
+    mm_attached = attach_r2r_clip_scene_to_motion(
+        _dummy_motion("mm", n_src, fps=30.0),
+        mm_dir,
+        profile="intermimic",
+        robot_path=mm_src,
+        terrain_loader=lambda p: None,
+    )
+    # Valid 1-frame robot window [2/30, 3/30): must NOT raise empty window; pos_x = 10*(2/30) = 2/3!
+    out_1f = write_r2r_export_bundle(
+        ret,
+        fake_target,
+        mm_attached,
+        scene_scale_ratio=1.0,
+        entry={"source_path": str(mm_src), "upload_profile": "intermimic"},
+        out_root=tmp_path / "out_mm_1f",
+        stem="mm",
+        fps=None,
+        fmt="npz",
+        resample_fn=identity_resample,
+        pack_scene=False,
+        t_start=2.0 / 30.0,
+        t_end=3.0 / 30.0,
+    )
+    with np.load(out_1f / "object_0_box.npz", allow_pickle=False) as o1:
+        assert o1["positions"].shape == (1, 3)
+        assert float(o1["positions"][0, 0]) == pytest.approx(2.0 / 3.0, abs=1e-4)
+
+    # Window starting at 1/30s: frame 0 must interpolate t=1/30 (pos_x = 1/3), NOT t=0 (pos_x = 0)!
+    out_sub = write_r2r_export_bundle(
+        ret,
+        fake_target,
+        mm_attached,
+        scene_scale_ratio=1.0,
+        entry={"source_path": str(mm_src), "upload_profile": "intermimic"},
+        out_root=tmp_path / "out_mm_sub",
+        stem="mm",
+        fps=None,
+        fmt="npz",
+        resample_fn=identity_resample,
+        pack_scene=False,
+        t_start=1.0 / 30.0,
+        t_end=10.0 / 30.0,
+    )
+    with np.load(out_sub / "object_0_box.npz", allow_pickle=False) as osb:
+        assert float(osb["positions"][0, 0]) == pytest.approx(1.0 / 3.0, abs=1e-4)

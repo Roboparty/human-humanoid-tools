@@ -750,6 +750,28 @@ def _load_pkl_trajectory(
     )
 
 
+def _parse_npz_bool_flag(arr: np.ndarray) -> bool | None:
+    """Strictly parse a scalar NPZ boolean flag (rejects ``"False"`` / ``"0"`` as False)."""
+    if arr.size < 1:
+        return None
+    val = arr.reshape(-1)[0]
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (int, float, np.integer, np.floating)):
+        return bool(val != 0) if np.isfinite(val) else None
+    if isinstance(val, (bytes, np.bytes_)):
+        text = bytes(val).decode("utf-8", errors="ignore").strip().lower()
+    elif isinstance(val, (str, np.str_)):
+        text = str(val).strip().lower()
+    else:
+        return None
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return None
+
+
 def _load_npz_trajectory(
     path: Path,
     *,
@@ -780,17 +802,22 @@ def _load_npz_trajectory(
             if "hhtools_export" in keys and "meta_json" in keys:
                 import json
 
-                # Check uncompressed member size BEFORE decompressing into memory.
-                meta_size_ok = True
+                # Fail closed: require an inspectable bounded ZIP entry before decompression.
+                meta_size_ok = False
                 zip_obj = getattr(data, "zip", None)
                 if zip_obj is not None:
-                    try:
-                        info = zip_obj.getinfo("meta_json.npy")
-                        # Allow small .npy header overhead on top of UTF-8 JSON limit.
-                        if int(info.file_size) > _MAX_R2R_CALIBRATION_BYTES * 4 + 4096:
-                            meta_size_ok = False
-                    except KeyError:
-                        pass
+                    info = None
+                    for member_name in ("meta_json.npy", "meta_json"):
+                        try:
+                            info = zip_obj.getinfo(member_name)
+                            break
+                        except KeyError:
+                            continue
+                    if (
+                        info is not None
+                        and int(info.file_size) <= _MAX_R2R_CALIBRATION_BYTES * 4 + 4096
+                    ):
+                        meta_size_ok = True
                 if meta_size_ok:
                     raw_mj = np.asarray(data["meta_json"])
                     if raw_mj.size >= 1:
@@ -812,13 +839,11 @@ def _load_npz_trajectory(
                 "objects_grounded",
             ):
                 if flag_k in keys:
-                    arr_f = np.asarray(data[flag_k]).reshape(-1)
-                    if arr_f.size >= 1:
-                        flag_val = bool(arr_f[0])
-                        if flag_val:
-                            meta[flag_k] = True
-                        elif flag_k in meta:
-                            meta[flag_k] = False
+                    flag_val = _parse_npz_bool_flag(np.asarray(data[flag_k]))
+                    if flag_val is True:
+                        meta[flag_k] = True
+                    elif flag_val is False and flag_k in meta:
+                        meta[flag_k] = False
             if "robot_name" in keys:
                 rn = str(np.asarray(data["robot_name"]).reshape(-1)[0]).strip()
                 if rn:

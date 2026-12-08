@@ -33,6 +33,8 @@ def _path_aliases_any(cand: Path, refs: list[Path], ref_keys: set[str]) -> bool:
 
 def _collect_protected_input_files(files: list[Path]) -> tuple[list[Path], set[str]]:
     """Collect every file consumed by ``files``, expanding capture directories."""
+    import json
+
     from hhtools.io.export_bundle import _export_path_key
     from hhtools.io.mimic_detect import is_omnicontact_capture
 
@@ -47,16 +49,46 @@ def _collect_protected_input_files(files: list[Path]) -> tuple[list[Path], set[s
                 keys.add(k)
         protected.append(rp)
 
+    def _add_omnicontact_capture(cap_dir: Path) -> None:
+        for child in cap_dir.rglob("*"):
+            if child.is_file():
+                _add(child)
+        meta_path = cap_dir / "capture_meta.json"
+        if not meta_path.is_file():
+            return
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(meta, dict):
+            return
+        # Protect external timestamps / timestamp_file / declared object files read by adapter.
+        raw_refs: list[str] = []
+        for k in ("timestamps", "timestamp_file"):
+            v = meta.get(k)
+            if isinstance(v, str) and v.strip():
+                raw_refs.append(v.strip())
+        obj_files = meta.get("object_files")
+        if isinstance(obj_files, str) and obj_files.strip():
+            raw_refs.append(obj_files.strip())
+        elif isinstance(obj_files, (list, tuple)):
+            raw_refs.extend(str(x).strip() for x in obj_files if str(x).strip())
+        for ref in raw_refs:
+            cand = cap_dir / ref
+            if cand.is_file():
+                _add(cand)
+
     for src in files:
         _add(src)
         if src.is_dir():
-            for child in src.rglob("*"):
-                if child.is_file():
-                    _add(child)
+            if is_omnicontact_capture(src):
+                _add_omnicontact_capture(src)
+            else:
+                for child in src.rglob("*"):
+                    if child.is_file():
+                        _add(child)
         elif src.is_file() and is_omnicontact_capture(src.parent):
-            for child in src.parent.rglob("*"):
-                if child.is_file():
-                    _add(child)
+            _add_omnicontact_capture(src.parent)
     return protected, keys
 
 

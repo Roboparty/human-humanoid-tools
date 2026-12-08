@@ -32,11 +32,28 @@ def _has_terrain_obj(folder: Path, stem: str) -> bool:
     return any(folder.glob("*_terrain.obj"))
 
 
-def _is_object_track_npz(path: Path) -> bool:
-    """True if ``path`` is a pickle-free NPZ object track (not a robot trajectory)."""
-    from hhtools.io.r2r_scene import _load_object_track_npz
+def _is_object_track_file(path: Path) -> bool:
+    """True iff ``path`` is an object sidecar track (CSV or NPZ), never a robot trajectory."""
+    from hhtools.io.r2r_scene import (
+        _is_object_track_stem,
+        _load_object_track_csv,
+        _load_object_track_npz,
+    )
 
-    return _load_object_track_npz(path) is not None
+    p = Path(path)
+    if not p.is_file() or not _is_object_track_stem(p.stem):
+        return False
+    suf = p.suffix.lower()
+    if suf == ".npz":
+        return not _is_robot_export_trajectory(p) and _load_object_track_npz(p) is not None
+    if suf == ".csv":
+        if _is_robot_export_trajectory(p):
+            return False
+        try:
+            return _load_object_track_csv(p) is not None
+        except Exception:  # noqa: BLE001
+            return False
+    return False
 
 
 def _has_intermimic_obj(folder: Path, stem: str = "") -> bool:
@@ -53,7 +70,7 @@ def _has_intermimic_obj(folder: Path, stem: str = "") -> bool:
     if any(folder.glob("*_cleaned_simplified.obj")):
         return True
     for op in _iter_object_track_paths(folder):
-        if op.suffix.lower() == ".csv" or _is_object_track_npz(op):
+        if _is_object_track_file(op):
             return True
     for obj in folder.glob("*.obj"):
         name = obj.name.lower()
@@ -70,12 +87,9 @@ def _interaction_clip_dirs(drop_dir: Path) -> set[Path]:
     dirs: set[Path] = set()
     for p in drop_dir.rglob("*_cleaned_simplified.obj"):
         dirs.add(p.parent)
-    for pat in ("object_*.csv", "track_*object_*.csv"):
+    for pat in ("object_*.csv", "track_*object_*.csv", "object_*.npz", "track_*object_*.npz"):
         for p in drop_dir.rglob(pat):
-            dirs.add(p.parent)
-    for pat in ("object_*.npz", "track_*object_*.npz"):
-        for p in drop_dir.rglob(pat):
-            if p.parent not in dirs and _is_object_track_npz(p):
+            if p.parent not in dirs and _is_object_track_file(p):
                 dirs.add(p.parent)
     return dirs
 

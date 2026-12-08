@@ -46,6 +46,18 @@ _log = logging.getLogger(__name__)
 _R2R_DEFAULT_UPLOAD_PROFILE = "mimic"
 
 
+def resolve_r2r_source_robot_path(entry: Mapping[str, Any]) -> Path | None:
+    """Return the source robot trajectory file path from ``source_path`` or upload fallback."""
+    source_path = str(entry.get("source_path") or "").strip()
+    if source_path:
+        return Path(source_path).expanduser().resolve()
+    upload_drop = str(entry.get("upload_drop") or "").strip()
+    sequence_id = str(entry.get("sequence_id") or "").strip()
+    if upload_drop and sequence_id:
+        return (Path(upload_drop).expanduser().resolve() / sequence_id).resolve()
+    return None
+
+
 def resolve_r2r_source_clip_dir(entry: dict[str, Any]) -> Path | None:
     """Return the folder that holds the source robot traj + scene sidecars."""
     clip_dir = str(entry.get("clip_dir") or "").strip()
@@ -146,7 +158,7 @@ def _export_scaled_terrain_obj(
     try:
         import trimesh
 
-        loaded = trimesh.load(str(src), force="mesh", process=False)
+        loaded = trimesh.load(str(src), force="mesh", process=False, skip_materials=True)
         verts = np.asarray(loaded.vertices, dtype=np.float64)
         if verts.size == 0:
             return False
@@ -166,7 +178,7 @@ def _export_scaled_object_mesh(src: Path, dst: Path, ratio: float) -> bool:
     try:
         import trimesh
 
-        loaded = trimesh.load(str(src), force="mesh", process=False)
+        loaded = trimesh.load(str(src), force="mesh", process=False, skip_materials=True)
         verts = np.asarray(loaded.vertices, dtype=np.float64)
         faces = np.asarray(getattr(loaded, "faces", np.zeros((0, 3))), dtype=np.int64)
         if verts.size == 0 or faces.size == 0:
@@ -197,65 +209,84 @@ def _time_align_r2r_object_track(
     t_start: float | None = None,
     t_end: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Window and resample an R2R object track to match the exported robot timeline."""
+    """Sample an R2R object track directly at the retained exported robot timestamps.
+
+    Sampling on the object's continuous native timeline before discarding interpolation
+    neighbors guarantees exact alignment even when robot and object native framerates
+    differ (e.g. 30 Hz robot + 10 Hz object with sub-frame ``t_start`` or 1-frame window).
+    """
+    from scipy.spatial.transform import Rotation, Slerp
+
     from hhtools.io.r2r_scene import _align_track_frames
 
-    pos = np.asarray(positions, dtype=np.float32)
-    quat = np.asarray(quat_xyzw, dtype=np.float32)
+    pos = np.asarray(positions, dtype=np.float64)
+    quat = np.asarray(quat_xyzw, dtype=np.float64)
     n_src = int(pos.shape[0])
-    if n_src <= 0:
-        return _align_track_frames(pos, quat, int(dst_num_frames))
+    n_dst = int(dst_num_frames)
+    if n_src <= 0 or n_dst <= 0:
+        return _align_track_frames(pos.astype(np.float32), quat.astype(np.float32), n_dst)
 
-    src_rate = (
-        float(ob_fps)
-        if np.isfinite(ob_fps) and ob_fps > 0.0
-        else float(orig_sample_rate if orig_sample_rate > 0.0 else dst_sample_rate)
+    if n_src == 1:
+        return (
+            np.repeat(pos[:1], n_dst, axis=0).astype(np.float32),
+            np.repeat(quat[:1], n_dst, axis=0).astype(np.float32),
+        )
+
+    dst_rate = (
+        float(dst_sample_rate)
+        if np.isfinite(dst_sample_rate) and dst_sample_rate > 0
+        else 30.0
     )
     ref_rate = (
         float(orig_sample_rate)
         if np.isfinite(orig_sample_rate) and orig_sample_rate > 0.0
-        else src_rate
+        else dst_rate
     )
+    src_rate = float(ob_fps) if np.isfinite(ob_fps) and ob_fps > 0.0 else ref_rate
 
-    # 1. Apply export time window [t_start, t_end) on the pre-resample timeline.
-    if t_start is not None or t_end is not None:
-        if abs(src_rate - ref_rate) <= 1e-6 and orig_num_frames and int(orig_num_frames) > 0:
+    # Compute exact original-timeline timestamps of the retained exported robot frames,
+    # matching apply_export_time_window + resample_joint_q.
+    if orig_num_frames and int(orig_num_frames) > 0:
+        if t_start is not None or t_end is not None:
             i0, i1 = resolve_export_frame_window(int(orig_num_frames), ref_rate, t_start, t_end)
         else:
-            # Map wall-clock seconds onto the object track's native frame rate.
-            eff_n = n_src
-            if orig_num_frames and int(orig_num_frames) > 0 and ref_rate > 0.0:
-                eff_n = max(eff_n, int(round((int(orig_num_frames) / ref_rate) * src_rate)))
-            i0, i1 = resolve_export_frame_window(eff_n, src_rate, t_start, t_end)
-        idx = np.minimum(np.arange(i0, i1, dtype=np.int64), n_src - 1)
-        pos = pos[idx].copy()
-        quat = quat[idx].copy()
-    elif (
-        orig_num_frames
-        and int(orig_num_frames) > 0
-        and abs(src_rate - ref_rate) <= 1e-6
-        and n_src != int(orig_num_frames)
-    ):
-        pos, quat = _align_track_frames(pos, quat, int(orig_num_frames))
+            i0, i1 = 0, int(orig_num_frames)
+        t0 = float(i0) / ref_rate
+        f_win = max(1, int(i1 - i0))
+        dur = float(f_win - 1) / ref_rate
+        if n_dst == 1 or f_win == 1:
+            t_eval = np.full(n_dst, t0, dtype=np.float64)
+        else:
+            t_eval = t0 + np.linspace(0.0, dur, n_dst)
+    else:
+        t0 = max(0.0, float(t_start)) if t_start is not None else 0.0
+        t_eval = t0 + np.arange(n_dst, dtype=np.float64) / dst_rate
 
-    # 2. Resample from native object rate to exported robot sample_rate.
-    if abs(src_rate - float(dst_sample_rate)) > 1e-6 and int(pos.shape[0]) >= 2:
-        from hhtools.io.scene_serialize import resample_joint_q
+    t_obj = np.arange(n_src, dtype=np.float64) / src_rate
+    t_clamped = np.clip(t_eval, t_obj[0], t_obj[-1])
 
-        q64 = np.asarray(quat, dtype=np.float64).copy()
-        for qi in range(1, len(q64)):
-            if float(q64[qi] @ q64[qi - 1]) < 0.0:
-                q64[qi] = -q64[qi]
-        track = resample_joint_q(
-            np.concatenate([pos.astype(np.float64), q64], axis=1),
-            float(src_rate),
-            float(dst_sample_rate),
-            root_coord_count=7,
-        )
-        pos = track[:, :3].astype(np.float32)
-        quat = track[:, 3:7].astype(np.float32)
+    out_pos = np.column_stack(
+        [np.interp(t_clamped, t_obj, pos[:, axis]) for axis in range(3)]
+    ).astype(np.float32)
 
-    return _align_track_frames(pos, quat, int(dst_num_frames))
+    q_norm = np.linalg.norm(quat, axis=-1, keepdims=True)
+    id_q = np.array([0.0, 0.0, 0.0, 1.0])
+    q_unit = np.where(q_norm > 1e-8, quat / np.maximum(q_norm, 1e-8), id_q)
+    try:
+        slerp = Slerp(t_obj, Rotation.from_quat(q_unit))
+        out_quat = slerp(t_clamped).as_quat().astype(np.float32)
+    except Exception:  # noqa: BLE001 - fallback to hemisphere-aligned NLERP
+        q_hemi = q_unit.copy()
+        for qi in range(1, n_src):
+            if float(q_hemi[qi] @ q_hemi[qi - 1]) < 0.0:
+                q_hemi[qi] = -q_hemi[qi]
+        q_lin = np.column_stack([np.interp(t_clamped, t_obj, q_hemi[:, c]) for c in range(4)])
+        qn = np.linalg.norm(q_lin, axis=-1, keepdims=True)
+        out_quat = np.where(
+            qn > 1e-8, q_lin / np.maximum(qn, 1e-8), np.array([0.0, 0.0, 0.0, 1.0])
+        ).astype(np.float32)
+
+    return out_pos, out_quat
 
 
 def _plan_r2r_object_tracks(
@@ -596,7 +627,10 @@ def write_r2r_export_bundle(
     out_root.mkdir(parents=True, exist_ok=True)
     stem = sanitize_export_stem(stem)
 
-    source_path = entry.get("source_path")
+    source_robot_path = resolve_r2r_source_robot_path(entry)
+    source_path = entry.get("source_path") or (
+        str(source_robot_path) if source_robot_path is not None else None
+    )
     resolved_source_clip_dir = resolve_r2r_source_clip_dir(entry)
     source_clip_dir = resolved_source_clip_dir or out_root
     profile = str(entry.get("upload_profile") or "")
@@ -620,12 +654,17 @@ def write_r2r_export_bundle(
         raise IsADirectoryError(
             f"primary export destination {primary_path} exists and is a directory"
         )
-    source_robot_path = Path(source_path).expanduser().resolve() if source_path else None
+    source_mesh_files = [
+        str(getattr(ob, "mesh_path", "") or "").strip()
+        for ob in (getattr(source_motion, "objects", None) or ())
+        if str(getattr(ob, "mesh_path", "") or "").strip()
+    ]
     _validate_export_target_against_source(
         clip_dir,
         primary_path,
         source_path=source_robot_path,
         source_dir=resolved_source_clip_dir,
+        extra_source_files=source_mesh_files,
         will_wipe_clip_dir=bool(has_scene),
     )
 

@@ -673,13 +673,49 @@ def make_two_stage_body_terms(
                     h = jnp.where(active, self.gain * g_sel, 10.0)
                     return G, h
 
+                @staticmethod
+                def _chunk_dims(
+                    hs_n: int, b_n: int, *, max_bytes: int = 8 * 1024 * 1024
+                ) -> tuple[int, int, int]:
+                    """Choose ``(frame_chunk, hs_chunk, b_chunk)`` with ``<= max_bytes`` diff."""
+                    max_pairs = max(1, int(max_bytes // (3 * 8)))
+                    b_chunk = max(1, min(b_n, max_pairs))
+                    hs_chunk = max(1, min(hs_n, max_pairs // b_chunk))
+                    f_chunk = max(1, min(64, max_pairs // max(1, hs_chunk * b_chunk)))
+                    return f_chunk, hs_chunk, b_chunk
+
+                def _world_spheres_chunk(
+                    self,
+                    tfs_fn: Any,
+                    q_slice: NDArray[np.float64],
+                    hc_slice: NDArray[np.float64],
+                    hr_slice: NDArray[np.float64],
+                ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+                    c_len = int(q_slice.shape[0])
+                    hs_n = int(hc_slice.shape[1] * hc_slice.shape[2])
+                    tfs_c = np.asarray(
+                        tfs_fn(jnp.asarray(q_slice, dtype=jnp.float64)),
+                        dtype=jnp.float64,
+                    )
+                    Th = tfs_c[:, self.h_joints]  # (C, H, 4, 4)
+                    hw = (
+                        np.einsum("thij,thsj->thsi", Th[..., :3, :3], hc_slice)
+                        + Th[..., None, :3, 3]
+                    ).reshape(c_len, hs_n, 3)
+                    hr_flat = hr_slice.reshape(c_len, hs_n)
+                    Tb = tfs_c[:, self.b_frames]  # (C, B, 4, 4)
+                    bw = (
+                        np.einsum("tbij,bj->tbi", Tb[..., :3, :3], self.b_loc) + Tb[..., :3, 3]
+                    )
+                    return hw, hr_flat, bw
+
                 def gap_per_frame(
                     self,
                     q_frax_batch: NDArray[np.float64],
                     hand_sph_c: NDArray[np.float64],
                     hand_sph_r: NDArray[np.float64],
                 ) -> NDArray[np.float64]:
-                    """Evaluate bounded-memory per-sphere signed clearance ``(T, H*S + B)``."""
+                    """Evaluate per-pair signed clearance ``(T, H*S*B)`` in <= 8 MiB chunks."""
                     q_arr = np.asarray(q_frax_batch, dtype=np.float64)
                     hc_arr = np.asarray(hand_sph_c, dtype=np.float64)
                     hr_arr = np.asarray(hand_sph_r, dtype=np.float64)
@@ -687,37 +723,105 @@ def make_two_stage_body_terms(
                     hs_n = int(hc_arr.shape[1] * hc_arr.shape[2]) if hc_arr.ndim == 4 else 0
                     b_n = int(len(self.b_frames))
                     if T_n == 0 or hs_n == 0 or b_n == 0:
-                        return np.zeros((T_n, hs_n + b_n), dtype=np.float64)
+                        return np.zeros((T_n, hs_n * b_n), dtype=np.float64)
 
-                    # Cap each chunk so temporary (C, H*S, B, 3) float64 stays <= ~8 MiB.
-                    bytes_per_frame = max(1, hs_n * b_n * 3 * 8)
-                    chunk = max(1, min(64, int((8 * 1024 * 1024) // bytes_per_frame)))
+                    f_chunk, hs_chunk, b_chunk = self._chunk_dims(hs_n, b_n)
                     tfs_fn = jax.jit(jax.vmap(self.robot.joint_to_world_transforms))
-                    out = np.empty((T_n, hs_n + b_n), dtype=np.float64)
-                    for t0 in range(0, T_n, chunk):
-                        t1 = min(t0 + chunk, T_n)
-                        tfs_c = np.asarray(
-                            tfs_fn(jnp.asarray(q_arr[t0:t1], dtype=jnp.float64)),
-                            dtype=np.float64,
+                    out = np.empty((T_n, hs_n, b_n), dtype=np.float64)
+                    for t0 in range(0, T_n, f_chunk):
+                        t1 = min(t0 + f_chunk, T_n)
+                        hw, hr_flat, bw = self._world_spheres_chunk(
+                            tfs_fn, q_arr[t0:t1], hc_arr[t0:t1], hr_arr[t0:t1]
                         )
-                        Th = tfs_c[:, self.h_joints]  # (C, H, 4, 4)
-                        hw = (
-                            np.einsum("thij,thsj->thsi", Th[..., :3, :3], hc_arr[t0:t1])
-                            + Th[..., None, :3, 3]
-                        ).reshape(t1 - t0, hs_n, 3)
-                        hr_flat = hr_arr[t0:t1].reshape(t1 - t0, hs_n)
-                        Tb = tfs_c[:, self.b_frames]  # (C, B, 4, 4)
-                        bw = (
-                            np.einsum("tbij,bj->tbi", Tb[..., :3, :3], self.b_loc)
-                            + Tb[..., :3, 3]
+                        for h0 in range(0, hs_n, hs_chunk):
+                            h1 = min(h0 + hs_chunk, hs_n)
+                            hw_blk = hw[:, h0:h1, :]
+                            hr_blk = hr_flat[:, h0:h1]
+                            for b0 in range(0, b_n, b_chunk):
+                                b1 = min(b0 + b_chunk, b_n)
+                                diff = hw_blk[:, :, None, :] - bw[:, None, b0:b1, :]
+                                dist = np.linalg.norm(diff, axis=-1)
+                                gap = (
+                                    dist
+                                    - hr_blk[:, :, None]
+                                    - self.b_rad[None, None, b0:b1]
+                                    - self.margin
+                                )
+                                out[t0:t1, h0:h1, b0:b1] = np.where(
+                                    hr_blk[:, :, None] > 1e-6, gap, 10.0
+                                )
+                    return out.reshape(T_n, hs_n * b_n)
+
+                def pair_violation_margin_per_frame(
+                    self,
+                    q_pre_frax: NDArray[np.float64],
+                    q_cur_frax: NDArray[np.float64],
+                    hand_sph_c: NDArray[np.float64],
+                    hand_sph_r: NDArray[np.float64],
+                ) -> NDArray[np.float64]:
+                    """Return ``(T, 1)`` pair-wise margin ``min_{h,b}(g_cur - min(g_pre, 0))``.
+
+                    Mathematically equivalent to ``_worse_frame_mask`` over all ``H*S*B`` pairs
+                    while using ``O(T)`` output memory and unconditionally ``<= 8 MiB`` temporaries.
+                    """
+                    q_pre = np.asarray(q_pre_frax, dtype=np.float64)
+                    q_cur = np.asarray(q_cur_frax, dtype=np.float64)
+                    hc_arr = np.asarray(hand_sph_c, dtype=np.float64)
+                    hr_arr = np.asarray(hand_sph_r, dtype=np.float64)
+                    T_n = int(q_cur.shape[0])
+                    hs_n = int(hc_arr.shape[1] * hc_arr.shape[2]) if hc_arr.ndim == 4 else 0
+                    b_n = int(len(self.b_frames))
+                    if T_n == 0 or hs_n == 0 or b_n == 0:
+                        return np.zeros((T_n, 1), dtype=np.float64)
+
+                    f_chunk, hs_chunk, b_chunk = self._chunk_dims(hs_n, b_n)
+                    tfs_fn = jax.jit(jax.vmap(self.robot.joint_to_world_transforms))
+                    out = np.full(T_n, np.inf, dtype=np.float64)
+                    for t0 in range(0, T_n, f_chunk):
+                        t1 = min(t0 + f_chunk, T_n)
+                        hw_pre, hr_flat, bw_pre = self._world_spheres_chunk(
+                            tfs_fn, q_pre[t0:t1], hc_arr[t0:t1], hr_arr[t0:t1]
                         )
-                        diff = hw[:, :, None, :] - bw[:, None, :, :]
-                        dist = np.linalg.norm(diff, axis=-1)
-                        gap = dist - hr_flat[:, :, None] - self.b_rad[None, None, :] - self.margin
-                        gap = np.where(hr_flat[:, :, None] > 1e-6, gap, 10.0)
-                        out[t0:t1, :hs_n] = gap.min(axis=2)
-                        out[t0:t1, hs_n:] = gap.min(axis=1)
-                    return out
+                        hw_cur, _, bw_cur = self._world_spheres_chunk(
+                            tfs_fn, q_cur[t0:t1], hc_arr[t0:t1], hr_arr[t0:t1]
+                        )
+                        best_c = np.full(t1 - t0, np.inf, dtype=np.float64)
+                        for h0 in range(0, hs_n, hs_chunk):
+                            h1 = min(h0 + hs_chunk, hs_n)
+                            hr_blk = hr_flat[:, h0:h1]
+                            act_h = hr_blk[:, :, None] > 1e-6
+                            for b0 in range(0, b_n, b_chunk):
+                                b1 = min(b0 + b_chunk, b_n)
+                                rad_b = self.b_rad[None, None, b0:b1]
+                                d_pre = np.linalg.norm(
+                                    hw_pre[:, h0:h1, None, :] - bw_pre[:, None, b0:b1, :],
+                                    axis=-1,
+                                )
+                                g_pre = np.where(
+                                    act_h,
+                                    d_pre - hr_blk[:, :, None] - rad_b - self.margin,
+                                    10.0,
+                                )
+                                d_cur = np.linalg.norm(
+                                    hw_cur[:, h0:h1, None, :] - bw_cur[:, None, b0:b1, :],
+                                    axis=-1,
+                                )
+                                g_cur = np.where(
+                                    act_h,
+                                    d_cur - hr_blk[:, :, None] - rad_b - self.margin,
+                                    10.0,
+                                )
+                                nan_pre = np.isnan(g_pre)
+                                nan_cur = np.isnan(g_cur)
+                                floor = np.where(nan_pre, 0.0, np.minimum(g_pre, 0.0))
+                                margin = np.where(
+                                    nan_cur & ~nan_pre,
+                                    -np.inf,
+                                    np.where(nan_cur & nan_pre, 0.0, g_cur - floor),
+                                )
+                                best_c = np.minimum(best_c, margin.min(axis=(1, 2)))
+                        out[t0:t1] = best_c
+                    return out[:, None]
 
             extra_constraints.append(
                 HandSpheresBodyConstraint(
@@ -1490,8 +1594,9 @@ def _active_pad_targets_for_episode(
     pad_valid = hand_model.geometry.pad_valid  # (F, S)
     n_samples = int(pad_pts.shape[1])
     pts_per_frame = max(1, n_pads * n_samples)
-    # Keep each SDF lookup <= 32,768 points (~1.8 MiB of 7-probe stencils) even for long clips.
-    frame_chunk = max(1, min(32, 32_768 // pts_per_frame))
+    max_sdf_pts = 32_768
+    # Keep each SDF lookup unconditionally <= 32,768 points even when 1 frame > 32,768 samples.
+    frame_chunk = max(1, min(32, max_sdf_pts // pts_per_frame))
     reach_m = max(float(reach_mm) * 1e-3, 0.005)
     poses_fn = jax.jit(jax.vmap(hand_model.coupled.link_poses))
 
@@ -1510,7 +1615,12 @@ def _active_pad_targets_for_episode(
         rel = pad_w - t_o[:, None, None, :]
         loc = np.einsum("tfsi,tij->tfsj", rel, R_o)  # (C, F, S, 3)
         C = len(idx_c)
-        sd = object_sdf.signed_distance(loc.reshape(-1, 3)).reshape(C, n_pads, n_samples)
+        loc_flat = loc.reshape(-1, 3)
+        sd_flat = np.empty(loc_flat.shape[0], dtype=np.float64)
+        for p0 in range(0, loc_flat.shape[0], max_sdf_pts):
+            p1 = min(p0 + max_sdf_pts, loc_flat.shape[0])
+            sd_flat[p0:p1] = object_sdf.signed_distance(loc_flat[p0:p1])
+        sd = sd_flat.reshape(C, n_pads, n_samples)
         sd = np.where(pad_valid[None, :, :], sd, 1e6)
         best_s = np.argmin(sd, axis=-1)  # (C, F)
         ar_c = np.arange(C)[:, None]
@@ -1523,7 +1633,14 @@ def _active_pad_targets_for_episode(
         if np.any(act_c):
             ci, fi = np.nonzero(act_c)
             pts_act = loc_best[ci, fi]
-            sd_a, n_a = object_sdf.distance_and_normal(pts_act)
+            n_act_pts = int(pts_act.shape[0])
+            sd_a = np.empty(n_act_pts, dtype=np.float64)
+            n_a = np.empty((n_act_pts, 3), dtype=np.float64)
+            for p0 in range(0, n_act_pts, max_sdf_pts):
+                p1 = min(p0 + max_sdf_pts, n_act_pts)
+                sd_blk, n_blk = object_sdf.distance_and_normal(pts_act[p0:p1])
+                sd_a[p0:p1] = sd_blk
+                n_a[p0:p1] = n_blk
             surf_loc = pts_act - sd_a[:, None] * n_a
             surf_w = np.einsum("kij,kj->ki", R_o[ci], surf_loc) + t_o[ci]
             tgt_c = np.zeros((C, n_pads, 3), dtype=np.float64)

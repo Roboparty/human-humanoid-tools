@@ -2575,6 +2575,8 @@ class FraxScenePipeline:
                         )
             obj_qp_margins = np.concatenate(o_m_parts, axis=0)
 
+        hand_body_pre_frax: list[NDArray | None] = [None]
+
         def guard_gaps(jq: NDArray) -> NDArray:
             """Active QP residuals for floor, terrain, object, self-collision, and velocity."""
             parts = []
@@ -2595,13 +2597,26 @@ class FraxScenePipeline:
                 q_sc = jnp.asarray(model.frax_q_from_joint_q(jq))
                 parts.append(np.asarray(solver.self_collision_gap_fn(q_sc), dtype=np.float64))
             if hand_body_constraint is not None and "hand_sph_c" in frames:
-                parts.append(
-                    hand_body_constraint.gap_per_frame(
-                        model.frax_q_from_joint_q(jq),
-                        frames["hand_sph_c"],
-                        frames["hand_sph_r"],
+                q_hb_cur = model.frax_q_from_joint_q(jq)
+                if hand_body_pre_frax[0] is not None and hasattr(
+                    hand_body_constraint, "pair_violation_margin_per_frame"
+                ):
+                    parts.append(
+                        hand_body_constraint.pair_violation_margin_per_frame(
+                            hand_body_pre_frax[0],
+                            q_hb_cur,
+                            frames["hand_sph_c"],
+                            frames["hand_sph_r"],
+                        )
                     )
-                )
+                else:
+                    parts.append(
+                        hand_body_constraint.gap_per_frame(
+                            q_hb_cur,
+                            frames["hand_sph_c"],
+                            frames["hand_sph_r"],
+                        )
+                    )
             if urdf_vmax is not None and len(jq) >= 2:
                 finite_cols = np.isfinite(urdf_vmax)
                 lim = urdf_vmax[finite_cols]
@@ -2655,6 +2670,8 @@ class FraxScenePipeline:
         smoother_meta: dict[str, Any] | None = None
         if cfg.post_smoother and T > 2:
             pre_sm = joint_q.copy()
+            if hand_body_constraint is not None and "hand_sph_c" in frames:
+                hand_body_pre_frax[0] = model.frax_q_from_joint_q(pre_sm)
             stance_active = stance_mask if has_no_slip else planted
             track_w = np.where(stance_active.any(axis=1), 2.0, 1.0) if foot_idx else np.ones(T)
             q_sm, sm_chunks, sm_gn = smooth_trajectory_banded(
