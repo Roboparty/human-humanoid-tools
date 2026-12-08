@@ -160,7 +160,18 @@ def _object_entries(
         entries.append((path, clean))
 
     declared_objs = meta.get("objects")
-    has_declared = False
+    declared_files = _as_str_list(meta.get("object_files"))
+    has_declared = bool(declared_files)
+    consumed_files: set[int] = set()
+
+    def _norm_obj_key(raw_name: str) -> str:
+        s = Path(str(raw_name)).stem.strip().lower()
+        for prefix in ("object_pose_", "object_poses_", "object_", "prop_pose_", "prop_"):
+            if s.startswith(prefix):
+                s = s[len(prefix) :]
+                break
+        return s
+
     if isinstance(declared_objs, list):
         for obj in declared_objs:
             if isinstance(obj, dict):
@@ -182,8 +193,28 @@ def _object_entries(
                     _add(chosen, str(obj.get("object_name") or ""), declared=True)
                 elif str(obj.get("object_name") or "").strip():
                     has_declared = True
-                    if missing_declared is not None:
-                        label = str(obj["object_name"]).strip()
+                    label = str(obj["object_name"]).strip()
+                    label_key = _norm_obj_key(label)
+                    matched_idx: int | None = None
+                    for idx_f, rel_f in enumerate(declared_files):
+                        if idx_f in consumed_files:
+                            continue
+                        fname = Path(rel_f).name
+                        if (
+                            fname.lower() == label.lower()
+                            or Path(fname).stem.lower() == label.lower()
+                            or (label_key and _norm_obj_key(fname) == label_key)
+                        ):
+                            matched_idx = idx_f
+                            break
+                    if matched_idx is not None:
+                        consumed_files.add(matched_idx)
+                        _add(
+                            capture_dir / Path(declared_files[matched_idx]).name,
+                            label,
+                            declared=True,
+                        )
+                    elif missing_declared is not None:
                         if label not in seen_missing:
                             seen_missing.add(label)
                             missing_declared.append(
@@ -192,8 +223,9 @@ def _object_entries(
             elif isinstance(obj, str) and obj.strip():
                 has_declared = True
                 _add(capture_dir / Path(obj).name, "", declared=True)
-    for rel in _as_str_list(meta.get("object_files")):
-        has_declared = True
+    for idx_f, rel in enumerate(declared_files):
+        if idx_f in consumed_files:
+            continue
         _add(capture_dir / Path(rel).name, "", declared=True)
 
     if entries or has_declared:

@@ -227,14 +227,9 @@ def _compute_scaled_scene(
         motion,
     )
     ret_meta = (getattr(retargeted, "meta", None) or {}) if retargeted is not None else {}
-    solver_scale = ret_meta.get("smpl_scale") if isinstance(ret_meta, dict) else None
-    if (
-        isinstance(solver_scale, (int, float))
-        and not isinstance(solver_scale, bool)
-        and np.isfinite(float(solver_scale))
-        and float(solver_scale) > 0.0
-    ):
-        ratio = float(solver_scale)
+    solver_scale, solver_z_min = _extract_solver_scene_overrides(retargeted)
+    if solver_scale is not None:
+        ratio = solver_scale
     else:
         ratio = float(
             uniform_overlay_scale_for_motion(
@@ -245,15 +240,7 @@ def _compute_scaled_scene(
             )
         )
 
-    solver_z_min = ret_meta.get("source_z_min") if isinstance(ret_meta, dict) else None
-    if (
-        isinstance(solver_z_min, (int, float))
-        and not isinstance(solver_z_min, bool)
-        and np.isfinite(float(solver_z_min))
-    ):
-        z_min = float(solver_z_min)
-    else:
-        z_min = float(human_source_floor_z_world(motion))
+    z_min = solver_z_min if solver_z_min is not None else float(human_source_floor_z_world(motion))
     solver_z_terrain = (
         ret_meta.get("source_terrain_z_offset") if isinstance(ret_meta, dict) else None
     )
@@ -366,7 +353,11 @@ def _compute_scaled_scene(
         hf_robot = motion.terrain.scaled(ratio, z_offset=z_terrain)
         if abs(z_correction) > 1e-6:
             hf_robot = hf_robot.shifted(dz=z_correction)
-        if isinstance(motion.meta, dict) and motion.meta.get("dataset") == "parc_ms":
+        if (
+            retargeted is None
+            and isinstance(motion.meta, dict)
+            and motion.meta.get("dataset") == "parc_ms"
+        ):
             from hhtools.io.parc_ms_skeleton import PARC_MS_FOOT_CONTACT_OFFSET_M
 
             hf_robot = hf_robot.shifted(
@@ -374,6 +365,33 @@ def _compute_scaled_scene(
             )
         payload["terrain"] = _serialize_terrain(hf_robot)
     return payload
+
+
+def _extract_solver_scene_overrides(retargeted: Any) -> tuple[float | None, float | None]:
+    """Return ``(smpl_scale, source_z_min)`` from ``retargeted.meta`` when valid."""
+    import numpy as np
+
+    ret_meta = (getattr(retargeted, "meta", None) or {}) if retargeted is not None else {}
+    if not isinstance(ret_meta, dict):
+        return None, None
+    raw_scale = ret_meta.get("smpl_scale")
+    scale: float | None = None
+    if (
+        isinstance(raw_scale, (int, float))
+        and not isinstance(raw_scale, bool)
+        and np.isfinite(float(raw_scale))
+        and float(raw_scale) > 0.0
+    ):
+        scale = float(raw_scale)
+    raw_z = ret_meta.get("source_z_min")
+    z_min: float | None = None
+    if (
+        isinstance(raw_z, (int, float))
+        and not isinstance(raw_z, bool)
+        and np.isfinite(float(raw_z))
+    ):
+        z_min = float(raw_z)
+    return scale, z_min
 
 
 def _compute_scaled_preview(
@@ -384,16 +402,20 @@ def _compute_scaled_preview(
     human_height: float,
     *,
     max_frames: int = 0,
+    retargeted: Any = None,
 ) -> dict:
     """Dense uniform scaled skeleton for the browser."""
     from hhtools.analysis.scaled_preview import compute_web_scaled_preview
 
+    scale_override, z_min_override = _extract_solver_scene_overrides(retargeted)
     return compute_web_scaled_preview(
         model,
         motion,
         reference,
         human_height,
         max_frames=max_frames,
+        scale_override=scale_override,
+        z_min_override=z_min_override,
     )
 
 

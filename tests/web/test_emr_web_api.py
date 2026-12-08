@@ -520,6 +520,114 @@ def test_compute_scaled_scene_matches_export_under_root_trajectory_scale(monkeyp
             atol=1e-4,
         )
 
+    # Result skeleton preview must use the same solved scene scale so a wrist and prop
+    # sharing source X=0.50 m remain co-located at 0.25 m (no 25 cm grasp drift).
+    from hhtools.application.previews import _compute_scaled_preview
+
+    motion_wrist = _scene_motion_with_object(num_frames=4)
+    # Place bone 0 (pelvis) or a wrist bone at source X=0.50 m, same as prop X=0.50 m.
+    motion_wrist.positions[:, 0, 0] = 0.50
+    skel_preview = _compute_scaled_preview(
+        model, "rp1", motion_wrist, "smpl", 1.7, retargeted=ret
+    )
+    scene_raw_w = _compute_scaled_scene(
+        model, "rp1", motion_wrist, "smpl", 1.7, retargeted=ret, use_refined_object_poses=False
+    )
+    assert scene_raw_w is not None
+    assert float(skel_preview["positions"][0][0][0]) == pytest.approx(0.25, abs=1e-4)
+    assert float(scene_raw_w["objects"][0]["positions"][0][0]) == pytest.approx(0.25, abs=1e-4)
+
+    # Dense (>=10 bones) skeleton preview must also align with solved smpl_scale=0.5.
+    dense_names = [
+        "pelvis", "spine", "chest", "neck", "head",
+        "left_shoulder", "left_elbow", "left_wrist",
+        "left_hip", "left_knee", "left_ankle", "right_ankle",
+    ]
+    dense_parents = [-1, 0, 1, 2, 3, 2, 5, 6, 0, 8, 9, 0]
+    dense_pos = np.zeros((4, len(dense_names), 3), dtype=np.float32)
+    dense_pos[:, 7, 0] = 0.50  # left_wrist at source X=0.50 m
+    dense_pos[:, 7, 2] = 1.00
+    dense_pos[:, 0, 2] = 0.90
+    dense_quat = np.zeros((4, len(dense_names), 4), dtype=np.float32)
+    dense_quat[..., 3] = 1.0
+    dense_motion = Motion(
+        name="dense_scene",
+        hierarchy=Hierarchy.from_parent_indices(dense_names, dense_parents),
+        positions=dense_pos,
+        quaternions=dense_quat,
+        framerate=30.0,
+        up_axis="Z",
+        objects=[obj],
+    )
+    dense_model = SimpleNamespace(
+        preset=SimpleNamespace(
+            name="rp1",
+            ik_map={"hips": "pelvis", "left_wrist": "left_wrist", "left_ankle": "left_ankle"},
+        )
+    )
+    dense_cfg = ScalerConfig(
+        model_height=1.7,
+        human_height_assumption=1.7,
+        root_joint="pelvis",
+        joint_scales={n: 1.0 for n in dense_names},
+        root_trajectory_scale=0.5,
+    )
+    monkeypatch.setattr(
+        "hhtools.analysis.scaled_preview.resolve_web_scaler_config",
+        lambda *args, **kwargs: dense_cfg,
+    )
+    dense_skel = _compute_scaled_preview(
+        dense_model, "rp1", dense_motion, "smpl", 1.7, retargeted=ret
+    )
+    wrist_idx = dense_skel["bone_names"].index("left_wrist")
+    assert float(dense_skel["positions"][0][wrist_idx][0]) == pytest.approx(0.25, abs=1e-4)
+
+    # Solved PARC-MS terrain preview must match export height (no extra pre-solve 0.05*scale lift),
+    # while pre-solve preview (retargeted=None) retains the viewer lift.
+    from hhtools.core.scene import TerrainHeightfield
+    from hhtools.io.export_bundle import _scaled_terrain
+
+    flat_hf = TerrainHeightfield(
+        hf=np.zeros((4, 4), dtype=np.float32),
+        hf_maxmin=np.zeros((4, 4, 2), dtype=np.float32),
+        min_point=np.array([0.0, 0.0], dtype=np.float32),
+        dx=0.5,
+    )
+    parc_motion = _scene_motion_with_object(num_frames=4)
+    parc_motion.objects = []
+    parc_motion.terrain = flat_hf
+    parc_motion.meta["dataset"] = "parc_ms"
+    ret_parc = SimpleNamespace(
+        num_frames=4,
+        sample_rate=30.0,
+        joint_q=np.zeros((4, 8), dtype=np.float32),
+        meta={
+            "terrain_grounded": True,
+            "smpl_scale": 0.5,
+            "source_z_min": 0.0,
+            "source_terrain_z_offset": 0.0,
+        },
+    )
+    monkeypatch.setattr(
+        "hhtools.analysis.scaled_preview.resolve_web_scaler_config",
+        lambda *args, **kwargs: cfg,
+    )
+    pre_scene = _compute_scaled_scene(
+        model, "rp1", parc_motion, "smpl", 1.7, retargeted=None
+    )
+    post_scene = _compute_scaled_scene(
+        model, "rp1", parc_motion, "smpl", 1.7, retargeted=ret_parc
+    )
+    exported_hf = _scaled_terrain(parc_motion, smpl_scale=0.5, z_terrain=0.0)
+    assert pre_scene is not None and post_scene is not None and exported_hf is not None
+    pre_z = float(np.asarray(pre_scene["terrain"]["vertices"], dtype=np.float32)[:, 2].mean())
+    post_z = float(np.asarray(post_scene["terrain"]["vertices"], dtype=np.float32)[:, 2].mean())
+    exp_verts, _ = exported_hf.triangulate()
+    exp_z = float(np.asarray(exp_verts, dtype=np.float32)[:, 2].mean())
+    assert pre_z == pytest.approx(0.05, abs=1e-4)
+    assert post_z == pytest.approx(exp_z, abs=1e-5)
+    assert post_z == pytest.approx(0.0, abs=1e-5)
+
 
 def test_cli_reproduction_includes_emr_flags(tmp_path: Path) -> None:
     clip = tmp_path / "clip.npz"

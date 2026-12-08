@@ -431,6 +431,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                     motion,
                     reference,
                     human_height,
+                    retargeted=ret,
                 ),
                 ret,
                 motion,

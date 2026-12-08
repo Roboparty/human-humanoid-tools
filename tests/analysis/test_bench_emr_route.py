@@ -716,3 +716,24 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
     bench = _load_bench_module()
     with pytest.raises(ValueError, match=declared_file):
         bench._load_clip(dst_cap / "motion_actor.bvh", max_frames=2)
+
+    # Complete capture declaring name-only `objects` + matching `object_files` must load
+    # cleanly with zero object_load_errors.
+    complete_cap = tmp_path / "complete_name_only_omni"
+    complete_cap.mkdir()
+    for name in ("motion_actor.bvh", "motion_actor.csv", declared_file):
+        src = src_cap / name
+        if src.is_file():
+            (complete_cap / name).write_bytes(src.read_bytes())
+    (complete_cap / "capture_meta.json").write_text(
+        json.dumps(
+            {
+                "objects": [{"object_name": "prop_Box_H_1"}],
+                "object_files": [declared_file],
+            }
+        ),
+        encoding="utf-8",
+    )
+    complete_motion, _ = bench._load_clip(complete_cap / "motion_actor.bvh", max_frames=2)
+    assert len(complete_motion.objects) == 1
+    assert not complete_motion.meta.get("object_load_errors")

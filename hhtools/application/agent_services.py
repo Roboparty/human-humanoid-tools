@@ -590,6 +590,7 @@ def assemble_agent_services(
                 reference,
                 human_height,
                 max_frames=agent_preview_max_frames,
+                retargeted=retargeted,
             ),
             retargeted,
             motion,
