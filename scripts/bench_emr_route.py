@@ -206,15 +206,32 @@ def _infer_calibration_reference(motion, requested: str = "auto") -> str:
 
 def _load_clip(path: Path, max_frames: int | None, reference: str = "auto"):
     from hhtools.cli.retarget import _load_input_motion, _load_motion_any
+    from hhtools.io.base import load_motion
 
     if max_frames is not None and int(max_frames) <= 0:
         raise ValueError(f"--max-frames must be a positive integer, got {max_frames!r}")
     try:
         motion = _load_motion_any(path)
     except Exception:
-        if path.suffix.lower() != ".npz":
-            raise
-        motion = _load_input_motion(path)
+        suf = path.suffix.lower()
+        if suf == ".npz":
+            motion = _load_input_motion(path)
+        elif suf == ".npy":
+            from hhtools.io.mimic_detect import sniff_npy_dataset
+
+            ds = sniff_npy_dataset(path)
+            if ds == "motion_x":
+                from hhtools.io.datasets.motion_x import MotionXAdapter
+
+                motion = MotionXAdapter(root=path.parent).load_motion(path.name)
+            elif ds == "phuma":
+                from hhtools.io.datasets.phuma import PhumaAdapter
+
+                motion = PhumaAdapter(root=path.parent).load_motion(path.name)
+            else:
+                raise
+        else:
+            motion = load_motion(path)
     if max_frames is not None and motion.num_frames > max_frames:
         motion.positions = motion.positions[:max_frames]
         motion.quaternions = motion.quaternions[:max_frames]
