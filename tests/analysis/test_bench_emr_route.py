@@ -489,6 +489,21 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
     assert bench._is_object_track_csv(qcmt_obj) is True
     assert bench._csv_has_scene_sidecars(qcmt_walk) is True
 
+    # 11d. Multiline quoted CSV comment rows between poses are also skipped cleanly.
+    ml_dir = tmp_path / "multiline_quoted_comment"
+    ml_dir.mkdir()
+    ml_walk = ml_dir / "walk.csv"
+    ml_walk.write_text("0,0,0,0,0,0,1,0\n", encoding="utf-8")
+    ml_obj = ml_dir / "object_0_box.csv"
+    ml_obj.write_text(
+        valid_row
+        + '"# coordinates in metres\nxyzw"\n'
+        + "0.033,0.1,0,0.5,0,0,0,1,0.2,0.3,0.4\n",
+        encoding="utf-8",
+    )
+    assert bench._is_object_track_csv(ml_obj) is True
+    assert bench._csv_has_scene_sidecars(ml_walk) is True
+
     # 12. Strict CSV parsing rejects unterminated quotes and delimiter-only rows,
     #     and a generic `time,a,b,...` header without pose columns is rejected.
     for label, fname, content in (
@@ -642,4 +657,16 @@ def test_load_clip_propagates_omnicontact_errors_instead_of_dropping_objects(
         lambda _p: (_ for _ in ()).throw(AssertionError("must not fall back to generic BVH")),
     )
     with pytest.raises(ValueError, match="unsupported capture unit"):
+        bench._load_clip(actor_bvh, max_frames=None)
+
+    # Non-empty object_load_errors recorded by OmniContactAdapter must also raise
+    # instead of silently falling through as a zero-object flat clip.
+    err_motion = SimpleNamespace(
+        num_frames=2,
+        objects=[],
+        terrain=None,
+        meta={"object_load_errors": ["prop_Box_H_1.csv: no object positions found"]},
+    )
+    monkeypatch.setattr(cli_retarget, "_load_motion_any", lambda _p: err_motion)
+    with pytest.raises(ValueError, match="prop_Box_H_1.csv"):
         bench._load_clip(actor_bvh, max_frames=None)

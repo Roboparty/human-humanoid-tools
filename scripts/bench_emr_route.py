@@ -287,6 +287,14 @@ def _load_clip(path: Path, max_frames: int | None, reference: str = "auto"):
         motion = _load_input_motion(path)
     else:
         motion = load_motion(path)
+    obj_errors = (getattr(motion, "meta", None) or {}).get("object_load_errors")
+    if obj_errors:
+        detail = (
+            "; ".join(str(e) for e in obj_errors)
+            if isinstance(obj_errors, (list, tuple))
+            else str(obj_errors)
+        )
+        raise ValueError(f"failed to load object track(s) for {path}: {detail}")
     if max_frames is not None and motion.num_frames > max_frames:
         motion.positions = motion.positions[:max_frames]
         motion.quaternions = motion.quaternions[:max_frames]
@@ -576,6 +584,35 @@ def _is_object_track_header(cols: Sequence[str]) -> bool:
     return cols[0] in ("time", "t", "frame")
 
 
+def _iter_object_csv_records(fh: Any):
+    """Yield ``("comment", text)`` or ``("row", list[str])`` at physical record boundaries."""
+    import csv
+
+    while True:
+        line = fh.readline()
+        if not line:
+            break
+        if not line.strip():
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            yield "comment", stripped
+            continue
+
+        def _one_record_lines(first_line: str):
+            yield first_line
+            while True:
+                nxt = fh.readline()
+                if not nxt:
+                    return
+                yield nxt
+
+        reader = csv.reader(_one_record_lines(line), strict=True)
+        row = next(reader, None)
+        if row is not None:
+            yield "row", row
+
+
 def _is_object_track_csv(path: Path) -> bool:
     """Return True when ``path`` looks like an exported object track CSV, not a robot CSV."""
     import csv
@@ -590,29 +627,22 @@ def _is_object_track_csv(path: Path) -> bool:
     row_count = 0
     try:
         with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                stripped = line.lstrip()
-                if stripped.startswith("#"):
+            for kind, payload in _iter_object_csv_records(fh):
+                if kind == "comment":
                     if row_count == 0 and not seen_header:
-                        body = stripped.lstrip("#").strip()
+                        body = payload.lstrip("#").strip()
                         key = body.split(":", 1)[0].split("=", 1)[0].strip().lower()
                         if key in ("object", "object_poses_source", "mesh_filename"):
                             known_object_sidecar = True
                     continue
-                rows = list(csv.reader([line], strict=True))
-                if len(rows) != 1:
-                    valid = False
-                    break
-                if rows[0] and rows[0][0].lstrip().startswith("#"):
+                if payload and payload[0].lstrip().startswith("#"):
                     if row_count == 0 and not seen_header:
-                        body = rows[0][0].lstrip().lstrip("#").strip()
+                        body = payload[0].lstrip().lstrip("#").strip()
                         key = body.split(":", 1)[0].split("=", 1)[0].strip().lower()
                         if key in ("object", "object_poses_source", "mesh_filename"):
                             known_object_sidecar = True
                     continue
-                cols = [c.strip().lower() for c in rows[0]]
+                cols = [c.strip().lower() for c in payload]
                 if row_count == 0 and not seen_header:
                     if any(c.startswith(("root_", "dof_")) for c in cols):
                         valid = False
