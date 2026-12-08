@@ -72,7 +72,7 @@ def _apply_limit_frames(motion: Any, limit_frames: Any):
     for obj in motion.objects:
         obj.positions = obj.positions[:lf]
         obj.quaternions = obj.quaternions[:lf]
-    from hhtools.retarget.dexterous.human_hand import slice_motion_hand_meta
+    from hhtools.core.hand_meta import slice_motion_hand_meta
 
     motion.meta = slice_motion_hand_meta(
         getattr(motion, "meta", None),
@@ -99,11 +99,20 @@ def _load_batch_motion(
 def _ground_motion_for_web(motion: Any):
     """Centre the root at the origin (XY) and snap the lowest point to z=0."""
     try:
+        from dataclasses import replace
+
         from hhtools.core.anatomy import center_motion_root_xy, snap_motion_to_ground
         from hhtools.core.coord import to_up_axis
+        from hhtools.core.hand_meta import slice_motion_hand_meta
         from hhtools.retarget.newton_basic.rest_pose import normalize_mocap_bvh_clip
 
+        orig_n = motion.num_frames
         motion = normalize_mocap_bvh_clip(motion)
+        if motion.num_frames == orig_n - 1 and (motion.meta or {}).get("mocap_bind_frame_stripped"):
+            motion = replace(
+                motion,
+                meta=slice_motion_hand_meta(motion.meta, slice(1, None), expected_frames=orig_n),
+            )
         if motion.up_axis != "Z":
             motion = to_up_axis(motion, "Z")
         motion = center_motion_root_xy(motion)

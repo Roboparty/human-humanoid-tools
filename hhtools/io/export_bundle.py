@@ -372,6 +372,101 @@ def _export_meta_for_npz(meta: Mapping[str, Any] | None, *, backend: str) -> dic
     return safe
 
 
+_RESERVED_NPZ_KEYS: frozenset[str] = frozenset(
+    {
+        "hhtools_export",
+        "format",
+        "retarget_backend",
+        "robot_name",
+        "clip_name",
+        "joint_q",
+        "root_quat_format",
+        "root_coord_count",
+        "dof_names",
+        "sample_rate",
+        "smpl_scale",
+        "z_offset",
+        "meta_json",
+        "object_names",
+        "object_positions",
+        "object_quaternions_xyzw",
+        "object_extents",
+        "object_poses_source",
+        "terrain_heights",
+        "terrain_min_point",
+        "terrain_dx",
+    }
+)
+
+
+def _select_csv_scalar_meta(
+    raw_meta: Mapping[str, Any] | None,
+    *,
+    backend: str,
+    extra_scalars: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """Select only flat scalar metadata + concise summaries for ``# key: value`` CSV headers.
+
+    Never stringifies nested dicts (such as ``frax``, ``execution_provenance``,
+    ``hand_retarget``, or ``object_feedback``) or arrays into raw Python reprs.
+    """
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        is_meta_flag_true,
+        serialize_meta_strings,
+    )
+
+    meta = dict(raw_meta or {})
+    selected: dict[str, Any] = {}
+    if extra_scalars:
+        for k, v in extra_scalars.items():
+            if v is not None and not isinstance(v, (dict, list, tuple, set, np.ndarray)):
+                selected[str(k)] = v
+    selected["retarget_backend"] = str(backend)
+
+    # Copy scalar top-level metadata keys, explicitly skipping nested structures.
+    for key, val in meta.items():
+        k = str(key)
+        if k in ("frax", "execution_provenance", "hand_retarget", "object_feedback"):
+            continue
+        if isinstance(val, (dict, Mapping, list, tuple, set, np.ndarray)):
+            continue
+        if isinstance(val, float) and not math.isfinite(val):
+            continue
+        if val is None:
+            continue
+        selected[k] = val
+
+    if is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY):
+        selected[FLIGHT_PRESERVED_META_KEY] = True
+    if is_meta_flag_true(meta, SOLE_GROUNDED_META_KEY):
+        selected[SOLE_GROUNDED_META_KEY] = True
+
+    fb_meta = meta.get("object_feedback")
+    if isinstance(fb_meta, Mapping):
+        selected["object_feedback_changed"] = bool(fb_meta.get("changed", False))
+        if "grasp_feedback_frames" in fb_meta:
+            selected["object_feedback_grasp_frames"] = int(fb_meta.get("grasp_feedback_frames", 0))
+        if "rest_hold_frames" in fb_meta:
+            selected["object_feedback_rest_hold_frames"] = int(fb_meta.get("rest_hold_frames", 0))
+        if "max_pos_delta_m" in fb_meta:
+            selected["object_feedback_max_pos_delta_m"] = (
+                f"{float(fb_meta.get('max_pos_delta_m', 0.0)):.6f}"
+            )
+
+    hr_meta = meta.get("hand_retarget")
+    if isinstance(hr_meta, Mapping):
+        if hr_meta.get("status"):
+            selected["hand_retarget_status"] = str(hr_meta["status"])
+        if hr_meta.get("requested_mode") or hr_meta.get("mode"):
+            selected["hand_retarget_mode"] = str(
+                hr_meta.get("requested_mode") or hr_meta.get("mode")
+            )
+
+    return serialize_meta_strings(selected)
+
+
 def _robot_npz_arrays(
     retargeted,
     joint_q: np.ndarray,
@@ -379,6 +474,7 @@ def _robot_npz_arrays(
     meta: Mapping[str, Any] | None,
     *,
     backend: str,
+    robot_name: str | None = None,
     export_schema: str = "retarget_v1",
     object_blobs: list[dict[str, object]] | tuple[dict[str, object], ...] = (),
     terrain_robot: Any = None,
@@ -404,11 +500,23 @@ def _robot_npz_arrays(
     if object_poses_source is not None:
         safe_meta["object_poses_source"] = str(object_poses_source)
 
+    clip_name = str(getattr(retargeted, "name", "") or "retargeted")
+    resolved_robot = str(
+        robot_name
+        or meta_dict.get("robot")
+        or meta_dict.get("robot_name")
+        or ""
+    ).strip()
+    if resolved_robot:
+        safe_meta.setdefault("robot", resolved_robot)
+    safe_meta.setdefault("clip_name", clip_name)
+
     arrays: dict[str, np.ndarray] = {
         "hhtools_export": np.array(str(export_schema)),
         "format": np.array("npz"),
         "retarget_backend": np.array(str(backend)),
-        "robot_name": np.array(str(getattr(retargeted, "name", "retargeted"))),
+        "robot_name": np.array(resolved_robot),
+        "clip_name": np.array(clip_name),
         "joint_q": jq,
         "root_quat_format": np.array("xyzw"),
         "root_coord_count": np.array(root_cc, dtype=np.int64),
@@ -445,7 +553,9 @@ def _robot_npz_arrays(
         arrays["object_poses_source"] = np.array(str(object_poses_source or "raw"))
 
     if terrain_robot is not None:
-        heights = getattr(terrain_robot, "heights", None)
+        heights = getattr(terrain_robot, "hf", None)
+        if heights is None:
+            heights = getattr(terrain_robot, "heights", None)
         if heights is not None:
             arrays["terrain_heights"] = np.asarray(heights, dtype=np.float32)
         min_point = getattr(terrain_robot, "min_point", None)
@@ -456,8 +566,22 @@ def _robot_npz_arrays(
             arrays["terrain_dx"] = np.array(float(dx), dtype=np.float64)
 
     if extra_arrays:
+        reserved = set(arrays.keys()) | _RESERVED_NPZ_KEYS
         for key, arr in extra_arrays.items():
-            arrays[str(key)] = np.asarray(arr)
+            k = str(key)
+            if k in reserved:
+                raise ValueError(
+                    f"extra_arrays key {k!r} collides with reserved NPZ schema key"
+                )
+            a = np.asarray(arr)
+            if a.dtype.hasobject:
+                raise ValueError(
+                    f"extra_arrays[{k!r}] has object dtype ({a.dtype}), which requires pickle"
+                )
+            arrays[k] = a
+    for k, a in arrays.items():
+        if a.dtype.hasobject:
+            raise ValueError(f"NPZ member {k!r} has object dtype ({a.dtype}), which requires pickle")
     return arrays
 
 
@@ -469,6 +593,7 @@ def save_robot_npz(
     meta: Mapping[str, Any] | None = None,
     *,
     backend: str = "frax",
+    robot_name: str | None = None,
     export_schema: str = "retarget_v1",
     object_blobs: list[dict[str, object]] | tuple[dict[str, object], ...] = (),
     terrain_robot: Any = None,
@@ -476,20 +601,21 @@ def save_robot_npz(
     extra_arrays: Mapping[str, np.ndarray] | None = None,
 ) -> Path:
     """Write a portable, pickle-free compressed ``.npz`` robot trajectory archive."""
-    dst = Path(path)
-    dst.parent.mkdir(parents=True, exist_ok=True)
     arrays = _robot_npz_arrays(
         retargeted,
         joint_q,
         sample_rate,
         meta,
         backend=backend,
+        robot_name=robot_name,
         export_schema=export_schema,
         object_blobs=object_blobs,
         terrain_robot=terrain_robot,
         object_poses_source=object_poses_source,
         extra_arrays=extra_arrays,
     )
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     with dst.open("wb") as fp:
         np.savez_compressed(fp, **arrays)
     return dst
@@ -1381,6 +1507,7 @@ def write_retarget_export_bundle(
             sample_rate,
             meta,
             backend=backend,
+            robot_name=getattr(getattr(model, "preset", None), "name", None),
             object_blobs=object_blobs,
             terrain_robot=terrain_robot,
             object_poses_source=csv_meta.get("object_poses_source") if raw_objects else None,

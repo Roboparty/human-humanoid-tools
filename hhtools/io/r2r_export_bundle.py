@@ -11,6 +11,7 @@ overlay / IK scaler.
 from __future__ import annotations
 
 import logging
+import os
 import pickle
 import shutil
 from collections.abc import Mapping
@@ -29,6 +30,7 @@ from hhtools.core.grounding import (
 from hhtools.io.export_bundle import (
     _SUPPORTED_EXPORT_FORMATS,
     _bake_export_joint_q,
+    _export_path_key,
     _robot_pkl_blob,
     _save_object_track_csv,
     _save_object_track_npz,
@@ -76,10 +78,15 @@ def clip_has_export_scene(clip_dir: Path, *, stem: str, profile: str = "") -> bo
         )
     ):
         return True
-    # Web robot-export: ``object_*.csv`` + plain ``.obj`` (not only OMOMO
+    # Web robot-export: ``object_*.csv`` / ``object_*.npz`` + plain ``.obj`` (not only OMOMO
     # ``*_cleaned_simplified.obj``).
-    if any(clip_dir.glob("object_*.csv")):
-        return True
+    from hhtools.io.r2r_scene import _iter_object_track_paths, _load_object_track
+
+    for op in _iter_object_track_paths(clip_dir):
+        if op.suffix.lower() == ".csv":
+            return True
+        if _load_object_track(op) is not None:
+            return True
     if any(clip_dir.glob("*_cleaned_simplified.obj")):
         return True
     if prof == "intermimic":
@@ -176,7 +183,7 @@ def _export_scaled_object_mesh(src: Path, dst: Path, ratio: float) -> bool:
         return False
 
 
-def _write_r2r_object_tracks(
+def _plan_r2r_object_tracks(
     clip_dir: Path,
     source_clip_dir: Path,
     *,
@@ -185,15 +192,54 @@ def _write_r2r_object_tracks(
     sample_rate: float,
     num_frames: int,
     fmt: str,
-    csv_header: bool,
-) -> list[str]:
-    from hhtools.io.r2r_scene import _align_track_frames, _load_object_track_csv
+    primary_path: Path,
+    source_robot_path: Path | None = None,
+) -> list[tuple[Path, dict[str, object]]]:
+    """Plan collision-free R2R object sidecar paths before modifying disk."""
+    from hhtools.io.r2r_scene import (
+        _align_track_frames,
+        _iter_object_track_paths,
+        _load_object_track,
+    )
 
-    written: list[str] = []
-    for i, src_csv in enumerate(sorted(source_clip_dir.glob("object_*.csv"))):
-        ob = _load_object_track_csv(src_csv)
+    fmt_norm = (fmt or "csv").lower()
+    if fmt_norm not in _SUPPORTED_EXPORT_FORMATS:
+        raise ValueError(f"unsupported export format: {fmt!r}")
+    ext = fmt_norm
+
+    loaded_objs: list[tuple[dict[str, Any], str]] = []
+    for src_track in _iter_object_track_paths(source_clip_dir, exclude_path=source_robot_path):
+        ob = _load_object_track(src_track)
         if ob is None:
             continue
+        safe = "".join(
+            (c if c.isalnum() or c in "._-" else "_" for c in str(ob["name"])),
+        )
+        loaded_objs.append((ob, safe))
+
+    if not loaded_objs:
+        return []
+
+    primary_key = _export_path_key(primary_path)
+    sidecar_prefix = ""
+
+    def _collides_primary(pfx: str) -> bool:
+        return any(
+            _export_path_key(clip_dir / f"{pfx}object_{idx}_{sname}.{ext}") == primary_key
+            for idx, (_, sname) in enumerate(loaded_objs)
+        )
+
+    if _collides_primary(sidecar_prefix):
+        sidecar_prefix = "track_"
+        suffix_n = 1
+        while _collides_primary(sidecar_prefix):
+            sidecar_prefix = f"track_{suffix_n}_"
+            suffix_n += 1
+
+    planned: list[tuple[Path, dict[str, object]]] = []
+    seen_keys: set[str] = {primary_key}
+    seen_paths: list[Path] = [primary_path]
+    for i, (ob, safe) in enumerate(loaded_objs):
         positions = np.asarray(ob["positions"], dtype=np.float32).copy()
         if z_offset != 0.0:
             positions[:, 2] -= np.float32(z_offset)
@@ -204,15 +250,22 @@ def _write_r2r_object_tracks(
         quat_wxyz = np.empty_like(quat_xyzw)
         quat_wxyz[..., 0] = quat_xyzw[..., 3]
         quat_wxyz[..., 1:] = quat_xyzw[..., :3]
-        safe = "".join(
-            (c if c.isalnum() or c in "._-" else "_" for c in str(ob["name"])),
+        out_path = clip_dir / f"{sidecar_prefix}object_{i}_{safe}.{ext}"
+        if out_path.exists() and out_path.is_dir():
+            raise IsADirectoryError(
+                f"object track destination {out_path} exists and is a directory"
+            )
+        out_key = _export_path_key(out_path)
+        same_as_known = out_path.exists() and any(
+            p.exists() and os.path.samefile(out_path, p) for p in seen_paths
         )
-        fmt_norm = (fmt or "csv").lower()
-        if fmt_norm not in _SUPPORTED_EXPORT_FORMATS:
-            raise ValueError(f"unsupported export format: {fmt!r}")
-        ext = fmt_norm
-        out_path = clip_dir / f"object_{i}_{safe}.{ext}"
-        blob = {
+        if out_key in seen_keys or same_as_known:
+            raise ValueError(
+                f"R2R object track destination {out_path} collides with primary or prior output"
+            )
+        seen_keys.add(out_key)
+        seen_paths.append(out_path)
+        blob: dict[str, object] = {
             "name": str(ob["name"]),
             "positions": positions,
             "quaternions": quat_wxyz,
@@ -220,13 +273,58 @@ def _write_r2r_object_tracks(
             "mesh_filename": Path(str(ob.get("mesh_path") or "")).name,
             "sample_rate": float(sample_rate),
         }
-        if ext == "csv":
+        planned.append((out_path, blob))
+    return planned
+
+
+def _write_r2r_object_tracks(
+    clip_dir: Path,
+    source_clip_dir: Path,
+    *,
+    ratio: float,
+    z_offset: float = 0.0,
+    sample_rate: float,
+    num_frames: int,
+    fmt: str,
+    csv_header: bool,
+    planned: list[tuple[Path, dict[str, object]]] | None = None,
+    primary_path: Path | None = None,
+    source_robot_path: Path | None = None,
+) -> list[str]:
+    fmt_norm = (fmt or "csv").lower()
+    if fmt_norm not in _SUPPORTED_EXPORT_FORMATS:
+        raise ValueError(f"unsupported export format: {fmt!r}")
+    if planned is None:
+        ref_primary = primary_path or (clip_dir / f"__primary_sentinel__.{fmt_norm}")
+        planned = _plan_r2r_object_tracks(
+            clip_dir,
+            source_clip_dir,
+            ratio=ratio,
+            z_offset=z_offset,
+            sample_rate=sample_rate,
+            num_frames=num_frames,
+            fmt=fmt_norm,
+            primary_path=ref_primary,
+            source_robot_path=source_robot_path,
+        )
+    written: list[str] = []
+    protected = [primary_path] if primary_path is not None else []
+    written_paths: list[Path] = []
+    for out_path, blob in planned:
+        if out_path.exists() and any(
+            p.exists() and os.path.samefile(out_path, p) for p in (*protected, *written_paths)
+        ):
+            raise ValueError(
+                f"R2R object track destination {out_path} collides with primary or prior output"
+            )
+        if fmt_norm == "csv":
             _save_object_track_csv(out_path, blob, include_header=csv_header)
-        elif ext == "npz":
+        elif fmt_norm == "npz":
             _save_object_track_npz(out_path, blob)
         else:
             with out_path.open("wb") as fp:
                 pickle.dump(blob, fp)
+        written_paths.append(out_path)
         written.append(out_path.name)
     return written
 
@@ -253,10 +351,18 @@ def _copy_r2r_scene_meshes(
         if key not in seen_mesh:
             seen_mesh.add(key)
             mesh_srcs.append(src)
-    from hhtools.io.r2r_scene import resolve_object_mesh_path
+    from hhtools.io.r2r_scene import _iter_object_track_paths, _load_object_track, resolve_object_mesh_path
 
-    for csv_path in sorted(source_clip_dir.glob("object_*.csv")):
-        mesh = resolve_object_mesh_path(csv_path)
+    for track_path in _iter_object_track_paths(source_clip_dir):
+        mesh: Path | None = None
+        if track_path.suffix.lower() == ".csv":
+            mesh = resolve_object_mesh_path(track_path)
+        else:
+            ob = _load_object_track(track_path)
+            if ob is not None and ob.get("mesh_path"):
+                mesh = Path(str(ob["mesh_path"]))
+            elif ob is not None:
+                mesh = resolve_object_mesh_path(track_path)
         if mesh is None or not mesh.is_file():
             continue
         key = str(mesh.resolve())
@@ -345,9 +451,12 @@ def write_r2r_export_bundle(
     clip_dir = resolve_clip_export_dir(
         out_root, stem, source_path, has_scene=has_scene,
     )
-    if clip_dir.exists() and clip_dir.is_dir() and has_scene:
-        shutil.rmtree(clip_dir, ignore_errors=True)
-    clip_dir.mkdir(parents=True, exist_ok=True)
+    primary_path = ensure_export_path(out_root, clip_dir / f"{stem}.{fmt}")
+    if primary_path.exists() and primary_path.is_dir():
+        raise IsADirectoryError(
+            f"primary export destination {primary_path} exists and is a directory"
+        )
+    source_robot_path = Path(source_path).expanduser().resolve() if source_path else None
 
     meta["retarget_backend"] = "r2r"
     meta["r2r_scale_ratio"] = f"{ratio:.6f}"
@@ -384,9 +493,29 @@ def write_r2r_export_bundle(
         retargeted, joint_q=joint_q, sample_rate=sample_rate, meta=meta,
     )
 
+    z_offset = 0.0
+    z_terrain = 0.0
+    planned_tracks: list[tuple[Path, dict[str, object]]] = []
+    if has_scene:
+        z_offset, z_terrain = resolve_r2r_scene_z_offsets(source_motion, meta)
+        planned_tracks = _plan_r2r_object_tracks(
+            clip_dir,
+            source_clip_dir,
+            ratio=ratio,
+            z_offset=z_offset,
+            sample_rate=sample_rate,
+            num_frames=int(joint_q.shape[0]),
+            fmt=fmt,
+            primary_path=primary_path,
+            source_robot_path=source_robot_path,
+        )
+
+    if clip_dir.exists() and clip_dir.is_dir() and has_scene:
+        shutil.rmtree(clip_dir, ignore_errors=True)
+    clip_dir.mkdir(parents=True, exist_ok=True)
+
     if fmt == "pkl":
-        pkl_path = ensure_export_path(out_root, clip_dir / f"{stem}.pkl")
-        with pkl_path.open("wb") as fp:
+        with primary_path.open("wb") as fp:
             pickle.dump(
                 {
                     "hhtools_export": "r2r_v1",
@@ -398,23 +527,22 @@ def write_r2r_export_bundle(
                 fp,
             )
     elif fmt == "npz":
-        npz_path = ensure_export_path(out_root, clip_dir / f"{stem}.npz")
         save_robot_npz(
-            npz_path,
+            primary_path,
             ret2,
             joint_q,
             sample_rate,
             meta,
             backend="r2r",
+            robot_name=getattr(getattr(target_model, "preset", None), "name", None),
             export_schema="r2r_v1",
             extra_arrays={"r2r_scale_ratio": np.array(float(ratio), dtype=np.float64)},
         )
     else:
         from hhtools.io.robot_csv import save_robot_csv
 
-        trajectory_path = ensure_export_path(out_root, clip_dir / f"{stem}.csv")
         save_robot_csv(
-            trajectory_path,
+            primary_path,
             robot=target_model,
             joint_q=joint_q,
             sample_rate=sample_rate,
@@ -425,7 +553,6 @@ def write_r2r_export_bundle(
     object_tracks: list[str] = []
     mesh_names: list[str] = []
     if has_scene:
-        z_offset, z_terrain = resolve_r2r_scene_z_offsets(source_motion, meta)
         object_tracks = _write_r2r_object_tracks(
             clip_dir,
             source_clip_dir,
@@ -435,6 +562,9 @@ def write_r2r_export_bundle(
             num_frames=int(joint_q.shape[0]),
             fmt=fmt,
             csv_header=csv_header,
+            planned=planned_tracks,
+            primary_path=primary_path,
+            source_robot_path=source_robot_path,
         )
         mesh_names = _copy_r2r_scene_meshes(
             clip_dir,
@@ -445,10 +575,7 @@ def write_r2r_export_bundle(
         )
 
     if not has_scene:
-        return ensure_export_path(
-            out_root,
-            clip_dir / f"{stem}.{fmt}",
-        )
+        return primary_path
 
     if not pack_scene:
         _log.info(

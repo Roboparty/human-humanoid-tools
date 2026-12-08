@@ -15,6 +15,124 @@ app = typer.Typer(no_args_is_help=True, help="Retarget an NPZ motion to a humano
 _log = logging.getLogger(__name__)
 
 
+def _path_aliases_any(cand: Path, refs: list[Path], ref_keys: set[str]) -> bool:
+    """Return True if ``cand`` matches any path in ``refs`` by canonical key or ``samefile``."""
+    from hhtools.io.export_bundle import _export_path_key
+
+    if _export_path_key(cand) in ref_keys:
+        return True
+    if cand.exists():
+        for ref in refs:
+            try:
+                if ref.exists() and os.path.samefile(cand, ref):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _validate_cli_output_against_inputs(
+    files: list[Path],
+    output: Path,
+    fmt: str,
+    *,
+    output_is_file: bool,
+) -> tuple[list[Path], set[str]]:
+    """Pre-validate CLI destinations against ALL input paths before touching disk."""
+    from hhtools.io.export_bundle import _export_path_key, sanitize_export_stem
+
+    input_paths = [Path(p).resolve() for p in files]
+    input_keys = {_export_path_key(p) for p in files} | {_export_path_key(p) for p in input_paths}
+    if output_is_file:
+        if _path_aliases_any(output, input_paths, input_keys):
+            raise typer.BadParameter(
+                f"output path {output} aliases an input motion file; choose a different destination"
+            )
+    else:
+        for src in files:
+            cand = output / f"{sanitize_export_stem(src.stem)}.{fmt}"
+            if _path_aliases_any(cand, input_paths, input_keys):
+                raise typer.BadParameter(
+                    f"output destination {cand} would overwrite input file {src}; "
+                    "choose a different --output directory"
+                )
+    return input_paths, input_keys
+
+
+def _resolve_cli_output_path(
+    output: Path,
+    src: Path,
+    motion_name: str | None,
+    fmt: str,
+    *,
+    output_is_file: bool,
+    input_paths: list[Path],
+    input_keys: set[str],
+    used_destinations: set[str],
+    used_paths: list[Path],
+    check_sidecar_dir: bool = False,
+) -> Path:
+    """Resolve a collision-free CLI output path, rejecting any alias of an input file."""
+    from hhtools.io.export_bundle import _export_path_key, sanitize_export_stem
+
+    if output_is_file:
+        if _path_aliases_any(output, input_paths, input_keys):
+            raise typer.BadParameter(
+                f"output path {output} aliases an input motion file; choose a different destination"
+            )
+        if output.exists() and output.is_dir():
+            raise IsADirectoryError(
+                f"robot output destination {output} exists and is a directory"
+            )
+        used_destinations.add(_export_path_key(output))
+        used_paths.append(output)
+        return output
+
+    base_stem = sanitize_export_stem(motion_name or src.stem)
+    base_primary = output / f"{base_stem}.{fmt}"
+    if _path_aliases_any(base_primary, input_paths, input_keys):
+        raise typer.BadParameter(
+            f"output destination {base_primary} would overwrite an input motion file; "
+            "choose a different --output directory"
+        )
+    if check_sidecar_dir:
+        base_dir = output / f"{base_stem}_objects"
+        if _path_aliases_any(base_dir, input_paths, input_keys):
+            raise typer.BadParameter(
+                f"object sidecar destination {base_dir} aliases an input motion file"
+            )
+
+    def _dest_taken(s: str) -> bool:
+        cands = [output / f"{s}.{fmt}"]
+        if check_sidecar_dir:
+            cands.append(output / f"{s}_objects")
+        for cand in cands:
+            if _path_aliases_any(cand, input_paths, input_keys):
+                return True
+            if _path_aliases_any(cand, used_paths, used_destinations):
+                return True
+        return False
+
+    cand_stem = base_stem
+    if _dest_taken(cand_stem):
+        parent_tag = sanitize_export_stem(src.parent.name) if src.parent.name else ""
+        if parent_tag and not _dest_taken(f"{base_stem}_{parent_tag}"):
+            cand_stem = f"{base_stem}_{parent_tag}"
+        else:
+            n_dup = 2
+            while _dest_taken(f"{base_stem}_{n_dup}"):
+                n_dup += 1
+            cand_stem = f"{base_stem}_{n_dup}"
+    out_path = output / f"{cand_stem}.{fmt}"
+    if out_path.exists() and out_path.is_dir():
+        raise IsADirectoryError(
+            f"robot output destination {out_path} exists and is a directory"
+        )
+    used_destinations.add(_export_path_key(out_path))
+    used_paths.append(out_path)
+    return out_path
+
+
 def _load_input_motion(path: Path):
     """Load a :class:`~hhtools.core.motion.Motion` from ``path``.
 
@@ -405,6 +523,9 @@ def retarget(
             "--output is a file path but multiple inputs were given; "
             "pass a directory instead."
         )
+    input_paths, input_keys = _validate_cli_output_against_inputs(
+        files, output, fmt, output_is_file=output_is_file
+    )
     if not output_is_file:
         output.mkdir(parents=True, exist_ok=True)
 
@@ -457,6 +578,8 @@ def retarget(
     pipeline = None
     errors: list[tuple[Path, str]] = []
     written: list[Path] = []
+    used_destinations: set[str] = set()
+    used_paths: list[Path] = []
 
     for src in files:
         typer.echo(f"[retarget] {src}")
@@ -473,7 +596,7 @@ def retarget(
                 for o in motion.objects:
                     o.positions = o.positions[:limit_frames]
                     o.quaternions = o.quaternions[:limit_frames]
-            from hhtools.retarget.dexterous.human_hand import slice_motion_hand_meta
+            from hhtools.core.hand_meta import slice_motion_hand_meta
 
             motion.meta = slice_motion_hand_meta(
                 getattr(motion, "meta", None),
@@ -569,16 +692,24 @@ def retarget(
                 errors.append((src, f"solve: {err}"))
                 continue
 
-        if output_is_file:
-            out_path = output
-        else:
-            out_path = output / f"{motion.name or src.stem}.{fmt}"
+        out_path = _resolve_cli_output_path(
+            output,
+            src,
+            motion.name,
+            fmt,
+            output_is_file=output_is_file,
+            input_paths=input_paths,
+            input_keys=input_keys,
+            used_destinations=used_destinations,
+            used_paths=used_paths,
+            check_sidecar_dir=False,
+        )
 
-        from hhtools.core.grounding import serialize_meta_strings
         from hhtools.io.export_bundle import (
             _object_track_blobs,
             _resolve_export_scene_params,
             _scaled_terrain,
+            _select_csv_scalar_meta,
             bake_export_root_z,
             save_robot_npz,
         )
@@ -614,29 +745,20 @@ def retarget(
                 retargeted.sample_rate,
                 npz_meta,
                 backend=backend,
+                robot_name=robot_model.preset.name,
                 object_blobs=obj_blobs,
                 terrain_robot=terr_robot,
             )
         else:
-            csv_raw_meta = dict(raw_ret_meta)
-            fb_meta = csv_raw_meta.pop("object_feedback", None)
-            if isinstance(fb_meta, dict):
-                csv_raw_meta["object_feedback_changed"] = bool(fb_meta.get("changed", False))
-            hr_meta = csv_raw_meta.pop("hand_retarget", None)
-            if isinstance(hr_meta, dict):
-                if hr_meta.get("status"):
-                    csv_raw_meta["hand_retarget_status"] = str(hr_meta["status"])
-                if hr_meta.get("requested_mode") or hr_meta.get("mode"):
-                    csv_raw_meta["hand_retarget_mode"] = str(
-                        hr_meta.get("requested_mode") or hr_meta.get("mode")
-                    )
-            meta_out = {
-                "source": str(src.resolve()),
-                "source_format": motion.meta.get("source_format", ""),
-                "retarget_backend": backend,
-                **({"ik_iterations": str(ik_iterations)} if backend == "newton" else {}),
-                **serialize_meta_strings(csv_raw_meta),
-            }
+            meta_out = _select_csv_scalar_meta(
+                raw_ret_meta,
+                backend=backend,
+                extra_scalars={
+                    "source": str(src.resolve()),
+                    "source_format": motion.meta.get("source_format", ""),
+                    **({"ik_iterations": int(ik_iterations)} if backend == "newton" else {}),
+                },
+            )
             save_robot_csv(
                 out_path,
                 robot=robot_model,
@@ -880,6 +1002,9 @@ def interaction_mesh_run(
     )
     if output_is_file and len(files) != 1:
         raise typer.BadParameter("single output file path requires exactly one input")
+    input_paths, input_keys = _validate_cli_output_against_inputs(
+        files, output, fmt, output_is_file=output_is_file
+    )
     if not output_is_file:
         output.mkdir(parents=True, exist_ok=True)
 
@@ -899,7 +1024,7 @@ def interaction_mesh_run(
                 for o in motion.objects:
                     o.positions = o.positions[:limit_frames]
                     o.quaternions = o.quaternions[:limit_frames]
-            from hhtools.retarget.dexterous.human_hand import slice_motion_hand_meta
+            from hhtools.core.hand_meta import slice_motion_hand_meta
 
             motion.meta = slice_motion_hand_meta(
                 getattr(motion, "meta", None),
@@ -937,81 +1062,47 @@ def interaction_mesh_run(
                 robot_model, motion, str(cal_path), human_height=human_height,
             )
         ret = pipe.run(motion, progress_callback=_scene_progress_echo(f"interaction-mesh/{solver}"))
-        from hhtools.core.grounding import serialize_meta_strings
         from hhtools.io.export_bundle import (
             _export_path_key,
             _object_track_blobs,
             _plan_object_tracks,
             _resolve_export_scene_params,
             _scaled_terrain,
+            _select_csv_scalar_meta,
             _write_planned_object_tracks,
             bake_export_root_z,
-            sanitize_export_stem,
             save_robot_npz,
         )
 
-        if output_is_file:
-            out_path = output
-        else:
-            base_stem = sanitize_export_stem(motion.name or src.stem)
-            cand_stem = base_stem
-
-            def _dest_taken(s: str) -> bool:
-                primary_p = output / f"{s}.{fmt}"
-                dir_p = output / f"{s}_objects"
-                primary_k = _export_path_key(primary_p)
-                dir_k = _export_path_key(dir_p)
-                if primary_k in used_destinations or dir_k in used_destinations:
-                    return True
-                return any(
-                    cand.exists()
-                    and any(prev.exists() and os.path.samefile(cand, prev) for prev in used_paths)
-                    for cand in (primary_p, dir_p)
-                )
-
-            if _dest_taken(cand_stem):
-                parent_tag = sanitize_export_stem(src.parent.name) if src.parent.name else ""
-                if parent_tag and not _dest_taken(f"{base_stem}_{parent_tag}"):
-                    cand_stem = f"{base_stem}_{parent_tag}"
-                else:
-                    n_dup = 2
-                    while _dest_taken(f"{base_stem}_{n_dup}"):
-                        n_dup += 1
-                    cand_stem = f"{base_stem}_{n_dup}"
-            out_path = output / f"{cand_stem}.{fmt}"
-        used_destinations.add(_export_path_key(out_path))
-        used_paths.append(out_path)
+        out_path = _resolve_cli_output_path(
+            output,
+            src,
+            motion.name,
+            fmt,
+            output_is_file=output_is_file,
+            input_paths=input_paths,
+            input_keys=input_keys,
+            used_destinations=used_destinations,
+            used_paths=used_paths,
+            check_sidecar_dir=True,
+        )
 
         joint_q, lift = bake_export_root_z(robot_model, ret, source_motion=motion)
         # Keep only scalar feedback summaries in the robot CSV header; pose arrays
         # are written through the object-track exporter so `#` comment lines stay valid.
-        csv_raw_meta = dict(ret.meta or {})
-        fb_meta = csv_raw_meta.pop("object_feedback", None)
-        if isinstance(fb_meta, dict):
-            csv_raw_meta["object_feedback_changed"] = bool(fb_meta.get("changed", False))
-            csv_raw_meta["object_feedback_grasp_frames"] = int(
-                fb_meta.get("grasp_feedback_frames", 0)
-            )
-            csv_raw_meta["object_feedback_rest_hold_frames"] = int(
-                fb_meta.get("rest_hold_frames", 0)
-            )
-            csv_raw_meta["object_feedback_max_pos_delta_m"] = (
-                f"{float(fb_meta.get('max_pos_delta_m', 0.0)):.6f}"
-            )
-        hr_meta = csv_raw_meta.pop("hand_retarget", None)
-        if isinstance(hr_meta, dict):
-            if hr_meta.get("status"):
-                csv_raw_meta["hand_retarget_status"] = str(hr_meta["status"])
-            if hr_meta.get("requested_mode") or hr_meta.get("mode"):
-                csv_raw_meta["hand_retarget_mode"] = str(
-                    hr_meta.get("requested_mode") or hr_meta.get("mode")
-                )
+        raw_ret_meta = dict(ret.meta or {})
+        fb_meta = raw_ret_meta.get("object_feedback")
         sidecar_dir: Path | None = None
+        extra_csv_scalars: dict[str, object] = {"source": str(src)}
+        if abs(lift) > 1e-12:
+            extra_csv_scalars["playback_mesh_z_lift"] = f"{lift:.6f}"
+        object_poses_src_label: str | None = None
         if getattr(motion, "objects", None) and use_refined_object_poses:
             has_ref = isinstance(fb_meta, dict) and isinstance(
                 fb_meta.get("refined_object_poses"), dict
             )
-            csv_raw_meta["object_poses_source"] = "refined" if has_ref else "raw"
+            object_poses_src_label = "refined" if has_ref else "raw"
+            extra_csv_scalars["object_poses_source"] = object_poses_src_label
             sidecar_dir = out_path.parent / f"{out_path.stem}_objects"
             if sidecar_dir.exists() and not sidecar_dir.is_dir():
                 raise typer.BadParameter(
@@ -1019,22 +1110,16 @@ def interaction_mesh_run(
                 )
             used_destinations.add(_export_path_key(sidecar_dir))
             used_paths.append(sidecar_dir)
-            csv_raw_meta["object_tracks_dir"] = sidecar_dir.name
+            extra_csv_scalars["object_tracks_dir"] = sidecar_dir.name
         backend_label = "frax" if solver == "frax" else "interaction_mesh"
-        meta_out = {
-            "source": str(src),
-            # The solver that ran: "frax" for the FRAX scene solver.
-            "retarget_backend": backend_label,
-            **serialize_meta_strings(csv_raw_meta),
-        }
-        if abs(lift) > 1e-12:
-            meta_out["playback_mesh_z_lift"] = f"{lift:.6f}"
-        if out_path.exists() and out_path.is_dir():
-            raise IsADirectoryError(
-                f"robot output destination {out_path} exists and is a directory"
-            )
+        meta_out = _select_csv_scalar_meta(
+            raw_ret_meta,
+            backend=backend_label,
+            extra_scalars=extra_csv_scalars,
+        )
         planned_tracks: list[tuple[Path, dict]] = []
         smpl_scale, z_off, z_terr = _resolve_export_scene_params(dict(ret.meta or {}), motion)
+        protected_all = tuple(used_paths) + tuple(input_paths)
         if sidecar_dir is not None:
             planned_tracks = _plan_object_tracks(
                 sidecar_dir,
@@ -1045,7 +1130,7 @@ def interaction_mesh_run(
                 fmt=fmt,
                 source_rate=float(ret.sample_rate),
                 use_refined_object_poses=True,
-                protected_paths=tuple(used_paths),
+                protected_paths=protected_all,
             )
         if fmt == "npz":
             obj_blobs = (
@@ -1072,10 +1157,11 @@ def interaction_mesh_run(
                 ret.sample_rate,
                 npz_meta,
                 backend=backend_label,
+                robot_name=robot_model.preset.name,
                 object_blobs=obj_blobs,
                 terrain_robot=terr_robot,
                 object_poses_source=(
-                    csv_raw_meta.get("object_poses_source", "raw")
+                    object_poses_src_label or "raw"
                     if getattr(motion, "objects", None)
                     else None
                 ),
@@ -1094,7 +1180,7 @@ def interaction_mesh_run(
                 planned_tracks,
                 fmt=fmt,
                 csv_header=True,
-                protected_paths=tuple(used_paths),
+                protected_paths=protected_all,
             )
             used_paths.extend(sidecar_dir / name for name in written_tracks)
         typer.echo(f"[interaction-mesh] → {out_path} ({ret.num_frames} frames)", file=sys.stderr)

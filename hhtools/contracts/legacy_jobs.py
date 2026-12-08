@@ -109,7 +109,9 @@ def normalize_job_spec(payload: Any) -> dict[str, Any]:
         from .execution import normalize_hand_retarget_mode
 
         try:
-            norm_hand = normalize_hand_retarget_mode(norm_request["hand_retarget_mode"])
+            norm_hand = normalize_hand_retarget_mode(
+                norm_request["hand_retarget_mode"], allow_empty_as_none=False
+            )
         except ValueError as err:
             raise JobSpecError(str(err)) from err
         if norm_hand is not None:

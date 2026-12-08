@@ -267,7 +267,7 @@ def _retarget_single(
             for obj in motion.objects:
                 obj.positions = obj.positions[:lf]
                 obj.quaternions = obj.quaternions[:lf]
-            from hhtools.retarget.dexterous.human_hand import slice_motion_hand_meta
+            from hhtools.core.hand_meta import slice_motion_hand_meta
 
             motion.meta = slice_motion_hand_meta(
                 getattr(motion, "meta", None),

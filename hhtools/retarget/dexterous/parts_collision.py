@@ -108,17 +108,17 @@ def _sample_polytope_from_planes(
     valid = np.linalg.norm(eq[:, :3], axis=1) > 1e-9
     eq_v = eq[valid]
     if len(eq_v) < 4:
-        return np.zeros((1, 3), dtype=np.float64)
+        return np.zeros((0, 3), dtype=np.float64)
     interior = _chebyshev_interior_point(eq_v)
     if interior is None:
-        return np.zeros((1, 3), dtype=np.float64)
+        return np.zeros((0, 3), dtype=np.float64)
     try:
         hs = HalfspaceIntersection(eq_v, interior)
         verts = np.unique(np.asarray(hs.intersections, dtype=np.float64), axis=0)
     except Exception:
-        return interior[None, :]
+        return np.zeros((0, 3), dtype=np.float64)
     if len(verts) < 4:
-        return verts if len(verts) else interior[None, :]
+        return np.zeros((0, 3), dtype=np.float64)
     import trimesh
 
     try:
@@ -189,6 +189,9 @@ def ensure_object_part_geometry(
     for pi in range(P):
         pts_v = o_pts[pi, o_mask[pi]]
         if len(pts_v) == 0:
+            if valid_p[pi]:
+                # Keep a conservative bound so broad-phase b2 never prunes Direction 1 checks.
+                o_rad[pi] = 1e6
             continue
         cen = 0.5 * (pts_v.min(axis=0) + pts_v.max(axis=0))
         rad = float(np.linalg.norm(pts_v - cen[None, :], axis=1).max())
@@ -278,10 +281,12 @@ def bidirectional_hull_rows(
         - g_rad[:, None]
     )
     oc_in_g = jnp.einsum("gji,gpj->gpi", Rg, oc_w[None, :, :] - pg[:, None, :])
-    b2 = (
+    b2_raw = (
         jnp.max(jnp.einsum("gpi,ghi->gph", oc_in_g, g_eq[:, :, :3]) + g_eq[:, None, :, 3], axis=-1)
         - o_rad[None, :]
     )
+    has_o_samples = jnp.any(o_mask, axis=-1)
+    b2 = jnp.where(has_o_samples[None, :], b2_raw, -jnp.inf)
     pbound = jnp.where(part_ok[None, :] > 0.5, jnp.maximum(b1, b2), jnp.inf)
     min_pbound = jnp.min(pbound)
 

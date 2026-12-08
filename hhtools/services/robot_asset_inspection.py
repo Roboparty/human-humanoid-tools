@@ -382,6 +382,12 @@ def _analyse_urdf(root: ElementTree.Element) -> _UrdfFacts:
     effort_velocity_missing = 0
     mimic_joint_count = 0
     declared_joint_names = {name for name in joint_names if name}
+    joint_type_by_name: dict[str, str] = {
+        (j.get("name") or "").strip(): (j.get("type") or "").strip().lower()
+        for j in joint_elements
+        if (j.get("name") or "").strip()
+    }
+    mimic_target_by_name: dict[str, str] = {}
     for index, joint in enumerate(joint_elements):
         name = (joint.get("name") or "").strip() or f"joint_{index}"
         joint_type = (joint.get("type") or "").strip().lower()
@@ -486,6 +492,28 @@ def _analyse_urdf(root: ElementTree.Element) -> _UrdfFacts:
                             details={"joint": name, "mimic_joint": target_joint or None},
                         )
                     )
+                elif target_joint == name:
+                    errors.append(
+                        _api_error(
+                            "ROBOT_URDF_INVALID",
+                            "A mimic joint cannot reference itself.",
+                            details={"joint": name},
+                        )
+                    )
+                elif joint_type_by_name.get(target_joint) not in _ACTUATED_JOINT_TYPES:
+                    errors.append(
+                        _api_error(
+                            "ROBOT_URDF_INVALID",
+                            "A mimic joint must reference an actuated driver joint.",
+                            details={
+                                "joint": name,
+                                "mimic_joint": target_joint,
+                                "driver_type": joint_type_by_name.get(target_joint),
+                            },
+                        )
+                    )
+                else:
+                    mimic_target_by_name[name] = target_joint
                 _float_attribute(
                     mimic,
                     "multiplier",
@@ -500,6 +528,37 @@ def _analyse_urdf(root: ElementTree.Element) -> _UrdfFacts:
                     required=False,
                     errors=errors,
                 )
+
+    if mimic_target_by_name:
+        visit_state: dict[str, int] = {}
+        reported_cycles: set[str] = set()
+        for start_joint in sorted(mimic_target_by_name):
+            if visit_state.get(start_joint, 0) == 2:
+                continue
+            path_seen: dict[str, int] = {}
+            trail: list[str] = []
+            cur: str | None = start_joint
+            while cur is not None and cur in mimic_target_by_name:
+                if visit_state.get(cur, 0) == 2:
+                    break
+                if cur in path_seen:
+                    cyc = trail[path_seen[cur] :]
+                    key = "->".join(sorted(cyc))
+                    if key not in reported_cycles:
+                        reported_cycles.add(key)
+                        errors.append(
+                            _api_error(
+                                "ROBOT_URDF_INVALID",
+                                "Mimic joint dependencies contain a cycle.",
+                                details={"joints": sorted(cyc)},
+                            )
+                        )
+                    break
+                path_seen[cur] = len(trail)
+                trail.append(cur)
+                cur = mimic_target_by_name.get(cur)
+            for node in trail:
+                visit_state[node] = 2
 
     if effort_velocity_missing:
         warnings.append(

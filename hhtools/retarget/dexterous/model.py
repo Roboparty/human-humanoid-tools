@@ -32,7 +32,7 @@ from hhtools.robot.base import JointInfo, LinkInfo
 
 _log = logging.getLogger(__name__)
 
-_HAND_CACHE_VERSION = 1
+_HAND_CACHE_VERSION = 2
 _MIN_FINGER_BRANCHES = 3
 
 _FINGER_TOKENS: dict[str, tuple[str, ...]] = {
@@ -218,6 +218,12 @@ class DexterousHandSpec:
     joint_couplings: dict[str, JointCoupling]
     joint_lower: NDArray[np.float64]  # (n_act,)
     joint_upper: NDArray[np.float64]  # (n_act,)
+    moving_lower: NDArray[np.float64] | None = (
+        None  # (n_moving,) URDF limits for every moving joint
+    )
+    moving_upper: NDArray[np.float64] | None = (
+        None  # (n_moving,) URDF limits for every moving joint
+    )
     local_mirror: NDArray[np.float64] = field(default_factory=lambda: np.diag([1.0, -1.0, 1.0]))
     left_negated_joints: tuple[str, ...] = ()
     flexion_sign: float = 1.0
@@ -484,6 +490,103 @@ def _classify_finger_branches(
     return assigned
 
 
+def _intersect_coupled_driver_bounds(
+    actuated_joints: tuple[str, ...],
+    couplings: Mapping[str, JointCoupling],
+    joint_by_name: Mapping[str, JointInfo],
+    lo: NDArray[np.float64],
+    hi: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Restrict driver ``[lo, hi]`` so every coupled follower stays within URDF stops."""
+    if not couplings:
+        return lo, hi
+    lo_out = lo.copy()
+    hi_out = hi.copy()
+    act_idx = {name: i for i, name in enumerate(actuated_joints)}
+    # Group followers per driver so we intersect all constraints jointly on one domain.
+    followers_by_driver: dict[int, list[tuple[JointCoupling, float, float]]] = {}
+    for fol_name, coup in couplings.items():
+        di = act_idx.get(coup.source)
+        jinfo = joint_by_name.get(fol_name)
+        if di is None or jinfo is None:
+            continue
+        f_lo = -np.inf if jinfo.limit_lower is None else float(jinfo.limit_lower)
+        f_hi = np.inf if jinfo.limit_upper is None else float(jinfo.limit_upper)
+        if not np.isfinite(f_lo) and not np.isfinite(f_hi):
+            continue
+        followers_by_driver.setdefault(di, []).append((coup, f_lo, f_hi))
+
+    for di, constraints in followers_by_driver.items():
+        d_lo = float(lo_out[di])
+        d_hi = float(hi_out[di])
+        # Collect all boundary crossing points inside [d_lo, d_hi] across every follower polynomial.
+        cuts: list[float] = [d_lo, d_hi]
+        for coup, f_lo, f_hi in constraints:
+            # polycoef is ascending [c0, c1, ...]; np.roots expects descending order.
+            poly_desc = np.asarray(coup.polycoef[::-1], dtype=np.float64)
+            # Trim leading zeros.
+            nz = np.flatnonzero(np.abs(poly_desc) > 1e-15)
+            if nz.size == 0:
+                continue
+            poly_desc = poly_desc[nz[0] :]
+            if poly_desc.size <= 1:
+                continue
+            for bound in (f_lo, f_hi):
+                if not np.isfinite(bound):
+                    continue
+                shifted = poly_desc.copy()
+                shifted[-1] -= bound
+                if shifted.size == 2:
+                    r = -shifted[1] / shifted[0]
+                    if np.isfinite(r) and d_lo < r < d_hi:
+                        cuts.append(float(r))
+                else:
+                    for root in np.roots(shifted):
+                        if abs(root.imag) < 1e-7:
+                            rv = float(root.real)
+                            if d_lo < rv < d_hi:
+                                cuts.append(rv)
+
+        pts = sorted(set(cuts))
+        feasible_segs: list[tuple[float, float]] = []
+        for a, b in zip(pts[:-1], pts[1:], strict=False):
+            if b - a <= 1e-12:
+                continue
+            mid = 0.5 * (a + b)
+            ok = True
+            for coup, f_lo, f_hi in constraints:
+                val = float(coup.value(mid))
+                if val < f_lo - 1e-9 or val > f_hi + 1e-9:
+                    ok = False
+                    break
+            if ok:
+                if feasible_segs and abs(a - feasible_segs[-1][1]) <= 1e-9:
+                    feasible_segs[-1] = (feasible_segs[-1][0], b)
+                else:
+                    feasible_segs.append((a, b))
+
+        if feasible_segs:
+            # Prefer a feasible segment containing 0 (rest pose) if available, else the widest.
+            zero_segs = [seg for seg in feasible_segs if seg[0] - 1e-9 <= 0.0 <= seg[1] + 1e-9]
+            best = max(zero_segs or feasible_segs, key=lambda s: s[1] - s[0])
+            lo_out[di] = best[0]
+            hi_out[di] = best[1]
+        else:
+            # Fallback: shrink to minimum-violation point in [d_lo, d_hi].
+            grid = np.linspace(d_lo, d_hi, 65)
+            viol = np.zeros_like(grid)
+            for coup, f_lo, f_hi in constraints:
+                vals = np.asarray(coup.value(grid), dtype=np.float64)
+                if np.isfinite(f_lo):
+                    viol += np.maximum(f_lo - vals, 0.0)
+                if np.isfinite(f_hi):
+                    viol += np.maximum(vals - f_hi, 0.0)
+            q_best = float(grid[int(np.argmin(viol))])
+            lo_out[di] = q_best
+            hi_out[di] = q_best
+    return lo_out, hi_out
+
+
 def _build_hand_spec_from_palm(
     robot_model: Any,
     *,
@@ -530,6 +633,22 @@ def _build_hand_spec_from_palm(
         dtype=np.float64,
     )
     hi = np.maximum(hi, lo + 1e-6)
+    moving_lo = np.array(
+        [
+            -np.pi if joint_by_name[n].limit_lower is None else float(joint_by_name[n].limit_lower)
+            for n in moving_joints
+        ],
+        dtype=np.float64,
+    )
+    moving_hi = np.array(
+        [
+            np.pi if joint_by_name[n].limit_upper is None else float(joint_by_name[n].limit_upper)
+            for n in moving_joints
+        ],
+        dtype=np.float64,
+    )
+    moving_hi = np.maximum(moving_hi, moving_lo + 1e-6)
+    lo, hi = _intersect_coupled_driver_bounds(actuated_joints, couplings, joint_by_name, lo, hi)
 
     # Finger chains: explicit or topology-discovered.
     fingers: dict[str, FingerSpec] = {}
@@ -711,6 +830,8 @@ def _build_hand_spec_from_palm(
         joint_couplings=couplings,
         joint_lower=lo,
         joint_upper=hi,
+        moving_lower=moving_lo,
+        moving_upper=moving_hi,
         local_mirror=local_mirror,
         left_negated_joints=left_neg,
         flexion_sign=flex_sign,
@@ -894,16 +1015,22 @@ def discover_robot_hands(
 
 
 def hand_descendant_links(
-    robot_model: Any, *, hands_config: Mapping[str, Any] | None = None
+    robot_model: Any,
+    *,
+    hands_config: Mapping[str, Any] | None = None,
+    sides: Sequence[Side] | set[Side] | frozenset[Side] | None = None,
 ) -> set[str]:
-    """Return all finger descendant links (excluding the wrist mount link) for detected hands.
+    """Return finger descendant links (excluding the wrist/palm mount links) for detected hands.
 
-    Used by Stage 2 whole-body solvers to exclude finger phalanges from body collision
-    spheres, floor points, and coarse ``hand_contact`` sampling.
+    When ``sides`` is given, restrict exclusions to those sides only so skipped hands retain
+    their full body-collision geometry.
     """
     hands = discover_robot_hands(robot_model, hands_config=hands_config)
+    side_filter = None if sides is None else set(sides)
     excl: set[str] = set()
-    for spec in hands.values():
+    for side, spec in hands.items():
+        if side_filter is not None and side not in side_filter:
+            continue
         for lk in spec.all_links:
             if lk not in (spec.mount_parent_link, spec.palm_link):
                 excl.add(lk)
@@ -1065,11 +1192,14 @@ def _link_surface_and_normals(
     import trimesh
 
     try:
-        hull = ConvexHull(np.unique(verts, axis=0), qhull_options="QJ")
-        ch = trimesh.Trimesh(vertices=np.unique(verts, axis=0), faces=hull.simplices, process=False)
+        uniq_verts = np.unique(verts, axis=0)
+        hull = ConvexHull(uniq_verts, qhull_options="QJ")
+        ch = trimesh.Trimesh(vertices=uniq_verts, faces=hull.simplices, process=False)
         pts, fids = trimesh.sample.sample_surface(ch, max(256, 3 * n_samples), seed=0)
         pts = np.asarray(pts, dtype=np.float64)
-        nrms = np.asarray(ch.face_normals[fids], dtype=np.float64)
+        # SciPy ConvexHull.equations[:, :3] are guaranteed outward unit normals,
+        # whereas hull.simplices triangle winding is not guaranteed consistent.
+        nrms = np.asarray(hull.equations[fids, :3], dtype=np.float64)
         keep = _farthest_subset(pts, n_samples)
         pts, nrms = pts[keep], nrms[keep]
         ln = np.linalg.norm(nrms, axis=1, keepdims=True)
@@ -1091,13 +1221,60 @@ def _default_hand_cache_dir() -> Path:
     return hhtools_cache_dir() / "frax-hands"
 
 
-def _hand_geometry_hash(spec: DexterousHandSpec) -> str:
+def _hand_geometry_hash(
+    spec: DexterousHandSpec,
+    *,
+    pad_samples: int = 128,
+    centerline_nodes: int = 9,
+    hull_samples: int = 96,
+    hull_planes: int = 24,
+) -> str:
     h = hashlib.sha256()
     h.update(f"v{_HAND_CACHE_VERSION}:{spec.name}:{spec.side}:{spec.palm_link}".encode())
     h.update(repr(spec.all_links).encode())
     h.update(repr(spec.keypoint_map.links).encode())
+    h.update(repr(spec.keypoint_map.collision_excluded).encode())
+    h.update(
+        repr(
+            tuple(
+                (fn, tuple(sorted(spec.fingers[fn].segment_links.items())))
+                for fn in FINGER_NAMES
+                if fn in spec.fingers
+            )
+        ).encode()
+    )
+    h.update(f"args:{pad_samples}:{centerline_nodes}:{hull_samples}:{hull_planes}".encode())
     if spec.urdf_path.is_file():
-        h.update(spec.urdf_path.read_bytes())
+        urdf_bytes = spec.urdf_path.read_bytes()
+        h.update(urdf_bytes)
+        try:
+            urdf_root = ET.fromstring(urdf_bytes)
+            hand_link_set = set(spec.all_links)
+            urdf_dir = spec.urdf_path.parent
+            mesh_files: set[Path] = set()
+            for link_el in urdf_root.findall("link"):
+                lname = (link_el.get("name") or "").strip()
+                if lname not in hand_link_set:
+                    continue
+                for mesh_el in link_el.iter("mesh"):
+                    fn = (mesh_el.get("filename") or "").strip()
+                    if not fn:
+                        continue
+                    rel = fn.removeprefix("package://")
+                    if fn.startswith("package://") and "/" in rel:
+                        rel = rel.split("/", 1)[1]
+                    cand = (urdf_dir / rel).resolve()
+                    if cand.is_file():
+                        mesh_files.add(cand)
+                    else:
+                        cand2 = (urdf_dir.parent / rel).resolve()
+                        if cand2.is_file():
+                            mesh_files.add(cand2)
+            for mf in sorted(mesh_files, key=lambda p: p.as_posix()):
+                h.update(mf.name.encode())
+                h.update(mf.read_bytes())
+        except Exception:
+            pass
     return h.hexdigest()[:20]
 
 
@@ -1212,7 +1389,13 @@ def derive_hand_geometry(
     hull_planes: int = 24,
 ) -> HandGeometry:
     """Derive pads, capsules, surface samples, and link convex hulls (with `.npz` cache)."""
-    chash = _hand_geometry_hash(spec)
+    chash = _hand_geometry_hash(
+        spec,
+        pad_samples=pad_samples,
+        centerline_nodes=centerline_nodes,
+        hull_samples=hull_samples,
+        hull_planes=hull_planes,
+    )
     cpath: Path | None = None
     if use_cache:
         cpath = (cache_dir or _default_hand_cache_dir()) / f"{spec.name}_{chash}.npz"
@@ -1311,18 +1494,25 @@ def derive_hand_geometry(
         bn = float(np.linalg.norm(b_vec))
         belly[fi] = b_vec / bn if bn > 1e-9 else palmar_dir[p_idx_pad]
 
-    # Per-phalanx capsules (one capsule per unique segment link per finger).
+    # Per-phalanx capsules (deduplicated across physical links/branches so 3- or 4-finger
+    # aliased hands never generate duplicate capsules that self-collide at every pose).
     cap_links: list[str] = []
     cap_p0: list[NDArray[np.float64]] = []
     cap_p1: list[NDArray[np.float64]] = []
     cap_r: list[float] = []
     cap_f: list[int] = []
+    seen_cap_links: set[str] = set()
+    branch_to_fid: dict[tuple[str, ...], int] = {}
     for fi, fname in enumerate(FINGER_NAMES):
-        seen_f: set[str] = set()
-        for lk in spec.fingers[fname].segment_links.values():
-            if lk in seen_f:
+        seg_links = tuple(dict.fromkeys(spec.fingers[fname].segment_links.values()))
+        if seg_links in branch_to_fid:
+            # Aliased semantic slot sharing an already-built physical finger branch.
+            continue
+        branch_to_fid[seg_links] = fi
+        for lk in seg_links:
+            if lk in seen_cap_links:
                 continue
-            seen_f.add(lk)
+            seen_cap_links.add(lk)
             verts = _link_mesh_vertices_local(robot_model, lk)
             p0, p1, r = _fit_link_capsule(verts)
             cap_links.append(lk)
@@ -1611,12 +1801,13 @@ class DexterousHandModel:
             [self.pad_index[spec.fingers[f].segment_links["distal"]] for f in FINGER_NAMES],
             dtype=np.int64,
         )
-        # Build equal-width cross-finger capsule pair groups for all 10 finger pairs.
+        # Build equal-width cross-finger capsule pair groups over distinct physical links.
         groups = [
             [
                 (int(ci), int(cj))
                 for ci in np.flatnonzero(geometry.capsule_finger == a)
                 for cj in np.flatnonzero(geometry.capsule_finger == b)
+                if self.capsule_link_index[int(ci)] != self.capsule_link_index[int(cj)]
             ]
             for a, b in finger_pairs()
         ]

@@ -76,11 +76,143 @@ def _looks_like_object_header(cells: list[str]) -> bool:
 
 
 def _object_display_name_from_stem(stem: str) -> str:
-    """``object_0_Box_H_1`` → ``Box_H_1``; otherwise the stem itself."""
+    """``[track_[n_]]object_0_Box_H_1`` → ``Box_H_1``; otherwise the stem itself."""
     name = str(stem)
+    if name.startswith("track_"):
+        rest = name[len("track_") :]
+        if rest.startswith("object_"):
+            name = rest
+        else:
+            head, sep, tail = rest.partition("_")
+            if sep and head.isdigit() and tail.startswith("object_"):
+                name = tail
     if name.startswith("object_") and name.count("_") >= 2:
         return name.split("_", 2)[2]
     return name
+
+
+def _iter_object_track_paths(
+    clip_dir: Path,
+    *,
+    exclude_path: Path | None = None,
+) -> list[Path]:
+    """Enumerate object sidecar tracks (CSV and pickle-free NPZ), excluding the primary clip."""
+    import os
+
+    clip_dir = Path(clip_dir)
+    if not clip_dir.is_dir():
+        return []
+    excl_resolved = Path(exclude_path).resolve() if exclude_path is not None else None
+    patterns = (
+        "object_*.csv",
+        "track_*object_*.csv",
+        "object_*.npz",
+        "track_*object_*.npz",
+    )
+    by_stem: dict[str, Path] = {}
+    for pat in patterns:
+        for p in sorted(clip_dir.glob(pat)):
+            if not p.is_file():
+                continue
+            if excl_resolved is not None:
+                try:
+                    if p.resolve() == excl_resolved or (
+                        excl_resolved.exists() and os.path.samefile(p, excl_resolved)
+                    ):
+                        continue
+                except OSError:
+                    pass
+            # If both .csv and .npz exist for the same stem, keep the first (CSV).
+            key = p.stem.casefold()
+            if key not in by_stem:
+                by_stem[key] = p
+    return sorted(by_stem.values(), key=lambda x: x.name)
+
+
+def _load_object_track_npz(path: Path) -> dict[str, Any] | None:
+    """Parse pickle-free ``object_<i>_<name>.npz`` (ignoring primary robot trajectories)."""
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            keys = set(data.files)
+            # Never confuse a primary robot trajectory named ``object_0_<name>.npz`` with a track.
+            if "joint_q" in keys or "hhtools_export" in keys:
+                return None
+            if "positions" not in keys:
+                return None
+            positions = np.asarray(data["positions"], dtype=np.float32)
+            if positions.ndim != 2 or positions.shape[1] != 3 or positions.shape[0] == 0:
+                return None
+            if "quaternions_xyzw" in keys:
+                quats = np.asarray(data["quaternions_xyzw"], dtype=np.float32)
+            elif "quaternions" in keys:
+                raw_q = np.asarray(data["quaternions"], dtype=np.float32)
+                qfmt = (
+                    str(np.asarray(data["quat_format"]).reshape(-1)[0]).strip().lower()
+                    if "quat_format" in keys
+                    else "wxyz"
+                )
+                if qfmt == "wxyz":
+                    quats = np.empty_like(raw_q)
+                    quats[..., :3] = raw_q[..., 1:]
+                    quats[..., 3] = raw_q[..., 0]
+                else:
+                    quats = raw_q
+            else:
+                return None
+            if quats.shape != (positions.shape[0], 4):
+                return None
+            mesh_filename = (
+                str(np.asarray(data["mesh_filename"]).reshape(-1)[0]).strip()
+                if "mesh_filename" in keys
+                else ""
+            )
+            fps = (
+                float(np.asarray(data["sample_rate"]).reshape(-1)[0])
+                if "sample_rate" in keys
+                else 30.0
+            )
+            raw_name = (
+                str(np.asarray(data["name"]).reshape(-1)[0]).strip()
+                if "name" in keys
+                else ""
+            )
+            extents = (
+                np.asarray(data["extents"], dtype=np.float32).reshape(3)
+                if "extents" in keys
+                else None
+            )
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("failed reading object NPZ track %s: %s", path, exc)
+        return None
+
+    meta = {"mesh_filename": mesh_filename} if mesh_filename else {}
+    mesh_path = resolve_object_mesh_path(path, meta)
+    if extents is None:
+        extents = (
+            _mesh_bbox_extents(mesh_path)
+            if mesh_path is not None
+            else np.zeros(3, dtype=np.float32)
+        )
+    name = raw_name or _object_display_name_from_stem(path.stem)
+    return {
+        "name": str(name),
+        "positions": positions,
+        "quaternions": quats,
+        "extents": extents,
+        "mesh_path": str(mesh_path) if mesh_path and mesh_path.is_file() else "",
+        "framerate": fps,
+        "scale": 1.0,
+    }
+
+
+def _load_object_track(path: Path) -> dict[str, Any] | None:
+    """Dispatch object-track sidecar loading across CSV and pickle-free NPZ."""
+    suf = Path(path).suffix.lower()
+    if suf == ".npz":
+        return _load_object_track_npz(path)
+    if suf == ".csv":
+        return _load_object_track_csv(path)
+    return None
 
 
 def resolve_object_mesh_path(csv_path: Path, meta: dict[str, str] | None = None) -> Path | None:
@@ -263,9 +395,9 @@ def load_r2r_clip_scene(
             _log.warning("r2r terrain load failed for %s: %s", terrain_obj, err)
 
     if prof in ("intermimic", "auto"):
-        obj_paths = sorted(clip_dir.glob("object_*.csv"))
+        obj_paths = _iter_object_track_paths(clip_dir, exclude_path=robot_path)
         for i, op in enumerate(obj_paths):
-            ob = _load_object_track_csv(op)
+            ob = _load_object_track(op)
             if ob is None:
                 continue
             n = int(ob["positions"].shape[0])
@@ -413,8 +545,8 @@ def attach_r2r_clip_scene_to_motion(
             _log.warning("r2r terrain attach failed for %s: %s", terrain_obj, err)
 
     if prof in ("intermimic", "auto"):
-        for op in sorted(clip_dir.glob("object_*.csv")):
-            ob = _load_object_track_csv(op)
+        for op in _iter_object_track_paths(clip_dir, exclude_path=robot_path):
+            ob = _load_object_track(op)
             if ob is None:
                 continue
             pos, quat = _align_track_frames(

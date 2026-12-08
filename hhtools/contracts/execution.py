@@ -100,10 +100,9 @@ class HumanRetargetExecutionOptions(SolverExecutionOptions):
     @field_validator("hand_retarget_mode", mode="before")
     @classmethod
     def _normalize_hand_mode_input(cls, value: Any) -> Any:
-        if isinstance(value, str):
-            norm = value.strip().lower()
-            return norm or None
-        return value
+        if value is None:
+            return None
+        return normalize_hand_retarget_mode(value, allow_empty_as_none=False)
 
 
 class AgentH2RExecutionParameters(HumanRetargetExecutionOptions):

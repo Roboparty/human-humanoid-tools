@@ -89,6 +89,17 @@ class ObjectConvexParts:
         b_w = b_loc[None, :, :] - np.einsum("tphi,tpi->tph", n_w, t)
         return n_w, b_w
 
+    def slice_frames(self, start: int, stop: int) -> ObjectConvexParts:
+        """Return a shallow frame slice ``[start:stop]`` sharing local part geometry."""
+        return ObjectConvexParts(
+            planes_local=self.planes_local,
+            valid_parts=self.valid_parts,
+            part_poses=self.part_poses[start:stop],
+            outer_plane_mask=self.outer_plane_mask,
+            part_samples_local=self.part_samples_local,
+            part_samples_mask=self.part_samples_mask,
+        )
+
     @classmethod
     def from_box_extents(
         cls,
@@ -245,7 +256,11 @@ def palm_alignment(hand_model: DexterousHandModel) -> NDArray[np.float64]:
 
 
 def unwrap_rotvec(rotvec: NDArray[np.float64]) -> NDArray[np.float64]:
-    """Continuously unwrap axis-angle vectors ``(T, 3)`` across ``2*pi`` branch cuts."""
+    """Continuously unwrap axis-angle vectors ``(T, 3)`` across ``2*pi`` branch cuts.
+
+    Preserves accumulated ``2*pi`` winding even across exact-identity samples
+    (where the input axis-angle norm is near zero).
+    """
     rv = np.array(rotvec, dtype=np.float64, copy=True)
     T = len(rv)
     if T <= 1:
@@ -254,14 +269,20 @@ def unwrap_rotvec(rotvec: NDArray[np.float64]) -> NDArray[np.float64]:
     ok = th > 1e-9
     u = np.where(ok[:, None], rv / np.where(ok, th, 1.0)[:, None], 0.0)
     two_pi = 2.0 * math.pi
-    k = np.round((np.sum(u[1:] * rv[:-1], axis=1) - th[1:]) / two_pi)
-    jumps = np.flatnonzero(ok[1:] & (k != 0.0))
-    if not len(jumps):
-        return rv
-    for t in range(int(jumps[0]) + 1, T):
+    for t in range(1, T):
         if ok[t]:
             s = th[t] + two_pi * round((float(u[t] @ rv[t - 1]) - th[t]) / two_pi)
             rv[t] = u[t] * s
+        else:
+            prev_n = float(np.linalg.norm(rv[t - 1]))
+            if prev_n > 1e-9:
+                k_id = round(prev_n / two_pi)
+                if k_id != 0:
+                    rv[t] = (rv[t - 1] / prev_n) * (two_pi * k_id)
+                else:
+                    rv[t] = 0.0
+            else:
+                rv[t] = 0.0
     return rv
 
 
@@ -556,6 +577,38 @@ def _jax_helpers():
     return skew, aa_to_quat, quat_to_aa, quat_to_rotmat, rotmat_to_quat, segment_closest_params
 
 
+def _jax_so3_log_and_body_jac():
+    """Return a JAX function ``(R_cur, R_ref) -> (e, J_body)`` on SO(3).
+
+    Under ``R_cur(v_b) = R_cur @ exp([v_b]_x) = exp([R_cur v_b]_x) @ R_cur``,
+    the first-order derivative of ``e = log(R_cur @ R_ref.T)`` with respect to
+    body angular velocity ``v_b`` is ``J_l^{-1}(e) @ R_cur``.
+    """
+    import jax.numpy as jnp
+
+    skew, _, quat_to_aa, _, rotmat_to_quat, _ = _jax_helpers()
+
+    def so3_log_and_body_jac(r_cur, r_ref):
+        r_err = r_cur @ r_ref.T
+        e = quat_to_aa(rotmat_to_quat(r_err))
+        th2 = jnp.dot(e, e)
+        small = th2 < 1e-6
+        th = jnp.sqrt(jnp.where(small, 1.0, th2))
+        half = 0.5 * th
+        sin_h = jnp.sin(half)
+        cos_h = jnp.cos(half)
+        coef = jnp.where(
+            small,
+            (1.0 / 12.0) + th2 / 720.0,
+            (1.0 / jnp.where(small, 1.0, th2)) - cos_h / jnp.maximum(2.0 * th * sin_h, 1e-12),
+        )
+        skew_e = skew(e)
+        j_linv = jnp.eye(3, dtype=jnp.float64) - 0.5 * skew_e + coef * (skew_e @ skew_e)
+        return e, j_linv @ r_cur
+
+    return so3_log_and_body_jac
+
+
 class InteractionMeshRetargeter:
     """Compiled JAX + ElastiQP 21-keypoint interaction-mesh dexterous hand solver."""
 
@@ -594,6 +647,7 @@ class InteractionMeshRetargeter:
         import jax.numpy as jnp
 
         skew, _, _, quat_to_rotmat, rotmat_to_quat, seg_params = _jax_helpers()
+        so3_log_and_body_jac = _jax_so3_log_and_body_jac()
         st = self.settings
         hm = self.hand
         coupled = hm.coupled
@@ -695,19 +749,7 @@ class InteractionMeshRetargeter:
             if not fixed_palm:
                 R_cur = quat_to_rotmat(x[3:7])
                 R_tgt = fr["R_palm"]
-                # World-frame rotation error: log(R_tgt @ R_cur^T) ~ 0.5 * vee(R_rel - R_rel^T).
-                # Since Jw[0] maps body angular vel v[3:6] to world angular vel R_cur @ v[3:6],
-                # R_cur(t+dt) = R_cur @ exp(v_b) = exp(R_cur v_b) @ R_cur.
-                # Error e_w = log(R_cur @ R_tgt^T) => d e_w / d v_b = R_cur!
-                R_err = R_cur @ R_tgt.T
-                e_rot = 0.5 * jnp.array(
-                    [
-                        R_err[2, 1] - R_err[1, 2],
-                        R_err[0, 2] - R_err[2, 0],
-                        R_err[1, 0] - R_err[0, 1],
-                    ],
-                    dtype=jnp.float64,
-                )
+                e_rot, J_rot = so3_log_and_body_jac(R_cur, R_tgt)
                 r_wt = float(st.w_wrist_pos) * (x[:3] - fr["o_palm"])
                 J_wt = (
                     jnp.zeros((3, nv), dtype=jnp.float64)
@@ -718,7 +760,7 @@ class InteractionMeshRetargeter:
                 J_wr = (
                     jnp.zeros((3, nv), dtype=jnp.float64)
                     .at[:, 3:6]
-                    .set(float(st.w_wrist_rot) * R_cur)
+                    .set(float(st.w_wrist_rot) * J_rot)
                 )
                 res_list.extend([r_wt, r_wr])
                 jac_list.extend([J_wt, J_wr])
@@ -736,14 +778,10 @@ class InteractionMeshRetargeter:
                 J_sm_t = jnp.zeros((3, nv), dtype=jnp.float64).at[:, :3].set(w_swt * jnp.eye(3))
                 R_cur = quat_to_rotmat(x[3:7])
                 R_prev = quat_to_rotmat(x_prev[3:7])
-                R_dp = R_cur @ R_prev.T
-                e_dp = 0.5 * jnp.array(
-                    [R_dp[2, 1] - R_dp[1, 2], R_dp[0, 2] - R_dp[2, 0], R_dp[1, 0] - R_dp[0, 1]],
-                    dtype=jnp.float64,
-                )
+                e_dp, J_dp = so3_log_and_body_jac(R_cur, R_prev)
                 w_swr = sm * float(st.w_smooth_wrist_r)
                 r_sm_r = w_swr * e_dp
-                J_sm_r = jnp.zeros((3, nv), dtype=jnp.float64).at[:, 3:6].set(w_swr * R_cur)
+                J_sm_r = jnp.zeros((3, nv), dtype=jnp.float64).at[:, 3:6].set(w_swr * J_dp)
                 res_list.extend([r_sm_t, r_sm_r])
                 jac_list.extend([J_sm_t, J_sm_r])
 
@@ -978,6 +1016,8 @@ class InteractionMeshRetargeter:
         st = self.settings
         kp = np.asarray(keypoints, dtype=np.float64)
         T = kp.shape[0]
+        if T == 0:
+            raise ValueError("keypoints has zero frames")
 
         if fixed_palm_poses is not None:
             fp = np.asarray(fixed_palm_poses, dtype=np.float64)
@@ -1073,17 +1113,24 @@ class InteractionMeshRetargeter:
         mean_kp_err_mm = float(np.mean(np.linalg.norm(kp_r - kp_src, axis=-1)) * 1000.0)
 
         max_obj_pen_mm = 0.0
-        if object_parts is not None:
+        if object_parts is not None and T > 0:
             surf = hm.geometry.surface_points
             sl = hm.geometry.surface_link_idx
-            Ts = P[:, sl]
-            Xs = np.einsum("tnij,nj->tni", Ts[..., :3, :3], surf) + Ts[..., :3, 3]
             n_w, b_w = object_parts.world_planes()
-            vals = np.einsum("tni,tphi->tnph", Xs, n_w) + b_w[:, None, :, :]
-            sd_part = vals.max(axis=-1)  # (T, Ns, P)
-            sd_part = np.where(object_parts.valid_parts[None, None, :], sd_part, 1e3)
-            sd_min = sd_part.min(axis=-1)
-            max_obj_pen_mm = float(max(0.0, -float(sd_min.min())) * 1000.0)
+            valid_p = object_parts.valid_parts
+            elems_per_frame = max(1, len(surf) * object_parts.num_parts * object_parts.max_planes)
+            chunk = max(1, min(64, int(16_000_000 // elems_per_frame)))
+            min_sd = float("inf")
+            for t0 in range(0, T, chunk):
+                t1 = min(t0 + chunk, T)
+                Ts = P[t0:t1, sl]
+                Xs = np.einsum("tnij,nj->tni", Ts[..., :3, :3], surf) + Ts[..., :3, 3]
+                vals = np.einsum("tni,tphi->tnph", Xs, n_w[t0:t1]) + b_w[t0:t1, None, :, :]
+                sd_part = vals.max(axis=-1)  # (C, Ns, P)
+                sd_part = np.where(valid_p[None, None, :], sd_part, 1e3)
+                sd_min = sd_part.min(axis=-1)
+                min_sd = min(min_sd, float(sd_min.min()))
+            max_obj_pen_mm = float(max(0.0, -min_sd) * 1000.0)
 
         min_self_gap_mm = float("inf")
         if len(hm.self_pairs) > 0:
@@ -1143,6 +1190,8 @@ class InteractionMeshRetargeter:
         if kp.ndim != 3 or kp.shape[1:] != (N_HAND_KEYPOINTS, 3):
             raise ValueError(f"keypoints must be (T, 21, 3), got {kp.shape}")
         T = kp.shape[0]
+        if T == 0:
+            raise ValueError("keypoints has zero frames")
 
         frames_np, n_nodes, delaunay_runs = self._prepare_frame_inputs(
             kp,

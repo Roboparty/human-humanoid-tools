@@ -392,23 +392,43 @@ def _needs_proxies(config: FraxConfig) -> bool:
     )
 
 
-def _frax_model_for(robot: URDFRobotModel, config: FraxConfig) -> FraxRobotModel:
+def _frax_model_for(
+    robot: URDFRobotModel,
+    config: FraxConfig,
+    *,
+    active_hand_sides: frozenset[str] | set[str] | tuple[str, ...] | None = None,
+) -> FraxRobotModel:
     """Build (or reuse) the frax model, with collision spheres and/or EMR proxies.
 
     The key covers everything the model depends on: the URDF content, the
     exported DOF order (``dof_to_frax``), the collision model, and any
     content-addressed EMR geometry proxies.
+
+    When ``active_hand_sides`` is provided, only finger descendants and moving joints
+    for those sides are excluded/locked so skipped hands retain full collision geometry.
     """
     preset = robot.preset
     excl_hand_links: frozenset[str] = frozenset()
     hand_joint_names: frozenset[str] = frozenset()
     if config.hand_retarget_mode != "off":
-        from hhtools.retarget.dexterous.model import discover_robot_hands, hand_descendant_links
+        side_set = None if active_hand_sides is None else frozenset(active_hand_sides)
+        if side_set is None or len(side_set) > 0:
+            from hhtools.retarget.dexterous.model import discover_robot_hands, hand_descendant_links
 
-        hand_specs = discover_robot_hands(robot)
-        if hand_specs:
-            excl_hand_links = hand_descendant_links(robot)
-            hand_joint_names = frozenset(j for sp in hand_specs.values() for j in sp.moving_joints)
+            hand_specs = discover_robot_hands(robot)
+            if hand_specs:
+                matched = (
+                    hand_specs
+                    if side_set is None
+                    else {s: sp for s, sp in hand_specs.items() if s in side_set}
+                )
+                if matched:
+                    excl_hand_links = frozenset(
+                        hand_descendant_links(robot, sides=frozenset(matched.keys()))
+                    )
+                    hand_joint_names = frozenset(
+                        j for sp in matched.values() for j in sp.moving_joints
+                    )
 
     spec = (
         collision_spec_for_robot(robot, exclude_links=excl_hand_links or None)
@@ -1466,9 +1486,26 @@ class FraxPipeline(IKPipelineBase):
             human_height=human_height,
             source_to_canonical=source_to_canonical,
         )
-        self.frax_config = (
-            frax_config if frax_config is not None else frax_config_for_preset(robot.preset)
-        )
+        if self._is_r2r:
+            if frax_config is not None:
+                hmode = getattr(frax_config, "hand_retarget_mode", "off")
+                if hmode != "off":
+                    raise ValueError(
+                        "hand_retarget_mode is only supported for H2R retargeting, not R2R "
+                        f"(got {hmode!r})"
+                    )
+                self.frax_config = frax_config
+            else:
+                preset_cfg = frax_config_for_preset(robot.preset)
+                self.frax_config = (
+                    preset_cfg.with_overrides(hand_retarget_mode="off")
+                    if preset_cfg.hand_retarget_mode != "off"
+                    else preset_cfg
+                )
+        else:
+            self.frax_config = (
+                frax_config if frax_config is not None else frax_config_for_preset(robot.preset)
+            )
         use_emr_constraints = (
             self.frax_config.floor and self.frax_config.floor_mode == "points"
         ) or (
@@ -1512,7 +1549,10 @@ class FraxPipeline(IKPipelineBase):
         mapping = resolve_ik_map(robot.preset, self._body_labels)
         if not mapping.entries:
             raise ValueError(f"robot preset {robot.preset.name!r} has no usable ik_map")
-        self.frax_model = _frax_model_for(robot, self.frax_config)
+        # Keep full body-collision geometry until a motion's actual active hand sides are known.
+        self.frax_model = _frax_model_for(robot, self.frax_config, active_hand_sides=frozenset())
+        self._last_active_frax_model = self.frax_model
+        self._discovered_hand_specs: dict[str, Any] | None = None
         self._init_ik_mapping(mapping)
         used = {e.t_body_link for e in self.ik_mapping.entries}
         used |= {e.r_body_link for e in self.ik_mapping.entries}
@@ -2141,6 +2181,25 @@ class FraxPipeline(IKPipelineBase):
         _notify(progress_callback, n, n)
         return self.frax_model.joint_q_from_frax_q(q)
 
+    def _active_hand_sides_for_motion(self, motion: Motion) -> frozenset[str]:
+        """Return robot hand sides that also have valid human hand keypoints on ``motion``."""
+        if self._is_r2r or self.frax_config.hand_retarget_mode == "off":
+            return frozenset()
+        from hhtools.retarget.dexterous.human_hand import extract_human_hand_keypoints
+        from hhtools.retarget.dexterous.model import discover_robot_hands
+
+        if self._discovered_hand_specs is None:
+            self._discovered_hand_specs = discover_robot_hands(self.robot)
+        if not self._discovered_hand_specs:
+            return frozenset()
+        active: list[str] = []
+        for side in ("right", "left"):
+            if side not in self._discovered_hand_specs:
+                continue
+            if extract_human_hand_keypoints(motion, side=side) is not None:
+                active.append(side)
+        return frozenset(active)
+
     def _finalize_solved_joint_q(
         self,
         joint_q_all: NDArray,
@@ -2148,7 +2207,11 @@ class FraxPipeline(IKPipelineBase):
         prepared: PreparedIKTargets,
     ) -> RetargetedMotion:
         result = super()._finalize_solved_joint_q(joint_q_all, motion, prepared)
-        if self.frax_config.hand_retarget_mode == "off" or result.joint_q.shape[0] == 0:
+        if (
+            self._is_r2r
+            or self.frax_config.hand_retarget_mode == "off"
+            or result.joint_q.shape[0] == 0
+        ):
             return result
         from hhtools.retarget.frax_backend.hoi_two_stage import (
             solve_and_merge_hands_for_body_motion,
@@ -2179,15 +2242,26 @@ class FraxPipeline(IKPipelineBase):
         *,
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> RetargetedMotion:
-        prepared = self._prepare_solver_targets(motion)
-        job = self._clip_job(motion, prepared, self._active_motion_source_format)
-        joint_q_all = self._solve_clip(job, progress_callback)
+        active_sides = self._active_hand_sides_for_motion(motion)
+        saved_model = self.frax_model
         saved_stance = self._active_has_credible_foot_stance
-        self._active_has_credible_foot_stance = job.has_credible_foot_stance
+        self.frax_model = _frax_model_for(
+            self.robot, self.frax_config, active_hand_sides=active_sides
+        )
+        self._last_active_frax_model = self.frax_model
         try:
-            return self._finalize_solved_joint_q(joint_q_all, motion, job.prepared)
+            prepared = self._prepare_solver_targets(motion)
+            job = self._clip_job(motion, prepared, self._active_motion_source_format)
+            joint_q_all = self._solve_clip(job, progress_callback)
+            self._active_has_credible_foot_stance = job.has_credible_foot_stance
+            result = self._finalize_solved_joint_q(joint_q_all, motion, job.prepared)
+            res_meta = getattr(result, "meta", None)
+            if isinstance(res_meta, dict) and isinstance(res_meta.get("frax"), dict):
+                res_meta["frax"]["hand_excluded_sides"] = sorted(active_sides)
+            return result
         finally:
             self._active_has_credible_foot_stance = saved_stance
+            self.frax_model = saved_model
 
     def run_many(self, motions) -> list[RetargetedMotion]:
         """Retarget motions one at a time (see :meth:`run_batch` for the parallel path)."""
@@ -2237,75 +2311,93 @@ class FraxPipeline(IKPipelineBase):
                 if restore is not None:
                     self.ik_mapping = restore
 
-        groups: dict[tuple, list[tuple[int, _ClipJob]]] = {}
+        groups: dict[tuple, list[tuple[int, _ClipJob, frozenset[str]]]] = {}
         for i, job in jobs:
+            active_sides = self._active_hand_sides_for_motion(job.motion)
             key = (
                 tuple(e.canonical_name for e in job.ik_mapping.entries),
                 round(job.motion.framerate, 6),
+                tuple(sorted(active_sides)),
             )
-            groups.setdefault(key, []).append((i, job))
+            groups.setdefault(key, []).append((i, job, active_sides))
 
         done = total - len(jobs)
         for members in groups.values():
             first = members[0][1]
-            solver = _solver_for(self, first.ik_mapping.entries, first.motion.framerate)
-            qs, clip_diags, compile_s, solve_s = solver.run_offline_with_diagnostics(
-                [job.frames for _, job in members],
-                int(self.frax_config.frame_bucket),
+            group_sides = members[0][2]
+            saved_model = self.frax_model
+            self.frax_model = _frax_model_for(
+                self.robot, self.frax_config, active_hand_sides=group_sides
             )
-            for (i, job), q, diag in zip(members, qs, clip_diags, strict=True):
-                q_arr = np.asarray(q, dtype=np.float64).copy()
-                nonfinite_frames = _sanitize_nonfinite_frames(
-                    q_arr, self.frax_model.robot.default_configuration
+            self._last_active_frax_model = self.frax_model
+            try:
+                solver = _solver_for(self, first.ik_mapping.entries, first.motion.framerate)
+                qs, clip_diags, compile_s, solve_s = solver.run_offline_with_diagnostics(
+                    [job.frames for _, job, _ in members],
+                    int(self.frax_config.frame_bucket),
                 )
-                post_overflow = solver.count_constraint_overflows(q_arr)
-                if diag is not None:
-                    overflow_count = max(int(diag["solve_overflow_count"]), post_overflow)
-                    total_fb = max(nonfinite_frames, int(diag["solver_fallback_frames"]))
-                else:
-                    overflow_count = post_overflow
-                    total_fb = nonfinite_frames
-                batch_stats: dict[str, object] = {
-                    "constraints": solver.constraints,
-                    "compile_s": round(compile_s, 3),
-                    "batch_solve_s": round(max(0.0, solve_s - compile_s), 4),
-                    "batch_clips": len(members),
-                    "solver_frames": int(job.frames["pos"].shape[0]),
-                    "constraint_overflow_count": overflow_count,
-                    "nonfinite_fallback_frames": total_fb,
-                    "pre_solve_datum_shift_m": round(float(job.pre_solve_datum_shift_m), 6),
-                    "has_credible_foot_stance": job.has_credible_foot_stance,
-                }
-                if diag is not None:
-                    batch_stats["padded_frames"] = diag["padded_frames"]
-                    batch_stats["init_iterations"] = diag["init_iterations"]
-                    batch_stats["init_converged"] = (int(diag["init_fallback"]) == 0) and (
-                        int(diag["init_iterations"]) < int(self.frax_config.converge_max_iters)
+                for (i, job, _sides), q, diag in zip(members, qs, clip_diags, strict=True):
+                    q_arr = np.asarray(q, dtype=np.float64).copy()
+                    nonfinite_frames = _sanitize_nonfinite_frames(
+                        q_arr, self.frax_model.robot.default_configuration
                     )
-                    batch_stats["init_fallback"] = diag["init_fallback"]
-                    batch_stats["qp_converged_ratio"] = diag["qp_converged_ratio"]
-                    batch_stats["qp_max_iterations"] = diag["qp_max_iterations"]
-                    batch_stats["max_slack"] = diag["max_slack"]
-                    batch_stats["mean_active_rows"] = diag["mean_active_rows"]
-                if solver.resolved_qp_weights is not None:
-                    batch_stats["resolved_qp_weights"] = solver.resolved_qp_weights.to_dict()
-                self._last_stats = batch_stats
-                saved_mapping, saved_format = self.ik_mapping, self._active_motion_source_format
-                saved_stance = self._active_has_credible_foot_stance
-                self.ik_mapping, self._active_motion_source_format = (
-                    job.ik_mapping,
-                    job.source_format,
-                )
-                self._active_has_credible_foot_stance = job.has_credible_foot_stance
-                try:
-                    results[i] = self._finalize_solved_joint_q(
-                        self.frax_model.joint_q_from_frax_q(q_arr), job.motion, job.prepared
+                    post_overflow = solver.count_constraint_overflows(q_arr)
+                    if diag is not None:
+                        overflow_count = max(int(diag["solve_overflow_count"]), post_overflow)
+                        total_fb = max(nonfinite_frames, int(diag["solver_fallback_frames"]))
+                    else:
+                        overflow_count = post_overflow
+                        total_fb = nonfinite_frames
+                    batch_stats: dict[str, object] = {
+                        "constraints": solver.constraints,
+                        "compile_s": round(compile_s, 3),
+                        "batch_solve_s": round(max(0.0, solve_s - compile_s), 4),
+                        "batch_clips": len(members),
+                        "solver_frames": int(job.frames["pos"].shape[0]),
+                        "constraint_overflow_count": overflow_count,
+                        "nonfinite_fallback_frames": total_fb,
+                        "pre_solve_datum_shift_m": round(float(job.pre_solve_datum_shift_m), 6),
+                        "has_credible_foot_stance": job.has_credible_foot_stance,
+                    }
+                    if diag is not None:
+                        batch_stats["padded_frames"] = diag["padded_frames"]
+                        batch_stats["init_iterations"] = diag["init_iterations"]
+                        batch_stats["init_converged"] = (int(diag["init_fallback"]) == 0) and (
+                            int(diag["init_iterations"]) < int(self.frax_config.converge_max_iters)
+                        )
+                        batch_stats["init_fallback"] = diag["init_fallback"]
+                        batch_stats["qp_converged_ratio"] = diag["qp_converged_ratio"]
+                        batch_stats["qp_max_iterations"] = diag["qp_max_iterations"]
+                        batch_stats["max_slack"] = diag["max_slack"]
+                        batch_stats["mean_active_rows"] = diag["mean_active_rows"]
+                    if solver.resolved_qp_weights is not None:
+                        batch_stats["resolved_qp_weights"] = solver.resolved_qp_weights.to_dict()
+                    self._last_stats = batch_stats
+                    saved_mapping, saved_format = self.ik_mapping, self._active_motion_source_format
+                    saved_stance = self._active_has_credible_foot_stance
+                    self.ik_mapping, self._active_motion_source_format = (
+                        job.ik_mapping,
+                        job.source_format,
                     )
-                finally:
-                    self.ik_mapping, self._active_motion_source_format = saved_mapping, saved_format
-                    self._active_has_credible_foot_stance = saved_stance
-                done += 1
-                _notify(progress_callback, done, total)
+                    self._active_has_credible_foot_stance = job.has_credible_foot_stance
+                    try:
+                        res_i = self._finalize_solved_joint_q(
+                            self.frax_model.joint_q_from_frax_q(q_arr), job.motion, job.prepared
+                        )
+                        res_meta = getattr(res_i, "meta", None)
+                        if isinstance(res_meta, dict) and isinstance(res_meta.get("frax"), dict):
+                            res_meta["frax"]["hand_excluded_sides"] = sorted(group_sides)
+                        results[i] = res_i
+                    finally:
+                        self.ik_mapping, self._active_motion_source_format = (
+                            saved_mapping,
+                            saved_format,
+                        )
+                        self._active_has_credible_foot_stance = saved_stance
+                    done += 1
+                    _notify(progress_callback, done, total)
+            finally:
+                self.frax_model = saved_model
         return [
             r if r is not None else self._empty_result(m)
             for r, m in zip(results, motions, strict=True)

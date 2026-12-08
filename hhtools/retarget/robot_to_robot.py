@@ -777,6 +777,29 @@ def _load_npz_trajectory(
                     joint_q.shape[1] - 7,
                     fallback_dof_names,
                 )
+            if "hhtools_export" in keys and "meta_json" in keys:
+                import json
+
+                raw_mj = np.asarray(data["meta_json"])
+                if raw_mj.size >= 1:
+                    mj_str = str(raw_mj.reshape(-1)[0])
+                    if len(mj_str.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES:
+                        try:
+                            parsed_meta = json.loads(mj_str)
+                        except json.JSONDecodeError:
+                            parsed_meta = None
+                        if isinstance(parsed_meta, dict):
+                            for mk, mv in parsed_meta.items():
+                                if isinstance(mv, (bool, int, float, str)):
+                                    meta[str(mk)] = mv
+            if "robot_name" in keys and "robot" not in meta:
+                rn = str(np.asarray(data["robot_name"]).reshape(-1)[0]).strip()
+                if rn:
+                    meta["robot"] = rn
+            if "retarget_backend" in keys and "retarget_backend" not in meta:
+                rb = str(np.asarray(data["retarget_backend"]).reshape(-1)[0]).strip()
+                if rb:
+                    meta["retarget_backend"] = rb
         declared = None
         for k in ("sample_rate", "fps", "framerate"):
             if k in keys:
@@ -849,11 +872,22 @@ def trajectory_to_retargeted_motion(
     Used purely to *visualise / play back* the uploaded source clip through the
     existing ``serialize_robot_trajectory`` path (no retarget involved).
     """
-    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, is_meta_flag_true
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        is_meta_flag_true,
+    )
 
+    traj_meta = getattr(traj, "meta", None)
     meta_out: dict[str, object] = {"robot": source_model.preset.name}
-    if is_meta_flag_true(getattr(traj, "meta", None), FLIGHT_PRESERVED_META_KEY):
-        meta_out[FLIGHT_PRESERVED_META_KEY] = True
+    for flag_key in (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        "terrain_grounded",
+        "objects_grounded",
+    ):
+        if is_meta_flag_true(traj_meta, flag_key):
+            meta_out[flag_key] = True
     return RetargetedMotion(
         name=name,
         joint_q=np.asarray(traj.joint_q, dtype=np.float32),
@@ -1815,9 +1849,18 @@ def retarget_robot_to_robot(
         )
         eff_frax_cfg = frax_config
         eff_scene_cfg = None
+        if eff_frax_cfg is not None:
+            hmode = getattr(eff_frax_cfg, "hand_retarget_mode", "off")
+            if hmode != "off":
+                raise ValueError(
+                    "hand_retarget_mode is only supported for H2R retargeting, not R2R "
+                    f"(got {hmode!r})"
+                )
+        elif norm_profile is not None:
+            eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_profile)
+            if getattr(eff_frax_cfg, "hand_retarget_mode", "off") != "off":
+                eff_frax_cfg = eff_frax_cfg.with_overrides(hand_retarget_mode="off")
         if norm_profile is not None:
-            if eff_frax_cfg is None:
-                eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_profile)
             eff_scene_cfg = FraxSceneConfig.from_profile(norm_profile)
 
         def _scene_cb(stage: str, cur: int, tot: int) -> None:
@@ -1842,6 +1885,7 @@ def retarget_robot_to_robot(
             front_config=InteractionMeshPipelineConfig(clip_floor_snap_robust=True),
             frax_config=eff_frax_cfg,
             scene_config=eff_scene_cfg,
+            is_r2r=True,
         ).run(effective_motion, progress_callback=_scene_cb)
         return _mark_r2r_sole_grounded(ret, effective_motion)
 
@@ -1909,8 +1953,17 @@ def retarget_robot_to_robot(
         from hhtools.retarget.frax_backend import FraxPipeline, frax_config_for_preset
 
         eff_frax_cfg = frax_config
-        if eff_frax_cfg is None and norm_profile is not None:
+        if eff_frax_cfg is not None:
+            hmode = getattr(eff_frax_cfg, "hand_retarget_mode", "off")
+            if hmode != "off":
+                raise ValueError(
+                    "hand_retarget_mode is only supported for H2R retargeting, not R2R "
+                    f"(got {hmode!r})"
+                )
+        elif norm_profile is not None:
             eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_profile)
+            if getattr(eff_frax_cfg, "hand_retarget_mode", "off") != "off":
+                eff_frax_cfg = eff_frax_cfg.with_overrides(hand_retarget_mode="off")
 
         pipeline = FraxPipeline(
             target_model,

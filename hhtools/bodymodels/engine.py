@@ -150,14 +150,20 @@ class SmplxEngine:
                 out = self._model(return_verts=return_mesh, **fn_kwargs)
             full_joints = out.joints.detach().cpu().numpy().astype(np.float32)
             all_joints[start:end] = full_joints[:, :J]
-            # Preserve SMPL-X fingertip landmarks (indices 66..75: L/R thumb..pinky) without
-            # altering the canonical 52/55-joint Hierarchy.
+            # Preserve SMPL-X (66..75) and SMPL-H (63..72) fingertip landmarks directly from
+            # out.joints so skeleton-only and mesh-enabled paths report identical fingertips.
             if self.family == "smplx" and full_joints.shape[1] >= 76:
                 if all_tips_left is None:
                     all_tips_left = np.empty((T, 5, 3), dtype=np.float32)
                     all_tips_right = np.empty((T, 5, 3), dtype=np.float32)
                 all_tips_left[start:end] = full_joints[:, 66:71]
                 all_tips_right[start:end] = full_joints[:, 71:76]
+            elif self.family == "smplh" and full_joints.shape[1] >= 73:
+                if all_tips_left is None:
+                    all_tips_left = np.empty((T, 5, 3), dtype=np.float32)
+                    all_tips_right = np.empty((T, 5, 3), dtype=np.float32)
+                all_tips_left[start:end] = full_joints[:, 63:68]
+                all_tips_right[start:end] = full_joints[:, 68:73]
             # Local -> global quaternions.
             local_quats = self._local_quaternions(params, start, end)
             all_quats[start:end] = self._compose_global(local_quats, parents)
@@ -173,8 +179,11 @@ class SmplxEngine:
                 ):
                     all_tips_left = np.empty((T, 5, 3), dtype=np.float32)
                     all_tips_right = np.empty((T, 5, 3), dtype=np.float32)
-                if (
+                    all_tips_left[start:end] = verts_chunk[:, smplh_l_vids]
+                    all_tips_right[start:end] = verts_chunk[:, smplh_r_vids]
+                elif (
                     self.family == "smplh"
+                    and full_joints.shape[1] < 73
                     and all_tips_left is not None
                     and all_tips_right is not None
                 ):

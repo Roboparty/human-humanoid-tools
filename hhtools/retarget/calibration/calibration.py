@@ -1277,9 +1277,18 @@ def build_scaler_config_from_calibration(
 
     _ref = str(calibration.reference).lower()
 
+    from dataclasses import replace
+
+    from hhtools.core.hand_meta import slice_motion_hand_meta
     from hhtools.retarget.newton_basic.rest_pose import normalize_mocap_bvh_clip
 
+    orig_n = clip.num_frames
     clip = normalize_mocap_bvh_clip(clip)
+    if clip.num_frames == orig_n - 1 and (clip.meta or {}).get("mocap_bind_frame_stripped"):
+        clip = replace(
+            clip,
+            meta=slice_motion_hand_meta(clip.meta, slice(1, None), expected_frames=orig_n),
+        )
 
     # SOMA: always use the bundled zero-frame BVH (soma-retargeter convention),
     # not the loaded clip's frame 0.

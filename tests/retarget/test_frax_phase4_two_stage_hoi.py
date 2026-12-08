@@ -140,14 +140,15 @@ def test_scene_free_frax_pipeline_dexterous_hands_and_mimic_coupling(tmp_path: P
     )
     descendants = hand_descendant_links(robot)
     assert len(descendants) >= 20
-    if pipe_on.frax_model.proxies is not None:
-        assert descendants.isdisjoint(pipe_on.frax_model.proxies.capsules.keys())
-
+    # Full collision geometry is retained before seeing a clip's active human hand data.
     res_on = pipe_on.run(motion)
+    if pipe_on._last_active_frax_model.proxies is not None:
+        assert descendants.isdisjoint(pipe_on._last_active_frax_model.proxies.capsules.keys())
     assert np.all(np.isfinite(res_on.joint_q))
     hr = res_on.meta["hand_retarget"]
     assert hr["status"] == "applied"
     assert set(hr["sides"]) == {"right", "left"}
+    assert res_on.meta["frax"]["hand_excluded_sides"] == ["left", "right"]
 
     dof_idx = {n: i for i, n in enumerate(res_on.dof_names)}
     # Check right index MCP actuated joint flexes over time and PIP/DIP followers obey <mimic>.
@@ -158,11 +159,14 @@ def test_scene_free_frax_pipeline_dexterous_hands_and_mimic_coupling(tmp_path: P
     np.testing.assert_allclose(rh_pip, 1.1 * rh_mcp, atol=1e-5)
     np.testing.assert_allclose(rh_dip, 0.85 * rh_mcp, atol=1e-5)
 
-    # Check graceful fallback on a clip without hand keypoints.
+    # Check graceful fallback on a clip without hand keypoints: collision geometry stays intact!
     motion_no_hands = make_humanoid_with_hands_motion(num_frames=6, with_object=False)
     motion_no_hands.meta = {}
     res_no_kp = pipe_on.run(motion_no_hands)
     assert res_no_kp.meta["hand_retarget"]["status"] == "no_human_hand_keypoints"
+    assert res_no_kp.meta["frax"]["hand_excluded_sides"] == []
+    if pipe_on._last_active_frax_model.proxies is not None:
+        assert not descendants.isdisjoint(pipe_on._last_active_frax_model.proxies.capsules.keys())
 
     # Check graceful fallback on a non-hand robot (zero crash, zero joint drift vs off).
     from frax_toy_robot import write_toy_robot

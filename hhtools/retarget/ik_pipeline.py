@@ -627,7 +627,13 @@ class IKPipelineBase:
             return motion
         pos = np.asarray(motion.positions, dtype=np.float32).copy()
         pos[:, :, 2] -= np.float32(z_min)
-        return replace(motion, positions=pos)
+        from hhtools.core.hand_meta import translate_motion_hand_meta
+
+        new_meta = translate_motion_hand_meta(
+            getattr(motion, "meta", None),
+            dz=-float(z_min),
+        )
+        return replace(motion, positions=pos, meta=new_meta)
 
     def run(
         self,
@@ -671,9 +677,18 @@ class IKPipelineBase:
     def _normalize_input_motion(self, motion: Motion) -> Motion:
         """Z-up, MOCAP BVH clip normalisation and floor reference, as ``run`` applies them."""
         motion = self._ensure_z_up(motion)
+        from dataclasses import replace
+
+        from hhtools.core.hand_meta import slice_motion_hand_meta
         from hhtools.retarget.newton_basic.rest_pose import normalize_mocap_bvh_clip
 
+        orig_n = motion.num_frames
         motion = normalize_mocap_bvh_clip(motion)
+        if motion.num_frames == orig_n - 1 and (motion.meta or {}).get("mocap_bind_frame_stripped"):
+            motion = replace(
+                motion,
+                meta=slice_motion_hand_meta(motion.meta, slice(1, None), expected_frames=orig_n),
+            )
         return self._floor_normalize_motion(motion)
 
     def _push_motion_ik_policy(self, motion: Motion):

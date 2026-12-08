@@ -128,7 +128,11 @@ def free_weight(active: NDArray[np.bool_], ramp: int) -> NDArray[np.float64]:
     if not act.any():
         return np.ones(T, dtype=np.float64)
     idx = np.flatnonzero(act)
-    d = np.abs(np.arange(T)[:, None] - idx[None, :]).min(axis=1)
+    ar = np.arange(T, dtype=np.int64)
+    pos = np.searchsorted(idx, ar)
+    d_right = np.where(pos < len(idx), idx[np.minimum(pos, len(idx) - 1)] - ar, T)
+    d_left = np.where(pos > 0, ar - idx[np.maximum(pos - 1, 0)], T)
+    d = np.minimum(d_left, d_right)
     return np.clip(d / max(int(ramp), 1), 0.0, 1.0)
 
 
@@ -232,19 +236,34 @@ def map_anchors_to_pads(
         act_sub = anchors.active[:, r_indices]  # (T, M)
         pts_sub = anchors.points[:, r_indices, :]  # (T, M, 3)
         nrm_sub = anchors.normals[:, r_indices, :]  # (T, M, 3)
-        w_sub = np.where(act_sub, np.maximum(w_src[:, r_indices], 1e-6), 0.0)  # (T, M)
-        u_sub = u_src[:, r_indices]  # (T, M)
+        w_raw = w_src[:, r_indices]  # (T, M)
+        u_raw = u_src[:, r_indices]  # (T, M)
+        if np.any(act_sub):
+            if not np.all(np.isfinite(pts_sub[act_sub])):
+                raise ValueError("active hand contact anchor points contain non-finite values")
+            if not np.all(np.isfinite(nrm_sub[act_sub])):
+                raise ValueError("active hand contact anchor normals contain non-finite values")
+            if not np.all(np.isfinite(w_raw[act_sub])):
+                raise ValueError("active hand contact anchor weights contain non-finite values")
+            if not np.all(np.isfinite(u_raw[act_sub])):
+                raise ValueError("active hand contact anchor u_frac contains non-finite values")
+        # Mask inactive entries BEFORE arithmetic so inactive NaNs cannot poison active sums.
+        pts_clean = np.where(act_sub[..., None], pts_sub, 0.0)
+        nrm_clean = np.where(act_sub[..., None], nrm_sub, 0.0)
+        w_clean = np.where(act_sub, w_raw, 0.0)
+        u_clean = np.where(act_sub, u_raw, 0.5)
+        w_sub = np.where(act_sub, np.maximum(w_clean, 1e-6), 0.0)  # (T, M)
         any_act = act_sub.any(axis=1)
         w_sum = np.maximum(w_sub.sum(axis=1), 1e-12)
         active[:, pidx] = any_act.astype(np.float64)
         rho[:, pidx] = np.where(any_act, w_sub.max(axis=1), 0.0)
-        c_avg = np.einsum("tm,tmk->tk", w_sub, pts_sub) / w_sum[:, None]
-        d_raw = np.einsum("tm,tmk->tk", w_sub, nrm_sub)
+        c_avg = np.einsum("tm,tmk->tk", w_sub, pts_clean) / w_sum[:, None]
+        d_raw = np.einsum("tm,tmk->tk", w_sub, nrm_clean)
         d_norm = np.linalg.norm(d_raw, axis=1, keepdims=True)
         d_unit = np.where(d_norm > 1e-9, d_raw / np.maximum(d_norm, 1e-9), 0.0)
         c[:, pidx, :] = np.where(any_act[:, None], c_avg, 0.0)
         d[:, pidx, :] = np.where(any_act[:, None], d_unit, 0.0)
-        u_avg = np.sum(w_sub * u_sub, axis=1) / w_sum
+        u_avg = np.sum(w_sub * u_clean, axis=1) / w_sum
         for t in np.flatnonzero(any_act):
             psi[t, pidx, :] = _interpolate_centerline(cl[pidx], float(u_avg[t]))
 
@@ -421,7 +440,7 @@ class ContactAnchoredRetargeter:
     ) -> None:
         self.hand = hand
         self.settings = settings or ContactSolverSettings()
-        self._compiled: dict[tuple[int, int, int, int], Any] = {}
+        self._compiled: dict[tuple[int, int, int, int, bool], Any] = {}
 
     def _get_solver(
         self,
@@ -429,8 +448,9 @@ class ContactAnchoredRetargeter:
         n_planes: int,
         n_bones: int,
         n_other_caps: int,
+        fixed_palm: bool = False,
     ) -> Any:
-        key = (n_parts, n_planes, n_bones, n_other_caps)
+        key = (n_parts, n_planes, n_bones, n_other_caps, bool(fixed_palm))
         if key in self._compiled:
             return self._compiled[key]
 
@@ -564,17 +584,24 @@ class ContactAnchoredRetargeter:
 
             # Warm start from x_prev + dq_init (or q_init on frame 0).
             x_init = jnp.concatenate([q_init[:3], aa_to_quat(q_init[3:6]), q_init[6:]])
-            x_warm = x_prev.at[:3].set(x_prev[:3] + dq_t)
-            x_warm = x_warm.at[7:].set(jnp.clip(x_prev[7:] + dq_j, q_lo, q_hi))
+            if fixed_palm:
+                x_warm = x_init.at[7:].set(jnp.clip(x_prev[7:] + dq_j, q_lo, q_hi))
+            else:
+                x_warm = x_prev.at[:3].set(x_prev[:3] + dq_t)
+                x_warm = x_warm.at[7:].set(jnp.clip(x_prev[7:] + dq_j, q_lo, q_hi))
             x0 = jnp.where(has_prev > 0.5, x_warm, x_init)
 
             # Frame feasible bounds (joint limits intersected with velocity caps).
             lo_q = jnp.where(has_prev > 0.5, jnp.maximum(q_lo, x_prev[7:] - vel_cap[6:]), q_lo)
             hi_q = jnp.where(has_prev > 0.5, jnp.minimum(q_hi, x_prev[7:] + vel_cap[6:]), q_hi)
             hi_q = jnp.maximum(hi_q, lo_q)
-            lo_t = jnp.where(has_prev > 0.5, x_prev[:3] - vel_cap[:3], jnp.full(3, -1e3))
-            hi_t = jnp.where(has_prev > 0.5, x_prev[:3] + vel_cap[:3], jnp.full(3, 1e3))
-            x0 = x0.at[:3].set(jnp.clip(x0[:3], lo_t, hi_t))
+            if fixed_palm:
+                lo_t = q_init[:3]
+                hi_t = q_init[:3]
+            else:
+                lo_t = jnp.where(has_prev > 0.5, x_prev[:3] - vel_cap[:3], jnp.full(3, -1e3))
+                hi_t = jnp.where(has_prev > 0.5, x_prev[:3] + vel_cap[:3], jnp.full(3, 1e3))
+                x0 = x0.at[:3].set(jnp.clip(x0[:3], lo_t, hi_t))
             x0 = x0.at[7:].set(jnp.clip(x0[7:], lo_q, hi_q))
 
             prior_wt = free_a * float(st.free_wt) + (1.0 - free_a) * float(st.contact_wt)
@@ -810,10 +837,16 @@ class ContactAnchoredRetargeter:
                     h_rows.append(h_hh)
 
                 # Variable bounds: trust step box intersected with frame feasible bounds.
-                lb_t = jnp.maximum(lo_t - x[:3], -step_cap[:3])
-                ub_t = jnp.minimum(hi_t - x[:3], step_cap[:3])
-                lb_r = -step_cap[3:6]
-                ub_r = step_cap[3:6]
+                if fixed_palm:
+                    lb_t = jnp.zeros(3, dtype=jnp.float64)
+                    ub_t = jnp.zeros(3, dtype=jnp.float64)
+                    lb_r = jnp.zeros(3, dtype=jnp.float64)
+                    ub_r = jnp.zeros(3, dtype=jnp.float64)
+                else:
+                    lb_t = jnp.maximum(lo_t - x[:3], -step_cap[:3])
+                    ub_t = jnp.minimum(hi_t - x[:3], step_cap[:3])
+                    lb_r = -step_cap[3:6]
+                    ub_r = step_cap[3:6]
                 lb_j = jnp.maximum(lo_q - x[7:], -step_cap[6:])
                 ub_j = jnp.minimum(hi_q - x[7:], step_cap[6:])
                 lb = jnp.concatenate([lb_t, lb_r, lb_j])
@@ -834,11 +867,20 @@ class ContactAnchoredRetargeter:
                     eps_abs=float(st.qp_tol),
                     ruiz=False,
                 ).x
-                v = jnp.clip(v, lb, ub)
-                xn = coupled.integrate(x, v, 1.0)
-                xn = xn.at[:3].set(jnp.clip(xn[:3], lo_t, hi_t))
+                v_ok = jnp.all(jnp.isfinite(v))
+                v_safe = jnp.where(
+                    v_ok,
+                    jnp.clip(jnp.where(jnp.isfinite(v), v, 0.0), lb, ub),
+                    jnp.zeros_like(v),
+                )
+                xn = coupled.integrate(x, v_safe, 1.0)
+                if fixed_palm:
+                    xn = xn.at[:7].set(x_init[:7])
+                else:
+                    xn = xn.at[:3].set(jnp.clip(xn[:3], lo_t, hi_t))
                 xn = xn.at[7:].set(jnp.clip(xn[7:], lo_q, hi_q))
-                return jnp.where(it_i < n_it, xn, x)
+                xn_ok = v_ok & jnp.all(jnp.isfinite(xn))
+                return jnp.where((it_i < n_it) & xn_ok, xn, x)
 
             x_fin = jax.lax.fori_loop(0, int(st.max_iters), iter_body, x0)
             P_fin = coupled.link_poses(x_fin)
@@ -889,6 +931,7 @@ class ContactAnchoredRetargeter:
         object_parts: ObjectConvexParts | None = None,
         q_init: NDArray[np.float64] | None = None,
         other_hand_capsules: dict[str, NDArray[np.float64]] | None = None,
+        fixed_palm: bool = False,
     ) -> ContactSolveResult:
         """Solve contact-anchored dexterous retargeting over ``human``'s trajectory."""
         t0 = time.perf_counter()
@@ -999,10 +1042,13 @@ class ContactAnchoredRetargeter:
             frames["oh_r"] = jnp.asarray(oh_r, dtype=jnp.float64)
 
         t_solve0 = time.perf_counter()
-        run_scan = self._get_solver(P_obj, H_obj, len(bone_pad_idx), n_other)
+        run_scan = self._get_solver(P_obj, H_obj, len(bone_pad_idx), n_other, fixed_palm=fixed_palm)
         q_raw_j, err_j, pen_j = run_scan(frames, jnp.asarray(bone_pad_idx, dtype=jnp.int32))
         q_raw = np.array(q_raw_j, dtype=np.float64, copy=True)
-        q_raw[:, 3:6] = unwrap_rotvec(q_raw[:, 3:6])
+        if fixed_palm:
+            q_raw[:, :6] = q0_np[:, :6]
+        else:
+            q_raw[:, 3:6] = unwrap_rotvec(q_raw[:, 3:6])
         err_mm = np.asarray(err_j, dtype=np.float64)
         pen_mm = np.asarray(pen_j, dtype=np.float64)
         t_solve1 = time.perf_counter()
@@ -1010,9 +1056,22 @@ class ContactAnchoredRetargeter:
         q_out = q_raw.copy()
         win = min(int(st.output_sg_window), T if T % 2 == 1 else T - 1)
         if win >= max(int(st.output_sg_order) + 2, 3):
-            q_out = savgol_filter(
-                q_out, window_length=win, polyorder=int(st.output_sg_order), axis=0, mode="interp"
-            )
+            if fixed_palm:
+                q_out[:, 6:] = savgol_filter(
+                    q_out[:, 6:],
+                    window_length=win,
+                    polyorder=int(st.output_sg_order),
+                    axis=0,
+                    mode="interp",
+                )
+            else:
+                q_out = savgol_filter(
+                    q_out,
+                    window_length=win,
+                    polyorder=int(st.output_sg_order),
+                    axis=0,
+                    mode="interp",
+                )
         q_out[:, 6:] = np.clip(q_out[:, 6:], self.hand.spec.joint_lower, self.hand.spec.joint_upper)
 
         palm_poses = np.broadcast_to(np.eye(4, dtype=np.float64), (T, 4, 4)).copy()
