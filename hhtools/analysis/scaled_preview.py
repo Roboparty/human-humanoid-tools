@@ -490,7 +490,8 @@ def _web_scaled_preview_payload(
         scale_override=overlay_ratio if has_solver_scale else None,
         z_min_override=z_min_override,
     )
-    pos_m = _snap_scaled_overlay_positions_to_foot_floor(pos_m, jn)
+    if not (has_solver_scale and motion_has_interaction_scene(motion)):
+        pos_m = _snap_scaled_overlay_positions_to_foot_floor(pos_m, jn)
     include_head_neck = False
 
     vis_idx = _visible_joint_indices(

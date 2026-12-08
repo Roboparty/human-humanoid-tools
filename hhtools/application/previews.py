@@ -116,6 +116,17 @@ def _align_scaled_preview_to_robot_playback(
     """Shift yellow overlay Z to the grounded robot sole at playback frame 0."""
     import numpy as np
 
+    ret_meta = getattr(retargeted, "meta", None)
+    if isinstance(ret_meta, dict) and (
+        ret_meta.get("scene_solver")
+        or ret_meta.get("terrain_grounded")
+        or ret_meta.get("objects_grounded")
+        or _extract_solver_scene_overrides(retargeted)[0] is not None
+    ):
+        # Solved interaction scenes share the solver's Z frame with terrain/props;
+        # shifting only the skeleton overlay would separate contacts vertically.
+        return scaled_preview
+
     from hhtools.io.scene_serialize import _scaled_overlay_foot_z
     from hhtools.robot.foot_geometry import quat_xyzw_to_rotmat, scene_min_mesh_z
 

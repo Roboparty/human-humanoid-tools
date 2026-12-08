@@ -737,3 +737,13 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
     complete_motion, _ = bench._load_clip(complete_cap / "motion_actor.bvh", max_frames=2)
     assert len(complete_motion.objects) == 1
     assert not complete_motion.meta.get("object_load_errors")
+
+    # Name-only `objects` declaration WITHOUT `object_files` must still resolve an
+    # existing capture-local prop CSV (matching pre-branch glob discovery).
+    (complete_cap / "capture_meta.json").write_text(
+        json.dumps({"objects": [{"object_name": "prop_Box_H_1"}]}),
+        encoding="utf-8",
+    )
+    local_motion, _ = bench._load_clip(complete_cap / "motion_actor.bvh", max_frames=2)
+    assert len(local_motion.objects) == 1
+    assert not local_motion.meta.get("object_load_errors")

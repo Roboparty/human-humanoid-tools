@@ -537,7 +537,13 @@ def test_compute_scaled_scene_matches_export_under_root_trajectory_scale(monkeyp
     assert float(skel_preview["positions"][0][0][0]) == pytest.approx(0.25, abs=1e-4)
     assert float(scene_raw_w["objects"][0]["positions"][0][0]) == pytest.approx(0.25, abs=1e-4)
 
-    # Dense (>=10 bones) skeleton preview must also align with solved smpl_scale=0.5.
+    # Dense (>=10 bones) skeleton preview + playback alignment must preserve BOTH X and Z
+    # of the solver frame even when ankles sit at Z=0.40 m and robot sole differs.
+    from hhtools.application.previews import (
+        _align_scaled_preview_to_robot_playback,
+        _anchor_scaled_preview_to_ik_root,
+    )
+
     dense_names = [
         "pelvis", "spine", "chest", "neck", "head",
         "left_shoulder", "left_elbow", "left_wrist",
@@ -545,11 +551,19 @@ def test_compute_scaled_scene_matches_export_under_root_trajectory_scale(monkeyp
     ]
     dense_parents = [-1, 0, 1, 2, 3, 2, 5, 6, 0, 8, 9, 0]
     dense_pos = np.zeros((4, len(dense_names), 3), dtype=np.float32)
-    dense_pos[:, 7, 0] = 0.50  # left_wrist at source X=0.50 m
+    dense_pos[:, 7, 0] = 0.50  # left_wrist at source (0.50, 0, 1.00)
     dense_pos[:, 7, 2] = 1.00
     dense_pos[:, 0, 2] = 0.90
+    dense_pos[:, 10, 2] = 0.40  # elevated ankles at source Z=0.40 m (0.20 m after 0.5x scale)
+    dense_pos[:, 11, 2] = 0.40
     dense_quat = np.zeros((4, len(dense_names), 4), dtype=np.float32)
     dense_quat[..., 3] = 1.0
+    dense_obj = SceneObject(
+        name="crate",
+        positions=np.tile(np.array([[0.50, 0.0, 1.00]], dtype=np.float32), (4, 1)),
+        quaternions=np.tile(np.array([[0.0, 0.0, 0.0, 1.0]], dtype=np.float32), (4, 1)),
+        extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+    )
     dense_motion = Motion(
         name="dense_scene",
         hierarchy=Hierarchy.from_parent_indices(dense_names, dense_parents),
@@ -557,7 +571,7 @@ def test_compute_scaled_scene_matches_export_under_root_trajectory_scale(monkeyp
         quaternions=dense_quat,
         framerate=30.0,
         up_axis="Z",
-        objects=[obj],
+        objects=[dense_obj],
     )
     dense_model = SimpleNamespace(
         preset=SimpleNamespace(
@@ -572,15 +586,57 @@ def test_compute_scaled_scene_matches_export_under_root_trajectory_scale(monkeyp
         joint_scales={n: 1.0 for n in dense_names},
         root_trajectory_scale=0.5,
     )
+    dense_ret = SimpleNamespace(
+        num_frames=4,
+        sample_rate=30.0,
+        joint_q=np.zeros((4, 8), dtype=np.float32),
+        root_trajectory=np.tile(
+            np.array([[0.0, 0.0, 0.9, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32), (4, 1)
+        ),
+        dof_trajectory=np.zeros((4, 1), dtype=np.float32),
+        dof_names=("j0",),
+        meta={
+            "scene_solver": "frax",
+            "objects_grounded": True,
+            "smpl_scale": 0.5,
+            "source_z_min": 0.0,
+            "object_feedback": {
+                "raw_object_poses": {
+                    "positions": (dense_obj.positions[:, None, :] * 0.5).astype(np.float32),
+                    "quaternions_xyzw": dense_obj.quaternions[:, None, :].astype(np.float32),
+                },
+            },
+        },
+    )
     monkeypatch.setattr(
         "hhtools.analysis.scaled_preview.resolve_web_scaler_config",
         lambda *args, **kwargs: dense_cfg,
     )
     dense_skel = _compute_scaled_preview(
-        dense_model, "rp1", dense_motion, "smpl", 1.7, retargeted=ret
+        dense_model, "rp1", dense_motion, "smpl", 1.7, retargeted=dense_ret
     )
+    dense_skel = _anchor_scaled_preview_to_ik_root(dense_skel, dense_ret, dense_motion)
+    dense_skel = _align_scaled_preview_to_robot_playback(
+        dense_model,
+        dense_ret,
+        dense_skel,
+        {"frame_indices": [0, 1, 2, 3], "frames": [{"mesh_z_lift": 0.0}]},
+    )
+    dense_scene = _compute_scaled_scene(
+        dense_model,
+        "rp1",
+        dense_motion,
+        "smpl",
+        1.7,
+        retargeted=dense_ret,
+        use_refined_object_poses=False,
+    )
+    assert dense_scene is not None
     wrist_idx = dense_skel["bone_names"].index("left_wrist")
     assert float(dense_skel["positions"][0][wrist_idx][0]) == pytest.approx(0.25, abs=1e-4)
+    assert float(dense_skel["positions"][0][wrist_idx][2]) == pytest.approx(0.50, abs=1e-4)
+    assert float(dense_scene["objects"][0]["positions"][0][0]) == pytest.approx(0.25, abs=1e-4)
+    assert float(dense_scene["objects"][0]["positions"][0][2]) == pytest.approx(0.50, abs=1e-4)
 
     # Solved PARC-MS terrain preview must match export height (no extra pre-solve 0.05*scale lift),
     # while pre-solve preview (retargeted=None) retains the viewer lift.

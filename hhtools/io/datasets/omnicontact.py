@@ -163,6 +163,16 @@ def _object_entries(
     declared_files = _as_str_list(meta.get("object_files"))
     has_declared = bool(declared_files)
     consumed_files: set[int] = set()
+    local_csvs: list[Path] = []
+    local_seen: set[Path] = set()
+    for pattern in ("prop_*.csv", "object_pose_*.csv", "object_poses_*.csv"):
+        for p in sorted(capture_dir.glob(pattern)):
+            if p.name.lower() == _ACTOR_CSV or not p.is_file():
+                continue
+            rp = p.resolve()
+            if rp not in local_seen:
+                local_seen.add(rp)
+                local_csvs.append(p)
 
     def _norm_obj_key(raw_name: str) -> str:
         s = Path(str(raw_name)).stem.strip().lower()
@@ -171,6 +181,13 @@ def _object_entries(
                 s = s[len(prefix) :]
                 break
         return s
+
+    def _name_matches_file(label: str, label_key: str, fname: str) -> bool:
+        return (
+            fname.lower() == label.lower()
+            or Path(fname).stem.lower() == label.lower()
+            or (bool(label_key) and _norm_obj_key(fname) == label_key)
+        )
 
     if isinstance(declared_objs, list):
         for obj in declared_objs:
@@ -199,12 +216,7 @@ def _object_entries(
                     for idx_f, rel_f in enumerate(declared_files):
                         if idx_f in consumed_files:
                             continue
-                        fname = Path(rel_f).name
-                        if (
-                            fname.lower() == label.lower()
-                            or Path(fname).stem.lower() == label.lower()
-                            or (label_key and _norm_obj_key(fname) == label_key)
-                        ):
+                        if _name_matches_file(label, label_key, Path(rel_f).name):
                             matched_idx = idx_f
                             break
                     if matched_idx is not None:
@@ -214,12 +226,29 @@ def _object_entries(
                             label,
                             declared=True,
                         )
-                    elif missing_declared is not None:
-                        if label not in seen_missing:
-                            seen_missing.add(label)
-                            missing_declared.append(
-                                f"{label}: declared object entry has no CSV file"
+                    else:
+                        csv_name = label if label.lower().endswith(".csv") else f"{label}.csv"
+                        direct = capture_dir / csv_name
+                        local_hit = (
+                            direct
+                            if direct.is_file()
+                            else next(
+                                (
+                                    p
+                                    for p in local_csvs
+                                    if _name_matches_file(label, label_key, p.name)
+                                ),
+                                None,
                             )
+                        )
+                        if local_hit is not None:
+                            _add(local_hit, label, declared=True)
+                        elif missing_declared is not None:
+                            if label not in seen_missing:
+                                seen_missing.add(label)
+                                missing_declared.append(
+                                    f"{label}: declared object entry has no CSV file"
+                                )
             elif isinstance(obj, str) and obj.strip():
                 has_declared = True
                 _add(capture_dir / Path(obj).name, "", declared=True)
@@ -230,11 +259,8 @@ def _object_entries(
 
     if entries or has_declared:
         return entries
-    for pattern in ("prop_*.csv", "object_pose_*.csv", "object_poses_*.csv"):
-        for p in sorted(capture_dir.glob(pattern)):
-            if p.name.lower() == _ACTOR_CSV:
-                continue
-            _add(p, "")
+    for p in local_csvs:
+        _add(p, "")
     return entries
 
 
