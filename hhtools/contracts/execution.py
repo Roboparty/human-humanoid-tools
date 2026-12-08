@@ -35,7 +35,7 @@ def normalize_frax_profile(
     return norm  # type: ignore[return-value]
 
 
-def parse_strict_bool(value: Any, *, name: str, default: bool = False) -> bool:
+def parse_strict_bool(value: Any, *, name: str) -> bool:
     """Parse a strict JSON boolean (rejects strings like 'false', ints, and explicit None)."""
     if value is None:
         raise ValueError(f"{name} must be a boolean, got null")

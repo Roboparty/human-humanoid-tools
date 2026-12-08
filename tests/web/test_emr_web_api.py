@@ -1147,29 +1147,52 @@ def test_calibration_builders_preserve_incoming_model_pose(tmp_path: Path) -> No
     from hhtools.retarget.calibration.reference import load_reference_pose
     from hhtools.retarget.newton_basic.rest_pose import rest_pose_from_reference
     from hhtools.robot.foot_geometry import snapshot_configuration
-    from tests.retarget.frax_toy_robot import write_toy_robot
+    from tests.retarget.frax_toy_robot import toy_humanoid_urdf, write_toy_robot
 
-    model = write_toy_robot(tmp_path / "toy_cal_pose")
-    dof_names = list(model.dof_names())
-    assert dof_names
-    first_joint = dof_names[0]
-    incoming = dict(model.zero_configuration())
-    incoming[first_joint] = 0.7
-    model.apply_configuration(incoming)
-    assert snapshot_configuration(model)[first_joint] == pytest.approx(0.7)
-
-    cal = RobotRetargetCalibration(
-        robot=model.preset.name,
-        reference="smplx",
-        calibrated_joint_q=model.zero_configuration(),
-    )
-    derive_calibration_params(cal, model)
-    assert snapshot_configuration(model)[first_joint] == pytest.approx(0.7)
-
+    base_xml = toy_humanoid_urdf()
     ref = load_reference_pose("smplx")
     rest_pose = rest_pose_from_reference(ref)
-    build_scaler_config_soma_style(cal, model, rest_pose)
-    assert snapshot_configuration(model)[first_joint] == pytest.approx(0.7)
+
+    variants: list[tuple[str, str]] = [("fixed", base_xml)]
+    for root_kind in ("floating", "planar"):
+        patched = base_xml.replace(
+            '<link name="pelvis">',
+            '<link name="world"/>'
+            f'<joint name="root_base_joint" type="{root_kind}">'
+            '<parent link="world"/><child link="pelvis"/><axis xyz="0 0 1"/></joint>'
+            '<link name="pelvis">',
+            1,
+        )
+        variants.append((root_kind, patched))
+
+    for tag, urdf_xml in variants:
+        model = write_toy_robot(tmp_path / f"toy_cal_pose_{tag}", urdf=urdf_xml)
+        dof_names = list(model.dof_names())
+        assert dof_names
+        first_joint = dof_names[0]
+        incoming = dict(model.zero_configuration())
+        incoming[first_joint] = 0.7
+        model.apply_configuration(incoming)
+
+        joint_slot = model.urdf.actuated_dof_indices[
+            model.urdf.actuated_joint_names.index(first_joint)
+        ][0]
+        expected_cfg = np.asarray(model.urdf.cfg, dtype=np.float64).copy()
+        assert expected_cfg[joint_slot] == pytest.approx(0.7)
+        assert snapshot_configuration(model)[first_joint] == pytest.approx(0.7)
+
+        cal = RobotRetargetCalibration(
+            robot=model.preset.name,
+            reference="smplx",
+            calibrated_joint_q=model.zero_configuration(),
+        )
+        derive_calibration_params(cal, model)
+        assert np.allclose(model.urdf.cfg, expected_cfg)
+        assert float(model.urdf.cfg[joint_slot]) == pytest.approx(0.7)
+
+        build_scaler_config_soma_style(cal, model, rest_pose)
+        assert np.allclose(model.urdf.cfg, expected_cfg)
+        assert float(model.urdf.cfg[joint_slot]) == pytest.approx(0.7)
 
 
 def test_r2r_flat_whitespace_frax_profile_normalizes_to_none(monkeypatch, tmp_path: Path) -> None:

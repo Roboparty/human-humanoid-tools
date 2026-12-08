@@ -47,6 +47,16 @@ def test_preset_scene_config_and_convex_parts_override() -> None:
     assert cfg_sdf.profile == "emr"
     assert cfg_sdf.object_convex_parts is False
 
+    # JSON override omitting "profile" inherits resolved_profile from the robot preset.
+    cfg_json_emr = bench._preset_scene_config("{}", resolved_profile="emr")
+    assert cfg_json_emr.profile == "emr"
+    assert cfg_json_emr.object_feedback is True
+    assert cfg_json_emr.object_convex_parts is True
+
+    cfg_json_override = bench._preset_scene_config('{"profile": "legacy"}', resolved_profile="emr")
+    assert cfg_json_override.profile == "legacy"
+    assert cfg_json_override.object_feedback is False
+
     with pytest.raises(ValueError, match="--object-convex-parts"):
         bench._preset_scene_config("emr", object_convex_parts="bogus")
 
@@ -376,3 +386,40 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
     assert bench._has_matching_object_mesh(bad_obj) is True
     assert bench._is_object_track_csv(bad_obj) is False
     assert bench._csv_has_scene_sidecars(bad_walk) is False
+
+    # 9. Metadata comments or canonical headers must still validate all data rows and
+    #    require >=1 valid row; csv.Error (oversized field) must return False cleanly.
+    import csv as _csv
+
+    valid_row = "0.000,0,0,0.5,0,0,0,1,0.2,0.3,0.4\n"
+    canon_hdr = "time,pos_x,pos_y,pos_z,quat_x,quat_y,quat_z,quat_w,ext_x,ext_y,ext_z\n"
+    for label, content in (
+        ("meta_then_bad", "# object: box\n" + valid_row + "0.033,0,0\n"),
+        ("header_then_bad", canon_hdr + valid_row + "0.033,0,0\n"),
+        ("header_only", canon_hdr),
+        ("meta_only", "# object: box\n"),
+        ("parser_error", valid_row + ("x" * (_csv.field_size_limit() + 1)) + "\n"),
+    ):
+        case_dir = tmp_path / f"bad_{label}"
+        case_dir.mkdir()
+        w = case_dir / "walk.csv"
+        w.write_text(robot_csv_txt, encoding="utf-8")
+        s = case_dir / "object_0_box.csv"
+        s.write_text(content, encoding="utf-8")
+        assert bench._is_object_track_csv(s) is False, label
+        assert bench._csv_has_scene_sidecars(w) is False, label
+
+    # 10. Uppercase .OBJ extension is matched via case-folded sibling enumeration
+    #     (never relying on case-sensitive Path.glob("*.obj")).
+    upper_dir = tmp_path / "upper_obj"
+    upper_dir.mkdir()
+    upper_csv = upper_dir / "object_0_box.csv"
+    upper_csv.write_text(valid_row, encoding="utf-8")
+    (upper_dir / "BOX.OBJ").write_text("v 0 0 0\n", encoding="utf-8")
+    monkeypatch.setattr(
+        Path,
+        "glob",
+        lambda self, pat: (_ for _ in ()).throw(AssertionError(f"unexpected glob({pat!r})")),
+    )
+    assert bench._has_matching_object_mesh(upper_csv) is True
+    assert bench._csv_has_scene_sidecars(upper_dir / "walk.csv") is True

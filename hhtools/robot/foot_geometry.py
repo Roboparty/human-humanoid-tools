@@ -345,8 +345,24 @@ def snapshot_configuration(model: URDFRobotModel) -> dict[str, float]:
     urdf = getattr(model, "urdf", None)
     names = getattr(urdf, "actuated_joint_names", None)
     cfg = getattr(urdf, "cfg", None)
-    if names is not None and cfg is not None and len(names) == len(cfg):
-        return {str(n): float(v) for n, v in zip(names, cfg, strict=True)}
+    if names is not None and cfg is not None:
+        dof_indices = getattr(urdf, "actuated_dof_indices", None)
+        if dof_indices is not None and len(dof_indices) == len(names):
+            out: dict[str, float] = {}
+            cfg_len = len(cfg)
+            for name, idx_list in zip(names, dof_indices, strict=True):
+                if isinstance(idx_list, (int, np.integer)):
+                    i = int(idx_list)
+                elif isinstance(idx_list, (list, tuple, np.ndarray)) and len(idx_list) == 1:
+                    i = int(idx_list[0])
+                else:
+                    continue
+                if 0 <= i < cfg_len:
+                    out[str(name)] = float(cfg[i])
+            if out:
+                return out
+        if len(names) == len(cfg):
+            return {str(n): float(v) for n, v in zip(names, cfg, strict=True)}
     return model.zero_configuration()
 
 

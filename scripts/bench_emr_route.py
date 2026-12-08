@@ -75,6 +75,7 @@ def _preset_frax_overrides(label: str) -> dict[str, Any]:
 def _preset_scene_config(
     label: str,
     *,
+    resolved_profile: str | None = None,
     scene_overrides: dict[str, Any] | None = None,
     object_convex_parts: str = "auto",
 ):
@@ -90,7 +91,10 @@ def _preset_scene_config(
         prof = "legacy"
     else:
         parsed = _preset_frax_overrides(label)
-        prof = str(parsed.get("profile", "legacy")).strip().lower()
+        raw_prof = parsed.get("profile")
+        if raw_prof is None and resolved_profile is not None:
+            raw_prof = resolved_profile
+        prof = str(raw_prof or "legacy").strip().lower()
         if prof not in ("legacy", "emr"):
             prof = "legacy"
     overrides: dict[str, Any] = dict(scene_overrides or {})
@@ -420,6 +424,7 @@ def _run_one(
 
         scene_cfg = _preset_scene_config(
             profile_label,
+            resolved_profile=getattr(frax_cfg, "profile", None),
             scene_overrides=scene_overrides,
             object_convex_parts=object_convex_parts,
         )
@@ -516,15 +521,22 @@ def _has_matching_object_mesh(csv_path: Path) -> bool:
     m = re.match(r"^(?:track_)?object_\d+_(.+)$", stem, re.IGNORECASE)
     display = m.group(1) if m else stem
     expected_names = {
-        f"{display}.obj".lower(),
-        f"{display}_cleaned_simplified.obj".lower(),
-        f"{stem}.obj".lower(),
-        f"{stem}_cleaned_simplified.obj".lower(),
+        f"{display}.obj".casefold(),
+        f"{display}_cleaned_simplified.obj".casefold(),
+        f"{stem}.obj".casefold(),
+        f"{stem}_cleaned_simplified.obj".casefold(),
     }
-    for p in folder.glob("*.obj"):
-        if not p.is_file() or "_terrain" in p.name.lower():
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return False
+    for p in entries:
+        if not p.is_file():
             continue
-        if p.name.lower() in expected_names:
+        name_cf = p.name.casefold()
+        if "_terrain" in name_cf:
+            continue
+        if name_cf in expected_names:
             return True
     return False
 
@@ -538,7 +550,8 @@ def _is_object_track_csv(path: Path) -> bool:
 
     indexed_sidecar = bool(re.match(r"^(?:track_)?object_\d+_", path.stem, re.IGNORECASE))
     known_object_sidecar = indexed_sidecar or _has_matching_object_mesh(path)
-    header_verdict: bool | None = None
+    seen_header = False
+    valid = True
     width: int | None = None
     ext0: list[float] | None = None
     row_count = 0
@@ -552,13 +565,12 @@ def _is_object_track_csv(path: Path) -> bool:
                     body = first.lstrip("#").strip()
                     key = body.split(":", 1)[0].split("=", 1)[0].strip().lower()
                     if key in ("object", "object_poses_source", "mesh_filename"):
-                        header_verdict = True
-                        break
+                        known_object_sidecar = True
                     continue
                 cols = [c.strip().lower() for c in raw]
-                if row_count == 0:
+                if row_count == 0 and not seen_header:
                     if any(c.startswith(("root_", "dof_")) for c in cols):
-                        header_verdict = False
+                        valid = False
                         break
                     if _looks_like_object_header(cols) or cols[:4] == [
                         "t",
@@ -566,18 +578,23 @@ def _is_object_track_csv(path: Path) -> bool:
                         "pos_y",
                         "pos_z",
                     ]:
-                        header_verdict = True
-                        break
+                        if len(cols) not in (8, 11):
+                            valid = False
+                            break
+                        known_object_sidecar = True
+                        seen_header = True
+                        width = len(cols)
+                        continue
                 if len(cols) not in (8, 11) or (width is not None and len(cols) != width):
-                    header_verdict = False
+                    valid = False
                     break
                 try:
                     vals = [float(c) for c in cols]
                 except ValueError:
-                    header_verdict = False
+                    valid = False
                     break
                 if not all(math.isfinite(v) for v in vals):
-                    header_verdict = False
+                    valid = False
                     break
                 width = len(vals)
                 row_count += 1
@@ -586,24 +603,22 @@ def _is_object_track_csv(path: Path) -> bool:
                     continue
                 qnorm = math.sqrt(sum(v * v for v in vals[4:8]))
                 if not (0.9 <= qnorm <= 1.1):
-                    header_verdict = False
+                    valid = False
                     break
                 if width == 11:
                     ext = vals[8:11]
                     if not all(e > 0.0 for e in ext):
-                        header_verdict = False
+                        valid = False
                         break
                     if ext0 is None:
                         ext0 = ext
                     elif any(abs(ext[j] - ext0[j]) > 1e-5 for j in range(3)):
-                        header_verdict = False
+                        valid = False
                         break
-    except OSError:
+    except (OSError, csv.Error):
         return False
 
-    if header_verdict is not None:
-        return header_verdict
-    return row_count > 0
+    return valid and row_count > 0
 
 
 def _csv_has_scene_sidecars(csv_path: Path) -> bool:
@@ -644,18 +659,22 @@ def _csv_has_scene_sidecars(csv_path: Path) -> bool:
         p.is_file() and p.suffix.lower() in (".csv", ".obj", ".glb")
         for p in sidecar_dir.iterdir()
     )
+    try:
+        siblings = [p for p in parent.iterdir() if p.is_file() and p.resolve() != csv_resolved]
+    except OSError:
+        siblings = []
     object_csv_candidates = [
         p
-        for pat in ("object_*.csv", "track_object_*.csv")
-        for p in parent.glob(pat)
-        if p.is_file() and p.resolve() != csv_resolved
+        for p in siblings
+        if p.suffix.casefold() == ".csv"
+        and p.name.casefold().startswith(("object_", "track_object_"))
     ]
-    has_sibling_sidecar = (
-        (parent / f"{stem}_terrain.obj").is_file()
-        or any(p.is_file() for p in parent.glob("*_terrain.obj"))
-        or (parent / f"{stem}_cleaned_simplified.obj").is_file()
-        or any(_is_object_track_csv(p) for p in object_csv_candidates)
-    )
+    stem_cf = stem.casefold()
+    has_sibling_sidecar = any(
+        p.name.casefold().endswith("_terrain.obj")
+        or p.name.casefold() == f"{stem_cf}_cleaned_simplified.obj"
+        for p in siblings
+    ) or any(_is_object_track_csv(p) for p in object_csv_candidates)
     return has_cli_sidecar or has_sibling_sidecar
 
 
