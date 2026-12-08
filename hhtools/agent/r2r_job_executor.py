@@ -105,6 +105,7 @@ class RunR2R(Protocol):
         backend: str,
         ik_iterations: int,
         progress_callback: Callable[[int, int], None],
+        frax_profile: str | None = None,
     ) -> Any: ...
 
 
@@ -301,6 +302,9 @@ class R2RJobExecutor:
             self._bindings.validate_spec(spec)
             context.raise_if_cancelled()
             stage = "solve"
+            r2r_extra: dict[str, Any] = {}
+            if parameters.frax_profile is not None:
+                r2r_extra["frax_profile"] = parameters.frax_profile
             retargeted = self._bindings.run_r2r(
                 source_model,
                 target_model,
@@ -309,6 +313,7 @@ class R2RJobExecutor:
                 backend=spec.backend,
                 ik_iterations=parameters.ik_iterations,
                 progress_callback=_ProgressBridge(context, start=0.2, span=0.77),
+                **r2r_extra,
             )
             context.raise_if_cancelled()
             num_frames = int(retargeted.num_frames)
@@ -343,6 +348,9 @@ class R2RJobExecutor:
                 retargeted,
             )
             context.raise_if_cancelled()
+            emr_meta: dict[str, Any] = {}
+            if parameters.frax_profile is not None:
+                emr_meta["frax_profile"] = parameters.frax_profile
             context.publish_json(
                 kind="preview",
                 document=dict(preview.document),
@@ -359,6 +367,7 @@ class R2RJobExecutor:
                     "backend": spec.backend,
                     "num_frames": num_frames,
                     "sample_rate_hz": sample_rate,
+                    **emr_meta,
                 },
             )
 
@@ -420,6 +429,7 @@ class R2RJobExecutor:
                         "backend": spec.backend,
                         "num_frames": num_frames,
                         "sample_rate_hz": sample_rate,
+                        **emr_meta,
                     },
                 )
             context.raise_if_cancelled()
@@ -437,6 +447,7 @@ class R2RJobExecutor:
                     "source_fps": sample_rate,
                     "output_format": parameters.output_format,
                     "has_scene": False,
+                    **emr_meta,
                 },
                 evaluation_summary=evaluation_summary,
                 evaluation_metrics=metrics,

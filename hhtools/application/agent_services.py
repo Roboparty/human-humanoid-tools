@@ -548,6 +548,7 @@ def assemble_agent_services(
         progress_job: Any,
         *,
         foot_clamp_anti_penetration: bool,
+        frax_profile: str | None = None,
     ) -> Any:
         return _retarget_single(
             model,
@@ -562,6 +563,7 @@ def assemble_agent_services(
             state=None,
             foot_clamp_anti_penetration=foot_clamp_anti_penetration,
             preset=model.preset,
+            frax_profile=frax_profile,
         )
 
     def _agent_build_preview(
@@ -571,6 +573,8 @@ def assemble_agent_services(
         reference: str,
         human_height: float,
         retargeted: Any,
+        *,
+        use_refined_object_poses: bool = False,
     ) -> H2RPreview:
         from hhtools.analysis.result_diagnostics import build_result_diagnostics
         from hhtools.io.scene_serialize import (
@@ -618,6 +622,8 @@ def assemble_agent_services(
             reference,
             human_height,
             max_frames=agent_preview_max_frames,
+            retargeted=retargeted,
+            use_refined_object_poses=use_refined_object_poses,
         )
         return H2RPreview(
             document={
@@ -641,6 +647,7 @@ def assemble_agent_services(
         backend: str,
         source_path: Path,
         yellow_foot_z: float | None,
+        use_refined_object_poses: bool = False,
     ) -> Path:
         return Path(
             _write_export(
@@ -655,6 +662,7 @@ def assemble_agent_services(
                 csv_header=True,
                 source_path=source_path,
                 yellow_foot_z=yellow_foot_z,
+                use_refined_object_poses=use_refined_object_poses,
             )
         )
 
@@ -750,6 +758,7 @@ def assemble_agent_services(
         backend: str,
         ik_iterations: int,
         progress_callback: Callable[[int, int], None],
+        frax_profile: str | None = None,
     ) -> Any:
         from hhtools.retarget import robot_to_robot as r2r
 
@@ -761,6 +770,7 @@ def assemble_agent_services(
             backend=backend,
             ik_iterations=ik_iterations,
             progress_callback=progress_callback,
+            frax_profile=frax_profile,
         )
 
     def _agent_build_r2r_preview(

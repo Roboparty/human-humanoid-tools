@@ -59,8 +59,10 @@ _PARAMETERS = frozenset(
         "ik_iterations",
         "source_fps",
         "retarget_fps",
+        "frax_profile",
     }
 )
+_FRAX_PROFILES = frozenset({"legacy", "emr"})
 _DEFAULT_MAX_IK_ITERATIONS = 200
 _DEFAULT_MAX_RETARGET_FPS = 1_000.0
 _DEFAULT_MAX_RETARGET_FRAMES = 100_000
@@ -261,6 +263,30 @@ def _normalize_parameters(
             details={"parameter": "source_fps"},
         )
     retarget_fps = _positive_float(parameters, "retarget_fps", maximum=maximum_fps)
+    frax_profile: str | None = None
+    if "frax_profile" in parameters and parameters["frax_profile"] is not None:
+        raw_profile = parameters["frax_profile"]
+        if not isinstance(raw_profile, str):
+            _fail(
+                "INVALID_PARAMETER",
+                "frax_profile must be either legacy or emr.",
+                details={"parameter": "frax_profile"},
+            )
+        norm_profile = raw_profile.strip().lower()
+        if norm_profile not in _FRAX_PROFILES:
+            _fail(
+                "INVALID_PARAMETER",
+                "frax_profile must be either legacy or emr.",
+                details={"parameter": "frax_profile"},
+            )
+        if backend_id != "frax":
+            _fail(
+                "INVALID_PARAMETER",
+                "frax_profile is only supported by the FRAX backend.",
+                details={"parameter": "frax_profile", "backend": backend_id},
+            )
+        frax_profile = norm_profile
+
     normalized = {
         "run_mode": run_mode,
         "limit_frames": limit_frames,
@@ -271,6 +297,8 @@ def _normalize_parameters(
     }
     if ik_iterations is None:
         del normalized["ik_iterations"]
+    if frax_profile is not None:
+        normalized["frax_profile"] = frax_profile
     return normalized
 
 

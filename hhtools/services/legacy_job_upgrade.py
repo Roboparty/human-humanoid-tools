@@ -85,6 +85,8 @@ _REQUEST_FIELDS = frozenset(
         "limit_frames",
         "retarget_fps",
         "foot_clamp_anti_penetration",
+        "frax_profile",
+        "use_refined_object_poses",
     }
 )
 _SOURCE_ENTRY_FIELDS = frozenset(
@@ -737,6 +739,33 @@ def _parameters(request: Mapping[str, Any], backend: str) -> dict[str, Any]:
             field="foot_clamp_anti_penetration",
         )
     parameters["foot_clamp_anti_penetration"] = foot_clamp
+    if "frax_profile" in request and request["frax_profile"] is not None:
+        raw_profile = request["frax_profile"]
+        if not isinstance(raw_profile, str):
+            raise _invalid("frax_profile must be a string.", field="frax_profile")
+        norm_profile = raw_profile.strip().lower()
+        if norm_profile not in {"legacy", "emr"}:
+            raise _invalid("frax_profile must be either legacy or emr.", field="frax_profile")
+        if backend != "frax":
+            raise _invalid(
+                "frax_profile is only supported by the FRAX backend.",
+                field="frax_profile",
+            )
+        parameters["frax_profile"] = norm_profile
+    if "use_refined_object_poses" in request:
+        use_refined = request["use_refined_object_poses"]
+        if not isinstance(use_refined, bool):
+            raise _invalid(
+                "use_refined_object_poses must be a boolean.",
+                field="use_refined_object_poses",
+            )
+        if use_refined and backend != "frax":
+            raise _invalid(
+                "use_refined_object_poses is only supported by the FRAX backend.",
+                field="use_refined_object_poses",
+            )
+        if use_refined:
+            parameters["use_refined_object_poses"] = True
     return parameters
 
 

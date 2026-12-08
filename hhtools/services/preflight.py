@@ -69,8 +69,11 @@ _PARAMETERS = frozenset(
         "human_height",
         "retarget_fps",
         "foot_clamp_anti_penetration",
+        "frax_profile",
+        "use_refined_object_poses",
     }
 )
+_FRAX_PROFILES = frozenset({"legacy", "emr"})
 _ACTUATED_JOINT_TYPES = frozenset({"revolute", "continuous", "prismatic"})
 _DEFAULT_MAX_IK_ITERATIONS = 200
 _DEFAULT_MAX_RETARGET_FPS = 1_000.0
@@ -518,6 +521,44 @@ def _normalize_parameters(
             details={"parameter": "foot_clamp_anti_penetration"},
         )
 
+    frax_profile: str | None = None
+    if "frax_profile" in raw and raw["frax_profile"] is not None:
+        raw_profile = raw["frax_profile"]
+        if not isinstance(raw_profile, str):
+            _fail(
+                "INVALID_PARAMETER",
+                "frax_profile must be either legacy or emr.",
+                details={"parameter": "frax_profile"},
+            )
+        norm_profile = raw_profile.strip().lower()
+        if norm_profile not in _FRAX_PROFILES:
+            _fail(
+                "INVALID_PARAMETER",
+                "frax_profile must be either legacy or emr.",
+                details={"parameter": "frax_profile"},
+            )
+        if backend.backend_id != "frax":
+            _fail(
+                "INVALID_PARAMETER",
+                "frax_profile is only supported by the FRAX backend.",
+                details={"parameter": "frax_profile", "backend": backend.backend_id},
+            )
+        frax_profile = norm_profile
+
+    use_refined_object_poses = raw.get("use_refined_object_poses", False)
+    if not isinstance(use_refined_object_poses, bool):
+        _fail(
+            "INVALID_PARAMETER",
+            "use_refined_object_poses must be a boolean.",
+            details={"parameter": "use_refined_object_poses"},
+        )
+    if use_refined_object_poses and backend.backend_id != "frax":
+        _fail(
+            "INVALID_PARAMETER",
+            "use_refined_object_poses is only supported by the FRAX backend.",
+            details={"parameter": "use_refined_object_poses", "backend": backend.backend_id},
+        )
+
     normalized: dict[str, Any] = {
         "run_mode": run_mode,
         "limit_frames": limit_frames,
@@ -529,6 +570,10 @@ def _normalize_parameters(
     }
     if ik_iterations is not None:
         normalized["ik_iterations"] = ik_iterations
+    if frax_profile is not None:
+        normalized["frax_profile"] = frax_profile
+    if use_refined_object_poses:
+        normalized["use_refined_object_poses"] = True
     return normalized
 
 
