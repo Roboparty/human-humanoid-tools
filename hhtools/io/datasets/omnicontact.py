@@ -148,10 +148,10 @@ def _object_entries(
         name: str,
         *,
         declared: bool = False,
-        report_escape: bool = False,
+        report_invalid: bool = False,
     ) -> None:
         if not path.is_file():
-            if declared and missing_declared is not None:
+            if (declared or report_invalid) and missing_declared is not None:
                 label = path.name
                 if label not in seen_missing:
                     seen_missing.add(label)
@@ -159,7 +159,7 @@ def _object_entries(
             return
         key = path.resolve()
         if key.parent != resolved_dir:
-            if (declared or report_escape) and missing_declared is not None:
+            if (declared or report_invalid) and missing_declared is not None:
                 label = path.name
                 if label not in seen_missing:
                     seen_missing.add(label)
@@ -181,16 +181,23 @@ def _object_entries(
     consumed_files: set[int] = set()
     local_csvs: list[Path] = []
     local_names: set[str] = set()
-    escaped_local_csvs: list[Path] = []
+    invalid_local_csvs: list[Path] = []
     for pattern in ("prop_*.csv", "object_pose_*.csv", "object_poses_*.csv"):
         for p in sorted(capture_dir.glob(pattern)):
-            if p.name.lower() == _ACTOR_CSV or not p.is_file():
+            if p.name.lower() == _ACTOR_CSV:
+                continue
+            if p.is_symlink() and not p.is_file():
+                if p.name not in local_names:
+                    local_names.add(p.name)
+                    invalid_local_csvs.append(p)
+                continue
+            if not p.is_file():
                 continue
             rp = p.resolve()
             if rp.parent != resolved_dir:
                 if p.name not in local_names:
                     local_names.add(p.name)
-                    escaped_local_csvs.append(p)
+                    invalid_local_csvs.append(p)
                 continue
             if p.name not in local_names:
                 local_names.add(p.name)
@@ -283,15 +290,7 @@ def _object_entries(
                 has_declared = True
                 raw_s = obj.strip()
                 if raw_s.lower().endswith(".csv"):
-                    base_name = Path(raw_s).name
-                    for idx_f, rel_f in enumerate(declared_files):
-                        if (
-                            idx_f not in consumed_files
-                            and Path(rel_f).name.lower() == base_name.lower()
-                        ):
-                            consumed_files.add(idx_f)
-                            break
-                    _add(capture_dir / base_name, "", declared=True)
+                    _add(capture_dir / Path(raw_s).name, "", declared=True)
                 else:
                     _resolve_named_entry(raw_s)
     for idx_f, rel in enumerate(declared_files):
@@ -303,8 +302,8 @@ def _object_entries(
         return entries
     for p in local_csvs:
         _add(p, "")
-    for p in escaped_local_csvs:
-        _add(p, "", report_escape=True)
+    for p in invalid_local_csvs:
+        _add(p, "", report_invalid=True)
     return entries
 
 

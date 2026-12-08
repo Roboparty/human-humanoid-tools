@@ -829,3 +829,33 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
     entries_glob_esc = _object_entries(sym_dir, {}, missing_declared=missing_glob_esc)
     assert entries_glob_esc == []
     assert any("prop_Box.001.csv" in msg for msg in missing_glob_esc)
+
+    # Pure glob discovery must also record dangling prop symlinks as errors.
+    dang_dir = tmp_path / "dangling_cap"
+    dang_dir.mkdir()
+    (dang_dir / "prop_missing.csv").symlink_to(dang_dir / "does_not_exist.csv")
+    missing_dang: list[str] = []
+    entries_dang = _object_entries(dang_dir, {}, missing_declared=missing_dang)
+    assert entries_dang == []
+    assert any("prop_missing.csv" in msg for msg in missing_dang)
+
+    # Explicit CSV strings in `objects` + `object_files` must deduplicate by resolved path,
+    # never dropping a distinct case-sensitive sibling.
+    from unittest.mock import patch
+
+    cs_cap = Path("/case_sensitive_cap")
+    upper_p = cs_cap / "prop_BOX.csv"
+    lower_p = cs_cap / "prop_box.csv"
+    missing_cs: list[str] = []
+    with (
+        patch.object(Path, "is_file", lambda p: p in (upper_p, lower_p)),
+        patch.object(Path, "resolve", lambda p: p),
+        patch.object(Path, "glob", lambda p, pat: iter(())),
+    ):
+        entries_cs = _object_entries(
+            cs_cap,
+            {"objects": ["prop_BOX.csv"], "object_files": ["prop_box.csv", "prop_BOX.csv"]},
+            missing_declared=missing_cs,
+        )
+    assert [p.name for p, _ in entries_cs] == ["prop_BOX.csv", "prop_box.csv"]
+    assert missing_cs == []
