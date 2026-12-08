@@ -101,6 +101,7 @@ export function ResultExportControls({
           >
             <option value="csv">CSV</option>
             <option value="pkl">PKL</option>
+            <option value="npz">NPZ</option>
           </select>
         </Field>
       </div>

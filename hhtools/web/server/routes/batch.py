@@ -22,7 +22,11 @@ from hhtools.application.export import (
 )
 from hhtools.application.motions import _load_batch_motion
 from hhtools.application.progress import _BATCH_ZIP_PROGRESS, _set_batch_job_progress
-from hhtools.application.retarget import _normalize_frax_profile, _request_human_height
+from hhtools.application.retarget import (
+    _normalize_frax_profile,
+    _normalize_hand_retarget_mode,
+    _request_human_height,
+)
 from hhtools.application.state import Job, _snapshot_job_request
 from hhtools.services.routing import default_ik_backend, motion_has_scene
 from hhtools.web.server.batch_runtime import (
@@ -116,6 +120,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
             limit_frames = body.get("limit_frames")
             foot_clamp_anti_penetration = bool(body.get("foot_clamp_anti_penetration", False))
             frax_profile = _normalize_frax_profile(body.get("frax_profile"))
+            hand_retarget_mode = _normalize_hand_retarget_mode(body.get("hand_retarget_mode"))
             if "use_refined_object_poses" in body:
                 from hhtools.contracts.execution import parse_strict_bool
 
@@ -132,6 +137,11 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                 if use_refined_object_poses:
                     raise ValueError(
                         f"use_refined_object_poses requires backend='frax', got {backend!r}"
+                    )
+                if hand_retarget_mode is not None:
+                    raise ValueError(
+                        f"hand_retarget_mode={hand_retarget_mode!r} requires backend='frax', "
+                        f"got {backend!r}"
                     )
             requested_batch = max(1, min(256, int(body.get("batch_size", 16))))
             batch_size = requested_batch
@@ -183,6 +193,8 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                 effective_request["frax_profile"] = frax_profile
             if use_refined_object_poses:
                 effective_request["use_refined_object_poses"] = True
+            if hand_retarget_mode is not None:
+                effective_request["hand_retarget_mode"] = hand_retarget_mode
             if source_root is None:
                 effective_request["entries"] = entries
             else:
@@ -252,6 +264,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     solver_log=solver_log,
                     frax_profile=frax_profile,
                     use_refined_object_poses=use_refined_object_poses,
+                    hand_retarget_mode=hand_retarget_mode,
                 )
             else:
                 from collections import defaultdict
@@ -465,6 +478,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     solver_log=solver_log,
                     frax_profile=frax_profile,
                     use_refined_object_poses=use_refined_object_poses,
+                    hand_retarget_mode=hand_retarget_mode,
                 )
 
             if failure_log is not None:
@@ -537,6 +551,18 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
             frax_profile = _normalize_frax_profile(request.get("frax_profile"))
         except ValueError as err:
             raise HTTPException(status_code=422, detail=str(err)) from err
+        try:
+            hand_retarget_mode = _normalize_hand_retarget_mode(request.get("hand_retarget_mode"))
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        if "format" in request and request["format"] is not None:
+            raw_fmt = str(request["format"]).strip().lower()
+            if raw_fmt not in ("csv", "pkl", "npz"):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"unsupported format {request['format']!r}; expected csv, pkl, or npz",
+                )
+            request["format"] = raw_fmt
         if "use_refined_object_poses" in request:
             from hhtools.contracts.execution import parse_strict_bool
 
@@ -559,10 +585,18 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                 raise HTTPException(
                     status_code=422, detail="use_refined_object_poses requires backend='frax'"
                 )
+            if hand_retarget_mode is not None:
+                raise HTTPException(
+                    status_code=422, detail="hand_retarget_mode requires backend='frax'"
+                )
         if frax_profile is not None:
             request["frax_profile"] = frax_profile
         else:
             request.pop("frax_profile", None)
+        if hand_retarget_mode is not None:
+            request["hand_retarget_mode"] = hand_retarget_mode
+        else:
+            request.pop("hand_retarget_mode", None)
         if not use_refined:
             request.pop("use_refined_object_poses", None)
         if "source" in request:
@@ -592,7 +626,12 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
             raise HTTPException(status_code=404, detail="unknown export token")
         if "path" in rec:
             path = Path(rec["path"])
-            media = "application/zip" if path.suffix == ".zip" else "text/csv"
+            suffix = path.suffix.lower()
+            media = (
+                "application/zip"
+                if suffix == ".zip"
+                else ("text/csv" if suffix == ".csv" else "application/octet-stream")
+            )
             return FileResponse(path, filename=path.name, media_type=media)
         if use_refined_object_poses and (rec.get("r2r") or rec.get("backend") != "frax"):
             raise HTTPException(
@@ -622,12 +661,12 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     model = load_robot(_get_preset(rec["robot"]), compile_mjcf=False)
                     state.robots[rec["robot"]] = model
                 except Exception as load_err:  # noqa: BLE001
-                    if fmt != "pkl":
+                    if fmt not in ("pkl", "npz"):
                         raise RuntimeError(
                             f"robot '{rec['robot']}' is no longer loaded and "
                             f"could not be reloaded for CSV export: {load_err}"
                         ) from load_err
-                    model = None  # pkl branch never dereferences the model
+                    model = None  # pkl/npz branches do not require the robot model
             if rec.get("r2r"):
                 src_name = rec.get("source_robot")
                 src_model = state.robots.get(src_name) if src_name else None
@@ -704,10 +743,11 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                 media_type="application/zip",
                 cleanup_dir=dl_dir,
             )
+        media_type = "text/csv" if path.suffix.lower() == ".csv" else "application/octet-stream"
         return _TempDirFileResponse(
             path,
             filename=path.name,
-            media_type="text/csv",
+            media_type=media_type,
             cleanup_dir=dl_dir,
         )
 

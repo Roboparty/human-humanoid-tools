@@ -125,6 +125,61 @@ class HandContactAnchors:
             u_frac=None if self.u_frac is None else self.u_frac[frame_slice],
         )
 
+    def translated(
+        self, *, dx: float = 0.0, dy: float = 0.0, dz: float = 0.0
+    ) -> HandContactAnchors:
+        offset = np.array([dx, dy, dz], dtype=np.float64)
+        if not np.any(offset != 0.0):
+            return self
+        return HandContactAnchors(
+            region_names=self.region_names,
+            active=self.active.copy(),
+            points=self.points + offset,
+            normals=self.normals.copy(),
+            weights=None if self.weights is None else self.weights.copy(),
+            u_frac=None if self.u_frac is None else self.u_frac.copy(),
+        )
+
+    def rotated(self, rot_mat: NDArray[np.floating]) -> HandContactAnchors:
+        R = np.asarray(rot_mat, dtype=np.float64)
+        return HandContactAnchors(
+            region_names=self.region_names,
+            active=self.active.copy(),
+            points=self.points @ R.T,
+            normals=self.normals @ R.T,
+            weights=None if self.weights is None else self.weights.copy(),
+            u_frac=None if self.u_frac is None else self.u_frac.copy(),
+        )
+
+    def resampled(
+        self,
+        src_times: NDArray[np.float64],
+        dst_times: NDArray[np.float64],
+        idx_nn: NDArray[np.int64],
+    ) -> HandContactAnchors:
+        from hhtools.core.hand_meta import _resample_linear_array
+
+        pts = _resample_linear_array(self.points, src_times, dst_times)
+        nrm = _resample_linear_array(self.normals, src_times, dst_times)
+        norms = np.linalg.norm(nrm, axis=-1, keepdims=True)
+        nrm = np.where(norms > 1e-8, nrm / np.maximum(norms, 1e-8), nrm)
+        return HandContactAnchors(
+            region_names=self.region_names,
+            active=self.active[idx_nn].copy(),
+            points=pts,
+            normals=nrm,
+            weights=(
+                None
+                if self.weights is None
+                else _resample_linear_array(self.weights, src_times, dst_times)
+            ),
+            u_frac=(
+                None
+                if self.u_frac is None
+                else _resample_linear_array(self.u_frac, src_times, dst_times)
+            ),
+        )
+
 
 @dataclass(frozen=True)
 class HumanHandData:
@@ -351,34 +406,9 @@ def slice_motion_hand_meta(
     expected_frames: int | None = None,
 ) -> dict[str, Any]:
     """Return a shallow copy of ``meta`` with per-frame hand arrays sliced consistently."""
-    if not meta:
-        return {}
-    out = dict(meta)
-    for key in _PER_FRAME_HAND_META_KEYS:
-        val = out.get(key)
-        if (
-            isinstance(val, np.ndarray)
-            and val.ndim >= 1
-            and (expected_frames is None or int(val.shape[0]) == int(expected_frames))
-        ):
-            out[key] = val[frame_slice]
-    for side in ("left", "right"):
-        akey = f"hand_contact_anchors_{side}"
-        aval = out.get(akey)
-        if isinstance(aval, HandContactAnchors):
-            if expected_frames is None or aval.num_frames == int(expected_frames):
-                out[akey] = aval.sliced(frame_slice)
-        elif isinstance(aval, dict) and "active" in aval:
-            act = np.asarray(aval["active"])
-            if act.ndim >= 1 and (
-                expected_frames is None or int(act.shape[0]) == int(expected_frames)
-            ):
-                sliced_d = dict(aval)
-                for field_k in ("active", "points", "normals", "weights", "u_frac"):
-                    if field_k in sliced_d and sliced_d[field_k] is not None:
-                        sliced_d[field_k] = np.asarray(sliced_d[field_k])[frame_slice]
-                out[akey] = sliced_d
-    return out
+    from hhtools.core.hand_meta import slice_motion_hand_meta as _core_slice
+
+    return _core_slice(meta, frame_slice, expected_frames=expected_frames)  # type: ignore[arg-type]
 
 
 __all__ = [

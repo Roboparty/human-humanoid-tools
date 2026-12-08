@@ -411,6 +411,7 @@ class R2RJobExecutor:
                 media_type = {
                     "csv": "text/csv",
                     "pkl": "application/octet-stream",
+                    "npz": "application/octet-stream",
                     "zip": "application/zip",
                 }.get(suffix or "", "application/octet-stream")
                 context.publish_file(

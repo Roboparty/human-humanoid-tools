@@ -547,6 +547,7 @@ def assemble_agent_services(
         *,
         foot_clamp_anti_penetration: bool,
         frax_profile: str | None = None,
+        hand_retarget_mode: str | None = None,
     ) -> Any:
         return _retarget_single(
             model,
@@ -562,6 +563,7 @@ def assemble_agent_services(
             foot_clamp_anti_penetration=foot_clamp_anti_penetration,
             preset=model.preset,
             frax_profile=frax_profile,
+            hand_retarget_mode=hand_retarget_mode,
         )
 
     def _agent_build_preview(

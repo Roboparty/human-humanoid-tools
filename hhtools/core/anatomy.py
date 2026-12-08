@@ -78,9 +78,10 @@ def _translate_mesh_meta(
     baked SMPL body stays several metres away (the visible misalignment reported in
     the AMASS viewer).
     """
+    from hhtools.core.hand_meta import translate_motion_hand_meta
     from hhtools.core.skinning import BakedMesh  # lazy; keeps core out of the import cycle
 
-    new_meta = dict(meta)
+    new_meta = translate_motion_hand_meta(meta, dx=dx, dy=dy, dz=dz)
     baked = new_meta.get("baked_mesh")
     if isinstance(baked, BakedMesh):
         offset = np.array([dx, dy, dz], dtype=np.float32)

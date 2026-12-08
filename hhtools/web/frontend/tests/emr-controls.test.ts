@@ -245,7 +245,102 @@ test("Export validation and URL builder carry optional useRefinedObjectPoses", (
     "/api/export/tok1?fmt=pkl&use_refined_object_poses=0",
   );
   assert.equal(
+    retargetExportUrl("tok1", { format: "npz", useRefinedObjectPoses: true }),
+    "/api/export/tok1?fmt=npz&use_refined_object_poses=1",
+  );
+  assert.equal(
     retargetExportUrl("tok1", { format: "csv" }),
     "/api/export/tok1?fmt=csv",
   );
+});
+
+test("H2R and Batch forward hand_retarget_mode only for FRAX and accept npz batch format", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const makeFetcher = (kind: string): typeof fetch => async (url, init) => {
+    const path = String(url);
+    if (path.startsWith("/api/job/")) {
+      return Response.json({
+        id: "j1",
+        kind,
+        status: "done",
+        result:
+          kind === "retarget"
+            ? {
+                trajectory: { frames: [] },
+                export_token: "exp1",
+                num_frames: 4,
+                hand_retarget_mode: "two_stage",
+                execution_provenance: {},
+              }
+            : {
+                written: ["a.npz"],
+                errors: [],
+                failures: [],
+                format: "npz",
+                download_name: "out.zip",
+                artifact_path: "/tmp/out.zip",
+              },
+      });
+    }
+    bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+    return Response.json({ job_id: "j1" });
+  };
+
+  await runH2rRetarget(
+    {
+      robot: "rp1",
+      motion_token: "m1",
+      reference: "smplx",
+      backend: "frax",
+      hand_retarget_mode: "two_stage",
+    },
+    { fetcher: makeFetcher("retarget") },
+  );
+  assert.equal(bodies[0]?.hand_retarget_mode, "two_stage");
+
+  await runH2rRetarget(
+    {
+      robot: "rp1",
+      motion_token: "m1",
+      reference: "smplx",
+      backend: "newton",
+      hand_retarget_mode: "two_stage",
+    },
+    { fetcher: makeFetcher("retarget") },
+  );
+  assert.equal("hand_retarget_mode" in (bodies[1] ?? {}), false);
+
+  await runHumanBatch(
+    {
+      robot: "rp1",
+      entries: [{ source_path: "/motions/box.npz", reference: "smplx" }],
+      reference: "smplx",
+      backend: "frax",
+      out_dir: "out",
+      format: "npz",
+      csv_header: true,
+      foot_clamp_anti_penetration: false,
+      hand_retarget_mode: "kp",
+    },
+    { fetcher: makeFetcher("batch"), pollIntervalMs: 0 },
+  );
+  assert.equal(bodies[2]?.hand_retarget_mode, "kp");
+  assert.equal(bodies[2]?.format, "npz");
+
+  await runHumanBatch(
+    {
+      robot: "rp1",
+      entries: [{ source_path: "/motions/box.npz", reference: "smplx" }],
+      reference: "smplx",
+      backend: "newton",
+      out_dir: "out",
+      format: "npz",
+      csv_header: true,
+      foot_clamp_anti_penetration: false,
+      hand_retarget_mode: "kp",
+    },
+    { fetcher: makeFetcher("batch"), pollIntervalMs: 0 },
+  );
+  assert.equal("hand_retarget_mode" in (bodies[3] ?? {}), false);
+  assert.equal(bodies[3]?.format, "npz");
 });

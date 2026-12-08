@@ -231,6 +231,7 @@ def _run_batch_entries_sequential(
     solver_log: list[dict] | None = None,
     frax_profile: str | None = None,
     use_refined_object_poses: bool = False,
+    hand_retarget_mode: str | None = None,
 ) -> BatchFailureLog | None:
     """Run ``entries`` one after another through the single-clip path.
 
@@ -309,6 +310,7 @@ def _run_batch_entries_sequential(
                 state=state,
                 foot_clamp_anti_penetration=foot_clamp_anti_penetration,
                 frax_profile=frax_profile if entry_backend == "frax" else None,
+                hand_retarget_mode=hand_retarget_mode if entry_backend == "frax" else None,
             )
         except Exception as err:  # noqa: BLE001
             failure_log = _record_batch_failure(

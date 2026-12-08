@@ -88,6 +88,7 @@ _REQUEST_FIELDS = frozenset(
         "foot_clamp_anti_penetration",
         "frax_profile",
         "use_refined_object_poses",
+        "hand_retarget_mode",
     }
 )
 _SOURCE_ENTRY_FIELDS = frozenset(
@@ -787,6 +788,22 @@ def _parameters(
             )
         if use_refined:
             parameters["use_refined_object_poses"] = True
+    if "hand_retarget_mode" in request and request["hand_retarget_mode"] is not None:
+        from hhtools.contracts.execution import normalize_hand_retarget_mode
+
+        try:
+            norm_hand = normalize_hand_retarget_mode(
+                request["hand_retarget_mode"], allow_empty_as_none=False
+            )
+        except ValueError as err:
+            raise _invalid(str(err), field="hand_retarget_mode") from err
+        if enforce_backend_options and backend != "frax":
+            raise _invalid(
+                "hand_retarget_mode is only supported by the FRAX backend.",
+                field="hand_retarget_mode",
+            )
+        if norm_hand is not None:
+            parameters["hand_retarget_mode"] = norm_hand
     return parameters
 
 

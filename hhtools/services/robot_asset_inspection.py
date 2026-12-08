@@ -105,6 +105,7 @@ class _UrdfFacts:
     mesh_declarations: tuple[_MeshDeclaration, ...]
     errors: list[ApiError]
     warnings: list[str]
+    mimic_joint_count: int = 0
 
 
 def _api_error(
@@ -379,6 +380,8 @@ def _analyse_urdf(root: ElementTree.Element) -> _UrdfFacts:
     joint_types: Counter[str] = Counter()
     edges: list[tuple[str, str]] = []
     effort_velocity_missing = 0
+    mimic_joint_count = 0
+    declared_joint_names = {name for name in joint_names if name}
     for index, joint in enumerate(joint_elements):
         name = (joint.get("name") or "").strip() or f"joint_{index}"
         joint_type = (joint.get("type") or "").strip().lower()
@@ -469,6 +472,35 @@ def _analyse_urdf(root: ElementTree.Element) -> _UrdfFacts:
         ):
             effort_velocity_missing += 1
 
+        mimic_elements = _children(joint, "mimic")
+        if mimic_elements:
+            if joint_type in _ACTUATED_JOINT_TYPES:
+                mimic_joint_count += 1
+            for mimic in mimic_elements:
+                target_joint = (mimic.get("joint") or "").strip()
+                if not target_joint or target_joint not in declared_joint_names:
+                    errors.append(
+                        _api_error(
+                            "ROBOT_URDF_INVALID",
+                            "A mimic joint refers to a joint that is not declared.",
+                            details={"joint": name, "mimic_joint": target_joint or None},
+                        )
+                    )
+                _float_attribute(
+                    mimic,
+                    "multiplier",
+                    joint_name=name,
+                    required=False,
+                    errors=errors,
+                )
+                _float_attribute(
+                    mimic,
+                    "offset",
+                    joint_name=name,
+                    required=False,
+                    errors=errors,
+                )
+
     if effort_velocity_missing:
         warnings.append(
             f"{effort_velocity_missing} actuated joint(s) omit effort or velocity limits."
@@ -503,6 +535,7 @@ def _analyse_urdf(root: ElementTree.Element) -> _UrdfFacts:
         mesh_declarations=declarations,
         errors=errors,
         warnings=warnings,
+        mimic_joint_count=mimic_joint_count,
     )
 
 
@@ -745,6 +778,8 @@ def _metadata(facts: _UrdfFacts, *, unique_meshes: int, shared_meshes: int) -> d
         "link_count": facts.link_count,
         "urdf_joint_count": facts.urdf_joint_count,
         "joint_count": facts.joint_count,
+        "mimic_joint_count": facts.mimic_joint_count,
+        "independent_joint_count": max(0, facts.joint_count - facts.mimic_joint_count),
         "fixed_joint_count": facts.fixed_joint_count,
         "joint_type_counts": facts.joint_type_counts,
         "visual_mesh_declaration_count": facts.visual_mesh_declaration_count,

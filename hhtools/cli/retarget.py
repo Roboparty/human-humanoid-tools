@@ -200,7 +200,7 @@ def retarget(
     ),
     output: Path = typer.Option(
         ..., "--output", "-o",
-        help="Output directory or single .csv path (when a single input is given).",
+        help="Output directory or single .csv/.npz path (when a single input is given).",
     ),
     ik_iterations: int = typer.Option(
         24,
@@ -271,9 +271,22 @@ def retarget(
             "Scene clips use FraxScenePipeline."
         ),
     ),
+    hand_retarget_mode: str | None = typer.Option(
+        None,
+        "--hand-retarget-mode",
+        help=(
+            "FRAX only: dexterous hand retargeting mode "
+            "('off', 'auto', 'kp', 'hm', or 'two_stage'; default: robot.yaml / off)."
+        ),
+    ),
+    output_format: str | None = typer.Option(
+        None,
+        "--format",
+        help="Output format: 'csv' or 'npz' (inferred from --output suffix when omitted).",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Retarget one or more NPZ motion clips to ``robot`` and save CSVs."""
+    """Retarget one or more NPZ motion clips to ``robot`` and save CSVs or NPZs."""
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -297,6 +310,25 @@ def retarget(
                 f"--frax-profile must be one of {sorted(PROFILE_EXPANSIONS)}, got {frax_profile!r}"
             )
         frax_profile = norm_prof
+    if hand_retarget_mode is not None:
+        from hhtools.contracts.execution import normalize_hand_retarget_mode
+
+        try:
+            hand_retarget_mode = normalize_hand_retarget_mode(
+                hand_retarget_mode, allow_empty_as_none=False
+            )
+        except ValueError as err:
+            raise typer.BadParameter(str(err)) from err
+        if backend != "frax":
+            raise typer.BadParameter("--hand-retarget-mode requires --backend frax")
+    if output_format is not None:
+        fmt = output_format.strip().lower()
+        if fmt not in ("csv", "npz"):
+            raise typer.BadParameter(f"--format must be 'csv' or 'npz', got {output_format!r}")
+    elif output.suffix.lower() == ".npz":
+        fmt = "npz"
+    else:
+        fmt = "csv"
     if backend == "frax":
         from hhtools.retarget.frax_backend import missing_frax_dependencies
 
@@ -365,12 +397,12 @@ def retarget(
     calibration = load_calibration(cal_path)
 
     output_is_file = (
-        output.suffix.lower() == ".csv"
+        output.suffix.lower() in (".csv", ".npz")
         or (len(files) == 1 and not output.is_dir())
     )
     if output_is_file and len(files) != 1:
         raise typer.BadParameter(
-            "--output is a .csv path but multiple inputs were given; "
+            "--output is a file path but multiple inputs were given; "
             "pass a directory instead."
         )
     if not output_is_file:
@@ -415,6 +447,8 @@ def retarget(
             overrides["floor"] = frax_floor
         if frax_self_collision is not None:
             overrides["self_collision"] = frax_self_collision
+        if hand_retarget_mode is not None:
+            overrides["hand_retarget_mode"] = hand_retarget_mode
         try:
             frax_config = frax_config_for_preset(preset, **overrides)
         except ValueError as err:
@@ -432,8 +466,20 @@ def retarget(
             errors.append((src, f"load: {err}"))
             continue
         if limit_frames is not None and motion.num_frames > limit_frames:
+            orig_n = motion.num_frames
             motion.positions = motion.positions[:limit_frames]
             motion.quaternions = motion.quaternions[:limit_frames]
+            if motion.objects:
+                for o in motion.objects:
+                    o.positions = o.positions[:limit_frames]
+                    o.quaternions = o.quaternions[:limit_frames]
+            from hhtools.retarget.dexterous.human_hand import slice_motion_hand_meta
+
+            motion.meta = slice_motion_hand_meta(
+                getattr(motion, "meta", None),
+                slice(None, limit_frames),
+                expected_frames=orig_n,
+            )
 
         retargeted = None
         if backend == "newton" and motion_has_scene(motion) and not backend_explicit:
@@ -526,28 +572,78 @@ def retarget(
         if output_is_file:
             out_path = output
         else:
-            out_path = output / f"{motion.name or src.stem}.csv"
+            out_path = output / f"{motion.name or src.stem}.{fmt}"
 
         from hhtools.core.grounding import serialize_meta_strings
-        from hhtools.io.export_bundle import bake_export_root_z
+        from hhtools.io.export_bundle import (
+            _object_track_blobs,
+            _resolve_export_scene_params,
+            _scaled_terrain,
+            bake_export_root_z,
+            save_robot_npz,
+        )
 
         joint_q, lift = bake_export_root_z(robot_model, retargeted, source_motion=motion)
-        meta_out = {
-            "source": str(src.resolve()),
-            "source_format": motion.meta.get("source_format", ""),
-            "retarget_backend": backend,
-            **({"ik_iterations": str(ik_iterations)} if backend == "newton" else {}),
-            **serialize_meta_strings(retargeted.meta),
-        }
+        raw_ret_meta = dict(retargeted.meta or {})
         if abs(lift) > 1e-12:
-            meta_out["playback_mesh_z_lift"] = f"{lift:.6f}"
-        save_robot_csv(
-            out_path,
-            robot=robot_model,
-            joint_q=joint_q,
-            sample_rate=retargeted.sample_rate,
-            meta=meta_out,
-        )
+            raw_ret_meta["playback_mesh_z_lift"] = f"{lift:.6f}"
+        if fmt == "npz":
+            smpl_scale, z_off, z_terr = _resolve_export_scene_params(raw_ret_meta, motion)
+            obj_blobs = (
+                _object_track_blobs(
+                    retargeted,
+                    motion,
+                    smpl_scale=smpl_scale,
+                    z_offset=z_off,
+                    source_rate=float(retargeted.sample_rate),
+                )
+                if getattr(motion, "objects", None)
+                else []
+            )
+            terr_robot = _scaled_terrain(motion, smpl_scale, z_terr)
+            npz_meta = {
+                "source": str(src.resolve()),
+                "source_format": motion.meta.get("source_format", ""),
+                **({"ik_iterations": int(ik_iterations)} if backend == "newton" else {}),
+                **raw_ret_meta,
+            }
+            save_robot_npz(
+                out_path,
+                retargeted,
+                joint_q,
+                retargeted.sample_rate,
+                npz_meta,
+                backend=backend,
+                object_blobs=obj_blobs,
+                terrain_robot=terr_robot,
+            )
+        else:
+            csv_raw_meta = dict(raw_ret_meta)
+            fb_meta = csv_raw_meta.pop("object_feedback", None)
+            if isinstance(fb_meta, dict):
+                csv_raw_meta["object_feedback_changed"] = bool(fb_meta.get("changed", False))
+            hr_meta = csv_raw_meta.pop("hand_retarget", None)
+            if isinstance(hr_meta, dict):
+                if hr_meta.get("status"):
+                    csv_raw_meta["hand_retarget_status"] = str(hr_meta["status"])
+                if hr_meta.get("requested_mode") or hr_meta.get("mode"):
+                    csv_raw_meta["hand_retarget_mode"] = str(
+                        hr_meta.get("requested_mode") or hr_meta.get("mode")
+                    )
+            meta_out = {
+                "source": str(src.resolve()),
+                "source_format": motion.meta.get("source_format", ""),
+                "retarget_backend": backend,
+                **({"ik_iterations": str(ik_iterations)} if backend == "newton" else {}),
+                **serialize_meta_strings(csv_raw_meta),
+            }
+            save_robot_csv(
+                out_path,
+                robot=robot_model,
+                joint_q=joint_q,
+                sample_rate=retargeted.sample_rate,
+                meta=meta_out,
+            )
         typer.echo(f"  → {out_path}  ({retargeted.num_frames} frames)")
         written.append(out_path)
 
@@ -560,7 +656,10 @@ def retarget(
     if not written:
         raise typer.Exit(code=1)
 
-    typer.echo(f"Done. {len(written)} CSV(s) written to {output}.", file=sys.stderr)
+    typer.echo(
+        f"Done. {len(written)} {fmt.upper()} file(s) written to {output}.",
+        file=sys.stderr,
+    )
 
 
 _im = typer.Typer(
@@ -662,7 +761,7 @@ def interaction_mesh_run(
         ...,
         "--output",
         "-o",
-        help="Output directory or single .csv path.",
+        help="Output directory or single .csv/.npz path.",
     ),
     human_height: float = typer.Option(1.7, "--human-height"),
     calibration_reference: str = typer.Option(
@@ -689,6 +788,14 @@ def interaction_mesh_run(
         "--frax-profile",
         help="Optional FRAX scene profile ('legacy' or 'emr') when --solver frax is active.",
     ),
+    hand_retarget_mode: str | None = typer.Option(
+        None,
+        "--hand-retarget-mode",
+        help=(
+            "Optional dexterous hand retargeting mode "
+            "('off', 'auto', 'kp', 'hm', or 'two_stage'; requires --solver frax)."
+        ),
+    ),
     use_refined_object_poses: bool = typer.Option(
         False,
         "--use-refined-object-poses",
@@ -696,6 +803,11 @@ def interaction_mesh_run(
             "Write refined object pose sidecar tracks from EMR object_feedback instead of "
             "raw scaled object tracks (requires --solver frax)."
         ),
+    ),
+    output_format: str | None = typer.Option(
+        None,
+        "--format",
+        help="Output format: 'csv' or 'npz' (inferred from --output suffix when omitted).",
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
@@ -729,6 +841,25 @@ def interaction_mesh_run(
             )
     if use_refined_object_poses and solver != "frax":
         raise typer.BadParameter("--use-refined-object-poses requires --solver frax")
+    if hand_retarget_mode is not None:
+        from hhtools.contracts.execution import normalize_hand_retarget_mode
+
+        try:
+            hand_retarget_mode = normalize_hand_retarget_mode(
+                hand_retarget_mode, allow_empty_as_none=False
+            )
+        except ValueError as err:
+            raise typer.BadParameter(str(err)) from err
+        if solver != "frax":
+            raise typer.BadParameter("--hand-retarget-mode requires --solver frax")
+    if output_format is not None:
+        fmt = output_format.strip().lower()
+        if fmt not in ("csv", "npz"):
+            raise typer.BadParameter(f"--format must be 'csv' or 'npz', got {output_format!r}")
+    elif output.suffix.lower() == ".npz":
+        fmt = "npz"
+    else:
+        fmt = "csv"
 
     from hhtools.io.robot_csv import save_robot_csv
     from hhtools.retarget.calibration import resolve_preset_calibration_file
@@ -744,9 +875,11 @@ def interaction_mesh_run(
     if preset.urdf_path is None:
         raise typer.BadParameter(f"preset {robot!r} has no URDF")
 
-    output_is_file = output.suffix.lower() == ".csv" or (len(files) == 1 and not output.is_dir())
+    output_is_file = output.suffix.lower() in (".csv", ".npz") or (
+        len(files) == 1 and not output.is_dir()
+    )
     if output_is_file and len(files) != 1:
-        raise typer.BadParameter("single .csv output requires exactly one input")
+        raise typer.BadParameter("single output file path requires exactly one input")
     if not output_is_file:
         output.mkdir(parents=True, exist_ok=True)
 
@@ -759,12 +892,20 @@ def interaction_mesh_run(
         if cal_path is None:
             raise typer.BadParameter(f"no calibration for {robot!r} ref={ref!r}")
         if limit_frames is not None and motion.num_frames > limit_frames:
+            orig_n = motion.num_frames
             motion.positions = motion.positions[:limit_frames]
             motion.quaternions = motion.quaternions[:limit_frames]
             if motion.objects:
                 for o in motion.objects:
                     o.positions = o.positions[:limit_frames]
                     o.quaternions = o.quaternions[:limit_frames]
+            from hhtools.retarget.dexterous.human_hand import slice_motion_hand_meta
+
+            motion.meta = slice_motion_hand_meta(
+                getattr(motion, "meta", None),
+                slice(None, limit_frames),
+                expected_frames=orig_n,
+            )
         if solver == "frax":
             from hhtools.retarget.frax_backend import (
                 FraxSceneConfig,
@@ -774,10 +915,15 @@ def interaction_mesh_run(
 
             frax_cfg = None
             scene_cfg = None
+            frax_overrides: dict[str, object] = {}
             if frax_profile is not None:
                 prof = frax_profile.strip().lower()
-                frax_cfg = frax_config_for_preset(robot_model.preset, profile=prof)
+                frax_overrides["profile"] = prof
                 scene_cfg = FraxSceneConfig.from_profile(prof)  # type: ignore[arg-type]
+            if hand_retarget_mode is not None:
+                frax_overrides["hand_retarget_mode"] = hand_retarget_mode
+            if frax_overrides:
+                frax_cfg = frax_config_for_preset(robot_model.preset, **frax_overrides)
             pipe = FraxScenePipeline.from_calibration(
                 robot_model,
                 motion,
@@ -794,11 +940,14 @@ def interaction_mesh_run(
         from hhtools.core.grounding import serialize_meta_strings
         from hhtools.io.export_bundle import (
             _export_path_key,
+            _object_track_blobs,
             _plan_object_tracks,
             _resolve_export_scene_params,
+            _scaled_terrain,
             _write_planned_object_tracks,
             bake_export_root_z,
             sanitize_export_stem,
+            save_robot_npz,
         )
 
         if output_is_file:
@@ -808,16 +957,16 @@ def interaction_mesh_run(
             cand_stem = base_stem
 
             def _dest_taken(s: str) -> bool:
-                csv_p = output / f"{s}.csv"
+                primary_p = output / f"{s}.{fmt}"
                 dir_p = output / f"{s}_objects"
-                csv_k = _export_path_key(csv_p)
+                primary_k = _export_path_key(primary_p)
                 dir_k = _export_path_key(dir_p)
-                if csv_k in used_destinations or dir_k in used_destinations:
+                if primary_k in used_destinations or dir_k in used_destinations:
                     return True
                 return any(
                     cand.exists()
                     and any(prev.exists() and os.path.samefile(cand, prev) for prev in used_paths)
-                    for cand in (csv_p, dir_p)
+                    for cand in (primary_p, dir_p)
                 )
 
             if _dest_taken(cand_stem):
@@ -829,7 +978,7 @@ def interaction_mesh_run(
                     while _dest_taken(f"{base_stem}_{n_dup}"):
                         n_dup += 1
                     cand_stem = f"{base_stem}_{n_dup}"
-            out_path = output / f"{cand_stem}.csv"
+            out_path = output / f"{cand_stem}.{fmt}"
         used_destinations.add(_export_path_key(out_path))
         used_paths.append(out_path)
 
@@ -849,6 +998,14 @@ def interaction_mesh_run(
             csv_raw_meta["object_feedback_max_pos_delta_m"] = (
                 f"{float(fb_meta.get('max_pos_delta_m', 0.0)):.6f}"
             )
+        hr_meta = csv_raw_meta.pop("hand_retarget", None)
+        if isinstance(hr_meta, dict):
+            if hr_meta.get("status"):
+                csv_raw_meta["hand_retarget_status"] = str(hr_meta["status"])
+            if hr_meta.get("requested_mode") or hr_meta.get("mode"):
+                csv_raw_meta["hand_retarget_mode"] = str(
+                    hr_meta.get("requested_mode") or hr_meta.get("mode")
+                )
         sidecar_dir: Path | None = None
         if getattr(motion, "objects", None) and use_refined_object_poses:
             has_ref = isinstance(fb_meta, dict) and isinstance(
@@ -863,10 +1020,11 @@ def interaction_mesh_run(
             used_destinations.add(_export_path_key(sidecar_dir))
             used_paths.append(sidecar_dir)
             csv_raw_meta["object_tracks_dir"] = sidecar_dir.name
+        backend_label = "frax" if solver == "frax" else "interaction_mesh"
         meta_out = {
             "source": str(src),
             # The solver that ran: "frax" for the FRAX scene solver.
-            "retarget_backend": "frax" if solver == "frax" else "interaction_mesh",
+            "retarget_backend": backend_label,
             **serialize_meta_strings(csv_raw_meta),
         }
         if abs(lift) > 1e-12:
@@ -876,31 +1034,65 @@ def interaction_mesh_run(
                 f"robot output destination {out_path} exists and is a directory"
             )
         planned_tracks: list[tuple[Path, dict]] = []
+        smpl_scale, z_off, z_terr = _resolve_export_scene_params(dict(ret.meta or {}), motion)
         if sidecar_dir is not None:
-            smpl_scale, z_off, _ = _resolve_export_scene_params(dict(ret.meta or {}), motion)
             planned_tracks = _plan_object_tracks(
                 sidecar_dir,
                 ret,
                 motion,
                 smpl_scale=smpl_scale,
                 z_offset=z_off,
-                fmt="csv",
+                fmt=fmt,
                 source_rate=float(ret.sample_rate),
                 use_refined_object_poses=True,
                 protected_paths=tuple(used_paths),
             )
-        save_robot_csv(
-            out_path,
-            robot=robot_model,
-            joint_q=joint_q,
-            sample_rate=ret.sample_rate,
-            meta=meta_out,
-        )
+        if fmt == "npz":
+            obj_blobs = (
+                _object_track_blobs(
+                    ret,
+                    motion,
+                    smpl_scale=smpl_scale,
+                    z_offset=z_off,
+                    source_rate=float(ret.sample_rate),
+                    use_refined_object_poses=use_refined_object_poses,
+                )
+                if getattr(motion, "objects", None)
+                else []
+            )
+            terr_robot = _scaled_terrain(motion, smpl_scale, z_terr)
+            npz_meta = dict(ret.meta or {})
+            npz_meta["source"] = str(src)
+            if abs(lift) > 1e-12:
+                npz_meta["playback_mesh_z_lift"] = f"{lift:.6f}"
+            save_robot_npz(
+                out_path,
+                ret,
+                joint_q,
+                ret.sample_rate,
+                npz_meta,
+                backend=backend_label,
+                object_blobs=obj_blobs,
+                terrain_robot=terr_robot,
+                object_poses_source=(
+                    csv_raw_meta.get("object_poses_source", "raw")
+                    if getattr(motion, "objects", None)
+                    else None
+                ),
+            )
+        else:
+            save_robot_csv(
+                out_path,
+                robot=robot_model,
+                joint_q=joint_q,
+                sample_rate=ret.sample_rate,
+                meta=meta_out,
+            )
         if sidecar_dir is not None:
             written_tracks = _write_planned_object_tracks(
                 sidecar_dir,
                 planned_tracks,
-                fmt="csv",
+                fmt=fmt,
                 csv_header=True,
                 protected_paths=tuple(used_paths),
             )

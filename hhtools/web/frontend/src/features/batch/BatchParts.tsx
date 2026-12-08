@@ -17,6 +17,7 @@ import {
   type BatchFailure,
   type BatchFormat,
   type BatchFraxProfile,
+  type BatchHandRetargetMode,
   type BatchResult,
 } from "./api";
 import { entryKey, entryReference, entryTitle } from "./model";
@@ -303,6 +304,7 @@ export function LibraryPicker({
 export interface CommonBatchSettingsValue {
   backend: BatchBackend;
   fraxProfile: "" | BatchFraxProfile;
+  handRetargetMode?: "" | BatchHandRetargetMode;
   useRefinedObjectPoses: boolean;
   format: BatchFormat;
   csvHeader: boolean;
@@ -358,6 +360,7 @@ export function CommonBatchSettings({
           >
             <option value="pkl">PKL</option>
             <option value="csv">CSV</option>
+            <option value="npz">NPZ</option>
           </select>
         </Field>
       </div>
@@ -385,6 +388,37 @@ export function CommonBatchSettings({
               </option>
             </select>
           </Field>
+          {allowRefinedObjectPoses && (
+            <Field label={text("Dexterous hands", "灵巧手重定向")}>
+              <select
+                className={fieldClass}
+                value={value.handRetargetMode ?? ""}
+                disabled={disabled}
+                onChange={(event) =>
+                  onChange({
+                    handRetargetMode: event.currentTarget.value as
+                      | ""
+                      | BatchHandRetargetMode,
+                  })
+                }
+              >
+                <option value="">
+                  {text("Auto (robot preset)", "自动（机器人预设）")}
+                </option>
+                <option value="off">{text("Off", "关闭")}</option>
+                <option value="auto">
+                  {text("Auto (KP / two-stage)", "自动（KP / 两阶段）")}
+                </option>
+                <option value="kp">{text("Keypoints (KP)", "关键点（KP）")}</option>
+                <option value="hm">
+                  {text("Contact-anchored (HM)", "接触锚定（HM）")}
+                </option>
+                <option value="two_stage">
+                  {text("Two-stage HOI", "两阶段 HOI")}
+                </option>
+              </select>
+            </Field>
+          )}
           {allowRefinedObjectPoses && value.fraxProfile !== "legacy" && (
             <label className="flex min-h-7 items-center gap-2 text-xs text-foreground">
               <input

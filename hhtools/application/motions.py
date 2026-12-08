@@ -64,13 +64,21 @@ def _apply_limit_frames(motion: Any, limit_frames: Any):
     if not limit_frames:
         return motion
     lf = int(limit_frames)
-    if motion.num_frames <= lf:
+    orig_n = motion.num_frames
+    if orig_n <= lf:
         return motion
     motion.positions = motion.positions[:lf]
     motion.quaternions = motion.quaternions[:lf]
     for obj in motion.objects:
         obj.positions = obj.positions[:lf]
         obj.quaternions = obj.quaternions[:lf]
+    from hhtools.retarget.dexterous.human_hand import slice_motion_hand_meta
+
+    motion.meta = slice_motion_hand_meta(
+        getattr(motion, "meta", None),
+        slice(None, lf),
+        expected_frames=orig_n,
+    )
     return motion
 
 

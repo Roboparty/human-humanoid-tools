@@ -27,12 +27,15 @@ from hhtools.core.grounding import (
     resolve_r2r_scene_z_offsets,
 )
 from hhtools.io.export_bundle import (
+    _SUPPORTED_EXPORT_FORMATS,
     _bake_export_joint_q,
     _robot_pkl_blob,
     _save_object_track_csv,
+    _save_object_track_npz,
     ensure_export_path,
     resolve_clip_export_dir,
     sanitize_export_stem,
+    save_robot_npz,
 )
 
 _log = logging.getLogger(__name__)
@@ -204,7 +207,10 @@ def _write_r2r_object_tracks(
         safe = "".join(
             (c if c.isalnum() or c in "._-" else "_" for c in str(ob["name"])),
         )
-        ext = "csv" if (fmt or "csv").lower() == "csv" else "pkl"
+        fmt_norm = (fmt or "csv").lower()
+        if fmt_norm not in _SUPPORTED_EXPORT_FORMATS:
+            raise ValueError(f"unsupported export format: {fmt!r}")
+        ext = fmt_norm
         out_path = clip_dir / f"object_{i}_{safe}.{ext}"
         blob = {
             "name": str(ob["name"]),
@@ -216,6 +222,8 @@ def _write_r2r_object_tracks(
         }
         if ext == "csv":
             _save_object_track_csv(out_path, blob, include_header=csv_header)
+        elif ext == "npz":
+            _save_object_track_npz(out_path, blob)
         else:
             with out_path.open("wb") as fp:
                 pickle.dump(blob, fp)
@@ -304,12 +312,15 @@ def write_r2r_export_bundle(
     )
 
     fmt = (fmt or "csv").lower()
+    if fmt not in _SUPPORTED_EXPORT_FORMATS:
+        expected = sorted(_SUPPORTED_EXPORT_FORMATS)
+        raise ValueError(f"unsupported export format {fmt!r}; expected one of {expected}")
     raw_meta = getattr(retargeted, "meta", {}) or {}
-    if fmt != "pkl" and not csv_header and is_meta_flag_true(raw_meta, FLIGHT_PRESERVED_META_KEY):
+    if fmt == "csv" and not csv_header and is_meta_flag_true(raw_meta, FLIGHT_PRESERVED_META_KEY):
         raise ValueError(
             "cannot export a flight_preserved trajectory as a headerless CSV "
             "(csv_header=False drops '# flight_preserved: True', causing reload "
-            "playback to ground the clip); export with csv_header=True or fmt='pkl'"
+            "playback to ground the clip); export with csv_header=True, fmt='pkl', or fmt='npz'"
         )
 
     out_root = Path(out_root)
@@ -386,6 +397,18 @@ def write_r2r_export_bundle(
                 },
                 fp,
             )
+    elif fmt == "npz":
+        npz_path = ensure_export_path(out_root, clip_dir / f"{stem}.npz")
+        save_robot_npz(
+            npz_path,
+            ret2,
+            joint_q,
+            sample_rate,
+            meta,
+            backend="r2r",
+            export_schema="r2r_v1",
+            extra_arrays={"r2r_scale_ratio": np.array(float(ratio), dtype=np.float64)},
+        )
     else:
         from hhtools.io.robot_csv import save_robot_csv
 
@@ -424,7 +447,7 @@ def write_r2r_export_bundle(
     if not has_scene:
         return ensure_export_path(
             out_root,
-            clip_dir / (f"{stem}.pkl" if fmt == "pkl" else f"{stem}.csv"),
+            clip_dir / f"{stem}.{fmt}",
         )
 
     if not pack_scene:

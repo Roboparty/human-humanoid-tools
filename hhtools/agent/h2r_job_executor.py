@@ -94,6 +94,7 @@ class RunRetarget(Protocol):
         *,
         foot_clamp_anti_penetration: bool,
         frax_profile: str | None = None,
+        hand_retarget_mode: str | None = None,
     ) -> Any: ...
 
 
@@ -483,6 +484,8 @@ class H2RJobExecutor:
             retarget_extra: dict[str, Any] = {}
             if parameters.frax_profile is not None:
                 retarget_extra["frax_profile"] = parameters.frax_profile
+            if parameters.hand_retarget_mode is not None:
+                retarget_extra["hand_retarget_mode"] = parameters.hand_retarget_mode
             retargeted = self._bindings.run_retarget(
                 model,
                 spec.robot.robot_id,
@@ -536,6 +539,8 @@ class H2RJobExecutor:
                 emr_meta["frax_profile"] = parameters.frax_profile
             if parameters.use_refined_object_poses:
                 emr_meta["use_refined_object_poses"] = True
+            if parameters.hand_retarget_mode is not None:
+                emr_meta["hand_retarget_mode"] = parameters.hand_retarget_mode
             context.publish_json(
                 kind="preview",
                 document=dict(preview.document),
@@ -599,6 +604,7 @@ class H2RJobExecutor:
                 media_type = {
                     "csv": "text/csv",
                     "pkl": "application/octet-stream",
+                    "npz": "application/octet-stream",
                     "zip": "application/zip",
                 }.get(suffix or "", "application/octet-stream")
                 context.publish_file(

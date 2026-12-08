@@ -552,6 +552,11 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 status_code=422,
                 detail="use_refined_object_poses is only supported for H2R retargeting",
             )
+        if "hand_retarget_mode" in request:
+            raise HTTPException(
+                status_code=422,
+                detail="hand_retarget_mode is only supported for H2R retargeting",
+            )
         try:
             frax_profile = _normalize_frax_profile(request.get("frax_profile"))
         except ValueError as err:
