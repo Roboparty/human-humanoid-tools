@@ -963,3 +963,54 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
         ("prop_box.csv", "box"),
     ]
     assert missing_uext == []
+
+    # Case-sensitive dir with both `BOX.CSV` and `box.csv` (same lowercase key) AND
+    # uppercase-extension prefixed `prop_BOX.CSV` + `prop_box.csv`.
+    cs_uext = Path("/cs_uext_cap")
+    box_upper = cs_uext / "BOX.CSV"
+    box_lower = cs_uext / "box.csv"
+    missing_cs_direct: list[str] = []
+    with (
+        patch.object(
+            Path,
+            "iterdir",
+            lambda p: iter((box_upper, box_lower)) if p == cs_uext else iter(()),
+        ),
+        patch.object(Path, "is_file", lambda p: p in (box_upper, box_lower)),
+        patch.object(Path, "is_symlink", lambda p: False),
+        patch.object(Path, "resolve", lambda p: p),
+    ):
+        entries_cs_direct = _object_entries(
+            cs_uext,
+            {"objects": ["BOX", "box"]},
+            missing_declared=missing_cs_direct,
+        )
+    assert [(p.name, n) for p, n in entries_cs_direct] == [
+        ("BOX.CSV", "BOX"),
+        ("box.csv", "box"),
+    ]
+    assert missing_cs_direct == []
+
+    pbox_upper = cs_uext / "prop_BOX.CSV"
+    pbox_lower = cs_uext / "prop_box.csv"
+    missing_cs_pref: list[str] = []
+    with (
+        patch.object(
+            Path,
+            "iterdir",
+            lambda p: iter((pbox_upper, pbox_lower)) if p == cs_uext else iter(()),
+        ),
+        patch.object(Path, "is_file", lambda p: p in (pbox_upper, pbox_lower)),
+        patch.object(Path, "is_symlink", lambda p: False),
+        patch.object(Path, "resolve", lambda p: p),
+    ):
+        entries_cs_pref = _object_entries(
+            cs_uext,
+            {"objects": ["BOX", "box"]},
+            missing_declared=missing_cs_pref,
+        )
+    assert [(p.name, n) for p, n in entries_cs_pref] == [
+        ("prop_BOX.CSV", "BOX"),
+        ("prop_box.csv", "box"),
+    ]
+    assert missing_cs_pref == []

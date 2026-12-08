@@ -140,12 +140,16 @@ def _object_entries(
     """Return ``(csv_path, object_name)`` pairs from ``capture_meta.json`` or globs."""
     resolved_dir = capture_dir.resolve()
     try:
-        dir_entry_names = [entry.name for entry in capture_dir.iterdir()]
-        dir_names: set[str] | None = set(dir_entry_names)
-        dir_names_ci: dict[str, str] = {n.lower(): n for n in sorted(dir_entry_names)}
+        dir_entries: list[Path] | None = sorted(capture_dir.iterdir(), key=lambda p: p.name)
     except OSError:
-        dir_names = None
-        dir_names_ci = {}
+        dir_entries = None
+    dir_names: set[str] | None = (
+        {entry.name for entry in dir_entries} if dir_entries is not None else None
+    )
+    dir_names_ci: dict[str, list[str]] = {}
+    if dir_entries is not None:
+        for entry in dir_entries:
+            dir_names_ci.setdefault(entry.name.lower(), []).append(entry.name)
     entries: list[tuple[Path, str]] = []
     seen: set[Any] = set()
     seen_missing: set[str] = set()
@@ -199,26 +203,38 @@ def _object_entries(
     local_csvs: list[Path] = []
     local_names: set[str] = set()
     invalid_local_csvs: list[Path] = []
-    for pattern in ("prop_*.csv", "object_pose_*.csv", "object_poses_*.csv"):
-        for p in sorted(capture_dir.glob(pattern)):
-            if p.name.lower() == _ACTOR_CSV:
-                continue
-            if p.is_symlink() and not p.is_file():
-                if p.name not in local_names:
-                    local_names.add(p.name)
-                    invalid_local_csvs.append(p)
-                continue
-            if not p.is_file():
-                continue
-            rp = p.resolve()
-            if rp.parent != resolved_dir:
-                if p.name not in local_names:
-                    local_names.add(p.name)
-                    invalid_local_csvs.append(p)
-                continue
+    if dir_entries is not None:
+        candidate_locals = [
+            p
+            for p in dir_entries
+            if p.name.lower().endswith(".csv")
+            and p.name.lower().startswith(("prop_", "object_pose_", "object_poses_"))
+        ]
+    else:
+        candidate_locals = [
+            p
+            for pattern in ("prop_*.csv", "object_pose_*.csv", "object_poses_*.csv")
+            for p in sorted(capture_dir.glob(pattern))
+        ]
+    for p in candidate_locals:
+        if p.name.lower() == _ACTOR_CSV:
+            continue
+        if p.is_symlink() and not p.is_file():
             if p.name not in local_names:
                 local_names.add(p.name)
-                local_csvs.append(p)
+                invalid_local_csvs.append(p)
+            continue
+        if not p.is_file():
+            continue
+        rp = p.resolve()
+        if rp.parent != resolved_dir:
+            if p.name not in local_names:
+                local_names.add(p.name)
+                invalid_local_csvs.append(p)
+            continue
+        if p.name not in local_names:
+            local_names.add(p.name)
+            local_csvs.append(p)
 
     def _strip_csv_ext(raw_name: str) -> str:
         s = str(raw_name).strip()
@@ -244,22 +260,36 @@ def _object_entries(
         stem = _strip_csv_ext(fname)
         if exact_case:
             return (
-                fname == label
-                or stem == label
+                label in (fname, stem)
                 or (bool(label_exact) and _strip_obj_prefix(stem) == label_exact)
             )
         fname_l = fname.lower()
         label_l = label.lower()
         return (
-            fname_l == label_l
-            or stem.lower() == label_l
+            label_l in (fname_l, stem.lower())
             or (bool(label_key) and _strip_obj_prefix(stem).lower() == label_key)
         )
 
+    def _ordered_entry_names(fname: str) -> list[str]:
+        if dir_names is None:
+            return [fname]
+        cands = dir_names_ci.get(fname.lower())
+        if not cands:
+            return [fname]
+        want_stem = _strip_csv_ext(fname)
+        ordered: list[str] = []
+        if fname in dir_names:
+            ordered.append(fname)
+        for cand_name in cands:
+            if cand_name not in ordered and _strip_csv_ext(cand_name) == want_stem:
+                ordered.append(cand_name)
+        for cand_name in cands:
+            if cand_name not in ordered:
+                ordered.append(cand_name)
+        return ordered
+
     def _actual_entry_name(fname: str) -> str:
-        if dir_names is None or fname in dir_names:
-            return fname
-        return dir_names_ci.get(fname.lower(), fname)
+        return _ordered_entry_names(fname)[0]
 
     def _resolve_named_entry(label: str) -> None:
         label_exact = _strip_obj_prefix(_strip_csv_ext(label))
@@ -268,13 +298,14 @@ def _object_entries(
         direct_exact = False
         if "/" not in label and "\\" not in label and label not in (".", ".."):
             csv_name = label if label.lower().endswith(".csv") else f"{label}.csv"
-            actual_name = _actual_entry_name(csv_name)
-            cand = capture_dir / actual_name
-            if cand.is_file() and cand.resolve().parent == resolved_dir:
-                direct_exact = _name_matches_file(
-                    label, label_exact, label_key, actual_name, exact_case=True
-                )
-                direct = cand
+            for actual_name in _ordered_entry_names(csv_name):
+                cand = capture_dir / actual_name
+                if cand.is_file() and cand.resolve().parent == resolved_dir:
+                    direct_exact = _name_matches_file(
+                        label, label_exact, label_key, actual_name, exact_case=True
+                    )
+                    direct = cand
+                    break
         for exact_case in (True, False):
             matched_idx: int | None = None
             matched_name = ""
