@@ -268,11 +268,13 @@ def _object_entries(
         direct_exact = False
         if "/" not in label and "\\" not in label and label not in (".", ".."):
             csv_name = label if label.lower().endswith(".csv") else f"{label}.csv"
-            cand = capture_dir / csv_name
+            actual_name = _actual_entry_name(csv_name)
+            cand = capture_dir / actual_name
             if cand.is_file() and cand.resolve().parent == resolved_dir:
-                actual_name = _actual_entry_name(csv_name)
-                direct_exact = dir_names is None or actual_name == csv_name
-                direct = capture_dir / actual_name
+                direct_exact = _name_matches_file(
+                    label, label_exact, label_key, actual_name, exact_case=True
+                )
+                direct = cand
         for exact_case in (True, False):
             matched_idx: int | None = None
             matched_name = ""
@@ -326,11 +328,11 @@ def _object_entries(
                     has_declared = True
                     chosen = next(
                         (
-                            capture_dir / Path(r).name
+                            capture_dir / _actual_entry_name(Path(r).name)
                             for r in raw_rels
-                            if (capture_dir / Path(r).name).is_file()
+                            if (capture_dir / _actual_entry_name(Path(r).name)).is_file()
                         ),
-                        capture_dir / Path(raw_rels[0]).name,
+                        capture_dir / _actual_entry_name(Path(raw_rels[0]).name),
                     )
                     _add(chosen, str(obj.get("object_name") or ""), declared=True)
                 elif str(obj.get("object_name") or "").strip():
@@ -340,13 +342,13 @@ def _object_entries(
                 has_declared = True
                 raw_s = obj.strip()
                 if raw_s.lower().endswith(".csv"):
-                    _add(capture_dir / Path(raw_s).name, "", declared=True)
+                    _add(capture_dir / _actual_entry_name(Path(raw_s).name), "", declared=True)
                 else:
                     _resolve_named_entry(raw_s)
     for idx_f, rel in enumerate(declared_files):
         if idx_f in consumed_files:
             continue
-        _add(capture_dir / Path(rel).name, "", declared=True)
+        _add(capture_dir / _actual_entry_name(Path(rel).name), "", declared=True)
 
     if entries or has_declared:
         return entries

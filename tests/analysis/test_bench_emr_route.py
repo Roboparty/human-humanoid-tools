@@ -933,3 +933,33 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
             ("box.csv", "box"),
         ], declared_name
         assert missing_ci_two == [], declared_name
+
+    # Unconsumed case-mismatched `object_files` entry must still carry true on-disk spelling.
+    missing_unconsumed: list[str] = []
+    entries_unconsumed = _object_entries(
+        ci_dir,
+        {"objects": ["BOX"], "object_files": ["BOX.csv"]},
+        missing_declared=missing_unconsumed,
+    )
+    assert [(p.name, n) for p, n in entries_unconsumed] == [
+        ("prop_BOX.csv", "BOX"),
+        ("box.csv", "box"),
+    ]
+    assert missing_unconsumed == []
+
+    # Uppercase `.CSV` extension (`BOX.CSV` + `prop_box.csv`) must match stem-aware exact case.
+    upper_ext_dir = tmp_path / "upper_ext_cap"
+    upper_ext_dir.mkdir()
+    (upper_ext_dir / "BOX.CSV").write_text("0,0,0,0,0,0,0,1\n", encoding="utf-8")
+    (upper_ext_dir / "prop_box.csv").write_text("0,0,0,0,0,0,0,1\n", encoding="utf-8")
+    missing_uext: list[str] = []
+    entries_uext = _object_entries(
+        upper_ext_dir,
+        {"objects": ["BOX", "box"], "object_files": ["prop_box.csv"]},
+        missing_declared=missing_uext,
+    )
+    assert [(p.name, n) for p, n in entries_uext] == [
+        ("BOX.CSV", "BOX"),
+        ("prop_box.csv", "box"),
+    ]
+    assert missing_uext == []
