@@ -811,3 +811,21 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
     assert entries_alias[0][0] == alias_track
     assert missing_alias == []
     assert len(_object_entries(alias_dir, {})) == 1
+
+    # Bare string object name in `objects` paired with `object_files` must resolve without error.
+    missing_str: list[str] = []
+    entries_str = _object_entries(
+        dot_dir,
+        {"objects": ["Box.001"], "object_files": ["prop_Box.001.csv"]},
+        missing_declared=missing_str,
+    )
+    assert len(entries_str) == 1
+    assert entries_str[0][0] == dot_csv
+    assert missing_str == []
+
+    # Pure glob discovery (no metadata declaration) must report escaping symlinks as errors
+    # rather than silently returning zero objects and zero errors.
+    missing_glob_esc: list[str] = []
+    entries_glob_esc = _object_entries(sym_dir, {}, missing_declared=missing_glob_esc)
+    assert entries_glob_esc == []
+    assert any("prop_Box.001.csv" in msg for msg in missing_glob_esc)

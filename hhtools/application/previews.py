@@ -264,9 +264,7 @@ def _compute_scaled_scene(
     else:
         z_terrain = float(terrain_heightfield_z_offset_world(motion, z_min))
     z_correction = float(resolve_scaled_overlay_z_correction(motion, scaler, ratio))
-    ret_frames = (
-        int(getattr(retargeted, "num_frames", 0) or 0) if retargeted is not None else 0
-    )
+    ret_frames = int(getattr(retargeted, "num_frames", 0) or 0) if retargeted is not None else 0
     scene_frames = ret_frames if ret_frames > 0 else int(motion.num_frames)
     if frame_indices is not None and len(frame_indices) > 0 and scene_frames > 0:
         idx = np.clip(np.asarray(frame_indices, dtype=np.int64), 0, scene_frames - 1)
@@ -454,8 +452,7 @@ def _build_h2r_result_preview_bundle(
 
     cap = _MAX_PLAYBACK_FRAMES if max_frames is None else int(max_frames)
     ret_n = int(
-        getattr(retargeted, "num_frames", 0)
-        or len(getattr(retargeted, "root_trajectory", ()))
+        getattr(retargeted, "num_frames", 0) or len(getattr(retargeted, "root_trajectory", ()))
     )
     shared_indices = _downsample_indices(ret_n, cap).tolist() if ret_n > 0 else None
     scaled = _anchor_scaled_preview_to_ik_root(

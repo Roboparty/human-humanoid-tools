@@ -143,7 +143,13 @@ def _object_entries(
     seen: set[Path] = set()
     seen_missing: set[str] = set()
 
-    def _add(path: Path, name: str, *, declared: bool = False) -> None:
+    def _add(
+        path: Path,
+        name: str,
+        *,
+        declared: bool = False,
+        report_escape: bool = False,
+    ) -> None:
         if not path.is_file():
             if declared and missing_declared is not None:
                 label = path.name
@@ -153,12 +159,12 @@ def _object_entries(
             return
         key = path.resolve()
         if key.parent != resolved_dir:
-            if declared and missing_declared is not None:
+            if (declared or report_escape) and missing_declared is not None:
                 label = path.name
                 if label not in seen_missing:
                     seen_missing.add(label)
                     missing_declared.append(
-                        f"{label}: declared object track escapes capture directory"
+                        f"{label}: object track escapes capture directory"
                     )
             return
         if key in seen:
@@ -175,12 +181,16 @@ def _object_entries(
     consumed_files: set[int] = set()
     local_csvs: list[Path] = []
     local_names: set[str] = set()
+    escaped_local_csvs: list[Path] = []
     for pattern in ("prop_*.csv", "object_pose_*.csv", "object_poses_*.csv"):
         for p in sorted(capture_dir.glob(pattern)):
             if p.name.lower() == _ACTOR_CSV or not p.is_file():
                 continue
             rp = p.resolve()
             if rp.parent != resolved_dir:
+                if p.name not in local_names:
+                    local_names.add(p.name)
+                    escaped_local_csvs.append(p)
                 continue
             if p.name not in local_names:
                 local_names.add(p.name)
@@ -209,6 +219,44 @@ def _object_entries(
             or (bool(label_key) and _norm_obj_key(fname) == label_key)
         )
 
+    def _resolve_named_entry(label: str) -> None:
+        label_key = _norm_obj_key(label)
+        matched_idx: int | None = None
+        for idx_f, rel_f in enumerate(declared_files):
+            if idx_f in consumed_files:
+                continue
+            if _name_matches_file(label, label_key, Path(rel_f).name):
+                matched_idx = idx_f
+                break
+        if matched_idx is not None:
+            consumed_files.add(matched_idx)
+            _add(
+                capture_dir / Path(declared_files[matched_idx]).name,
+                label,
+                declared=True,
+            )
+            return
+        direct: Path | None = None
+        if "/" not in label and "\\" not in label and label not in (".", ".."):
+            csv_name = label if label.lower().endswith(".csv") else f"{label}.csv"
+            cand = capture_dir / csv_name
+            if cand.is_file() and cand.resolve().parent == resolved_dir:
+                direct = cand
+        local_hit = (
+            direct
+            if direct is not None
+            else next(
+                (p for p in local_csvs if _name_matches_file(label, label_key, p.name)),
+                None,
+            )
+        )
+        if local_hit is not None:
+            _add(local_hit, label, declared=True)
+        elif missing_declared is not None:
+            if label not in seen_missing:
+                seen_missing.add(label)
+                missing_declared.append(f"{label}: declared object entry has no CSV file")
+
     if isinstance(declared_objs, list):
         for obj in declared_objs:
             if isinstance(obj, dict):
@@ -230,52 +278,22 @@ def _object_entries(
                     _add(chosen, str(obj.get("object_name") or ""), declared=True)
                 elif str(obj.get("object_name") or "").strip():
                     has_declared = True
-                    label = str(obj["object_name"]).strip()
-                    label_key = _norm_obj_key(label)
-                    matched_idx: int | None = None
-                    for idx_f, rel_f in enumerate(declared_files):
-                        if idx_f in consumed_files:
-                            continue
-                        if _name_matches_file(label, label_key, Path(rel_f).name):
-                            matched_idx = idx_f
-                            break
-                    if matched_idx is not None:
-                        consumed_files.add(matched_idx)
-                        _add(
-                            capture_dir / Path(declared_files[matched_idx]).name,
-                            label,
-                            declared=True,
-                        )
-                    else:
-                        direct: Path | None = None
-                        if "/" not in label and "\\" not in label and label not in (".", ".."):
-                            csv_name = label if label.lower().endswith(".csv") else f"{label}.csv"
-                            cand = capture_dir / csv_name
-                            if cand.is_file() and cand.resolve().parent == resolved_dir:
-                                direct = cand
-                        local_hit = (
-                            direct
-                            if direct is not None
-                            else next(
-                                (
-                                    p
-                                    for p in local_csvs
-                                    if _name_matches_file(label, label_key, p.name)
-                                ),
-                                None,
-                            )
-                        )
-                        if local_hit is not None:
-                            _add(local_hit, label, declared=True)
-                        elif missing_declared is not None:
-                            if label not in seen_missing:
-                                seen_missing.add(label)
-                                missing_declared.append(
-                                    f"{label}: declared object entry has no CSV file"
-                                )
+                    _resolve_named_entry(str(obj["object_name"]).strip())
             elif isinstance(obj, str) and obj.strip():
                 has_declared = True
-                _add(capture_dir / Path(obj).name, "", declared=True)
+                raw_s = obj.strip()
+                if raw_s.lower().endswith(".csv"):
+                    base_name = Path(raw_s).name
+                    for idx_f, rel_f in enumerate(declared_files):
+                        if (
+                            idx_f not in consumed_files
+                            and Path(rel_f).name.lower() == base_name.lower()
+                        ):
+                            consumed_files.add(idx_f)
+                            break
+                    _add(capture_dir / base_name, "", declared=True)
+                else:
+                    _resolve_named_entry(raw_s)
     for idx_f, rel in enumerate(declared_files):
         if idx_f in consumed_files:
             continue
@@ -285,6 +303,8 @@ def _object_entries(
         return entries
     for p in local_csvs:
         _add(p, "")
+    for p in escaped_local_csvs:
+        _add(p, "", report_escape=True)
     return entries
 
 

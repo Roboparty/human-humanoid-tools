@@ -221,9 +221,7 @@ class WebJobRuntime:
             all_routes: set[str] = set(norm_routes)
             if isinstance(entries, list) and entries:
                 batch_has_scene = (
-                    request.get("has_scene")
-                    if isinstance(request.get("has_scene"), bool)
-                    else None
+                    request.get("has_scene") if isinstance(request.get("has_scene"), bool) else None
                 )
                 for entry in entries:
                     if not isinstance(entry, dict):
