@@ -914,3 +914,21 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
         ("prop_box.csv", "box"),
     ]
     assert missing_cs_mixed == []
+
+    # Case-insensitive volume: direct lookup for `BOX.csv` hitting `box.csv` must not beat an
+    # exact on-disk `prop_BOX.csv` during the exact-case pass.
+    ci_dir = tmp_path / "ci_two_files"
+    ci_dir.mkdir()
+    (ci_dir / "box.csv").write_text("0,0,0,0,0,0,0,1\n", encoding="utf-8")
+    (ci_dir / "prop_BOX.csv").write_text("0,0,0,0,0,0,0,1\n", encoding="utf-8")
+    missing_ci_two: list[str] = []
+    entries_ci_two = _object_entries(
+        ci_dir,
+        {"objects": ["BOX", "box"], "object_files": ["box.csv"]},
+        missing_declared=missing_ci_two,
+    )
+    assert [(p.name, n) for p, n in entries_ci_two] == [
+        ("prop_BOX.csv", "BOX"),
+        ("box.csv", "box"),
+    ]
+    assert missing_ci_two == []

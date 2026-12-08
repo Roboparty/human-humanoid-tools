@@ -139,6 +139,13 @@ def _object_entries(
 ) -> list[tuple[Path, str]]:
     """Return ``(csv_path, object_name)`` pairs from ``capture_meta.json`` or globs."""
     resolved_dir = capture_dir.resolve()
+    try:
+        dir_entry_names = [entry.name for entry in capture_dir.iterdir()]
+        dir_names: set[str] | None = set(dir_entry_names)
+        dir_names_ci: dict[str, str] = {n.lower(): n for n in sorted(dir_entry_names)}
+    except OSError:
+        dir_names = None
+        dir_names_ci = {}
     entries: list[tuple[Path, str]] = []
     seen: set[Any] = set()
     seen_missing: set[str] = set()
@@ -253,11 +260,17 @@ def _object_entries(
         label_exact = _strip_obj_prefix(_strip_csv_ext(label))
         label_key = label_exact.lower()
         direct: Path | None = None
+        direct_exact = False
         if "/" not in label and "\\" not in label and label not in (".", ".."):
             csv_name = label if label.lower().endswith(".csv") else f"{label}.csv"
             cand = capture_dir / csv_name
             if cand.is_file() and cand.resolve().parent == resolved_dir:
-                direct = cand
+                direct_exact = dir_names is None or csv_name in dir_names
+                if direct_exact:
+                    direct = cand
+                else:
+                    actual_name = dir_names_ci.get(csv_name.lower(), csv_name)
+                    direct = capture_dir / actual_name
         for exact_case in (True, False):
             matched_idx: int | None = None
             for idx_f, rel_f in enumerate(declared_files):
@@ -276,7 +289,7 @@ def _object_entries(
                     declared=True,
                 )
                 return
-            if exact_case and direct is not None:
+            if direct is not None and (not exact_case or direct_exact):
                 _add(direct, label, declared=True)
                 return
             local_hit = next(
