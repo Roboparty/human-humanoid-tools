@@ -890,3 +890,27 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
         )
     assert [p.name for p, _ in entries_cs_named] == ["prop_BOX.csv", "prop_box.csv"]
     assert missing_cs_named == []
+
+    # Mixed source: exact local match (`prop_BOX.csv`) must win over a case-insensitive
+    # `object_files` match (`prop_box.csv`) so both `BOX` and `box` resolve distinctly.
+    missing_cs_mixed: list[str] = []
+    with (
+        patch.object(Path, "is_file", lambda p: p in (upper_p, lower_p)),
+        patch.object(Path, "is_symlink", lambda p: False),
+        patch.object(Path, "resolve", lambda p: p),
+        patch.object(
+            Path,
+            "glob",
+            lambda p, pat: iter((upper_p, lower_p)) if pat == "prop_*.csv" else iter(()),
+        ),
+    ):
+        entries_cs_mixed = _object_entries(
+            cs_cap,
+            {"objects": ["BOX", "box"], "object_files": ["prop_box.csv"]},
+            missing_declared=missing_cs_mixed,
+        )
+    assert [(p.name, n) for p, n in entries_cs_mixed] == [
+        ("prop_BOX.csv", "BOX"),
+        ("prop_box.csv", "box"),
+    ]
+    assert missing_cs_mixed == []
