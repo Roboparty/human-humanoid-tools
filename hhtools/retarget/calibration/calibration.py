@@ -879,27 +879,30 @@ def _collect_link_transforms_at_q(
     ``urdf.link_map`` gives exactly the link-keyed FK we want.
     """
 
-    model.apply_configuration(joint_q)
-    out: dict[str, NDArray] = {}
-    try:
-        scene = model.trimesh_scene(collision=False)
-    except Exception:
-        # No visual meshes → at least give callers the base_link at
-        # identity so the derivation can still run (degenerate case).
-        out[model.base_link] = np.eye(4, dtype=np.float64)
-        return out
+    from hhtools.robot.foot_geometry import model_pose_lock
 
-    link_names = set(getattr(model.urdf, "link_map", {}).keys())
-    for node in scene.graph.nodes:
-        if node not in link_names:
-            continue
+    with model_pose_lock(model):
+        model.apply_configuration(joint_q)
+        out: dict[str, NDArray] = {}
         try:
-            mat, _geom = scene.graph[node]
-        except Exception:  # noqa: BLE001 — skip unreachable nodes
-            continue
-        out[node] = np.asarray(mat, dtype=np.float64)
-    out.setdefault(model.base_link, np.eye(4, dtype=np.float64))
-    return out
+            scene = model.trimesh_scene(collision=False)
+        except Exception:
+            # No visual meshes → at least give callers the base_link at
+            # identity so the derivation can still run (degenerate case).
+            out[model.base_link] = np.eye(4, dtype=np.float64)
+            return out
+
+        link_names = set(getattr(model.urdf, "link_map", {}).keys())
+        for node in scene.graph.nodes:
+            if node not in link_names:
+                continue
+            try:
+                mat, _geom = scene.graph[node]
+            except Exception:  # noqa: BLE001 — skip unreachable nodes
+                continue
+            out[node] = np.asarray(mat, dtype=np.float64)
+        out.setdefault(model.base_link, np.eye(4, dtype=np.float64))
+        return out
 
 
 def _rotmat_to_xyzw(R: NDArray) -> NDArray:
@@ -1024,13 +1027,16 @@ def derive_calibration_params(
     t_offsets = _ik_map_t_offsets(model)
     link_for_canonical = {c: ln for c, ln in pairs}
 
-    saved_q = model.zero_configuration()
-    try:
-        link_transforms = _collect_link_transforms_at_q(
-            model, calibration.calibrated_joint_q
-        )
-    finally:
-        model.apply_configuration(saved_q)
+    from hhtools.robot.foot_geometry import model_pose_lock, snapshot_configuration
+
+    with model_pose_lock(model):
+        saved_q = snapshot_configuration(model)
+        try:
+            link_transforms = _collect_link_transforms_at_q(
+                model, calibration.calibrated_joint_q
+            )
+        finally:
+            model.apply_configuration(saved_q)
 
     # Resolve the robot's "root link" — the ik_map entry for the
     # reference's root joint (mapped to canonical) takes precedence.
@@ -1673,13 +1679,16 @@ def build_scaler_config_soma_style(
     t_offsets = _ik_map_t_offsets(model)
 
     # Robot-side rest FK at the calibrated joint configuration.
-    saved_q = model.zero_configuration()
-    try:
-        link_transforms = _collect_link_transforms_at_q(
-            model, calibration.calibrated_joint_q
-        )
-    finally:
-        model.apply_configuration(saved_q)
+    from hhtools.robot.foot_geometry import model_pose_lock, snapshot_configuration
+
+    with model_pose_lock(model):
+        saved_q = snapshot_configuration(model)
+        try:
+            link_transforms = _collect_link_transforms_at_q(
+                model, calibration.calibrated_joint_q
+            )
+        finally:
+            model.apply_configuration(saved_q)
 
     # Resolve the robot root link.  The reference's root_joint may be a
     # native name (e.g. "Hips", "pelvis") so we first map it to canonical
@@ -2225,32 +2234,44 @@ def _estimate_robot_pelvis_height_at_q(
     the scene graph (degenerate URDF).
     """
 
-    model.apply_configuration(joint_q)
-    try:
-        scene = model.trimesh_scene(collision=False)
-    except Exception:
-        return 0.73
+    from hhtools.robot.foot_geometry import model_pose_lock, snapshot_configuration
 
-    import trimesh as _trimesh
+    with model_pose_lock(model):
+        saved_q = snapshot_configuration(model)
+        try:
+            model.apply_configuration(joint_q)
+            try:
+                scene = model.trimesh_scene(collision=False)
+            except Exception:
+                return 0.73
 
-    min_z: float | None = None
-    for node_name in scene.graph.nodes_geometry:
-        mat, geom_name = scene.graph[node_name]
-        if geom_name is None:
-            continue
-        geom = scene.geometry.get(geom_name)
-        if not isinstance(geom, _trimesh.Trimesh) or geom.is_empty:
-            continue
-        v = np.asarray(geom.vertices, dtype=np.float64)
-        z = mat[2, 0] * v[:, 0] + mat[2, 1] * v[:, 1] + mat[2, 2] * v[:, 2] + mat[2, 3]
-        zmin = float(z.min())
-        min_z = zmin if min_z is None or zmin < min_z else min_z
+            import trimesh as _trimesh
 
-    link_transforms = _collect_link_transforms_at_q(model, joint_q)
-    pelvis_T = link_transforms.get(pelvis_link)
-    if pelvis_T is None:
-        pelvis_T = np.eye(4, dtype=np.float64)
-    pelvis_z = float(pelvis_T[2, 3])
+            min_z: float | None = None
+            for node_name in scene.graph.nodes_geometry:
+                mat, geom_name = scene.graph[node_name]
+                if geom_name is None:
+                    continue
+                geom = scene.geometry.get(geom_name)
+                if not isinstance(geom, _trimesh.Trimesh) or geom.is_empty:
+                    continue
+                v = np.asarray(geom.vertices, dtype=np.float64)
+                z = (
+                    mat[2, 0] * v[:, 0]
+                    + mat[2, 1] * v[:, 1]
+                    + mat[2, 2] * v[:, 2]
+                    + mat[2, 3]
+                )
+                zmin = float(z.min())
+                min_z = zmin if min_z is None or zmin < min_z else min_z
+
+            link_transforms = _collect_link_transforms_at_q(model, joint_q)
+            pelvis_T = link_transforms.get(pelvis_link)
+            if pelvis_T is None:
+                pelvis_T = np.eye(4, dtype=np.float64)
+            pelvis_z = float(pelvis_T[2, 3])
+        finally:
+            model.apply_configuration(saved_q)
 
     if min_z is None:
         # No visual geometry (pure capsule URDF etc.) — fall back to the
@@ -2469,43 +2490,46 @@ def _estimate_robot_mapped_stature(
     if not apex_link:
         return None
 
-    saved_q = model.zero_configuration()
-    try:
-        link_T = _collect_link_transforms_at_q(model, joint_q)
-        apex_T = link_T.get(apex_link)
-        if apex_T is None:
-            return None
-        apex_z = float(apex_T[2, 3])
+    from hhtools.robot.foot_geometry import model_pose_lock, snapshot_configuration
 
+    with model_pose_lock(model):
+        saved_q = snapshot_configuration(model)
         try:
-            scene = model.trimesh_scene(collision=False)
-        except Exception:
-            return None
+            link_T = _collect_link_transforms_at_q(model, joint_q)
+            apex_T = link_T.get(apex_link)
+            if apex_T is None:
+                return None
+            apex_z = float(apex_T[2, 3])
 
-        import trimesh as _trimesh
+            try:
+                scene = model.trimesh_scene(collision=False)
+            except Exception:
+                return None
 
-        min_z: float | None = None
-        for _node_name in scene.graph.nodes_geometry:
-            mat, geom_name = scene.graph[_node_name]
-            if geom_name is None:
-                continue
-            geom = scene.geometry.get(geom_name)
-            if not isinstance(geom, _trimesh.Trimesh) or geom.is_empty:
-                continue
-            v = np.asarray(geom.vertices, dtype=np.float64)
-            z = (
-                mat[2, 0] * v[:, 0]
-                + mat[2, 1] * v[:, 1]
-                + mat[2, 2] * v[:, 2]
-                + mat[2, 3]
-            )
-            zmin = float(z.min())
-            min_z = zmin if min_z is None or zmin < min_z else min_z
-        if min_z is None:
-            return None
-        return max(1e-3, apex_z - min_z)
-    finally:
-        model.apply_configuration(saved_q)
+            import trimesh as _trimesh
+
+            min_z: float | None = None
+            for _node_name in scene.graph.nodes_geometry:
+                mat, geom_name = scene.graph[_node_name]
+                if geom_name is None:
+                    continue
+                geom = scene.geometry.get(geom_name)
+                if not isinstance(geom, _trimesh.Trimesh) or geom.is_empty:
+                    continue
+                v = np.asarray(geom.vertices, dtype=np.float64)
+                z = (
+                    mat[2, 0] * v[:, 0]
+                    + mat[2, 1] * v[:, 1]
+                    + mat[2, 2] * v[:, 2]
+                    + mat[2, 3]
+                )
+                zmin = float(z.min())
+                min_z = zmin if min_z is None or zmin < min_z else min_z
+            if min_z is None:
+                return None
+            return max(1e-3, apex_z - min_z)
+        finally:
+            model.apply_configuration(saved_q)
 
 
 def _estimate_robot_tpose_height(model: URDFRobotModel) -> float:

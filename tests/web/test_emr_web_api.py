@@ -1054,6 +1054,9 @@ def test_clip_ground_snap_acquires_model_pose_lock(monkeypatch) -> None:
     from hhtools.retarget import clip_ground_snap as cgs
     from hhtools.robot.foot_geometry import model_pose_lock
 
+    main_holding = False
+    events_while_locked: list[str] = []
+
     class _FakeRobot:
         def __init__(self) -> None:
             self.active_dof = 0.7
@@ -1065,14 +1068,21 @@ def test_clip_ground_snap_acquires_model_pose_lock(monkeypatch) -> None:
             return {"j0": 0.0}
 
         def apply_configuration(self, cfg: dict[str, float]) -> None:
+            if main_holding:
+                events_while_locked.append(f"apply:{cfg['j0']}")
             self.active_dof = float(cfg["j0"])
 
     robot = _FakeRobot()
+
+    def _snap(r):
+        if main_holding:
+            events_while_locked.append("snapshot")
+        return {"j0": r.active_dof}
+
     monkeypatch.setattr(cgs, "_foot_link_parts", lambda r: [("left_foot", ())])
-    monkeypatch.setattr(cgs, "snapshot_configuration", lambda r: {"j0": r.active_dof})
+    monkeypatch.setattr(cgs, "snapshot_configuration", _snap)
     monkeypatch.setattr(cgs, "frame_min_foot_world_z", lambda r, root, foot_parts: 0.0)
 
-    observed_during_lock: list[float] = []
     snap_started = threading.Event()
 
     def _snap_worker() -> None:
@@ -1082,13 +1092,13 @@ def test_clip_ground_snap_acquires_model_pose_lock(monkeypatch) -> None:
 
     t = threading.Thread(target=_snap_worker)
     with model_pose_lock(robot):
+        main_holding = True
         t.start()
         snap_started.wait()
         time.sleep(0.03)
-        # While we hold model_pose_lock(robot), floor-snap must NOT overwrite active_dof.
-        observed_during_lock.append(robot.active_dof)
+        main_holding = False
     t.join()
-    assert observed_during_lock == [pytest.approx(0.7)]
+    assert events_while_locked == []
     assert robot.active_dof == pytest.approx(0.7)
 
 

@@ -318,18 +318,23 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
     )
     assert bench._csv_has_scene_sidecars(hl11_csv) is True
 
-    # 6. Standalone flat trajectory named object_avoidance.csv (headerless 11-col time+root7+3dof)
-    #    sharing a directory with walk.csv AND an unrelated robot_visual.obj must NOT trigger.
+    # 6. Standalone flat trajectory named object_avoidance.csv (headerless 11-col time+root7+3dof
+    #    that stays constant for 3 frames then moves on frame 4) sharing a directory with walk.csv
+    #    AND unrelated robot_visual.obj / robot_visual_cleaned_simplified.obj must NOT trigger.
     flat_dir = tmp_path / "flat_export"
     flat_dir.mkdir()
     robot_csv_txt = "root_x,root_y,root_z,qx,qy,qz,qw,dof_0\n0,0,0,0,0,0,1,0\n"
     flat_csv = flat_dir / "object_avoidance.csv"
     flat_csv.write_text(
-        "0,0,0,0,0,0,0,1,-0.3,0.6,-0.8\n0.033333,0,0,0,0,0,0,1,-0.2,0.7,-0.9\n",
+        "0.000,0,0,0,0,0,0,1,0.2,0.3,0.4\n"
+        "0.033,0,0,0,0,0,0,1,0.2,0.3,0.4\n"
+        "0.066,0,0,0,0,0,0,1,0.2,0.3,0.4\n"
+        "0.100,0,0,0,0,0,0,1,0.25,0.35,0.45\n",
         encoding="utf-8",
     )
     walk_csv = flat_dir / "walk.csv"
     walk_csv.write_text(robot_csv_txt, encoding="utf-8")
     (flat_dir / "robot_visual.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    (flat_dir / "robot_visual_cleaned_simplified.obj").write_text("v 0 0 0\n", encoding="utf-8")
     assert bench._csv_has_scene_sidecars(flat_csv) is False
     assert bench._csv_has_scene_sidecars(walk_csv) is False

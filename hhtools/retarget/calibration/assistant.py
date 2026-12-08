@@ -142,19 +142,22 @@ def _robot_points_at_q(
     joint_q: Mapping[str, float],
     links: Mapping[str, str],
 ) -> dict[str, NDArray[np.float64]]:
-    model.apply_configuration(dict(joint_q))
-    available = set(model.link_names())
-    points: dict[str, NDArray[np.float64]] = {}
-    for canonical, link in links.items():
-        if link not in available:
-            continue
-        try:
-            transform = np.asarray(model.urdf.get_transform(link), dtype=np.float64)
-        except Exception:  # noqa: BLE001 - one unreachable optional link is reported later
-            continue
-        if transform.shape == (4, 4) and np.isfinite(transform).all():
-            points[canonical] = transform[:3, 3].copy()
-    return points
+    from hhtools.robot.foot_geometry import model_pose_lock
+
+    with model_pose_lock(model):
+        model.apply_configuration(dict(joint_q))
+        available = set(model.link_names())
+        points: dict[str, NDArray[np.float64]] = {}
+        for canonical, link in links.items():
+            if link not in available:
+                continue
+            try:
+                transform = np.asarray(model.urdf.get_transform(link), dtype=np.float64)
+            except Exception:  # noqa: BLE001 - one unreachable optional link is reported later
+                continue
+            if transform.shape == (4, 4) and np.isfinite(transform).all():
+                points[canonical] = transform[:3, 3].copy()
+        return points
 
 
 def _aligned_geometry(
@@ -285,10 +288,14 @@ def assess_calibration_pose(
         reference,
         motion=reference_motion,
     )
-    try:
-        geometry = _aligned_geometry(model, ref, normalized)
-    finally:
-        model.apply_configuration(model.zero_configuration())
+    from hhtools.robot.foot_geometry import model_pose_lock, snapshot_configuration
+
+    with model_pose_lock(model):
+        saved_q = snapshot_configuration(model)
+        try:
+            geometry = _aligned_geometry(model, ref, normalized)
+        finally:
+            model.apply_configuration(saved_q)
 
     links = _mapped_links(model)
     available_links = set(model.link_names())
@@ -576,26 +583,30 @@ def propose_calibration_pose(
         reference,
         motion=reference_motion,
     )
-    try:
-        for group in ("left_arm", "right_arm", "left_leg", "right_leg"):
-            geometry = _aligned_geometry(model, ref, joint_q)
-            errors = [
-                _angle_degrees(geometry.robot_vectors[key], geometry.reference_vectors[key])
-                for key, _parent, _child, edge_group in _EDGE_SPECS
-                if edge_group == group
-                and key in geometry.robot_vectors
-                and key in geometry.reference_vectors
-            ]
-            if errors and max(errors) > _PROPOSAL_TARGET_DEG:
-                joint_q = _solve_group(
-                    model,
-                    ref,
-                    joint_q,
-                    group=group,
-                    locked_joints=locked_joints,
-                )
-    finally:
-        model.apply_configuration(model.zero_configuration())
+    from hhtools.robot.foot_geometry import model_pose_lock, snapshot_configuration
+
+    with model_pose_lock(model):
+        saved_q = snapshot_configuration(model)
+        try:
+            for group in ("left_arm", "right_arm", "left_leg", "right_leg"):
+                geometry = _aligned_geometry(model, ref, joint_q)
+                errors = [
+                    _angle_degrees(geometry.robot_vectors[key], geometry.reference_vectors[key])
+                    for key, _parent, _child, edge_group in _EDGE_SPECS
+                    if edge_group == group
+                    and key in geometry.robot_vectors
+                    and key in geometry.reference_vectors
+                ]
+                if errors and max(errors) > _PROPOSAL_TARGET_DEG:
+                    joint_q = _solve_group(
+                        model,
+                        ref,
+                        joint_q,
+                        group=group,
+                        locked_joints=locked_joints,
+                    )
+        finally:
+            model.apply_configuration(saved_q)
     assessment = assess_calibration_pose(
         model,
         reference,
@@ -643,10 +654,14 @@ def render_calibration_preview_png(
         reference,
         motion=reference_motion,
     )
-    try:
-        geometry = _aligned_geometry(model, ref, joint_q)
-    finally:
-        model.apply_configuration(model.zero_configuration())
+    from hhtools.robot.foot_geometry import model_pose_lock, snapshot_configuration
+
+    with model_pose_lock(model):
+        saved_q = snapshot_configuration(model)
+        try:
+            geometry = _aligned_geometry(model, ref, joint_q)
+        finally:
+            model.apply_configuration(saved_q)
     common = sorted(set(geometry.robot_points).intersection(geometry.reference_points))
     root = "hips" if "hips" in common else (common[0] if common else None)
     if root is None:

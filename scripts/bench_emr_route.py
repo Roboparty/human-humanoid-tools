@@ -523,8 +523,6 @@ def _has_matching_object_mesh(csv_path: Path) -> bool:
     )
     if any(p.is_file() for p in preferred):
         return True
-    if any(p.is_file() for p in folder.glob("*_cleaned_simplified.obj")):
-        return True
     display_l = display.lower()
     if not display_l:
         return False
@@ -545,8 +543,11 @@ def _is_object_track_csv(path: Path) -> bool:
     from hhtools.io.r2r_scene import _looks_like_object_header
 
     indexed_sidecar = bool(re.match(r"^(?:track_)?object_\d+_", path.stem, re.IGNORECASE))
-    numeric_rows: list[list[float]] = []
+    has_mesh = indexed_sidecar or _has_matching_object_mesh(path)
     header_verdict: bool | None = None
+    width: int | None = None
+    ext0: list[float] | None = None
+    row_count = 0
     try:
         with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
             for raw in csv.reader(fh):
@@ -561,7 +562,7 @@ def _is_object_track_csv(path: Path) -> bool:
                         break
                     continue
                 cols = [c.strip().lower() for c in raw]
-                if not numeric_rows:
+                if row_count == 0:
                     if any(c.startswith(("root_", "dof_")) for c in cols):
                         header_verdict = False
                         break
@@ -573,7 +574,7 @@ def _is_object_track_csv(path: Path) -> bool:
                     ]:
                         header_verdict = True
                         break
-                if len(cols) not in (8, 11):
+                if len(cols) not in (8, 11) or (width is not None and len(cols) != width):
                     header_verdict = False
                     break
                 try:
@@ -584,29 +585,32 @@ def _is_object_track_csv(path: Path) -> bool:
                 if not all(math.isfinite(v) for v in vals):
                     header_verdict = False
                     break
-                numeric_rows.append(vals)
-                if len(numeric_rows) >= 3:
+                width = len(vals)
+                row_count += 1
+                if has_mesh:
+                    # Indexed or name-matched mesh sidecar with valid 8/11-col numeric row.
+                    header_verdict = True
                     break
+                qnorm = math.sqrt(sum(v * v for v in vals[4:8]))
+                if not (0.9 <= qnorm <= 1.1):
+                    header_verdict = False
+                    break
+                if width == 11:
+                    ext = vals[8:11]
+                    if not all(e > 0.0 for e in ext):
+                        header_verdict = False
+                        break
+                    if ext0 is None:
+                        ext0 = ext
+                    elif any(abs(ext[j] - ext0[j]) > 1e-5 for j in range(3)):
+                        header_verdict = False
+                        break
     except OSError:
         return False
 
     if header_verdict is not None:
         return header_verdict
-    if not numeric_rows or any(len(r) != len(numeric_rows[0]) for r in numeric_rows):
-        return False
-    width = len(numeric_rows[0])
-    if indexed_sidecar or _has_matching_object_mesh(path):
-        return True
-    qnorm = math.sqrt(sum(v * v for v in numeric_rows[0][4:8]))
-    if not (0.9 <= qnorm <= 1.1):
-        return False
-    ext0 = numeric_rows[0][8:11]
-    return width == 8 or (
-        all(e > 0.0 for e in ext0)
-        and all(
-            all(abs(r[8 + j] - ext0[j]) <= 1e-5 for j in range(3)) for r in numeric_rows[1:]
-        )
-    )
+    return row_count > 0
 
 
 def _csv_has_scene_sidecars(csv_path: Path) -> bool:
@@ -656,8 +660,8 @@ def _csv_has_scene_sidecars(csv_path: Path) -> bool:
     has_sibling_sidecar = (
         (parent / f"{stem}_terrain.obj").is_file()
         or any(p.is_file() for p in parent.glob("*_terrain.obj"))
+        or (parent / f"{stem}_cleaned_simplified.obj").is_file()
         or any(_is_object_track_csv(p) for p in object_csv_candidates)
-        or any(p.is_file() for p in parent.glob("*_cleaned_simplified.obj"))
     )
     return has_cli_sidecar or has_sibling_sidecar
 
