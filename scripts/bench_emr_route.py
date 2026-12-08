@@ -320,15 +320,17 @@ def _run_one(
 
     has_scene = bool(motion.terrain is not None or getattr(motion, "objects", None))
     if has_scene:
+        from hhtools.retarget.newton_basic.scaler import HumanToRobotScaler
+
         scene_cfg = _preset_scene_config(
             profile_label,
             scene_overrides=scene_overrides,
             object_convex_parts=object_convex_parts,
         )
+        scaler = HumanToRobotScaler(motion.hierarchy, scaler_cfg, human_height=human_height)
         pipe: Any = FraxScenePipeline(
             robot,
-            scaler_config=scaler_cfg,
-            human_height=human_height,
+            scaler,
             frax_config=frax_cfg,
             scene_config=scene_cfg,
         )
