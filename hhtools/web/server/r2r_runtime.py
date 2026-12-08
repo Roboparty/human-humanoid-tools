@@ -69,7 +69,8 @@ def _build_r2r_calibration_session(target_model, source_model) -> dict:
 
     from hhtools.io.scene_serialize import _model_pose_lock
 
-    ref = r2r.build_source_reference_pose(source_model)
+    with _model_pose_lock(source_model):
+        ref = r2r.build_source_reference_pose(source_model)
     with _model_pose_lock(target_model):
         target_model.apply_configuration(joint_q)
         ground_z = _robot_ground_offset_z(target_model, joint_q)

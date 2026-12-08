@@ -260,6 +260,9 @@ def _run_batch_entries_sequential(
             source_path=entry_dict["source_path"],
             upload_drop=entry_dict.get("upload_drop"),
         )
+        # Clear any stale route flag from a replayed entry before loading so a
+        # load failure in this run cannot masquerade as a known flat/scene route.
+        entry_dict.pop("has_scene", None)
         try:
             motion = _load_batch_motion(
                 entry_dict,

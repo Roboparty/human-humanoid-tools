@@ -153,14 +153,19 @@ class WebJobRuntime:
 
         entries = request.get("entries")
         if kind == "batch" and isinstance(entries, list):
-            source_paths = [
-                str(entry.get("source_path"))
+            if not entries or any(
+                not isinstance(entry, dict) or not str(entry.get("source_path") or "").strip()
                 for entry in entries
-                if isinstance(entry, dict) and entry.get("source_path")
-            ]
+            ):
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": "批次包含缺少源文件路径的条目，无法生成完整的 CLI 命令。",
+                }
+            source_paths = [str(entry["source_path"]).strip() for entry in entries]
         else:
             source = request.get("source_path")
-            source_paths = [str(source)] if source else []
+            source_paths = [str(source).strip()] if str(source or "").strip() else []
         if not source_paths:
             return {
                 "available": False,
@@ -271,10 +276,13 @@ class WebJobRuntime:
                 "command": None,
                 "reason": "Newton / FRAX CLI 当前只直接接受 NPZ 输入。",
             }
+        from hhtools.web.server.library_runtime import _entry_reference
+
+        fallback_ref = str(request.get("reference") or "smpl").strip() or "smpl"
         resolved_batch_reference: str | None = None
         if kind == "batch" and isinstance(entries, list):
             references = {
-                str(entry.get("reference") or request.get("reference") or "smpl")
+                _entry_reference(entry, fallback_ref)
                 for entry in entries
                 if isinstance(entry, dict)
             }
@@ -295,7 +303,7 @@ class WebJobRuntime:
         output = str(
             request.get("out_dir") or ("batch_export" if kind == "batch" else "retarget_output.csv")
         )
-        reference = resolved_batch_reference or str(request.get("reference") or "smpl")
+        reference = resolved_batch_reference or fallback_ref
         human_height = float(request.get("human_height") or 1.7)
         ik_iterations = int(request.get("ik_iterations") or 24)
 

@@ -507,19 +507,48 @@ def _run_one(
     return ev, result.ik_targets, cfg_dict, scene_cfg_dict, scene_tel
 
 
+def _is_object_track_csv(path: Path) -> bool:
+    """Return True when ``path`` looks like an exported object track CSV, not a robot CSV."""
+    matched = False
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("#"):
+                    body = stripped.lstrip("#").strip()
+                    key = body.split(":", 1)[0].split("=", 1)[0].strip().lower()
+                    if key in ("object", "object_poses_source", "mesh_filename"):
+                        matched = True
+                        break
+                    continue
+                cols = [c.strip().lower() for c in stripped.split(",")]
+                if cols[:4] == ["t", "pos_x", "pos_y", "pos_z"]:
+                    matched = True
+                elif not any(c.startswith(("root_", "dof_")) for c in cols) and len(cols) == 11:
+                    try:
+                        for c in cols:
+                            float(c)
+                        matched = True
+                    except ValueError:
+                        matched = False
+                break
+    except OSError:
+        return False
+    return matched
+
+
 def _csv_has_scene_sidecars(csv_path: Path) -> bool:
     """Detect terrain or object sidecars/headers for a robot CSV trajectory."""
     csv_resolved = csv_path.resolve()
     parent = csv_resolved.parent
     stem = csv_resolved.stem
 
-    # 1. Inspect leading `#` metadata comment lines written by scene CLI/web exports.
+    # 1. Inspect ALL leading `#` metadata comment lines (no arbitrary line cap).
     try:
         with csv_resolved.open("r", encoding="utf-8", errors="replace") as fh:
-            for _ in range(64):
-                line = fh.readline()
-                if not line:
-                    break
+            for line in fh:
                 stripped = line.strip()
                 if not stripped:
                     continue
@@ -535,9 +564,8 @@ def _csv_has_scene_sidecars(csv_path: Path) -> bool:
                 k = key.strip().lower()
                 v = val.strip().lower()
                 if (
-                    (k == "object_tracks_dir" and v)
+                    (k in ("object_tracks_dir", "object_poses_source", "scene_solver") and v)
                     or (k in ("terrain_grounded", "objects_grounded") and v in ("true", "1", "yes"))
-                    or (k == "scene_solver" and v)
                 ):
                     return True
     except OSError:
@@ -549,10 +577,16 @@ def _csv_has_scene_sidecars(csv_path: Path) -> bool:
         p.is_file() and p.suffix.lower() in (".csv", ".obj", ".glb")
         for p in sidecar_dir.iterdir()
     )
+    object_csv_candidates = [
+        p
+        for pat in ("object_*.csv", "track_object_*.csv")
+        for p in parent.glob(pat)
+        if p.is_file() and p.resolve() != csv_resolved
+    ]
     has_sibling_sidecar = (
         (parent / f"{stem}_terrain.obj").is_file()
         or any(p.is_file() for p in parent.glob("*_terrain.obj"))
-        or any(p.is_file() and p.resolve() != csv_resolved for p in parent.glob("object_*.csv"))
+        or any(_is_object_track_csv(p) for p in object_csv_candidates)
         or any(p.is_file() for p in parent.glob("*_cleaned_simplified.obj"))
     )
     return has_cli_sidecar or has_sibling_sidecar

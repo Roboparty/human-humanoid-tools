@@ -241,18 +241,41 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
         "hhtools.robot.loader.load_robot", lambda preset: SimpleNamespace(preset=preset)
     )
 
-    # 1. Sibling web-export object_*.csv triggers rejection.
+    # 1. Sibling web-export object_*.csv (real object track CSV format) triggers rejection.
     web_dir = tmp_path / "web_export"
     web_dir.mkdir()
     csv_path = web_dir / "carry.csv"
-    csv_path.write_text("0\n", encoding="utf-8")
-    (web_dir / "object_box.csv").write_text("0\n", encoding="utf-8")
+    csv_path.write_text("root_x,root_y,root_z\n0,0,0\n", encoding="utf-8")
+    (web_dir / "object_box.csv").write_text(
+        "# object: box\nt,pos_x,pos_y,pos_z,qx,qy,qz,qw,ext_x,ext_y,ext_z\n"
+        "0,0,0,0,0,0,0,1,0.2,0.2,0.2\n",
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="scene-bearing source CSV"):
         bench._build_r2r_source_motion(
             "rp1", csv_path, max_frames=None, reference="auto", extra_robot_dirs=()
         )
 
-    # 2. CLI scene export layout (<stem>_objects/object_*.csv + object_tracks_dir header).
+    # 2. Collision-renamed web export: object_0_box.csv + track_object_0_box.csv
+    #    (and headerless / object_poses_source header variants).
+    col_dir = tmp_path / "collide_export"
+    col_dir.mkdir()
+    col_csv = col_dir / "object_0_box.csv"
+    col_csv.write_text("0,0,0,0,0,0,1,0,0,0,0,0\n", encoding="utf-8")
+    (col_dir / "track_object_0_box.csv").write_text(
+        "0,0,0,0,0,0,0,1,0.2,0.2,0.2\n", encoding="utf-8"
+    )
+    assert bench._csv_has_scene_sidecars(col_csv) is True
+
+    # 3. Long CSV header (>64 comment lines) with terrain_grounded on line 70.
+    long_dir = tmp_path / "long_hdr"
+    long_dir.mkdir()
+    long_csv = long_dir / "parkour.csv"
+    long_hdr = "".join(f"# meta_{i}: v{i}\n" for i in range(69))
+    long_csv.write_text(long_hdr + "# terrain_grounded: True\n0,0,0\n", encoding="utf-8")
+    assert bench._csv_has_scene_sidecars(long_csv) is True
+
+    # 4. CLI scene export layout (<stem>_objects/object_*.csv + object_tracks_dir header).
     cli_dir = tmp_path / "cli_export"
     cli_dir.mkdir()
     cli_csv = cli_dir / "carry.csv"
@@ -265,9 +288,14 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
             "rp1", cli_csv, max_frames=None, reference="auto", extra_robot_dirs=()
         )
 
-    # 3. Standalone flat trajectory named object_avoidance.csv must NOT match itself.
+    # 5. Standalone flat trajectory named object_avoidance.csv and sibling walk.csv must
+    #    NOT be misclassified as scene-bearing.
     flat_dir = tmp_path / "flat_export"
     flat_dir.mkdir()
+    robot_csv_txt = "root_x,root_y,root_z,qx,qy,qz,qw,dof_0\n0,0,0,0,0,0,1,0\n"
     flat_csv = flat_dir / "object_avoidance.csv"
-    flat_csv.write_text("0,0,0\n", encoding="utf-8")
+    flat_csv.write_text(robot_csv_txt, encoding="utf-8")
+    walk_csv = flat_dir / "walk.csv"
+    walk_csv.write_text(robot_csv_txt, encoding="utf-8")
     assert bench._csv_has_scene_sidecars(flat_csv) is False
+    assert bench._csv_has_scene_sidecars(walk_csv) is False

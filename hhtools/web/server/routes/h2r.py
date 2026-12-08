@@ -54,18 +54,20 @@ def _assess_calibration_for_web(
         return None
     if reference == "glb" and motion is None:
         return None
+    from hhtools.io.scene_serialize import _model_pose_lock
     from hhtools.retarget.calibration.assistant import (
         assess_calibration_pose,
         serialize_calibration_assessment,
     )
 
     try:
-        assessment = assess_calibration_pose(
-            model,
-            reference,
-            joint_q,
-            reference_motion=motion,
-        )
+        with _model_pose_lock(model):
+            assessment = assess_calibration_pose(
+                model,
+                reference,
+                joint_q,
+                reference_motion=motion,
+            )
     except (KeyError, TypeError, ValueError):
         return None
     return serialize_calibration_assessment(assessment)
@@ -249,11 +251,14 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 calibrated_joint_q=joint_q,
                 notes="saved from web UI",
             )
-            derived = derive_calibration_params(
-                cal,
-                model,
-                reference_motion=motion,
-            )
+            from hhtools.io.scene_serialize import _model_pose_lock
+
+            with _model_pose_lock(model):
+                derived = derive_calibration_params(
+                    cal,
+                    model,
+                    reference_motion=motion,
+                )
             path = save_calibration_for_preset(cal, preset, derived=derived)
             # Do not sync derived.scales into robot.yaml joint_scale_multipliers:
             # that global table is shared across references and would pollute

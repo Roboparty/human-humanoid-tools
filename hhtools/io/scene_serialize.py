@@ -36,10 +36,11 @@ from hhtools.robot.foot_geometry import (
 
 _MODEL_LOCKS_GUARD = threading.Lock()
 _MODEL_LOCKS_BY_ID: dict[int, threading.RLock] = {}
+_FALLBACK_LOCK_STRIPES = tuple(threading.RLock() for _ in range(64))
 
 
 def _model_pose_lock(model: object):
-    """Return a re-entrant lock with model-bound lifetime protecting mutable URDF pose state."""
+    """Return a re-entrant lock with bounded/model-bound lifetime for URDF pose state."""
     lock = getattr(model, "_hhtools_pose_lock", None)
     if lock is not None:
         return lock
@@ -56,11 +57,11 @@ def _model_pose_lock(model: object):
             existing = _MODEL_LOCKS_BY_ID.get(key)
             if existing is not None:
                 return existing
-            _MODEL_LOCKS_BY_ID[key] = lock
             try:
                 weakref.finalize(model, _MODEL_LOCKS_BY_ID.pop, key, None)
             except TypeError:
-                pass
+                return _FALLBACK_LOCK_STRIPES[key % len(_FALLBACK_LOCK_STRIPES)]
+            _MODEL_LOCKS_BY_ID[key] = lock
             return lock
 
 # Playback frame cap for browser payloads.  ``0`` = send every source frame

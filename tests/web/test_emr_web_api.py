@@ -591,8 +591,8 @@ def test_cli_reproduction_includes_emr_flags(tmp_path: Path) -> None:
     )
     assert known_plus_unknown["available"] is False
 
-    # Single-route OMOMO batch where entries resolved to smplx while request fallback is smpl
-    # must emit --calibration-reference smplx, not smpl.
+    # Single-route OMOMO batch where entries resolved to smplx (even with surrounding spaces)
+    # while request fallback is smpl must emit --calibration-reference smplx, not ' smplx '.
     omomo_batch = runtime.cli_reproduction(
         "batch",
         {
@@ -600,12 +600,27 @@ def test_cli_reproduction_includes_emr_flags(tmp_path: Path) -> None:
             "backend": "frax",
             "reference": "smpl",
             "entries": [
-                {"source_path": str(clip), "motion_category": "object", "reference": "smplx"},
+                {"source_path": str(clip), "motion_category": "object", "reference": " smplx "},
             ],
         },
     )
     assert omomo_batch["available"] is True
     assert "--calibration-reference smplx" in str(omomo_batch["command"])
+    assert "' smplx '" not in str(omomo_batch["command"])
+
+    # Missing source_path on any entry must mark reproduction unavailable rather than dropping it.
+    missing_path = runtime.cli_reproduction(
+        "batch",
+        {
+            "robot": "rp1",
+            "backend": "frax",
+            "entries": [
+                {"source_path": str(clip), "has_scene": False},
+                {"has_scene": False},
+            ],
+        },
+    )
+    assert missing_path["available"] is False
 
 
 def test_r2r_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
@@ -945,15 +960,22 @@ def test_mesh_playback_z_lift_serializes_concurrent_model_mutations(monkeypatch)
     assert export_lifts == [pytest.approx(0.25)]
     assert preview_z == [pytest.approx(-0.75)]
 
-    # Verify model-bound locks do not leak entries for unhashable dataclass models.
+    # Verify model-bound locks do not leak entries for either unhashable dataclasses
+    # or slots-only non-weakrefable dataclasses.
     @dataclasses.dataclass
     class _UnhashableModel:
         x: list[int] = dataclasses.field(default_factory=list)
 
+    @dataclasses.dataclass(slots=True)
+    class _SlottedModel:
+        x: int = 0
+
     before = len(scene_serialize._MODEL_LOCKS_BY_ID)
     for _ in range(20):
-        m = _UnhashableModel()
-        _ = scene_serialize._model_pose_lock(m)
+        m1 = _UnhashableModel()
+        _ = scene_serialize._model_pose_lock(m1)
+        m2 = _SlottedModel()
+        _ = scene_serialize._model_pose_lock(m2)
     gc.collect()
     assert len(scene_serialize._MODEL_LOCKS_BY_ID) == before
 
