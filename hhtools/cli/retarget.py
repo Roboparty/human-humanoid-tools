@@ -49,46 +49,61 @@ def _collect_protected_input_files(files: list[Path]) -> tuple[list[Path], set[s
                 keys.add(k)
         protected.append(rp)
 
-    def _add_omnicontact_capture(cap_dir: Path) -> None:
+    visited_caps: set[str] = set()
+
+    def _add_omnicontact_dir(cap_dir: Path) -> None:
+        cap_key = _export_path_key(cap_dir)
+        if cap_key in visited_caps or not cap_dir.is_dir():
+            return
+        visited_caps.add(cap_key)
         for child in cap_dir.rglob("*"):
             if child.is_file():
                 _add(child)
         meta_path = cap_dir / "capture_meta.json"
-        if not meta_path.is_file():
-            return
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        if not isinstance(meta, dict):
-            return
-        # Protect external timestamps / timestamp_file / declared object files read by adapter.
-        raw_refs: list[str] = []
-        for k in ("timestamps", "timestamp_file"):
-            v = meta.get(k)
-            if isinstance(v, str) and v.strip():
-                raw_refs.append(v.strip())
-        obj_files = meta.get("object_files")
-        if isinstance(obj_files, str) and obj_files.strip():
-            raw_refs.append(obj_files.strip())
-        elif isinstance(obj_files, (list, tuple)):
-            raw_refs.extend(str(x).strip() for x in obj_files if str(x).strip())
-        for ref in raw_refs:
-            cand = cap_dir / ref
-            if cand.is_file():
-                _add(cand)
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                meta = None
+            if isinstance(meta, dict):
+                # Protect external timestamps/timestamp_file/object_files read by the adapter.
+                raw_refs: list[str] = []
+                for k in ("timestamps", "timestamp_file"):
+                    v = meta.get(k)
+                    if isinstance(v, str) and v.strip():
+                        raw_refs.append(v.strip())
+                obj_files = meta.get("object_files")
+                if isinstance(obj_files, str) and obj_files.strip():
+                    raw_refs.append(obj_files.strip())
+                elif isinstance(obj_files, (list, tuple)):
+                    raw_refs.extend(str(x).strip() for x in obj_files if str(x).strip())
+                for ref in raw_refs:
+                    cand = cap_dir / ref
+                    if cand.is_file():
+                        _add(cand)
+        # OmniContactAdapter resolves motion_actor.bvh symlinks and reads capture_meta.json
+        # and timestamps beside the resolved BVH target, so protect that directory too!
+        actor_bvh = cap_dir / "motion_actor.bvh"
+        if actor_bvh.is_file():
+            resolved_parent = actor_bvh.resolve().parent
+            if _export_path_key(resolved_parent) not in visited_caps:
+                _add_omnicontact_dir(resolved_parent)
 
     for src in files:
         _add(src)
         if src.is_dir():
             if is_omnicontact_capture(src):
-                _add_omnicontact_capture(src)
+                _add_omnicontact_dir(src)
             else:
                 for child in src.rglob("*"):
                     if child.is_file():
                         _add(child)
-        elif src.is_file() and is_omnicontact_capture(src.parent):
-            _add_omnicontact_capture(src.parent)
+        elif src.is_file():
+            if is_omnicontact_capture(src.parent):
+                _add_omnicontact_dir(src.parent)
+            res_parent = src.resolve().parent
+            if is_omnicontact_capture(res_parent):
+                _add_omnicontact_dir(res_parent)
     return protected, keys
 
 

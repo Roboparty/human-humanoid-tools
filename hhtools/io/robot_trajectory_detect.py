@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -126,13 +127,55 @@ def joint_q_width_from_npz(path: Path) -> int:
         return 0
 
 
+_TRACK_OBJECT_SIDECAR_RE = re.compile(r"^track_(?:\d+_)?object_\d+_.*\.csv$", re.IGNORECASE)
+
+
+def _is_headerless_track_object_sidecar(path: Path) -> bool:
+    """True when ``track_[n_]object_<idx>_*.csv`` is an object sidecar rather than a robot CSV."""
+    if not _TRACK_OBJECT_SIDECAR_RE.match(path.name):
+        return False
+    result = False
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("#"):
+                    low = stripped.lower()
+                    if any(tok in low for tok in ("robot:", "source_robot:", "retarget_backend:")):
+                        break
+                    if "object:" in low or ("frame:" in low and "retarget_robot" in low):
+                        result = True
+                        break
+                    continue
+                cols = [c.strip() for c in stripped.split(",")]
+                cols_low = [c.lower() for c in cols]
+                if "root_x" in cols_low or any(c.startswith("dof_") for c in cols_low):
+                    break
+                if "pos_x" in cols_low:
+                    result = True
+                    break
+                try:
+                    nums = [float(c) for c in cols]
+                except ValueError:
+                    break
+                result = 8 <= len(nums) <= 11
+                break
+    except (OSError, UnicodeDecodeError):
+        return False
+    return result
+
+
 def is_human_sidecar_csv(path: Path) -> bool:
     """Return whether a CSV name is reserved for a human/object sidecar."""
 
     name = path.name.lower()
-    return name == "motion_actor.csv" or (
+    if name == "motion_actor.csv" or (
         name.endswith(".csv") and name.startswith(("prop_", "object_"))
-    )
+    ):
+        return True
+    return _is_headerless_track_object_sidecar(path)
 
 
 def is_robot_export_trajectory(path: Path) -> bool:

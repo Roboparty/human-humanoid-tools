@@ -5,8 +5,11 @@
 from __future__ import annotations
 
 import csv
+import io
+import json
 import logging
 import re
+import struct
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -42,12 +45,52 @@ def _parse_comment_meta(path: Path) -> dict[str, str]:
     return meta
 
 
+def _glb_has_external_uris(raw_bytes: bytes) -> bool:
+    """True if a binary GLB declares any external (non-embedded / non-data:) buffer or image URI."""
+    if len(raw_bytes) < 20 or raw_bytes[:4] != b"glTF":
+        return True
+    chunk_len, chunk_type = struct.unpack_from("<II", raw_bytes, 12)
+    if chunk_type != 0x4E4F534A or 20 + chunk_len > len(raw_bytes):
+        return True
+    try:
+        doc = json.loads(raw_bytes[20 : 20 + chunk_len].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return True
+    if not isinstance(doc, dict):
+        return True
+    for section in ("buffers", "images"):
+        for item in doc.get(section, ()) or ():
+            if not isinstance(item, Mapping):
+                continue
+            uri = str(item.get("uri") or "").strip()
+            if uri and not uri.startswith("data:"):
+                return True
+    return False
+
+
+def _load_confined_trimesh(mesh_path: Path) -> Any:
+    """Load a mesh strictly from in-memory bytes with ``resolver=None`` (zero external I/O)."""
+    import trimesh
+
+    path = Path(mesh_path)
+    raw = path.read_bytes()
+    ext = path.suffix.lower().lstrip(".")
+    if ext == "glb" and _glb_has_external_uris(raw):
+        raise ValueError(f"GLB mesh {path.name!r} references external URI resources")
+    return trimesh.load(
+        io.BytesIO(raw),
+        file_type=ext,
+        resolver=None,
+        force="mesh",
+        process=False,
+        skip_materials=True,
+    )
+
+
 def _mesh_bbox_extents(mesh_path: Path) -> np.ndarray:
     """Full-side bounding-box dimensions of a mesh, or zeros if unreadable."""
     try:
-        import trimesh
-
-        loaded = trimesh.load(str(mesh_path), force="mesh", process=False, skip_materials=True)
+        loaded = _load_confined_trimesh(mesh_path)
         verts = np.asarray(getattr(loaded, "vertices", np.zeros((0, 3))), dtype=np.float64)
         if verts.size == 0:
             return np.zeros(3, dtype=np.float32)
@@ -190,6 +233,15 @@ def _load_object_track_npz(path: Path) -> dict[str, Any] | None:
                 if "extents" in keys
                 else None
             )
+            times = (
+                np.asarray(data["times"], dtype=np.float64).reshape(-1)
+                if "times" in keys
+                else (
+                    np.asarray(data["timestamps"], dtype=np.float64).reshape(-1)
+                    if "timestamps" in keys
+                    else None
+                )
+            )
     except Exception as exc:  # noqa: BLE001
         _log.warning("failed reading object NPZ track %s: %s", path, exc)
         return None
@@ -210,6 +262,7 @@ def _load_object_track_npz(path: Path) -> dict[str, Any] | None:
         "extents": extents,
         "mesh_path": str(mesh_path) if mesh_path and mesh_path.is_file() else "",
         "framerate": fps,
+        "times": times,
         "scale": 1.0,
     }
 
@@ -230,15 +283,18 @@ _ALLOWED_OBJECT_MESH_EXTS: frozenset[str] = frozenset({".obj", ".stl", ".ply", "
 
 
 def _is_confined_mesh_file(folder: Path, candidate: Path) -> bool:
-    """True iff ``candidate`` is a real mesh file strictly inside ``folder``."""
+    """True iff ``candidate`` is a self-contained real mesh file strictly inside ``folder``."""
     try:
         root = folder.resolve()
         resolved = candidate.resolve()
         if not resolved.is_file():
             return False
-        if resolved.suffix.lower() not in _ALLOWED_OBJECT_MESH_EXTS:
+        ext = resolved.suffix.lower()
+        if ext not in _ALLOWED_OBJECT_MESH_EXTS:
             return False
-        return resolved.is_relative_to(root)
+        if not resolved.is_relative_to(root):
+            return False
+        return not (ext == ".glb" and _glb_has_external_uris(resolved.read_bytes()))
     except OSError:
         return False
 
@@ -370,6 +426,7 @@ def _load_object_track_csv(path: Path) -> dict[str, Any] | None:
         "extents": extents,
         "mesh_path": str(mesh_path) if mesh_path and mesh_path.is_file() else "",
         "framerate": fps,
+        "times": times.astype(np.float64),
         "scale": 1.0,
     }
 

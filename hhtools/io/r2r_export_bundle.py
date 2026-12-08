@@ -97,8 +97,6 @@ def clip_has_export_scene(clip_dir: Path, *, stem: str, profile: str = "") -> bo
     from hhtools.io.r2r_scene import _iter_object_track_paths, _load_object_track
 
     for op in _iter_object_track_paths(clip_dir):
-        if op.suffix.lower() == ".csv":
-            return True
         if _load_object_track(op) is not None:
             return True
     if any(clip_dir.glob("*_cleaned_simplified.obj")):
@@ -156,9 +154,9 @@ def _export_scaled_terrain_obj(
     z_offset: float = 0.0,
 ) -> bool:
     try:
-        import trimesh
+        from hhtools.io.r2r_scene import _load_confined_trimesh
 
-        loaded = trimesh.load(str(src), force="mesh", process=False, skip_materials=True)
+        loaded = _load_confined_trimesh(src)
         verts = np.asarray(loaded.vertices, dtype=np.float64)
         if verts.size == 0:
             return False
@@ -178,7 +176,9 @@ def _export_scaled_object_mesh(src: Path, dst: Path, ratio: float) -> bool:
     try:
         import trimesh
 
-        loaded = trimesh.load(str(src), force="mesh", process=False, skip_materials=True)
+        from hhtools.io.r2r_scene import _load_confined_trimesh
+
+        loaded = _load_confined_trimesh(src)
         verts = np.asarray(loaded.vertices, dtype=np.float64)
         faces = np.asarray(getattr(loaded, "faces", np.zeros((0, 3))), dtype=np.int64)
         if verts.size == 0 or faces.size == 0:
@@ -208,6 +208,7 @@ def _time_align_r2r_object_track(
     dst_num_frames: int,
     t_start: float | None = None,
     t_end: float | None = None,
+    ob_times: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sample an R2R object track directly at the retained exported robot timestamps.
 
@@ -262,7 +263,17 @@ def _time_align_r2r_object_track(
         t0 = max(0.0, float(t_start)) if t_start is not None else 0.0
         t_eval = t0 + np.arange(n_dst, dtype=np.float64) / dst_rate
 
-    t_obj = np.arange(n_src, dtype=np.float64) / src_rate
+    t_obj: np.ndarray | None = None
+    if ob_times is not None:
+        raw_t = np.asarray(ob_times, dtype=np.float64).reshape(-1)
+        if (
+            raw_t.shape[0] == n_src
+            and np.all(np.isfinite(raw_t))
+            and np.all(np.diff(raw_t) > 0.0)
+        ):
+            t_obj = raw_t
+    if t_obj is None:
+        t_obj = np.arange(n_src, dtype=np.float64) / src_rate
     t_clamped = np.clip(t_eval, t_obj[0], t_obj[-1])
 
     out_pos = np.column_stack(
@@ -366,6 +377,7 @@ def _plan_r2r_object_tracks(
             dst_num_frames=int(num_frames),
             t_start=t_start,
             t_end=t_end,
+            ob_times=ob.get("times"),
         )
         extents = np.asarray(ob["extents"], dtype=np.float32) * np.float32(ratio)
         quat_wxyz = np.empty_like(quat_xyzw)

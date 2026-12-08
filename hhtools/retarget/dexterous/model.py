@@ -32,7 +32,7 @@ from hhtools.robot.base import JointInfo, LinkInfo
 
 _log = logging.getLogger(__name__)
 
-_HAND_CACHE_VERSION = 4
+_HAND_CACHE_VERSION = 5
 _MIN_FINGER_BRANCHES = 3
 
 _FINGER_TOKENS: dict[str, tuple[str, ...]] = {
@@ -1325,16 +1325,29 @@ def _hand_geometry_hash(
                                 mesh_files.add(cand2)
             except Exception:
                 pass
+    import struct
     from urllib.parse import unquote
+
+    def _gltf_or_glb_doc(raw: bytes, ext: str) -> dict[str, Any] | None:
+        if ext == ".gltf":
+            doc = json.loads(raw.decode("utf-8"))
+            return doc if isinstance(doc, dict) else None
+        if ext == ".glb" and len(raw) >= 20 and raw[:4] == b"glTF":
+            chunk_len, chunk_type = struct.unpack_from("<II", raw, 12)
+            if chunk_type == 0x4E4F534A and 20 + chunk_len <= len(raw):
+                doc = json.loads(raw[20 : 20 + chunk_len].decode("utf-8"))
+                return doc if isinstance(doc, dict) else None
+        return None
 
     for mf in sorted(mesh_files, key=lambda p: p.as_posix()):
         try:
             raw_bytes = mf.read_bytes()
             h.update(mf.as_posix().encode())
             h.update(raw_bytes)
-            if mf.suffix.lower() == ".gltf":
-                doc = json.loads(raw_bytes.decode("utf-8"))
-                if isinstance(doc, dict):
+            ext = mf.suffix.lower()
+            if ext in {".gltf", ".glb"}:
+                doc = _gltf_or_glb_doc(raw_bytes, ext)
+                if doc is not None:
                     for buf in doc.get("buffers", ()) or ():
                         if not isinstance(buf, Mapping):
                             continue

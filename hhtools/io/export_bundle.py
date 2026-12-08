@@ -554,31 +554,40 @@ def _robot_npz_arrays(
             compact_meta, ensure_ascii=False, allow_nan=False, sort_keys=True
         )
         if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
-            minimal_meta = {
-                "retarget_backend": _utf8_truncate(str(backend), 256),
-                "robot": _utf8_truncate(resolved_robot, 256 * 1024),
-                "clip_name": _utf8_truncate(clip_name, 64 * 1024),
-                FLIGHT_PRESERVED_META_KEY: flight_preserved,
-                SOLE_GROUNDED_META_KEY: sole_grounded,
-                "terrain_grounded": terrain_grounded,
-                "objects_grounded": objects_grounded,
-                "meta_json_truncated": True,
-            }
-            meta_json_str = json.dumps(
-                minimal_meta, ensure_ascii=False, allow_nan=False, sort_keys=True
-            )
-            if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
-                # Account for JSON escaping inflation (e.g. non-ASCII / quote escaping).
-                minimal_meta["clip_name"] = _utf8_truncate(clip_name, 1024)
-                minimal_meta["robot"] = _utf8_truncate(resolved_robot, 64 * 1024)
-                meta_json_str = json.dumps(
-                    minimal_meta, ensure_ascii=False, allow_nan=False, sort_keys=True
+            # Preserve the full explicit robot name whenever it fits under the cap by
+            # trimming clip_name first, and only trimming robot if robot alone overflows.
+            def _serialize_minimal(r_val: str, c_val: str) -> str:
+                return json.dumps(
+                    {
+                        "retarget_backend": _utf8_truncate(str(backend), 256),
+                        "robot": r_val,
+                        "clip_name": c_val,
+                        FLIGHT_PRESERVED_META_KEY: flight_preserved,
+                        SOLE_GROUNDED_META_KEY: sole_grounded,
+                        "terrain_grounded": terrain_grounded,
+                        "objects_grounded": objects_grounded,
+                        "meta_json_truncated": True,
+                    },
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
                 )
-                if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
-                    minimal_meta["robot"] = _utf8_truncate(resolved_robot, 4096)
-                    meta_json_str = json.dumps(
-                        minimal_meta, ensure_ascii=False, allow_nan=False, sort_keys=True
-                    )
+
+            meta_json_str = _serialize_minimal(resolved_robot, _utf8_truncate(clip_name, 1024))
+            if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
+                meta_json_str = _serialize_minimal(resolved_robot, "")
+            if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
+                lo_c, hi_c = 0, len(resolved_robot)
+                best_json = _serialize_minimal("", "")
+                while lo_c <= hi_c:
+                    mid_c = (lo_c + hi_c) // 2
+                    cand_json = _serialize_minimal(resolved_robot[:mid_c], "")
+                    if len(cand_json.encode("utf-8")) <= _MAX_NPZ_META_JSON_BYTES:
+                        best_json = cand_json
+                        lo_c = mid_c + 1
+                    else:
+                        hi_c = mid_c - 1
+                meta_json_str = best_json
 
     arrays: dict[str, np.ndarray] = {
         "hhtools_export": np.array(str(export_schema)),
@@ -983,6 +992,17 @@ def _paths_same_or_alias(a: Path, b: Path) -> bool:
     return False
 
 
+def _path_is_within_or_same_dir(path: Path, directory: Path) -> bool:
+    """True if ``path`` equals or lies inside ``directory`` (case/Unicode/inode aware)."""
+    dir_key = _export_path_key(directory).rstrip(os.sep)
+    path_key = _export_path_key(path).rstrip(os.sep)
+    if path_key == dir_key or path_key.startswith(dir_key + os.sep):
+        return True
+    p_res = Path(path).resolve()
+    d_res = Path(directory).resolve()
+    return any(_paths_same_or_alias(anc, d_res) for anc in (p_res, *p_res.parents))
+
+
 def _validate_export_target_against_source(
     clip_dir: Path,
     primary_path: Path,
@@ -1007,20 +1027,14 @@ def _validate_export_target_against_source(
                 f"export primary destination {primary_path} aliases source file {src_file}; "
                 "choose a different output path"
             )
-        if will_wipe_clip_dir and (
-            src_file.is_relative_to(clip_res) or _paths_same_or_alias(clip_res, src_file.parent)
-        ):
+        if will_wipe_clip_dir and _path_is_within_or_same_dir(src_file, clip_res):
             raise ValueError(
                 f"export directory {clip_dir} would overwrite or delete source input "
                 f"{src_file}; choose a different output directory"
             )
     if source_dir is not None and str(source_dir).strip() and will_wipe_clip_dir:
         src_dir_res = Path(source_dir).expanduser().resolve()
-        if (
-            clip_res == src_dir_res
-            or src_dir_res.is_relative_to(clip_res)
-            or _paths_same_or_alias(clip_res, src_dir_res)
-        ):
+        if _path_is_within_or_same_dir(src_dir_res, clip_res):
             raise ValueError(
                 f"export directory {clip_dir} would overwrite or delete source clip directory "
                 f"{src_dir_res}; choose a different output directory"

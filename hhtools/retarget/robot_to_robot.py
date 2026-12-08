@@ -802,35 +802,49 @@ def _load_npz_trajectory(
             if "hhtools_export" in keys and "meta_json" in keys:
                 import json
 
-                # Fail closed: require an inspectable bounded ZIP entry before decompression.
-                meta_size_ok = False
+                # Match NpzFile.__getitem__ precedence (bare name first, then .npy) and
+                # read directly from the exact size-checked ZipInfo so check & read never diverge.
                 zip_obj = getattr(data, "zip", None)
                 if zip_obj is not None:
-                    info = None
-                    for member_name in ("meta_json.npy", "meta_json"):
-                        try:
-                            info = zip_obj.getinfo(member_name)
-                            break
-                        except KeyError:
-                            continue
-                    if (
-                        info is not None
-                        and int(info.file_size) <= _MAX_R2R_CALIBRATION_BYTES * 4 + 4096
-                    ):
-                        meta_size_ok = True
-                if meta_size_ok:
-                    raw_mj = np.asarray(data["meta_json"])
-                    if raw_mj.size >= 1:
-                        mj_str = str(raw_mj.reshape(-1)[0])
-                        if len(mj_str.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES:
+                    zip_names = set(zip_obj.namelist())
+                    member_name = (
+                        "meta_json"
+                        if "meta_json" in zip_names
+                        else ("meta_json.npy" if "meta_json.npy" in zip_names else None)
+                    )
+                    if member_name is not None:
+                        info = zip_obj.getinfo(member_name)
+                        if int(info.file_size) <= _MAX_R2R_CALIBRATION_BYTES * 4 + 4096:
+                            mj_str: str | None = None
                             try:
-                                parsed_meta = json.loads(mj_str)
-                            except json.JSONDecodeError:
-                                parsed_meta = None
-                            if isinstance(parsed_meta, dict):
-                                for mk, mv in parsed_meta.items():
-                                    if isinstance(mv, (bool, int, float, str)):
-                                        meta[str(mk)] = mv
+                                with zip_obj.open(info, "r") as zfp:
+                                    raw_bytes = zfp.read()
+                                if raw_bytes.startswith(b"\x93NUMPY"):
+                                    import io
+
+                                    raw_mj = np.asarray(
+                                        np.lib.format.read_array(
+                                            io.BytesIO(raw_bytes), allow_pickle=False
+                                        )
+                                    )
+                                    if raw_mj.size >= 1:
+                                        mj_str = str(raw_mj.reshape(-1)[0])
+                                else:
+                                    mj_str = raw_bytes.decode("utf-8", errors="ignore")
+                            except Exception:  # noqa: BLE001
+                                mj_str = None
+                            if (
+                                mj_str is not None
+                                and len(mj_str.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES
+                            ):
+                                try:
+                                    parsed_meta = json.loads(mj_str)
+                                except json.JSONDecodeError:
+                                    parsed_meta = None
+                                if isinstance(parsed_meta, dict):
+                                    for mk, mv in parsed_meta.items():
+                                        if isinstance(mv, (bool, int, float, str)):
+                                            meta[str(mk)] = mv
             # Dedicated top-level grounding flags are authoritative even if meta_json is large.
             for flag_k in (
                 "flight_preserved",

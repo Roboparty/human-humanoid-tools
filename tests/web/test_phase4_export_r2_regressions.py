@@ -125,6 +125,18 @@ def test_cli_protects_omnicontact_actor_bvh_and_prop_tracks(tmp_path: Path) -> N
     assert prop_csv.read_bytes() == prop_sentinel
     assert shared_ts.read_bytes() == ts_sentinel
 
+    # R4 P0-1: symlinked motion_actor.bvh resolves to target dir; protect target's timestamps too!
+    sym_cap = tmp_path / "sym_omni_clip"
+    sym_cap.mkdir()
+    (sym_cap / "motion_actor.bvh").symlink_to(actor_bvh)
+    with pytest.raises(typer.BadParameter, match="aliases"):
+        _validate_cli_output_against_inputs([sym_cap], shared_ts, "csv", output_is_file=True)
+    with pytest.raises(typer.BadParameter, match="aliases"):
+        _validate_cli_output_against_inputs(
+            [sym_cap / "motion_actor.bvh"], shared_ts, "csv", output_is_file=True
+        )
+    assert shared_ts.read_bytes() == ts_sentinel
+
 
 # --------------------------------------------------------------------------- R2 P0-2: R2R overwrite
 def test_r2r_scene_export_refuses_to_delete_or_overwrite_source_directory(tmp_path: Path) -> None:
@@ -295,6 +307,36 @@ def test_r2r_scene_export_refuses_to_delete_or_overwrite_source_directory(tmp_pa
         )
     assert shared_mesh.read_bytes() == mesh_bytes
 
+    # Case 6 (R4 P0-2): nested mesh 2 levels under wipe dir with case-differing ancestor!
+    nested_dir = shared_dir / "nested" / "sub"
+    nested_dir.mkdir(parents=True)
+    nested_mesh = nested_dir / "nested_chair.obj"
+    _write_unit_cube_obj(nested_mesh)
+    nested_bytes = nested_mesh.read_bytes()
+    # Reference the mesh through an uppercase alias of "h2r_clip" (two levels above the mesh).
+    alias_nested_mesh = tmp_path / "H2R_CLIP" / "nested" / "sub" / "nested_chair.obj"
+    h2r_motion.objects[0] = SceneObject(
+        name="chair",
+        positions=np.zeros((10, 3), dtype=np.float32),
+        quaternions=np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (10, 1)),
+        extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+        mesh_path=str(alias_nested_mesh),
+    )
+    with pytest.raises(ValueError, match="overwrite or delete"):
+        write_retarget_export_bundle(
+            ret,
+            fake_target,
+            h2r_motion,
+            out_root=tmp_path,
+            stem="h2r_clip",
+            fps=None,
+            fmt="npz",
+            backend="frax",
+            resample_fn=identity_resample,
+            pack_scene=False,
+        )
+    assert nested_mesh.read_bytes() == nested_bytes
+
 
 # --------------------------------------------------------------------------- R2 P0-3: mesh safety
 def test_r2r_mesh_confinement_and_destination_reservation(tmp_path: Path) -> None:
@@ -336,6 +378,32 @@ def test_r2r_mesh_confinement_and_destination_reservation(tmp_path: Path) -> Non
     gltf_file.write_text('{"asset":{"version":"2.0"}}', encoding="utf-8")
     assert _is_confined_mesh_file(src_dir, gltf_file) is False
     assert resolve_object_mesh_path(track_path, {"mesh_filename": "box.gltf"}) is None
+
+    # R4 P0-3: GLB declaring external buffer URI is rejected; self-contained GLB is allowed.
+    import json
+    import struct
+
+    import trimesh
+
+    ext_glb_json = json.dumps(
+        {"asset": {"version": "2.0"}, "buffers": [{"uri": "../secret.txt", "byteLength": 15}]}
+    ).encode("utf-8")
+    pad = (-len(ext_glb_json)) % 4
+    ext_glb_json += b" " * pad
+    ext_glb_bytes = (
+        b"glTF"
+        + struct.pack("<II", 2, 12 + 8 + len(ext_glb_json))
+        + struct.pack("<II", len(ext_glb_json), 0x4E4F534A)
+        + ext_glb_json
+    )
+    evil_glb = src_dir / "evil.glb"
+    evil_glb.write_bytes(ext_glb_bytes)
+    assert _is_confined_mesh_file(src_dir, evil_glb) is False
+    assert resolve_object_mesh_path(track_path, {"mesh_filename": "evil.glb"}) is None
+
+    good_glb = src_dir / "good.glb"
+    good_glb.write_bytes(trimesh.creation.box(extents=[0.2, 0.2, 0.2]).export(file_type="glb"))
+    assert _is_confined_mesh_file(src_dir, good_glb) is True
 
     web_scene = load_r2r_clip_scene(
         src_dir,
@@ -511,7 +579,8 @@ def test_npz_large_meta_preserves_flight_flag_and_target_robot_is_authoritative(
         parsed = json.loads(str(arc["meta_json"]))
         assert parsed["robot"] == long_robot
 
-    # R3 P1-22 writer: huge robot_name + clip_name STILL obeys 524,288-byte UTF-8 meta_json cap.
+    # R3 P1-22 & R4 P2-3: 400k ASCII robot_name + 400k clip_name keeps FULL robot_name in
+    # BOTH robot_name and meta_json["robot"] while staying <= 524,288 bytes!
     huge_robot = "R" * 400_000
     ret_huge_name = _dummy_retargeted(name="C" * 400_000, meta=ret.meta)
     out_capped = tmp_path / "capped_meta.npz"
@@ -524,7 +593,50 @@ def test_npz_large_meta_preserves_flight_flag_and_target_robot_is_authoritative(
         robot_name=huge_robot,
     )
     with np.load(out_capped, allow_pickle=False) as arc:
+        mj_text = str(arc["meta_json"])
+        assert len(mj_text.encode("utf-8")) <= 512 * 1024
+        assert str(arc["robot_name"]) == huge_robot
+        assert json.loads(mj_text)["robot"] == huge_robot
+
+    # Even a 600k robot_name alone still caps meta_json <= 524,288 UTF-8 bytes unconditionally.
+    too_big_robot = "R" * 600_000
+    out_capped2 = tmp_path / "capped_meta_600k.npz"
+    save_robot_npz(
+        out_capped2,
+        ret,
+        ret.joint_q,
+        ret.sample_rate,
+        ret.meta,
+        robot_name=too_big_robot,
+    )
+    with np.load(out_capped2, allow_pickle=False) as arc:
         assert len(str(arc["meta_json"]).encode("utf-8")) <= 512 * 1024
+
+    # R4 P1-22: ZIP with small meta_json.npy AND oversized bare meta_json checks & skips the
+    # exact bare member (never reading oversized bare member via tiny .npy size!).
+    import io
+    import zipfile
+
+    dual_npz = tmp_path / "dual_member.npz"
+    np.savez(
+        dual_npz,
+        hhtools_export=np.array("retarget_v1"),
+        joint_q=ret.joint_q,
+        dof_names=np.asarray(ret.dof_names, dtype=str),
+        sample_rate=np.array(30.0, dtype=np.float64),
+        root_quat_format=np.array("xyzw"),
+        robot_name=np.array("dual_bot"),
+        flight_preserved=np.array(True, dtype=np.bool_),
+        meta_json=np.array('{"from_npy": "should_not_bypass"}'),
+    )
+    with zipfile.ZipFile(dual_npz, "a", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("meta_json", ('{"from_bare": "' + ("B" * 5_000_000) + '"}').encode("utf-8"))
+    traj_dual = load_source_trajectory(dual_npz)
+    assert traj_dual.meta.get("flight_preserved") is True
+    assert traj_dual.meta.get("robot") == "dual_bot"
+    assert "from_bare" not in traj_dual.meta
+    assert "from_npy" not in traj_dual.meta
+    del io
 
     # R3 P1-22 reader: string "False" / "0" grounding flags MUST reload as False, not True!
     str_false = tmp_path / "str_false_flags.npz"
@@ -599,6 +711,32 @@ def test_r2r_auto_upload_classifies_npz_only_object_folder_as_intermimic(tmp_pat
     csv_refs = enumerate_r2r_clips(csv_drop, profile="auto")
     assert {r.path.name for r in csv_refs} == {"walk.csv", "track_object_grasp.csv"}
     assert all(r.profile == "mimic" for r in csv_refs)
+
+    # R4 P1-24: discovery and clip_has_export_scene agree on BOTH:
+    # (a) headered robot CSV named track_object_0_box.csv -> mimic (has_scene=False)
+    # (b) headerless 11-col object track named track_object_0_box.csv -> intermimic (has_scene=True)
+    from hhtools.io.r2r_export_bundle import clip_has_export_scene
+
+    robot_named_drop = tmp_path / "robot_named_track_drop"
+    robot_named_drop.mkdir()
+    (robot_named_drop / "walk.csv").write_text(csv_body, encoding="utf-8")
+    (robot_named_drop / "track_object_0_box.csv").write_text(csv_body, encoding="utf-8")
+    assert detect_r2r_profile(robot_named_drop) == "mimic"
+    assert clip_has_export_scene(robot_named_drop, stem="walk", profile="mimic") is False
+
+    hdrless_obj_drop = tmp_path / "hdrless_obj_drop" / "clip_h"
+    hdrless_obj_drop.mkdir(parents=True)
+    (hdrless_obj_drop / "clip_h.csv").write_text(csv_body, encoding="utf-8")
+    (hdrless_obj_drop / "track_object_0_box.csv").write_text(
+        "0.0,0.5,0.5,0.5,0,0,0,1,0.2,0.2,0.2\n0.033333,0.6,0.5,0.5,0,0,0,1,0.2,0.2,0.2\n",
+        encoding="utf-8",
+    )
+    assert detect_r2r_profile(hdrless_obj_drop.parent) == "intermimic"
+    assert clip_has_export_scene(hdrless_obj_drop, stem="clip_h", profile="intermimic") is True
+    h_refs = enumerate_r2r_clips(hdrless_obj_drop.parent, profile="auto")
+    assert len(h_refs) == 1
+    assert h_refs[0].path.name == "clip_h.csv"
+    assert h_refs[0].profile == "intermimic"
 
 
 # --------------------------------------------------------------------------- R2 P1-NEW: R2R timing
@@ -737,3 +875,41 @@ def test_r2r_export_time_window_and_fps_resample_aligns_object_tracks(tmp_path: 
     )
     with np.load(out_sub / "object_0_box.npz", allow_pickle=False) as osb:
         assert float(osb["positions"][0, 0]) == pytest.approx(1.0 / 3.0, abs=1e-4)
+
+    # R4 P1-2: non-uniform CSV timestamps [0.0, 0.1, 0.3] with pos_x [0, 1, 3] -> at 0.2s, x = 2.0!
+    nu_dir = tmp_path / "src_nonuniform_csv"
+    nu_dir.mkdir()
+    nu_src = nu_dir / "nu.npz"
+    save_robot_npz(nu_src, ret, ret.joint_q, 30.0, ret.meta, robot_name="src_bot")
+    (nu_dir / "object_0_box.csv").write_text(
+        "# object: box\n# frame: retarget_robot\n"
+        "time,pos_x,pos_y,pos_z,quat_x,quat_y,quat_z,quat_w,ext_x,ext_y,ext_z\n"
+        "0.0,0.0,0.0,0.0,0,0,0,1,0.2,0.2,0.2\n"
+        "0.1,1.0,0.0,0.0,0,0,0,1,0.2,0.2,0.2\n"
+        "0.3,3.0,0.0,0.0,0,0,0,1,0.2,0.2,0.2\n",
+        encoding="utf-8",
+    )
+    nu_attached = attach_r2r_clip_scene_to_motion(
+        _dummy_motion("nu", n_src, fps=30.0),
+        nu_dir,
+        profile="intermimic",
+        robot_path=nu_src,
+        terrain_loader=lambda p: None,
+    )
+    out_nu = write_r2r_export_bundle(
+        ret,
+        fake_target,
+        nu_attached,
+        scene_scale_ratio=1.0,
+        entry={"source_path": str(nu_src), "upload_profile": "intermimic"},
+        out_root=tmp_path / "out_nu",
+        stem="nu",
+        fps=None,
+        fmt="npz",
+        resample_fn=identity_resample,
+        pack_scene=False,
+        t_start=0.2,
+        t_end=0.2 + 1.0 / 30.0,
+    )
+    with np.load(out_nu / "object_0_box.npz", allow_pickle=False) as onu:
+        assert float(onu["positions"][0, 0]) == pytest.approx(2.0, abs=1e-4)

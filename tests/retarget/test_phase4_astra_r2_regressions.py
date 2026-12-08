@@ -249,6 +249,46 @@ def test_hand_geometry_hash_uses_filename_handler_and_palm_links(tmp_path: Path)
     hg2 = _hand_geometry_hash(spec, robot_model=gltf_robot)
     assert hg1 != hg2, "cache hash must invalidate when external glTF .bin buffer changes"
 
+    # R4 P1-6: editing external .bin buffer of a .glb hand link also invalidates cache hash!
+    import json
+    import struct
+
+    glb_bin = ext_root / "glb_ext.bin"
+    glb_bin.write_bytes(b"\x10\x20\x30\x40")
+    glb_json = json.dumps(
+        {"asset": {"version": "2.0"}, "buffers": [{"uri": "glb_ext.bin", "byteLength": 4}]}
+    ).encode("utf-8")
+    glb_json += b" " * ((-len(glb_json)) % 4)
+    glb_bytes = (
+        b"glTF"
+        + struct.pack("<II", 2, 12 + 8 + len(glb_json))
+        + struct.pack("<II", len(glb_json), 0x4E4F534A)
+        + glb_json
+    )
+    glb_manifest = ext_root / "custom_palm.glb"
+    glb_manifest.write_bytes(glb_bytes)
+    glb_link = SimpleNamespace(
+        collisions=[
+            SimpleNamespace(
+                origin=np.eye(4),
+                geometry=SimpleNamespace(
+                    mesh=SimpleNamespace(filename="package://ext_pkg/custom_palm.glb", scale=None)
+                ),
+            )
+        ],
+        visuals=[],
+    )
+    glb_robot = SimpleNamespace(
+        urdf=SimpleNamespace(
+            link_map={spec.palm_link: glb_link},
+            _filename_handler=lambda fn: str(ext_root / Path(fn).name),
+        )
+    )
+    hgb1 = _hand_geometry_hash(spec, robot_model=glb_robot)
+    glb_bin.write_bytes(b"\xaa\xbb\xcc\xdd")
+    hgb2 = _hand_geometry_hash(spec, robot_model=glb_robot)
+    assert hgb1 != hgb2, "cache hash must invalidate when external GLB .bin buffer changes"
+
 
 # --------------------------------------------------------------------------- R2 P1-16: NaN anchors
 def test_resampling_anchors_ignores_inactive_nans_in_dataclass_and_dict() -> None:
