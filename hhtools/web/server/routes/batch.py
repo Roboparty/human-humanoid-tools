@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 
 from hhtools.application.export import (
     _parse_csv_header,
@@ -101,7 +103,14 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
             limit_frames = body.get("limit_frames")
             foot_clamp_anti_penetration = bool(body.get("foot_clamp_anti_penetration", False))
             frax_profile = _normalize_frax_profile(body.get("frax_profile"))
-            use_refined_object_poses = bool(body.get("use_refined_object_poses", False))
+            if "use_refined_object_poses" in body:
+                from hhtools.contracts.execution import parse_strict_bool
+
+                use_refined_object_poses = parse_strict_bool(
+                    body["use_refined_object_poses"], name="use_refined_object_poses"
+                )
+            else:
+                use_refined_object_poses = False
             if backend != "frax":
                 if frax_profile is not None:
                     raise ValueError(
@@ -494,14 +503,20 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
             frax_profile = _normalize_frax_profile(request.get("frax_profile"))
         except ValueError as err:
             raise HTTPException(status_code=422, detail=str(err)) from err
-        raw_refined = request.get("use_refined_object_poses", False)
-        if raw_refined is not None and not isinstance(raw_refined, bool):
-            raise HTTPException(
-                status_code=422,
-                detail="use_refined_object_poses must be a boolean",
-            )
-        use_refined = bool(raw_refined)
+        if "use_refined_object_poses" in request:
+            from hhtools.contracts.execution import parse_strict_bool
+
+            try:
+                use_refined = parse_strict_bool(
+                    request["use_refined_object_poses"], name="use_refined_object_poses"
+                )
+            except ValueError as err:
+                raise HTTPException(status_code=422, detail=str(err)) from err
+        else:
+            use_refined = False
         raw_backend = str(request.get("backend") or "").strip().lower()
+        if raw_backend:
+            request["backend"] = raw_backend
         effective_backend = raw_backend or default_ik_backend()
         if effective_backend != "frax":
             if frax_profile is not None:
@@ -554,6 +569,8 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
         ret = rec["retargeted"]
         stem = rec["stem"]
         fmt = (fmt or "csv").lower()
+        state.export_root.mkdir(parents=True, exist_ok=True)
+        dl_dir = Path(tempfile.mkdtemp(prefix=f"dl-{export_token}-", dir=state.export_root))
         try:
             t0 = _parse_optional_time(t_start, name="t_start")
             t1 = _parse_optional_time(t_end, name="t_end")
@@ -601,7 +618,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     ret,
                     model,
                     rec["source_motion"],
-                    state.export_root,
+                    dl_dir,
                     source_model=src_model,
                     calibrated_joint_q=calib,
                     entry=rec.get("r2r_entry")
@@ -628,7 +645,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     ret,
                     model,
                     rec["source_motion"],
-                    state.export_root,
+                    dl_dir,
                     stem=stem,
                     fps=fps,
                     fmt=fmt,
@@ -640,14 +657,20 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     t_end=t1,
                     use_refined_object_poses=eff_refined,
                 )
+        except HTTPException:
+            shutil.rmtree(dl_dir, ignore_errors=True)
+            raise
         except Exception as err:  # noqa: BLE001
+            shutil.rmtree(dl_dir, ignore_errors=True)
             raise HTTPException(status_code=400, detail=f"export failed: {err}") from err
+        cleanup = BackgroundTask(shutil.rmtree, dl_dir, True)
         if path.suffix == ".zip":
             return FileResponse(
                 path,
                 filename=f"{stem}_export.zip",
                 media_type="application/zip",
+                background=cleanup,
             )
-        return FileResponse(path, filename=path.name, media_type="text/csv")
+        return FileResponse(path, filename=path.name, media_type="text/csv", background=cleanup)
 
     return BatchRouteOperations(run_batch_job=_run_batch_job)

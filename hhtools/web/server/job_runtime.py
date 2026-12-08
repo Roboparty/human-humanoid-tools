@@ -199,10 +199,26 @@ class WebJobRuntime:
         backend = str(request.get("backend") or "newton").strip().lower()
         # A terrain / object clip on FRAX runs the FRAX scene solver, which the CLI
         # exposes as ``interaction-mesh run --solver frax``.
-        has_scene = bool(request.get("has_scene")) or (
-            isinstance(entries, list)
-            and any(isinstance(e, dict) and e.get("has_scene") for e in entries)
+        entry_scene_flags = (
+            [bool(e.get("has_scene")) for e in entries if isinstance(e, dict)]
+            if kind == "batch" and isinstance(entries, list)
+            else []
         )
+        if (
+            backend == "frax"
+            and entry_scene_flags
+            and any(entry_scene_flags)
+            and not all(entry_scene_flags)
+        ):
+            return {
+                "available": False,
+                "command": None,
+                "reason": (
+                    "该 FRAX 批次同时包含平地与场景动作，单条 CLI 命令无法区分求解路径，"
+                    "请分别运行。"
+                ),
+            }
+        has_scene = bool(request.get("has_scene")) or any(entry_scene_flags)
         frax_scene = backend == "frax" and has_scene
         if (
             backend in ("newton", "frax")

@@ -547,11 +547,18 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
     @app.post("/api/r2r/batch/retarget")
     async def r2r_batch_retarget(body: dict) -> dict:
         request = dict(body)
+        if "use_refined_object_poses" in request:
+            raise HTTPException(
+                status_code=422,
+                detail="use_refined_object_poses is only supported for H2R retargeting",
+            )
         try:
             frax_profile = _normalize_frax_profile(request.get("frax_profile"))
         except ValueError as err:
             raise HTTPException(status_code=422, detail=str(err)) from err
         raw_backend = str(request.get("backend") or "").strip().lower()
+        if raw_backend:
+            request["backend"] = raw_backend
         effective_backend = raw_backend or default_ik_backend()
         if frax_profile is not None and effective_backend != "frax":
             raise HTTPException(

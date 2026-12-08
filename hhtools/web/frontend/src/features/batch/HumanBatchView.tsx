@@ -50,7 +50,7 @@ interface ReferenceCheck {
 
 const initialSettings: CommonBatchSettingsValue = {
   backend: "newton",
-  fraxProfile: "legacy",
+  fraxProfile: "",
   useRefinedObjectPoses: false,
   format: "pkl",
   csvHeader: true,
@@ -313,8 +313,8 @@ export function HumanBatchView({
           t_end: optionalNonNegativeNumber(settings.end),
           ...(settings.backend === "frax"
             ? {
-                frax_profile: settings.fraxProfile,
-                ...(settings.fraxProfile === "emr" && settings.useRefinedObjectPoses
+                ...(settings.fraxProfile ? { frax_profile: settings.fraxProfile } : {}),
+                ...(settings.fraxProfile !== "legacy" && settings.useRefinedObjectPoses
                   ? { use_refined_object_poses: true }
                   : {}),
               }

@@ -85,20 +85,9 @@ def _scene_progress(job, *, compiled: bool):
 
 def _normalize_frax_profile(frax_profile: str | None) -> str | None:
     """Validate an optional FRAX profile name without importing JAX."""
-    if frax_profile is None:
-        return None
-    if not isinstance(frax_profile, str):
-        raise ValueError(f"frax_profile must be a string, got {type(frax_profile).__name__}")
-    norm = frax_profile.strip().lower()
-    if not norm:
-        return None
-    from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
+    from hhtools.contracts.execution import normalize_frax_profile
 
-    if norm not in PROFILE_EXPANSIONS:
-        raise ValueError(
-            f"frax_profile must be one of {sorted(PROFILE_EXPANSIONS)}, got {frax_profile!r}"
-        )
-    return norm
+    return normalize_frax_profile(frax_profile)
 
 
 def _retarget_scene_clip(

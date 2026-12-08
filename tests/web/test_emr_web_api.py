@@ -127,23 +127,18 @@ def test_retarget_single_scene_forwards_frax_profile(monkeypatch, tmp_path: Path
         def run(self, motion, *, progress_callback=None):
             return SimpleNamespace(name=motion.name, num_frames=motion.num_frames)
 
+    from hhtools.retarget import frax_backend
+
     cal_file = tmp_path / "cal.yaml"
     cal_file.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(
         "hhtools.retarget.calibration.resolve_preset_calibration_file",
         lambda *args: cal_file,
     )
-    monkeypatch.setattr(
-        "hhtools.retarget.frax_backend.scene_pipeline.FraxScenePipeline",
-        _FakeScenePipeline,
-    )
-    monkeypatch.setattr(
-        "hhtools.retarget.frax_backend.FraxScenePipeline",
-        _FakeScenePipeline,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        "hhtools.retarget.frax_backend.frax_config_for_preset",
+    monkeypatch.setitem(vars(frax_backend), "FraxScenePipeline", _FakeScenePipeline)
+    monkeypatch.setitem(
+        vars(frax_backend),
+        "frax_config_for_preset",
         lambda preset, *, profile="legacy": SimpleNamespace(profile=profile),
     )
 
@@ -192,7 +187,7 @@ def test_h2r_route_accepts_and_rejects_emr_options(tmp_path: Path, monkeypatch) 
                 "robot": "robot",
                 "motion_token": "loaded",
                 "backend": "frax",
-                "frax_profile": "emr",
+                "frax_profile": "EMR",
                 "use_refined_object_poses": True,
             },
         )
@@ -258,7 +253,7 @@ def test_r2r_routes_accept_and_reject_frax_profile(tmp_path: Path, monkeypatch) 
                 "target": "target",
                 "source_token": "loaded",
                 "backend": "frax",
-                "frax_profile": "emr",
+                "frax_profile": "EMR",
             },
         )
         assert ok.status_code == 200
@@ -278,10 +273,27 @@ def test_r2r_routes_accept_and_reject_frax_profile(tmp_path: Path, monkeypatch) 
 
         ok_batch = client.post(
             "/api/r2r/batch/retarget",
-            json={"source": "source", "target": "target", "backend": "frax", "frax_profile": "emr"},
+            json={
+                "source": "source",
+                "target": "target",
+                "backend": " FRAX ",
+                "frax_profile": "EMR",
+            },
         )
         assert ok_batch.status_code == 200
+        assert jobs.calls[-1][1]["backend"] == "frax"
         assert jobs.calls[-1][1]["frax_profile"] == "emr"
+
+        bad_batch_refined = client.post(
+            "/api/r2r/batch/retarget",
+            json={
+                "source": "source",
+                "target": "target",
+                "backend": "frax",
+                "use_refined_object_poses": True,
+            },
+        )
+        assert bad_batch_refined.status_code == 422
 
         bad_batch = client.post(
             "/api/r2r/batch/retarget",
@@ -297,10 +309,13 @@ def test_r2r_routes_accept_and_reject_frax_profile(tmp_path: Path, monkeypatch) 
 
 def test_batch_and_export_routes_handle_emr_options(tmp_path: Path, monkeypatch) -> None:
     exported_calls: list[dict[str, object]] = []
-    out_csv = tmp_path / "clip.csv"
-    out_csv.write_text("0,0\n", encoding="utf-8")
+    export_dirs: list[Path] = []
 
     def _fake_write_export(*args, **kwargs):
+        dl_dir = Path(args[3])
+        export_dirs.append(dl_dir)
+        out_csv = dl_dir / "clip.csv"
+        out_csv.write_text("0,0\n", encoding="utf-8")
         exported_calls.append(kwargs)
         return out_csv
 
@@ -336,12 +351,13 @@ def test_batch_and_export_routes_handle_emr_options(tmp_path: Path, monkeypatch)
             "/api/batch/retarget",
             json={
                 "robot": "rp1",
-                "backend": "frax",
-                "frax_profile": "emr",
+                "backend": " FRAX ",
+                "frax_profile": "EMR",
                 "use_refined_object_poses": True,
             },
         )
         assert ok.status_code == 200
+        assert jobs.calls[-1][1]["backend"] == "frax"
         assert jobs.calls[-1][1]["frax_profile"] == "emr"
         assert jobs.calls[-1][1]["use_refined_object_poses"] is True
 
@@ -351,21 +367,31 @@ def test_batch_and_export_routes_handle_emr_options(tmp_path: Path, monkeypatch)
         )
         assert bad_bool.status_code == 422
 
+        bad_null_bool = client.post(
+            "/api/batch/retarget",
+            json={"robot": "rp1", "backend": "frax", "use_refined_object_poses": None},
+        )
+        assert bad_null_bool.status_code == 422
+
         bad_backend = client.post(
             "/api/batch/retarget",
             json={"robot": "rp1", "backend": "newton", "frax_profile": "emr"},
         )
         assert bad_backend.status_code == 422
 
-        # Default export uses stored use_refined_object_poses=True
+        # Default export uses stored use_refined_object_poses=True in an isolated temp dir.
         r_def = client.get("/api/export/frax_tok")
         assert r_def.status_code == 200
         assert exported_calls[-1]["use_refined_object_poses"] is True
 
-        # Query override to False
+        # Query override to False gets its own distinct staging dir (no concurrent race).
         r_raw = client.get("/api/export/frax_tok?use_refined_object_poses=false")
         assert r_raw.status_code == 200
         assert exported_calls[-1]["use_refined_object_poses"] is False
+        assert len(export_dirs) == 2
+        assert export_dirs[0] != export_dirs[1]
+        assert export_dirs[0] != tmp_path and export_dirs[1] != tmp_path
+        assert not export_dirs[0].exists() and not export_dirs[1].exists()
 
         # Non-FRAX token rejects use_refined_object_poses=true
         r_bad = client.get("/api/export/newton_tok?use_refined_object_poses=true")
@@ -465,6 +491,20 @@ def test_cli_reproduction_includes_emr_flags(tmp_path: Path) -> None:
     )
     assert invalid["available"] is False
 
+    mixed_batch = runtime.cli_reproduction(
+        "batch",
+        {
+            "robot": "rp1",
+            "backend": "frax",
+            "frax_profile": "emr",
+            "entries": [
+                {"source_path": str(clip), "has_scene": False},
+                {"source_path": str(clip), "has_scene": True},
+            ],
+        },
+    )
+    assert mixed_batch["available"] is False
+
 
 def test_r2r_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
     from hhtools.retarget import robot_to_robot as r2r
@@ -478,17 +518,12 @@ def test_r2r_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
         def run(self, motion, *, progress_callback=None):
             return SimpleNamespace(name=motion.name, num_frames=motion.num_frames, meta={})
 
-    monkeypatch.setattr(
-        "hhtools.retarget.frax_backend.scene_pipeline.FraxScenePipeline",
-        _FakeScenePipeline,
-    )
-    monkeypatch.setattr(
-        "hhtools.retarget.frax_backend.FraxScenePipeline",
-        _FakeScenePipeline,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        "hhtools.retarget.frax_backend.frax_config_for_preset",
+    from hhtools.retarget import frax_backend
+
+    monkeypatch.setitem(vars(frax_backend), "FraxScenePipeline", _FakeScenePipeline)
+    monkeypatch.setitem(
+        vars(frax_backend),
+        "frax_config_for_preset",
         lambda preset, *, profile="legacy": SimpleNamespace(profile=profile),
     )
     from hhtools.retarget.newton_basic.config import ScalerConfig
@@ -549,3 +584,144 @@ def test_object_track_blob_resampled_without_source_num_frames() -> None:
     pos = np.asarray(blob["positions"], dtype=np.float32)
     assert pos.shape == (5, 3)
     np.testing.assert_allclose(pos[:, 0], [0.0, 0.5, 1.0, 1.5, 2.0], atol=1e-4)
+
+    # Downsampling 6 frames @ 60 Hz -> 3 frames @ 30 Hz without source_num_frames
+    # must preserve the terminal pose rather than truncating the last source frame.
+    ob_down = SceneObject(
+        name="box_down",
+        positions=np.column_stack(
+            [
+                np.arange(6, dtype=np.float32),
+                np.zeros(6, dtype=np.float32),
+                np.full(6, 0.5, dtype=np.float32),
+            ]
+        ),
+        quaternions=np.tile(np.array([[0.0, 0.0, 0.0, 1.0]], dtype=np.float32), (6, 1)),
+        extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+        scale=1.0,
+    )
+    ret_down = SimpleNamespace(sample_rate=30.0, joint_q=np.zeros((3, 7), dtype=np.float32))
+    blob_down = _object_track_blob(
+        ob_down,
+        ret_down,
+        smpl_scale=1.0,
+        z_offset=0.0,
+        source_rate=60.0,
+        source_num_frames=None,
+    )
+    pos_down = np.asarray(blob_down["positions"], dtype=np.float32)
+    assert pos_down.shape == (3, 3)
+    np.testing.assert_allclose(pos_down[:, 0], [0.0, 2.5, 5.0], atol=1e-4)
+
+
+def test_compute_scaled_scene_static_prop_and_explicit_frame_indices(monkeypatch) -> None:
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+
+    motion = _scene_motion_with_object(num_frames=6)
+    # Single-pose static prop on a multi-frame clip (FRAX holds the single pose).
+    motion.objects[0].positions = motion.objects[0].positions[:1].copy()
+    motion.objects[0].quaternions = motion.objects[0].quaternions[:1].copy()
+    scaler_cfg = ScalerConfig(
+        model_height=1.7,
+        human_height_assumption=1.7,
+        root_joint="pelvis",
+        joint_scales={"pelvis": 1.0},
+    )
+    monkeypatch.setattr(
+        "hhtools.analysis.scaled_preview.resolve_web_scaler_config",
+        lambda *args, **kwargs: scaler_cfg,
+    )
+    model = SimpleNamespace(preset=SimpleNamespace(name="rp1", ik_map={}))
+
+    # Explicit frame_indices must sample the exact requested frames of a moving prop.
+    moving_motion = _scene_motion_with_object(num_frames=6)
+    scene_moving = _compute_scaled_scene(
+        model,
+        "rp1",
+        moving_motion,
+        "smpl",
+        1.7,
+        use_refined_object_poses=False,
+        frame_indices=[0, 2, 5],
+    )
+    assert scene_moving is not None
+    moving_pos = np.asarray(scene_moving["objects"][0]["positions"], dtype=np.float32)
+    assert moving_pos.shape == (3, 3)
+    np.testing.assert_allclose(moving_pos[:, 0], [0.5, 0.7, 1.0], atol=1e-4)
+
+    # Default raw preview must hold-extend a 1-pose static prop instead of raising IndexError.
+    scene_raw = _compute_scaled_scene(
+        model,
+        "rp1",
+        motion,
+        "smpl",
+        1.7,
+        use_refined_object_poses=False,
+        frame_indices=[0, 2, 5],
+    )
+    assert scene_raw is not None
+    static_pos = np.asarray(scene_raw["objects"][0]["positions"], dtype=np.float32)
+    assert static_pos.shape == (3, 3)
+    np.testing.assert_allclose(static_pos[:, 0], [0.5, 0.5, 0.5], atol=1e-4)
+
+
+def test_r2r_public_api_rejects_frax_profile_on_non_frax(tmp_path: Path) -> None:
+    from hhtools.retarget import robot_to_robot as r2r
+
+    motion = _scene_motion_with_object(4)
+    src_model = SimpleNamespace(preset=SimpleNamespace(name="src"))
+    tgt_model = SimpleNamespace(
+        preset=SimpleNamespace(name="tgt", urdf_path=tmp_path / "tgt.urdf", ik_map={})
+    )
+    with pytest.raises(ValueError, match="frax_profile"):
+        r2r.retarget_robot_to_robot(
+            src_model,
+            tgt_model,
+            source_motion=motion,
+            calibrated_joint_q={"hip": 0.0},
+            backend="newton",
+            frax_profile="emr",
+        )
+
+
+def test_legacy_job_spec_validation_rejects_string_bool_and_r2r_refined() -> None:
+    from hhtools.contracts.legacy_jobs import JobSpecError, normalize_job_spec
+
+    ok = normalize_job_spec(
+        {
+            "schema_version": 1,
+            "kind": "retarget",
+            "request": {
+                "backend": " FRAX ",
+                "frax_profile": "EMR",
+                "use_refined_object_poses": False,
+            },
+        }
+    )
+    assert ok["request"]["backend"] == "frax"
+    assert ok["request"]["frax_profile"] == "emr"
+    assert ok["request"]["use_refined_object_poses"] is False
+
+    with pytest.raises(JobSpecError, match="use_refined_object_poses"):
+        normalize_job_spec(
+            {
+                "schema_version": 1,
+                "kind": "retarget",
+                "request": {
+                    "backend": "frax",
+                    "use_refined_object_poses": "false",
+                },
+            }
+        )
+
+    with pytest.raises(JobSpecError, match="use_refined_object_poses"):
+        normalize_job_spec(
+            {
+                "schema_version": 1,
+                "kind": "r2r_batch",
+                "request": {
+                    "backend": "frax",
+                    "use_refined_object_poses": True,
+                },
+            }
+        )

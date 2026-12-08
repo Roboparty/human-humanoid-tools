@@ -344,7 +344,14 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
             ik_iters = int(body.get("ik_iterations", 24))
             foot_clamp_anti_penetration = bool(body.get("foot_clamp_anti_penetration", False))
             frax_profile = _normalize_frax_profile(body.get("frax_profile"))
-            use_refined_object_poses = bool(body.get("use_refined_object_poses", False))
+            if "use_refined_object_poses" in body:
+                from hhtools.contracts.execution import parse_strict_bool
+
+                use_refined_object_poses = parse_strict_bool(
+                    body["use_refined_object_poses"], name="use_refined_object_poses"
+                )
+            else:
+                use_refined_object_poses = False
             from hhtools.robot.registry import get as _get_preset
 
             human_height = _request_human_height(body, _get_preset(robot), reference)
@@ -449,6 +456,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 human_height,
                 retargeted=ret,
                 use_refined_object_poses=use_refined_object_poses,
+                frame_indices=traj.get("frame_indices"),
             )
             from hhtools.io.scene_serialize import _scaled_overlay_foot_z
 

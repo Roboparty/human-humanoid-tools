@@ -302,7 +302,7 @@ export function LibraryPicker({
 
 export interface CommonBatchSettingsValue {
   backend: BatchBackend;
-  fraxProfile: BatchFraxProfile;
+  fraxProfile: "" | BatchFraxProfile;
   useRefinedObjectPoses: boolean;
   format: BatchFormat;
   csvHeader: boolean;
@@ -370,19 +370,22 @@ export function CommonBatchSettings({
               disabled={disabled}
               onChange={(event) =>
                 onChange({
-                  fraxProfile: event.currentTarget.value as BatchFraxProfile,
+                  fraxProfile: event.currentTarget.value as "" | BatchFraxProfile,
                 })
               }
             >
+              <option value="">
+                {text("Auto (robot preset)", "自动（机器人预设）")}
+              </option>
               <option value="legacy">
-                {text("Legacy (default)", "Legacy（默认）")}
+                {text("Legacy", "Legacy")}
               </option>
               <option value="emr">
                 {text("EMR (contacts & smoothing)", "EMR（接触与平滑优化）")}
               </option>
             </select>
           </Field>
-          {allowRefinedObjectPoses && value.fraxProfile === "emr" && (
+          {allowRefinedObjectPoses && value.fraxProfile !== "legacy" && (
             <label className="flex min-h-7 items-center gap-2 text-xs text-foreground">
               <input
                 className="size-3.5 accent-primary"

@@ -170,6 +170,56 @@ test("Batch APIs serialize frax_profile and use_refined_object_poses", async () 
     { fetcher: makeFetcher("r2r_batch"), pollIntervalMs: 0 },
   );
   assert.equal(bodies[1]?.frax_profile, "emr");
+
+  // Non-FRAX batch calls must strip FRAX-only options at the API boundary.
+  await runHumanBatch(
+    {
+      robot: "rp1",
+      entries: [{ source_path: "/motions/box.npz", reference: "smplx" }],
+      reference: "smplx",
+      backend: "newton",
+      out_dir: "out",
+      format: "csv",
+      csv_header: true,
+      foot_clamp_anti_penetration: false,
+      frax_profile: "emr",
+      use_refined_object_poses: true,
+    },
+    { fetcher: makeFetcher("batch"), pollIntervalMs: 0 },
+  );
+  assert.equal("frax_profile" in (bodies[2] ?? {}), false);
+  assert.equal("use_refined_object_poses" in (bodies[2] ?? {}), false);
+
+  await runR2rBatch(
+    {
+      source: "rp1",
+      target: "h2",
+      entries: [{ source_path: "/motions/traj.csv" }],
+      backend: "newton",
+      out_dir: "out",
+      format: "csv",
+      csv_header: true,
+      frax_profile: "emr",
+    },
+    { fetcher: makeFetcher("r2r_batch"), pollIntervalMs: 0 },
+  );
+  assert.equal("frax_profile" in (bodies[3] ?? {}), false);
+
+  // Omitted frax_profile stays omitted (preserves robot YAML preset default).
+  await runHumanBatch(
+    {
+      robot: "rp1",
+      entries: [{ source_path: "/motions/box.npz", reference: "smplx" }],
+      reference: "smplx",
+      backend: "frax",
+      out_dir: "out",
+      format: "csv",
+      csv_header: true,
+      foot_clamp_anti_penetration: false,
+    },
+    { fetcher: makeFetcher("batch"), pollIntervalMs: 0 },
+  );
+  assert.equal("frax_profile" in (bodies[4] ?? {}), false);
 });
 
 test("Export validation and URL builder carry optional useRefinedObjectPoses", () => {

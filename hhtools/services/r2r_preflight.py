@@ -62,7 +62,6 @@ _PARAMETERS = frozenset(
         "frax_profile",
     }
 )
-_FRAX_PROFILES = frozenset({"legacy", "emr"})
 _DEFAULT_MAX_IK_ITERATIONS = 200
 _DEFAULT_MAX_RETARGET_FPS = 1_000.0
 _DEFAULT_MAX_RETARGET_FRAMES = 100_000
@@ -265,15 +264,13 @@ def _normalize_parameters(
     retarget_fps = _positive_float(parameters, "retarget_fps", maximum=maximum_fps)
     frax_profile: str | None = None
     if "frax_profile" in parameters and parameters["frax_profile"] is not None:
-        raw_profile = parameters["frax_profile"]
-        if not isinstance(raw_profile, str):
-            _fail(
-                "INVALID_PARAMETER",
-                "frax_profile must be either legacy or emr.",
-                details={"parameter": "frax_profile"},
+        from hhtools.contracts.execution import normalize_frax_profile
+
+        try:
+            norm_profile = normalize_frax_profile(
+                parameters["frax_profile"], allow_empty_as_none=False
             )
-        norm_profile = raw_profile.strip().lower()
-        if norm_profile not in _FRAX_PROFILES:
+        except ValueError:
             _fail(
                 "INVALID_PARAMETER",
                 "frax_profile must be either legacy or emr.",

@@ -73,7 +73,6 @@ _PARAMETERS = frozenset(
         "use_refined_object_poses",
     }
 )
-_FRAX_PROFILES = frozenset({"legacy", "emr"})
 _ACTUATED_JOINT_TYPES = frozenset({"revolute", "continuous", "prismatic"})
 _DEFAULT_MAX_IK_ITERATIONS = 200
 _DEFAULT_MAX_RETARGET_FPS = 1_000.0
@@ -523,15 +522,11 @@ def _normalize_parameters(
 
     frax_profile: str | None = None
     if "frax_profile" in raw and raw["frax_profile"] is not None:
-        raw_profile = raw["frax_profile"]
-        if not isinstance(raw_profile, str):
-            _fail(
-                "INVALID_PARAMETER",
-                "frax_profile must be either legacy or emr.",
-                details={"parameter": "frax_profile"},
-            )
-        norm_profile = raw_profile.strip().lower()
-        if norm_profile not in _FRAX_PROFILES:
+        from hhtools.contracts.execution import normalize_frax_profile
+
+        try:
+            norm_profile = normalize_frax_profile(raw["frax_profile"], allow_empty_as_none=False)
+        except ValueError:
             _fail(
                 "INVALID_PARAMETER",
                 "frax_profile must be either legacy or emr.",

@@ -610,3 +610,37 @@ def test_convex_parts_distance_kernel_bounded_memory_and_numpy_parity() -> None:
     fn = _compiled_object_dist_kernel(ref_pad, pts_640, pos_640, rot_640, kind="parts")
     mem = fn.memory_analysis()
     assert mem.temp_size_in_bytes < 20_000_000
+
+
+def test_convex_parts_distance_rows_handles_empty_point_batch() -> None:
+    """Multi-part seam refinement must trace cleanly for empty (0, 3) point batches."""
+    pytest.importorskip("frax")
+    import jax
+    import jax.numpy as jnp
+
+    from hhtools.retarget.frax_backend.objects import convex_parts_distance_rows
+
+    big = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    top = trimesh.creation.box(extents=(0.4, 1.0, 0.3))
+    top.apply_translation([0.0, 0.0, 0.65])
+    p0 = reduce_convex_hull_planes(np.asarray(big.vertices, dtype=np.float64))
+    p1 = reduce_convex_hull_planes(np.asarray(top.vertices, dtype=np.float64))
+    marked, n_s = mark_internal_seam_planes(
+        [p0, p1],
+        [np.asarray(big.vertices, dtype=np.float64), np.asarray(top.vertices, dtype=np.float64)],
+    )
+    decomp = ConvexPartDecomposition(
+        parts=marked, source="coacd", max_planes_per_part=32, seam_planes_marked=n_s
+    )
+    ref = decomp.as_ref()
+    empty = jnp.zeros((0, 3), dtype=jnp.float64)
+    pos = jnp.zeros(3, dtype=jnp.float64)
+    rot = jnp.eye(3, dtype=jnp.float64)
+
+    d_eager, n_eager = convex_parts_distance_rows(ref, empty, pos, rot)
+    assert tuple(d_eager.shape) == (0,)
+    assert tuple(n_eager.shape) == (0, 3)
+
+    d_jit, n_jit = jax.jit(convex_parts_distance_rows)(ref, empty, pos, rot)
+    assert tuple(d_jit.shape) == (0,)
+    assert tuple(n_jit.shape) == (0, 3)

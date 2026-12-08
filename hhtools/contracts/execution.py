@@ -2,16 +2,46 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, StringConstraints, field_validator, model_validator
 
 from .common import AssetId, ContractModel, Sha256Hex
 
 ExecutionIdentifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 FraxProfile = Literal["legacy", "emr"]
+FRAX_PROFILES: frozenset[str] = frozenset({"legacy", "emr"})
 PositiveExecutionFloat = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 PositiveExecutionInt = Annotated[int, Field(gt=0, strict=True)]
+
+
+def normalize_frax_profile(
+    value: Any,
+    *,
+    allow_empty_as_none: bool = True,
+) -> FraxProfile | None:
+    """Validate and canonicalize an optional FRAX profile name without importing JAX."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"frax_profile must be a string, got {type(value).__name__}")
+    norm = value.strip().lower()
+    if not norm:
+        if allow_empty_as_none:
+            return None
+        raise ValueError(f"frax_profile must be one of {sorted(FRAX_PROFILES)}, got {value!r}")
+    if norm not in FRAX_PROFILES:
+        raise ValueError(f"frax_profile must be one of {sorted(FRAX_PROFILES)}, got {value!r}")
+    return norm  # type: ignore[return-value]
+
+
+def parse_strict_bool(value: Any, *, name: str, default: bool = False) -> bool:
+    """Parse a strict JSON boolean (rejects strings like 'false', ints, and explicit None)."""
+    if value is None:
+        raise ValueError(f"{name} must be a boolean, got null")
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean, got {type(value).__name__}")
+    return value
 
 
 class SolverExecutionOptions(ContractModel):
@@ -21,6 +51,14 @@ class SolverExecutionOptions(ContractModel):
     ik_iterations: PositiveExecutionInt = 24
     retarget_fps: PositiveExecutionFloat | None = None
     frax_profile: FraxProfile | None = None
+
+    @field_validator("frax_profile", mode="before")
+    @classmethod
+    def _normalize_profile_input(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            return norm or None
+        return value
 
 
 class HumanRetargetExecutionOptions(SolverExecutionOptions):

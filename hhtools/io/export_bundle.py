@@ -342,11 +342,14 @@ def _object_track_blob(
                 oq_xyzw = np.repeat(oq_xyzw, n_robot, axis=0)
             else:
                 src_est = int(round((n_robot - 1) * float(source_rate) / max(dst_rate, 1e-6))) + 1
-                src_target = (
-                    int(source_num_frames)
-                    if source_num_frames is not None and int(source_num_frames) > 0
-                    else max(1, src_est)
-                )
+                if source_num_frames is not None and int(source_num_frames) > 0:
+                    src_target = int(source_num_frames)
+                else:
+                    # Without an explicit pre-resample source length, hold-extend short
+                    # tracks to ``src_est`` but never truncate a track whose terminal
+                    # frame was rounded down by the inverse-rate estimate (e.g. 6 @ 60 Hz
+                    # -> 3 @ 30 Hz yields src_est=5 while the real terminal frame is 6).
+                    src_target = max(len(op), src_est)
                 if len(op) != src_target:
                     idx_src = np.minimum(np.arange(src_target), len(op) - 1)
                     op = op[idx_src]
@@ -404,6 +407,7 @@ def _object_track_blobs(
     smpl_scale: float,
     z_offset: float,
     source_rate: float | None = None,
+    source_num_frames: int | None = None,
     use_refined_object_poses: bool = False,
 ) -> list[dict[str, object]]:
     objects = list(getattr(source_motion, "objects", []) or [])
@@ -423,7 +427,9 @@ def _object_track_blobs(
             pose_track = fb["raw_object_poses"]
             poses_source = "raw"
 
-    src_n_raw = int(np.asarray(getattr(source_motion, "positions", np.zeros((0,)))).shape[0])
+    src_n_raw = int(source_num_frames or 0)
+    if src_n_raw <= 0:
+        src_n_raw = int(np.asarray(getattr(source_motion, "positions", np.zeros((0,)))).shape[0])
     if src_n_raw <= 0:
         src_n_raw = int(getattr(source_motion, "num_frames", 0) or 0)
     n_robot = int(np.asarray(getattr(retargeted, "joint_q", np.zeros((0,)))).shape[0])
@@ -551,6 +557,7 @@ def _plan_object_tracks(
     z_offset: float,
     fmt: str,
     source_rate: float | None = None,
+    source_num_frames: int | None = None,
     use_refined_object_poses: bool = False,
     filename_prefix: str = "",
     protected_paths: tuple[Path, ...] | list[Path] | set[Path] = (),
@@ -573,6 +580,7 @@ def _plan_object_tracks(
         smpl_scale=smpl_scale,
         z_offset=z_offset,
         source_rate=source_rate,
+        source_num_frames=source_num_frames,
         use_refined_object_poses=use_refined_object_poses,
     )
     ext = "csv" if use_csv else "pkl"
@@ -994,6 +1002,7 @@ def write_retarget_export_bundle(
     stem = sanitize_export_stem(stem)
     has_scene = motion_has_scene(source_motion)
 
+    orig_robot_frames = int(np.asarray(getattr(retargeted, "joint_q", np.zeros((0,)))).shape[0])
     joint_q, sample_rate = resample_fn(retargeted, fps)
     meta = dict(getattr(retargeted, "meta", {}) or {})
     joint_q, playback_lift = _bake_export_joint_q(
@@ -1082,6 +1091,7 @@ def write_retarget_export_bundle(
             z_offset=z_offset,
             fmt=fmt,
             source_rate=float(retargeted.sample_rate),
+            source_num_frames=orig_robot_frames or None,
             use_refined_object_poses=use_refined_object_poses,
             filename_prefix=sidecar_prefix,
             protected_paths=(primary_path,),
@@ -1106,6 +1116,7 @@ def write_retarget_export_bundle(
                 smpl_scale=smpl_scale,
                 z_offset=z_offset,
                 source_rate=float(retargeted.sample_rate),
+                source_num_frames=orig_robot_frames or None,
                 use_refined_object_poses=use_refined_object_poses,
             ),
             "object_poses_source": csv_meta.get("object_poses_source", "raw"),

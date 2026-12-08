@@ -624,6 +624,7 @@ def assemble_agent_services(
             max_frames=agent_preview_max_frames,
             retargeted=retargeted,
             use_refined_object_poses=use_refined_object_poses,
+            frame_indices=trajectory.get("frame_indices"),
         )
         return H2RPreview(
             document={

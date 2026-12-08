@@ -252,7 +252,7 @@ export function HumanToRobotView({
   const [retargetFps, setRetargetFps] = useState("");
   const [backend, setBackend] = useState<Backend>("newton");
   const [backendTouched, setBackendTouched] = useState(false);
-  const [fraxProfile, setFraxProfile] = useState<FraxProfile>("legacy");
+  const [fraxProfile, setFraxProfile] = useState<"" | FraxProfile>("");
   const [useRefinedObjectPoses, setUseRefinedObjectPoses] = useState(false);
   const hasObjects = Boolean(motion?.objects?.length);
   const hasScene = Boolean(motion?.terrain || hasObjects);
@@ -730,8 +730,8 @@ export function HumanToRobotView({
           retarget_fps: positiveNumber(retargetFps),
           ...(backend === "frax"
             ? {
-                frax_profile: fraxProfile,
-                ...(fraxProfile === "emr" && hasObjects && useRefinedObjectPoses
+                ...(fraxProfile ? { frax_profile: fraxProfile } : {}),
+                ...(fraxProfile !== "legacy" && hasObjects && useRefinedObjectPoses
                   ? { use_refined_object_poses: true }
                   : {}),
               }
@@ -1017,19 +1017,22 @@ export function HumanToRobotView({
                     value={fraxProfile}
                     disabled={Boolean(busy || session)}
                     onChange={(event) => {
-                      setFraxProfile(event.currentTarget.value as FraxProfile);
+                      setFraxProfile(event.currentTarget.value as "" | FraxProfile);
                       clearResult();
                     }}
                   >
+                    <option value="">
+                      {text("Auto (robot preset)", "自动（机器人预设）")}
+                    </option>
                     <option value="legacy">
-                      {text("Legacy (default)", "Legacy（默认）")}
+                      {text("Legacy", "Legacy")}
                     </option>
                     <option value="emr">
                       {text("EMR (contacts & smoothing)", "EMR（接触与平滑优化）")}
                     </option>
                   </select>
                 </Field>
-                {fraxProfile === "emr" && hasObjects && (
+                {fraxProfile !== "legacy" && hasObjects && (
                   <label className="flex min-h-7 items-center gap-2 text-xs text-foreground">
                     <input
                       className="size-3.5 accent-primary"

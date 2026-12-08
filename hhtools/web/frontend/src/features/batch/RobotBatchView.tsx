@@ -37,7 +37,7 @@ type CalibrationPhase = "idle" | "checking" | "ready" | "missing" | "error";
 
 const initialSettings: CommonBatchSettingsValue = {
   backend: "newton",
-  fraxProfile: "legacy",
+  fraxProfile: "",
   useRefinedObjectPoses: false,
   format: "pkl",
   csvHeader: true,
@@ -260,7 +260,7 @@ export function RobotBatchView({
           export_fps: optionalPositiveNumber(settings.exportFps),
           t_start: optionalNonNegativeNumber(settings.start),
           t_end: optionalNonNegativeNumber(settings.end),
-          ...(settings.backend === "frax"
+          ...(settings.backend === "frax" && settings.fraxProfile
             ? { frax_profile: settings.fraxProfile }
             : {}),
         },

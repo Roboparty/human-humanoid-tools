@@ -1751,16 +1751,34 @@ def retarget_robot_to_robot(
     """
     if frax_config is not None and frax_profile is not None:
         raise ValueError("pass either frax_config or frax_profile, not both")
-    effective_motion = _ensure_r2r_source_geometry_meta(source_model, source_motion)
-    cfg, ref = _build_scaler_config(source_model, target_model, calibrated_joint_q)
-    cfg = _adjust_scaler_config_for_declared_sole_floor(cfg, source_model, effective_motion)
-    reference_key = f"robot_{source_model.preset.name}"
-    identity_map = {n: n for n in ref.joint_names}
+    norm_profile: str | None = None
+    if frax_profile is not None:
+        if not isinstance(frax_profile, str):
+            raise ValueError(f"frax_profile must be a string, got {type(frax_profile).__name__}")
+        cleaned = frax_profile.strip().lower()
+        if cleaned:
+            from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
+
+            if cleaned not in PROFILE_EXPANSIONS:
+                raise ValueError(
+                    f"frax_profile must be one of {sorted(PROFILE_EXPANSIONS)}, "
+                    f"got {frax_profile!r}"
+                )
+            norm_profile = cleaned
     if not backend:
         from hhtools.retarget.frax_backend import default_ik_backend
 
         backend = default_ik_backend()
     backend = backend.strip().lower()
+    if backend != "frax" and (norm_profile is not None or frax_config is not None):
+        raise ValueError(
+            f"frax_profile / frax_config requires backend='frax', got {backend!r}"
+        )
+    effective_motion = _ensure_r2r_source_geometry_meta(source_model, source_motion)
+    cfg, ref = _build_scaler_config(source_model, target_model, calibrated_joint_q)
+    cfg = _adjust_scaler_config_for_declared_sole_floor(cfg, source_model, effective_motion)
+    reference_key = f"robot_{source_model.preset.name}"
+    identity_map = {n: n for n in ref.joint_names}
 
     if backend == "frax" and (
         effective_motion.terrain is not None or bool(effective_motion.objects)
@@ -1780,11 +1798,10 @@ def retarget_robot_to_robot(
         )
         eff_frax_cfg = frax_config
         eff_scene_cfg = None
-        if frax_profile is not None:
-            norm_prof = str(frax_profile).strip().lower()
+        if norm_profile is not None:
             if eff_frax_cfg is None:
-                eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_prof)
-            eff_scene_cfg = FraxSceneConfig.from_profile(norm_prof)  # type: ignore[arg-type]
+                eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_profile)
+            eff_scene_cfg = FraxSceneConfig.from_profile(norm_profile)
 
         def _scene_cb(stage: str, cur: int, tot: int) -> None:
             if progress_callback is None:

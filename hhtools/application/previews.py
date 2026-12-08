@@ -177,6 +177,7 @@ def _compute_scaled_scene(
     max_frames: int | None = None,
     retargeted=None,
     use_refined_object_poses: bool = False,
+    frame_indices=None,
 ) -> dict | None:
     """Scale terrain and objects into the robot retarget frame."""
     import numpy as np
@@ -240,11 +241,14 @@ def _compute_scaled_scene(
     scene_frames = (
         ret_frames if 0 < ret_frames < motion.num_frames else int(motion.num_frames)
     )
-    idx = _downsample_indices(
-        scene_frames,
-        _MAX_PLAYBACK_FRAMES if max_frames is None else max_frames,
-        motion=motion,
-    )
+    if frame_indices is not None and len(frame_indices) > 0 and scene_frames > 0:
+        idx = np.clip(np.asarray(frame_indices, dtype=np.int64), 0, scene_frames - 1)
+    else:
+        idx = _downsample_indices(
+            scene_frames,
+            _MAX_PLAYBACK_FRAMES if max_frames is None else max_frames,
+            motion=motion,
+        )
 
     fb_meta = (
         (getattr(retargeted, "meta", None) or {}).get("object_feedback")
@@ -280,6 +284,15 @@ def _compute_scaled_scene(
         if abs(z_correction) > 1e-6:
             op[:, 2] += np.float32(z_correction)
         oq = ob.quaternions.astype(np.float32, copy=True)
+        # Hold-extend any nonempty short / single-pose track onto ``scene_frames``
+        # before selecting raw or refined poses so ``_serialize_object_meta``
+        # never raises IndexError on static props.
+        if scene_frames > 0 and op.shape[0] > 0 and op.shape[0] != scene_frames:
+            align_i = np.minimum(np.arange(scene_frames), op.shape[0] - 1)
+            op = op[align_i].copy()
+        if scene_frames > 0 and oq.shape[0] > 0 and oq.shape[0] != scene_frames:
+            align_q = np.minimum(np.arange(scene_frames), oq.shape[0] - 1)
+            oq = oq[align_q].copy()
         obj_source = "raw"
         if (
             ref_pos_arr is not None
@@ -291,12 +304,6 @@ def _compute_scaled_scene(
             and raw_pos_arr.shape == ref_pos_arr.shape
             and ref_quat_arr.shape[:2] == ref_pos_arr.shape[:2]
         ):
-            if op.shape[0] != scene_frames:
-                align_i = np.minimum(np.arange(scene_frames), max(0, op.shape[0] - 1))
-                op = op[align_i].copy()
-            if oq.shape[0] != scene_frames:
-                align_q = np.minimum(np.arange(scene_frames), max(0, oq.shape[0] - 1))
-                oq = oq[align_q].copy()
             op = op + (ref_pos_arr[:scene_frames, i] - raw_pos_arr[:scene_frames, i])
             oq = ref_quat_arr[:scene_frames, i].astype(np.float32, copy=True)
             obj_source = "refined"

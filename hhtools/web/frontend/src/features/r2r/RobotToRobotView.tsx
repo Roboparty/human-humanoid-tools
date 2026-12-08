@@ -222,7 +222,7 @@ export function RobotToRobotView({
     suggestedBackend(currentSourceResult),
   );
   const [backendTouched, setBackendTouched] = useState(false);
-  const [fraxProfile, setFraxProfile] = useState<R2rFraxProfile>("legacy");
+  const [fraxProfile, setFraxProfile] = useState<"" | R2rFraxProfile>("");
   const fraxAvailable = useFraxAvailable();
   useDefaultIkBackend(backend, setBackend, fraxAvailable, backendTouched);
   const [calibrated, setCalibrated] = useState(false);
@@ -792,7 +792,7 @@ export function RobotToRobotView({
           sourceToken: sourceResult.token,
           backend,
           retargetFps: positiveNumber(retargetFps),
-          ...(backend === "frax" ? { fraxProfile } : {}),
+          ...(backend === "frax" && fraxProfile ? { fraxProfile } : {}),
         },
         {
           signal: request.signal,
@@ -1120,12 +1120,15 @@ export function RobotToRobotView({
                   value={fraxProfile}
                   disabled={busy !== null || calibration !== null}
                   onChange={(event) => {
-                    setFraxProfile(event.currentTarget.value as R2rFraxProfile);
+                    setFraxProfile(event.currentTarget.value as "" | R2rFraxProfile);
                     clearRetargetResult();
                   }}
                 >
+                  <option value="">
+                    {text("Auto (robot preset)", "自动（机器人预设）")}
+                  </option>
                   <option value="legacy">
-                    {text("Legacy (default)", "Legacy（默认）")}
+                    {text("Legacy", "Legacy")}
                   </option>
                   <option value="emr">
                     {text("EMR (contacts & smoothing)", "EMR（接触与平滑优化）")}

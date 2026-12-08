@@ -804,7 +804,7 @@ def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
     has_ext = jnp.any(exterior, axis=-1)  # (K,)
     use_ext = jnp.where(has_ext[:, None], exterior, True)  # (K, P)
     use_ext_n = jnp.broadcast_to(use_ext[None, :, :], r.shape)
-    if K > 1:
+    if K > 1 and int(local.shape[0]) > 0:
         n_active = jnp.sum(part_active.astype(jnp.int32))
         any_inside_multi = jnp.any((~outside_part) & part_active[None, :]) & (n_active > 1)
 

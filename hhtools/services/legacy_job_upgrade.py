@@ -80,6 +80,7 @@ _REQUEST_FIELDS = frozenset(
         "robot",
         "reference",
         "backend",
+        "has_scene",
         "ik_iterations",
         "human_height",
         "limit_frames",
@@ -699,7 +700,12 @@ def _strict_positive_int(value: Any, *, field: str) -> int:
     return value
 
 
-def _parameters(request: Mapping[str, Any], backend: str) -> dict[str, Any]:
+def _parameters(
+    request: Mapping[str, Any],
+    backend: str,
+    *,
+    enforce_backend_options: bool = True,
+) -> dict[str, Any]:
     parameters: dict[str, Any] = {}
     limit = request.get("limit_frames")
     if limit is not None and (type(limit) is not int or limit < 0):
@@ -739,19 +745,24 @@ def _parameters(request: Mapping[str, Any], backend: str) -> dict[str, Any]:
             field="foot_clamp_anti_penetration",
         )
     parameters["foot_clamp_anti_penetration"] = foot_clamp
+    if "has_scene" in request and not isinstance(request["has_scene"], bool):
+        raise _invalid("has_scene must be a boolean.", field="has_scene")
     if "frax_profile" in request and request["frax_profile"] is not None:
-        raw_profile = request["frax_profile"]
-        if not isinstance(raw_profile, str):
-            raise _invalid("frax_profile must be a string.", field="frax_profile")
-        norm_profile = raw_profile.strip().lower()
-        if norm_profile not in {"legacy", "emr"}:
-            raise _invalid("frax_profile must be either legacy or emr.", field="frax_profile")
-        if backend != "frax":
+        from hhtools.contracts.execution import normalize_frax_profile
+
+        try:
+            norm_profile = normalize_frax_profile(
+                request["frax_profile"], allow_empty_as_none=False
+            )
+        except ValueError as err:
+            raise _invalid(str(err), field="frax_profile") from err
+        if enforce_backend_options and backend != "frax":
             raise _invalid(
                 "frax_profile is only supported by the FRAX backend.",
                 field="frax_profile",
             )
-        parameters["frax_profile"] = norm_profile
+        if norm_profile is not None:
+            parameters["frax_profile"] = norm_profile
     if "use_refined_object_poses" in request:
         use_refined = request["use_refined_object_poses"]
         if not isinstance(use_refined, bool):
@@ -759,7 +770,7 @@ def _parameters(request: Mapping[str, Any], backend: str) -> dict[str, Any]:
                 "use_refined_object_poses must be a boolean.",
                 field="use_refined_object_poses",
             )
-        if use_refined and backend != "frax":
+        if enforce_backend_options and use_refined and backend != "frax":
             raise _invalid(
                 "use_refined_object_poses is only supported by the FRAX backend.",
                 field="use_refined_object_poses",
@@ -852,6 +863,15 @@ def _validate_source_inspection_claims(
     backend: str,
     backend_persisted: bool = True,
 ) -> None:
+    inspected_scene = bool(inspection.has_object or inspection.has_terrain)
+    top_has_scene = request.get("has_scene")
+    if isinstance(top_has_scene, bool) and top_has_scene != inspected_scene:
+        raise _upgrade_error(
+            "LEGACY_METADATA_MISMATCH",
+            "Legacy request has_scene conflicts with safe asset inspection.",
+            stage=ErrorStage.PREFLIGHT,
+            details={"field": "has_scene", "asset_id": inspection.asset_id},
+        )
     raw = request.get("source_entry")
     if not isinstance(raw, dict):
         return
@@ -1127,7 +1147,7 @@ class LegacyJobUpgradeService:
         backend = _optional_string(request, "backend", "newton")
         if backend not in _BACKENDS:
             raise _invalid("backend is not a supported H2R backend.", field="backend")
-        parameters = _parameters(request, backend)
+        parameters = _parameters(request, backend, enforce_backend_options=backend_persisted)
 
         motion_match = self._root_locator.locate_motion_file(source_path)
         _validate_source_entry(
