@@ -19,11 +19,9 @@ from hhtools.application.motions import (
     _motion_for_retarget,
 )
 from hhtools.application.previews import (
-    _align_scaled_preview_to_robot_playback,
     _anchor_scaled_preview_to_ik_root,
+    _build_h2r_result_preview_bundle,
     _compute_r2r_scaled_preview,
-    _compute_scaled_preview,
-    _compute_scaled_scene,
 )
 from hhtools.application.retarget import _retarget_single
 
@@ -576,65 +574,17 @@ def assemble_agent_services(
         *,
         use_refined_object_poses: bool = False,
     ) -> H2RPreview:
-        from hhtools.analysis.result_diagnostics import build_result_diagnostics
-        from hhtools.io.scene_serialize import (
-            _downsample_indices,
-            _scaled_overlay_foot_z,
-            serialize_robot_trajectory,
-        )
+        from hhtools.io.scene_serialize import _scaled_overlay_foot_z
 
-        ret_n = int(
-            getattr(retargeted, "num_frames", 0)
-            or len(getattr(retargeted, "root_trajectory", ()))
-        )
-        shared_indices = (
-            _downsample_indices(ret_n, agent_preview_max_frames).tolist() if ret_n > 0 else None
-        )
-        scaled = _anchor_scaled_preview_to_ik_root(
-            _compute_scaled_preview(
-                model,
-                robot_id,
-                motion,
-                reference,
-                human_height,
-                max_frames=agent_preview_max_frames,
-                retargeted=retargeted,
-                frame_indices=shared_indices,
-            ),
-            retargeted,
-            motion,
-        )
-        trajectory = serialize_robot_trajectory(
-            model,
-            retargeted,
-            scaled_preview=scaled,
-            max_frames=agent_preview_max_frames,
-        )
-        scaled = _align_scaled_preview_to_robot_playback(
-            model,
-            retargeted,
-            scaled,
-            trajectory,
-        )
-        from hhtools.robot.kinematics import effective_ik_map
-
-        diagnostics = build_result_diagnostics(
-            trajectory,
-            scaled,
-            ik_map=effective_ik_map(model.preset),
-            feet=model.preset.feet,
-            ik_targets=getattr(retargeted, "ik_targets", None),
-        )
-        scaled_scene = _compute_scaled_scene(
+        trajectory, scaled, diagnostics, scaled_scene = _build_h2r_result_preview_bundle(
             model,
             robot_id,
             motion,
             reference,
             human_height,
+            retargeted,
             max_frames=agent_preview_max_frames,
-            retargeted=retargeted,
             use_refined_object_poses=use_refined_object_poses,
-            frame_indices=trajectory.get("frame_indices"),
         )
         return H2RPreview(
             document={

@@ -432,9 +432,83 @@ def _compute_scaled_preview(
     )
 
 
+def _build_h2r_result_preview_bundle(
+    model: Any,
+    robot_id: str,
+    motion: Any,
+    reference: str,
+    human_height: float,
+    retargeted: Any,
+    *,
+    max_frames: int | None = None,
+    use_refined_object_poses: bool = False,
+) -> tuple[dict, dict, dict, dict | None]:
+    """Build synchronized ``(trajectory, scaled_preview, diagnostics, scaled_scene)``."""
+    from hhtools.analysis.result_diagnostics import build_result_diagnostics
+    from hhtools.io.scene_serialize import (
+        _MAX_PLAYBACK_FRAMES,
+        _downsample_indices,
+        serialize_robot_trajectory,
+    )
+    from hhtools.robot.kinematics import effective_ik_map
+
+    cap = _MAX_PLAYBACK_FRAMES if max_frames is None else int(max_frames)
+    ret_n = int(
+        getattr(retargeted, "num_frames", 0)
+        or len(getattr(retargeted, "root_trajectory", ()))
+    )
+    shared_indices = _downsample_indices(ret_n, cap).tolist() if ret_n > 0 else None
+    scaled = _anchor_scaled_preview_to_ik_root(
+        _compute_scaled_preview(
+            model,
+            robot_id,
+            motion,
+            reference,
+            human_height,
+            max_frames=cap,
+            retargeted=retargeted,
+            frame_indices=shared_indices,
+        ),
+        retargeted,
+        motion,
+    )
+    trajectory = serialize_robot_trajectory(
+        model,
+        retargeted,
+        scaled_preview=scaled,
+        max_frames=cap,
+    )
+    scaled = _align_scaled_preview_to_robot_playback(
+        model,
+        retargeted,
+        scaled,
+        trajectory,
+    )
+    diagnostics = build_result_diagnostics(
+        trajectory,
+        scaled,
+        ik_map=effective_ik_map(model.preset),
+        feet=model.preset.feet,
+        ik_targets=getattr(retargeted, "ik_targets", None),
+    )
+    scaled_scene = _compute_scaled_scene(
+        model,
+        robot_id,
+        motion,
+        reference,
+        human_height,
+        max_frames=cap,
+        retargeted=retargeted,
+        use_refined_object_poses=use_refined_object_poses,
+        frame_indices=trajectory.get("frame_indices"),
+    )
+    return trajectory, scaled, diagnostics, scaled_scene
+
+
 __all__ = [
     "_align_scaled_preview_to_robot_playback",
     "_anchor_scaled_preview_to_ik_root",
+    "_build_h2r_result_preview_bundle",
     "_compute_r2r_scaled_preview",
     "_compute_scaled_preview",
     "_compute_scaled_scene",

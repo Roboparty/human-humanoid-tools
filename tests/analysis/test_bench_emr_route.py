@@ -774,3 +774,21 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
     )
     assert entries_esc == []
     assert any("prop_Box.001" in msg for msg in missing_esc)
+
+    # Capture-local symlink pointing outside capture_dir must be rejected even when listed
+    # in object_files and matched by name-only `objects`.
+    sym_dir = tmp_path / "sym_cap"
+    sym_dir.mkdir()
+    sym_link = sym_dir / "prop_Box.001.csv"
+    sym_link.symlink_to(dot_csv)
+    missing_sym: list[str] = []
+    entries_sym = _object_entries(
+        sym_dir,
+        {
+            "objects": [{"object_name": "Box.001"}],
+            "object_files": ["prop_Box.001.csv"],
+        },
+        missing_declared=missing_sym,
+    )
+    assert entries_sym == []
+    assert any("prop_Box.001.csv" in msg for msg in missing_sym)

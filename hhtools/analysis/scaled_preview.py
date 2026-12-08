@@ -446,6 +446,7 @@ def _web_scaled_preview_payload(
                 max_frames=max_frames,
                 ik_map_canonicals=ik_canons,
                 frame_indices=frame_indices,
+                framerate=float(motion.framerate),
             )
         except ModuleNotFoundError:
             return _uniform_scaled_preview_fallback(

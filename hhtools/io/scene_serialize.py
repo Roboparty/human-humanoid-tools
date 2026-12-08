@@ -452,6 +452,7 @@ def serialize_scaled_preview(
     max_frames: int = _MAX_PLAYBACK_FRAMES,
     ik_map_canonicals: frozenset[str] | None = None,
     frame_indices: list[int] | tuple[int, ...] | np.ndarray | None = None,
+    framerate: float = 30.0,
 ) -> dict[str, Any]:
     """Serialise :class:`~hhtools.retarget.newton_basic.ScaledMotionPreview` for the browser."""
     if frame_indices is not None and len(frame_indices) > 0 and preview.num_frames > 0:
@@ -469,15 +470,22 @@ def serialize_scaled_preview(
 
     tr = np.asarray(preview.transforms, dtype=np.float32)[idx]  # (F, M, 7)
     positions = tr[:, :, :3]
+    fps = (
+        float(framerate)
+        if framerate is not None and np.isfinite(float(framerate)) and float(framerate) > 0.0
+        else 30.0
+    )
+    num_frames = int(preview.num_frames)
+    duration = max(0.1, (num_frames - 1) / fps) if num_frames > 1 else 0.1
     return {
         "name": "scaled_targets",
         "bone_names": names,
         "parent_indices": parents,
         "frame_indices": idx.tolist(),
         "positions": np.round(positions, 4).tolist(),
-        "num_frames_total": int(preview.num_frames),
-        "framerate": 30.0,
-        "duration": float(preview.num_frames) / 30.0,
+        "num_frames_total": num_frames,
+        "framerate": fps,
+        "duration": duration,
     }
 
 

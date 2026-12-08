@@ -138,6 +138,7 @@ def _object_entries(
     missing_declared: list[str] | None = None,
 ) -> list[tuple[Path, str]]:
     """Return ``(csv_path, object_name)`` pairs from ``capture_meta.json`` or globs."""
+    resolved_dir = capture_dir.resolve()
     entries: list[tuple[Path, str]] = []
     seen: set[Path] = set()
     seen_missing: set[str] = set()
@@ -151,6 +152,15 @@ def _object_entries(
                     missing_declared.append(f"{label}: declared object track file not found")
             return
         key = path.resolve()
+        if key.parent != resolved_dir:
+            if declared and missing_declared is not None:
+                label = path.name
+                if label not in seen_missing:
+                    seen_missing.add(label)
+                    missing_declared.append(
+                        f"{label}: declared object track escapes capture directory"
+                    )
+            return
         if key in seen:
             return
         seen.add(key)
@@ -163,7 +173,6 @@ def _object_entries(
     declared_files = _as_str_list(meta.get("object_files"))
     has_declared = bool(declared_files)
     consumed_files: set[int] = set()
-    resolved_dir = capture_dir.resolve()
     local_csvs: list[Path] = []
     local_seen: set[Path] = set()
     for pattern in ("prop_*.csv", "object_pose_*.csv", "object_poses_*.csv"):

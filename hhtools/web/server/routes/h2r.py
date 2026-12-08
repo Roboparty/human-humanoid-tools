@@ -13,8 +13,7 @@ from fastapi import HTTPException
 from hhtools.application.export import _parse_optional_fps, _write_export
 from hhtools.application.motions import _motion_for_retarget
 from hhtools.application.previews import (
-    _align_scaled_preview_to_robot_playback,
-    _anchor_scaled_preview_to_ik_root,
+    _build_h2r_result_preview_bundle,
     _compute_scaled_preview,
     _compute_scaled_scene,
 )
@@ -422,61 +421,14 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 foot_clamp_anti_penetration=foot_clamp_anti_penetration,
                 frax_profile=frax_profile,
             )
-            from hhtools.io.scene_serialize import (
-                _MAX_PLAYBACK_FRAMES,
-                _downsample_indices,
-                serialize_robot_trajectory,
-            )
-
-            ret_n = int(
-                getattr(ret, "num_frames", 0) or len(getattr(ret, "root_trajectory", ()))
-            )
-            shared_indices = (
-                _downsample_indices(ret_n, _MAX_PLAYBACK_FRAMES).tolist() if ret_n > 0 else None
-            )
-            scaled = _anchor_scaled_preview_to_ik_root(
-                _compute_scaled_preview(
-                    model,
-                    robot,
-                    motion,
-                    reference,
-                    human_height,
-                    retargeted=ret,
-                    frame_indices=shared_indices,
-                ),
-                ret,
-                motion,
-            )
-            traj = serialize_robot_trajectory(
-                model,
-                ret,
-                scaled_preview=scaled,
-            )
-            scaled = _align_scaled_preview_to_robot_playback(
-                model,
-                ret,
-                scaled,
-                traj,
-            )
-            from hhtools.analysis.result_diagnostics import build_result_diagnostics
-            from hhtools.robot.kinematics import effective_ik_map
-
-            diagnostics = build_result_diagnostics(
-                traj,
-                scaled,
-                ik_map=effective_ik_map(model.preset),
-                feet=model.preset.feet,
-                ik_targets=getattr(ret, "ik_targets", None),
-            )
-            scaled_scene = _compute_scaled_scene(
+            traj, scaled, diagnostics, scaled_scene = _build_h2r_result_preview_bundle(
                 model,
                 robot,
                 motion,
                 reference,
                 human_height,
-                retargeted=ret,
+                ret,
                 use_refined_object_poses=use_refined_object_poses,
-                frame_indices=traj.get("frame_indices"),
             )
             from hhtools.io.scene_serialize import _scaled_overlay_foot_z
 

@@ -638,9 +638,12 @@ def test_compute_scaled_scene_matches_export_under_root_trajectory_scale(monkeyp
     assert float(dense_scene["objects"][0]["positions"][0][0]) == pytest.approx(0.25, abs=1e-4)
     assert float(dense_scene["objects"][0]["positions"][0][2]) == pytest.approx(0.50, abs=1e-4)
 
-    # Long (1200-frame) clip with a sharp turn: skeleton, robot, and prop previews must share
-    # one identical frame_indices array so a moving grasp stays aligned at every playback row.
-    from hhtools.io.scene_serialize import _downsample_indices
+    # Long (1200-frame) clip with a sharp turn run through the real preview bundle builder
+    # used by both Web H2R routes and Agent H2R preview: skeleton, robot trajectory, and prop
+    # previews must share one identical 600-row frame_indices array and stay co-located at
+    # the exact same elapsed playback time.
+    from hhtools.application.previews import _build_h2r_result_preview_bundle
+    from hhtools.io.scene_serialize import serialize_scaled_preview
 
     n_long = 1200
     t_arr = np.linspace(0.0, 1.0, n_long, dtype=np.float32)
@@ -675,6 +678,11 @@ def test_compute_scaled_scene_matches_export_under_root_trajectory_scale(monkeyp
         num_frames=n_long,
         sample_rate=30.0,
         joint_q=np.zeros((n_long, 8), dtype=np.float32),
+        root_trajectory=np.tile(
+            np.array([[0.0, 0.0, 0.9, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32), (n_long, 1)
+        ),
+        dof_trajectory=np.zeros((n_long, 1), dtype=np.float32),
+        dof_names=("j0",),
         meta={
             "scene_solver": "frax",
             "objects_grounded": True,
@@ -688,38 +696,61 @@ def test_compute_scaled_scene_matches_export_under_root_trajectory_scale(monkeyp
             },
         },
     )
-    shared_idx = _downsample_indices(n_long, 600).tolist()
-    long_skel = _compute_scaled_preview(
-        dense_model,
-        "rp1",
-        long_motion,
-        "smpl",
-        1.7,
-        max_frames=600,
-        retargeted=long_ret,
-        frame_indices=shared_idx,
+
+    class _StubURDF:
+        def get_transform(self, _link: str):
+            return np.eye(4, dtype=np.float64)
+
+    long_model = SimpleNamespace(
+        preset=SimpleNamespace(
+            name="rp1",
+            ik_map={"hips": "pelvis", "left_wrist": "left_wrist", "left_ankle": "left_ankle"},
+            feet={},
+        ),
+        links=(SimpleNamespace(name="pelvis"),),
+        urdf=_StubURDF(),
+        dof_names=lambda: ["j0"],
+        zero_configuration=lambda: {"j0": 0.0},
+        apply_configuration=lambda _q: None,
+        trimesh_scene=lambda *a, **kw: SimpleNamespace(
+            graph=SimpleNamespace(nodes_geometry=[]), geometry={}
+        ),
     )
-    long_scene = _compute_scaled_scene(
-        dense_model,
+    long_traj, long_skel, _diag, long_scene = _build_h2r_result_preview_bundle(
+        long_model,
         "rp1",
         long_motion,
         "smpl",
         1.7,
+        long_ret,
         max_frames=600,
-        retargeted=long_ret,
         use_refined_object_poses=False,
-        frame_indices=shared_idx,
     )
     assert long_scene is not None
-    assert long_skel["frame_indices"] == shared_idx
-    assert len(long_skel["positions"]) == len(shared_idx)
-    assert len(long_scene["objects"][0]["positions"]) == len(shared_idx)
+    assert len(long_traj["frames"]) == 600
+    assert long_skel["frame_indices"] == long_traj["frame_indices"]
+    assert len(long_skel["positions"]) == 600
+    assert len(long_scene["objects"][0]["positions"]) == 600
+    # Verify exact playback parity at identical elapsed time (mirroring timelineFrameAtTime).
+    elapsed = 0.685 * float(long_traj["duration"])
+    row_robot = round((elapsed / float(long_traj["duration"])) * (len(long_traj["frames"]) - 1))
+    row_skel = round((elapsed / float(long_skel["duration"])) * (len(long_skel["positions"]) - 1))
+    assert row_skel == row_robot
     w_idx_long = long_skel["bone_names"].index("left_wrist")
-    np.testing.assert_allclose(
-        np.asarray(long_skel["positions"], dtype=np.float32)[:, w_idx_long, 0],
-        np.asarray(long_scene["objects"][0]["positions"], dtype=np.float32)[:, 0],
-        atol=1e-3,
+    assert float(long_skel["positions"][row_skel][w_idx_long][0]) == pytest.approx(
+        float(long_scene["objects"][0]["positions"][row_robot][0]), abs=1e-3
     )
+
+    # Compact Newton scaled preview must preserve motion framerate and robot duration convention
+    # (61 frames @ 60 Hz -> 1.000 s, not 61/30 = 2.033 s).
+    compact_prev = SimpleNamespace(
+        num_frames=61,
+        joint_names=("hips", "left_wrist"),
+        transforms=np.zeros((61, 2, 7), dtype=np.float32),
+    )
+    compact_doc = serialize_scaled_preview(compact_prev, framerate=60.0)
+    assert compact_doc["framerate"] == pytest.approx(60.0)
+    assert compact_doc["duration"] == pytest.approx(1.0, abs=1e-6)
 
     # Solved PARC-MS terrain preview must match export height (no extra pre-solve 0.05*scale lift),
     # while pre-solve preview (retargeted=None) retains the viewer lift.
