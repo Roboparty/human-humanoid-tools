@@ -9,6 +9,7 @@ import {
 import type { MotionLibraryEntry } from "@/features/motion/api";
 
 export type BatchBackend = "newton" | "interaction_mesh" | "frax";
+export type BatchFraxProfile = "legacy" | "emr";
 export type BatchFormat = "csv" | "pkl";
 
 export interface BatchFailure {
@@ -169,6 +170,8 @@ export interface HumanBatchRequest {
   readonly export_fps?: number;
   readonly t_start?: number;
   readonly t_end?: number;
+  readonly frax_profile?: BatchFraxProfile;
+  readonly use_refined_object_poses?: boolean;
 }
 
 export async function runHumanBatch(
@@ -191,6 +194,7 @@ export interface R2rBatchRequest {
   readonly export_fps?: number;
   readonly t_start?: number;
   readonly t_end?: number;
+  readonly frax_profile?: BatchFraxProfile;
 }
 
 export async function runR2rBatch(

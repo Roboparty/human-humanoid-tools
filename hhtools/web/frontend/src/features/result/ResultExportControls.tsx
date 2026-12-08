@@ -27,11 +27,15 @@ export function ResultExportControls({
   token,
   resultFps,
   hasScene = false,
+  hasRefinedObjectPoses = false,
+  defaultUseRefinedObjectPoses = false,
   buildUrl,
 }: {
   readonly token: string;
   readonly resultFps?: number;
   readonly hasScene?: boolean;
+  readonly hasRefinedObjectPoses?: boolean;
+  readonly defaultUseRefinedObjectPoses?: boolean;
   readonly buildUrl: (token: string, options: ExportOptions) => string;
 }) {
   const text = useLocaleText();
@@ -40,6 +44,9 @@ export function ResultExportControls({
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
   const [csvHeader, setCsvHeader] = useState(true);
+  const [useRefinedObjectPoses, setUseRefinedObjectPoses] = useState(
+    Boolean(defaultUseRefinedObjectPoses),
+  );
 
   const validation = validateExportOptions({
     format,
@@ -47,6 +54,7 @@ export function ResultExportControls({
     start,
     end,
     csvHeader,
+    ...(hasRefinedObjectPoses ? { useRefinedObjectPoses } : {}),
   });
   const exportUrl = validation.valid
     ? buildUrl(token, validation.options)
@@ -136,6 +144,19 @@ export function ResultExportControls({
         />
         {text("Include CSV comments and column header", "包含 CSV 注释和列标题")}
       </label>
+      {hasRefinedObjectPoses && (
+        <label className="flex min-h-7 items-center gap-2 text-xs text-foreground">
+          <input
+            className="size-3.5 accent-primary"
+            type="checkbox"
+            checked={useRefinedObjectPoses}
+            onChange={(event) =>
+              setUseRefinedObjectPoses(event.currentTarget.checked)
+            }
+          />
+          {text("Export refined object poses (EMR)", "导出精修物体位姿（EMR）")}
+        </label>
+      )}
       <p className="text-[10px] leading-[1.45] text-muted-foreground">
         {text(
           "Export FPS resamples the finished trajectory without running IK again.",

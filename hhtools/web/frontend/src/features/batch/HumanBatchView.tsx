@@ -50,6 +50,8 @@ interface ReferenceCheck {
 
 const initialSettings: CommonBatchSettingsValue = {
   backend: "newton",
+  fraxProfile: "legacy",
+  useRefinedObjectPoses: false,
   format: "pkl",
   csvHeader: true,
   retargetFps: "",
@@ -309,6 +311,14 @@ export function HumanBatchView({
           export_fps: optionalPositiveNumber(settings.exportFps),
           t_start: optionalNonNegativeNumber(settings.start),
           t_end: optionalNonNegativeNumber(settings.end),
+          ...(settings.backend === "frax"
+            ? {
+                frax_profile: settings.fraxProfile,
+                ...(settings.fraxProfile === "emr" && settings.useRefinedObjectPoses
+                  ? { use_refined_object_poses: true }
+                  : {}),
+              }
+            : {}),
         },
         { signal: request.signal, onUpdate: setJob },
       );
@@ -421,6 +431,7 @@ export function HumanBatchView({
         <CommonBatchSettings
           value={settings}
           batchSize={batchSize}
+          allowRefinedObjectPoses
           disabled={busy}
           onChange={(patch) => {
             if (patch.backend !== undefined) setBackendTouched(true);
