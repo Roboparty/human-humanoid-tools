@@ -16,8 +16,10 @@ This product includes software developed at:
   - Beat-in-our-hearts: Extreme Motion Retargeting (EMR) (Apache-2.0).
     Orientation-bounded floor support points, 1–2 link bounding capsules,
     floor-point/capsule/link-pair CBF constraints, multi-step QP contracts,
-    and compiled executable cache budget helpers in
-    ``hhtools.retarget.frax_backend`` were adapted from EMR.
+    compiled executable cache budget helpers, convex-part HOI collision
+    helpers, terrain sole-edge/normal priors, post-solve temporal smoothing,
+    and dual-track object-pose feedback in ``hhtools.retarget.frax_backend``
+    were adapted from EMR.
     https://github.com/Beat-in-our-hearts/EMR
 
   - Meta Platforms, Inc. and affiliates: AI4AnimationPy (Apache-2.0). The public
@@ -52,6 +54,8 @@ Third-party components (installed as dependencies, not vendored):
     Unitree G1 collision-sphere model at run time)
   - ElastiQP (Apache-2.0)  - https://github.com/StanfordASL/elastiqp
   - JAX (Apache-2.0)       - https://github.com/jax-ml/jax
+  - CoACD (MIT)            - https://github.com/SarahWeiii/CoACD
+    (optional emr-hoi extra for convex-part decomposition of concave HOI meshes)
 
 SMPL, SMPL+H, SMPL-X body model weights are NOT bundled with this project and are
 released by the Max Planck Institute under non-commercial research licenses that
