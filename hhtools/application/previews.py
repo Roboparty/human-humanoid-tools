@@ -414,6 +414,7 @@ def _compute_scaled_preview(
     *,
     max_frames: int = 0,
     retargeted: Any = None,
+    frame_indices: Any = None,
 ) -> dict:
     """Dense uniform scaled skeleton for the browser."""
     from hhtools.analysis.scaled_preview import compute_web_scaled_preview
@@ -427,6 +428,7 @@ def _compute_scaled_preview(
         max_frames=max_frames,
         scale_override=scale_override,
         z_min_override=z_min_override,
+        frame_indices=frame_indices,
     )
 
 

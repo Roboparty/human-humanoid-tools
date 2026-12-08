@@ -422,8 +422,18 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 foot_clamp_anti_penetration=foot_clamp_anti_penetration,
                 frax_profile=frax_profile,
             )
-            from hhtools.io.scene_serialize import serialize_robot_trajectory
+            from hhtools.io.scene_serialize import (
+                _MAX_PLAYBACK_FRAMES,
+                _downsample_indices,
+                serialize_robot_trajectory,
+            )
 
+            ret_n = int(
+                getattr(ret, "num_frames", 0) or len(getattr(ret, "root_trajectory", ()))
+            )
+            shared_indices = (
+                _downsample_indices(ret_n, _MAX_PLAYBACK_FRAMES).tolist() if ret_n > 0 else None
+            )
             scaled = _anchor_scaled_preview_to_ik_root(
                 _compute_scaled_preview(
                     model,
@@ -432,6 +442,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                     reference,
                     human_height,
                     retargeted=ret,
+                    frame_indices=shared_indices,
                 ),
                 ret,
                 motion,

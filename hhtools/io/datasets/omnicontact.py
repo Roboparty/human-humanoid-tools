@@ -163,6 +163,7 @@ def _object_entries(
     declared_files = _as_str_list(meta.get("object_files"))
     has_declared = bool(declared_files)
     consumed_files: set[int] = set()
+    resolved_dir = capture_dir.resolve()
     local_csvs: list[Path] = []
     local_seen: set[Path] = set()
     for pattern in ("prop_*.csv", "object_pose_*.csv", "object_poses_*.csv"):
@@ -170,12 +171,20 @@ def _object_entries(
             if p.name.lower() == _ACTOR_CSV or not p.is_file():
                 continue
             rp = p.resolve()
+            if rp.parent != resolved_dir:
+                continue
             if rp not in local_seen:
                 local_seen.add(rp)
                 local_csvs.append(p)
 
+    def _strip_csv_ext(raw_name: str) -> str:
+        s = str(raw_name).strip()
+        if s.lower().endswith(".csv"):
+            s = s[:-4]
+        return s
+
     def _norm_obj_key(raw_name: str) -> str:
-        s = Path(str(raw_name)).stem.strip().lower()
+        s = _strip_csv_ext(raw_name).lower()
         for prefix in ("object_pose_", "object_poses_", "object_", "prop_pose_", "prop_"):
             if s.startswith(prefix):
                 s = s[len(prefix) :]
@@ -183,9 +192,11 @@ def _object_entries(
         return s
 
     def _name_matches_file(label: str, label_key: str, fname: str) -> bool:
+        fname_l = fname.lower()
+        label_l = label.lower()
         return (
-            fname.lower() == label.lower()
-            or Path(fname).stem.lower() == label.lower()
+            fname_l == label_l
+            or _strip_csv_ext(fname).lower() == label_l
             or (bool(label_key) and _norm_obj_key(fname) == label_key)
         )
 
@@ -227,11 +238,15 @@ def _object_entries(
                             declared=True,
                         )
                     else:
-                        csv_name = label if label.lower().endswith(".csv") else f"{label}.csv"
-                        direct = capture_dir / csv_name
+                        direct: Path | None = None
+                        if "/" not in label and "\\" not in label and label not in (".", ".."):
+                            csv_name = label if label.lower().endswith(".csv") else f"{label}.csv"
+                            cand = capture_dir / csv_name
+                            if cand.is_file() and cand.resolve().parent == resolved_dir:
+                                direct = cand
                         local_hit = (
                             direct
-                            if direct.is_file()
+                            if direct is not None
                             else next(
                                 (
                                     p

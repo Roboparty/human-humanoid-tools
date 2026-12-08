@@ -327,6 +327,7 @@ def _uniform_scaled_preview_fallback(
     robot_model=None,
     scale_override: float | None = None,
     z_min_override: float | None = None,
+    frame_indices: list[int] | tuple[int, ...] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Numpy-only scaled overlay when ``newton`` is not installed."""
     from hhtools.io.scene_serialize import _downsample_indices
@@ -339,7 +340,10 @@ def _uniform_scaled_preview_fallback(
         scale_override=scale_override,
         z_min_override=z_min_override,
     )
-    idx = _downsample_indices(int(pos.shape[0]), max_frames, motion=motion)
+    if frame_indices is not None and len(frame_indices) > 0 and int(pos.shape[0]) > 0:
+        idx = np.clip(np.asarray(frame_indices, dtype=np.int64), 0, int(pos.shape[0]) - 1)
+    else:
+        idx = _downsample_indices(int(pos.shape[0]), max_frames, motion=motion)
     pos = pos[idx]
     parents = motion.hierarchy.parent_indices.tolist()
     return {
@@ -369,6 +373,7 @@ def compute_web_scaled_preview(
     max_frames: int = 0,
     scale_override: float | None = None,
     z_min_override: float | None = None,
+    frame_indices: list[int] | tuple[int, ...] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Build scaled skeleton payload for the browser (dense topology when possible)."""
     scaler_cfg = resolve_web_scaler_config(
@@ -382,6 +387,7 @@ def compute_web_scaled_preview(
         max_frames=max_frames,
         scale_override=scale_override,
         z_min_override=z_min_override,
+        frame_indices=frame_indices,
     )
     payload["robot_height_m"] = _robot_height_m(scaler_cfg)
     return payload
@@ -396,6 +402,7 @@ def _web_scaled_preview_payload(
     max_frames: int,
     scale_override: float | None = None,
     z_min_override: float | None = None,
+    frame_indices: list[int] | tuple[int, ...] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     from hhtools.io.scene_serialize import _downsample_indices, serialize_scaled_preview
     from hhtools.retarget.newton_basic.scaler import HumanToRobotScaler
@@ -422,6 +429,7 @@ def _web_scaled_preview_payload(
                 robot_model=model,
                 scale_override=float(scale_override),
                 z_min_override=z_min_override,
+                frame_indices=frame_indices,
             )
         try:
             from hhtools.retarget.newton_basic import NewtonBasicPipeline, PipelineConfig
@@ -437,6 +445,7 @@ def _web_scaled_preview_payload(
                 pipeline.scale_only(motion),
                 max_frames=max_frames,
                 ik_map_canonicals=ik_canons,
+                frame_indices=frame_indices,
             )
         except ModuleNotFoundError:
             return _uniform_scaled_preview_fallback(
@@ -447,6 +456,7 @@ def _web_scaled_preview_payload(
                 max_frames=max_frames,
                 z_correction=z_correction,
                 robot_model=model,
+                frame_indices=frame_indices,
             )
 
     if int(motion.num_bones) < 10:
@@ -528,7 +538,10 @@ def _web_scaled_preview_payload(
         parent_indices[int(d)] = int(s)
 
     positions = pos_m[:, vis_idx, :]
-    idx = _downsample_indices(int(positions.shape[0]), max_frames, motion=motion)
+    if frame_indices is not None and len(frame_indices) > 0 and int(positions.shape[0]) > 0:
+        idx = np.clip(np.asarray(frame_indices, dtype=np.int64), 0, int(positions.shape[0]) - 1)
+    else:
+        idx = _downsample_indices(int(positions.shape[0]), max_frames, motion=motion)
     positions = positions[idx]
 
     return {

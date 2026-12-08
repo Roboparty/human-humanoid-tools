@@ -451,9 +451,13 @@ def serialize_scaled_preview(
     *,
     max_frames: int = _MAX_PLAYBACK_FRAMES,
     ik_map_canonicals: frozenset[str] | None = None,
+    frame_indices: list[int] | tuple[int, ...] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Serialise :class:`~hhtools.retarget.newton_basic.ScaledMotionPreview` for the browser."""
-    idx = _downsample_indices(preview.num_frames, max_frames)
+    if frame_indices is not None and len(frame_indices) > 0 and preview.num_frames > 0:
+        idx = np.clip(np.asarray(frame_indices, dtype=np.int64), 0, preview.num_frames - 1)
+    else:
+        idx = _downsample_indices(preview.num_frames, max_frames)
     names = list(preview.joint_names)
     if ik_map_canonicals:
         names = _prune_canonical_names(names, ik_map_canonicals)

@@ -638,6 +638,89 @@ def test_compute_scaled_scene_matches_export_under_root_trajectory_scale(monkeyp
     assert float(dense_scene["objects"][0]["positions"][0][0]) == pytest.approx(0.25, abs=1e-4)
     assert float(dense_scene["objects"][0]["positions"][0][2]) == pytest.approx(0.50, abs=1e-4)
 
+    # Long (1200-frame) clip with a sharp turn: skeleton, robot, and prop previews must share
+    # one identical frame_indices array so a moving grasp stays aligned at every playback row.
+    from hhtools.io.scene_serialize import _downsample_indices
+
+    n_long = 1200
+    t_arr = np.linspace(0.0, 1.0, n_long, dtype=np.float32)
+    long_pos = np.zeros((n_long, len(dense_names), 3), dtype=np.float32)
+    # Sharp turn around mid-clip so turn-aware _downsample_indices(motion=motion) would differ
+    # from uniform _downsample_indices(n_long, 600).
+    long_pos[:, 0, 0] = np.where(t_arr < 0.5, t_arr * 2.0, 1.0)
+    long_pos[:, 0, 1] = np.where(t_arr < 0.5, 0.0, (t_arr - 0.5) * 2.0)
+    long_pos[:, 0, 2] = 0.90
+    long_pos[:, 7, 0] = t_arr * 12.0  # wrist moves monotonically in X
+    long_pos[:, 7, 2] = 1.00
+    long_quat = np.zeros((n_long, len(dense_names), 4), dtype=np.float32)
+    long_quat[..., 3] = 1.0
+    long_obj = SceneObject(
+        name="moving_box",
+        positions=np.stack(
+            [t_arr * 12.0, np.zeros_like(t_arr), np.full_like(t_arr, 1.0)], axis=-1
+        ),
+        quaternions=np.tile(np.array([[0.0, 0.0, 0.0, 1.0]], dtype=np.float32), (n_long, 1)),
+        extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+    )
+    long_motion = Motion(
+        name="long_turn_scene",
+        hierarchy=Hierarchy.from_parent_indices(dense_names, dense_parents),
+        positions=long_pos,
+        quaternions=long_quat,
+        framerate=30.0,
+        up_axis="Z",
+        objects=[long_obj],
+    )
+    long_ret = SimpleNamespace(
+        num_frames=n_long,
+        sample_rate=30.0,
+        joint_q=np.zeros((n_long, 8), dtype=np.float32),
+        meta={
+            "scene_solver": "frax",
+            "objects_grounded": True,
+            "smpl_scale": 0.5,
+            "source_z_min": 0.0,
+            "object_feedback": {
+                "raw_object_poses": {
+                    "positions": (long_obj.positions[:, None, :] * 0.5).astype(np.float32),
+                    "quaternions_xyzw": long_obj.quaternions[:, None, :].astype(np.float32),
+                },
+            },
+        },
+    )
+    shared_idx = _downsample_indices(n_long, 600).tolist()
+    long_skel = _compute_scaled_preview(
+        dense_model,
+        "rp1",
+        long_motion,
+        "smpl",
+        1.7,
+        max_frames=600,
+        retargeted=long_ret,
+        frame_indices=shared_idx,
+    )
+    long_scene = _compute_scaled_scene(
+        dense_model,
+        "rp1",
+        long_motion,
+        "smpl",
+        1.7,
+        max_frames=600,
+        retargeted=long_ret,
+        use_refined_object_poses=False,
+        frame_indices=shared_idx,
+    )
+    assert long_scene is not None
+    assert long_skel["frame_indices"] == shared_idx
+    assert len(long_skel["positions"]) == len(shared_idx)
+    assert len(long_scene["objects"][0]["positions"]) == len(shared_idx)
+    w_idx_long = long_skel["bone_names"].index("left_wrist")
+    np.testing.assert_allclose(
+        np.asarray(long_skel["positions"], dtype=np.float32)[:, w_idx_long, 0],
+        np.asarray(long_scene["objects"][0]["positions"], dtype=np.float32)[:, 0],
+        atol=1e-3,
+    )
+
     # Solved PARC-MS terrain preview must match export height (no extra pre-solve 0.05*scale lift),
     # while pre-solve preview (retargeted=None) retains the viewer lift.
     from hhtools.core.scene import TerrainHeightfield

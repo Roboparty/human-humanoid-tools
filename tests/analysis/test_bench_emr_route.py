@@ -747,3 +747,30 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
     local_motion, _ = bench._load_clip(complete_cap / "motion_actor.bvh", max_frames=2)
     assert len(local_motion.objects) == 1
     assert not local_motion.meta.get("object_load_errors")
+
+    # Dotted object names (`Box.001` vs `prop_Box.001.csv`) must match without stem truncation,
+    # and path-traversal labels (`../other/prop_Box_H_1`) must never escape capture_dir.
+    dot_dir = tmp_path / "dot_cap"
+    dot_dir.mkdir()
+    dot_csv = dot_dir / "prop_Box.001.csv"
+    dot_csv.write_text("0,0,0,0,0,0,0,1\n", encoding="utf-8")
+    missing_dot: list[str] = []
+    entries_dot = _object_entries(
+        dot_dir,
+        {"objects": [{"object_name": "Box.001"}]},
+        missing_declared=missing_dot,
+    )
+    assert len(entries_dot) == 1
+    assert entries_dot[0][0] == dot_csv
+    assert missing_dot == []
+
+    esc_dir = tmp_path / "empty_cap"
+    esc_dir.mkdir()
+    missing_esc: list[str] = []
+    entries_esc = _object_entries(
+        esc_dir,
+        {"objects": [{"object_name": "../dot_cap/prop_Box.001"}]},
+        missing_declared=missing_esc,
+    )
+    assert entries_esc == []
+    assert any("prop_Box.001" in msg for msg in missing_esc)

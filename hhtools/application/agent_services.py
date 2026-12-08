@@ -578,10 +578,18 @@ def assemble_agent_services(
     ) -> H2RPreview:
         from hhtools.analysis.result_diagnostics import build_result_diagnostics
         from hhtools.io.scene_serialize import (
+            _downsample_indices,
             _scaled_overlay_foot_z,
             serialize_robot_trajectory,
         )
 
+        ret_n = int(
+            getattr(retargeted, "num_frames", 0)
+            or len(getattr(retargeted, "root_trajectory", ()))
+        )
+        shared_indices = (
+            _downsample_indices(ret_n, agent_preview_max_frames).tolist() if ret_n > 0 else None
+        )
         scaled = _anchor_scaled_preview_to_ik_root(
             _compute_scaled_preview(
                 model,
@@ -591,6 +599,7 @@ def assemble_agent_services(
                 human_height,
                 max_frames=agent_preview_max_frames,
                 retargeted=retargeted,
+                frame_indices=shared_indices,
             ),
             retargeted,
             motion,
