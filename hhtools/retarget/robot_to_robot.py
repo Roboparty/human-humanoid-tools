@@ -39,6 +39,7 @@ import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -750,12 +751,20 @@ def _load_pkl_trajectory(
     )
 
 
-def _decode_bounded_npy_scalar_str(raw_bytes: bytes, *, max_utf8_bytes: int) -> str | None:
-    """Decode a scalar/1-element NPY string array with strict pre-allocation header validation."""
+def _decode_bounded_npy_scalar(
+    raw_bytes: bytes,
+    *,
+    allowed_kinds: tuple[str, ...],
+    max_payload_bytes: int,
+    allow_raw_utf8: bool = False,
+) -> Any | None:
+    """Decode a scalar ``()`` or singleton ``(1,)`` NPY value with strict pre-allocation checks."""
     import io
 
     if not raw_bytes.startswith(b"\x93NUMPY"):
-        return raw_bytes.decode("utf-8", errors="ignore")
+        if allow_raw_utf8 and len(raw_bytes) <= int(max_payload_bytes):
+            return raw_bytes.decode("utf-8", errors="ignore")
+        return None
     bio = io.BytesIO(raw_bytes)
     try:
         version = np.lib.format.read_magic(bio)
@@ -767,32 +776,74 @@ def _decode_bounded_npy_scalar_str(raw_bytes: bytes, *, max_utf8_bytes: int) -> 
             return None
     except Exception:  # noqa: BLE001
         return None
-    if dtype.hasobject or dtype.kind not in ("U", "S"):
+    if dtype.hasobject or dtype.kind not in allowed_kinds:
         return None
-    if len(shape) > 1 or any(int(dim) < 0 or int(dim) > 1 for dim in shape):
+    # Strictly scalar () or 1-element 1D (1,); reject (0,), multi-element, or higher-rank shapes.
+    if shape not in ((), (1,)):
         return None
-    n_elem = 1
-    for dim in shape:
-        n_elem *= int(dim)
-    if n_elem == 0 or int(dtype.itemsize) == 0:
-        return ""
-    nbytes = int(n_elem) * int(dtype.itemsize)
+    nbytes = int(dtype.itemsize)
     avail = len(raw_bytes) - bio.tell()
-    if nbytes < 0 or nbytes > avail or nbytes > int(max_utf8_bytes) * 4:
+    if nbytes < 0 or nbytes > avail or nbytes > int(max_payload_bytes):
         return None
+    if nbytes == 0:
+        return "" if dtype.kind in ("U", "S") else None
     payload = raw_bytes[bio.tell() : bio.tell() + nbytes]
-    arr = np.frombuffer(payload, dtype=dtype, count=n_elem)
-    val = arr[0]
+    return np.frombuffer(payload, dtype=dtype, count=1)[0]
+
+
+def _decode_bounded_npy_scalar_str(raw_bytes: bytes, *, max_utf8_bytes: int) -> str | None:
+    """Decode a scalar/singleton NPY string array with strict pre-allocation header validation."""
+    val = _decode_bounded_npy_scalar(
+        raw_bytes,
+        allowed_kinds=("U", "S"),
+        max_payload_bytes=int(max_utf8_bytes) * 4,
+        allow_raw_utf8=True,
+    )
+    if val is None:
+        return None
     if isinstance(val, (bytes, np.bytes_)):
         return bytes(val).decode("utf-8", errors="ignore")
     return str(val)
 
 
-def _parse_npz_bool_flag(arr: np.ndarray) -> bool | None:
-    """Strictly parse a scalar NPZ boolean flag (rejects ``"False"`` / ``"0"`` as False)."""
-    if arr.size < 1:
+def _read_bounded_npz_scalar(
+    zip_obj: Any,
+    zip_names: set[str],
+    key: str,
+    *,
+    allowed_kinds: tuple[str, ...],
+    max_payload_bytes: int,
+    allow_raw_utf8: bool = False,
+) -> Any | None:
+    """Read a scalar/singleton NPZ member using NpzFile precedence without oversized allocation."""
+    if zip_obj is None:
         return None
-    val = arr.reshape(-1)[0]
+    member_name = key if key in zip_names else (f"{key}.npy" if f"{key}.npy" in zip_names else None)
+    if member_name is None:
+        return None
+    info = zip_obj.getinfo(member_name)
+    max_raw_bytes = int(max_payload_bytes) + 4096
+    if int(info.file_size) > max_raw_bytes:
+        return None
+    try:
+        with zip_obj.open(info, "r") as zfp:
+            raw_bytes = zfp.read(max_raw_bytes + 1)
+    except Exception:  # noqa: BLE001
+        return None
+    if len(raw_bytes) > max_raw_bytes:
+        return None
+    return _decode_bounded_npy_scalar(
+        raw_bytes,
+        allowed_kinds=allowed_kinds,
+        max_payload_bytes=max_payload_bytes,
+        allow_raw_utf8=allow_raw_utf8,
+    )
+
+
+def _parse_npz_bool_scalar(val: Any) -> bool | None:
+    """Strictly parse a scalar NPZ boolean value (rejects ``"False"`` / ``"0"`` as False)."""
+    if val is None:
+        return None
     if isinstance(val, (bool, np.bool_)):
         return bool(val)
     if isinstance(val, (int, float, np.integer, np.floating)):
@@ -810,6 +861,13 @@ def _parse_npz_bool_flag(arr: np.ndarray) -> bool | None:
     return None
 
 
+def _parse_npz_bool_flag(arr: np.ndarray) -> bool | None:
+    """Strictly parse a scalar NPZ boolean flag array (rejects ``"False"`` / ``"0"`` as False)."""
+    if arr.size < 1:
+        return None
+    return _parse_npz_bool_scalar(arr.reshape(-1)[0])
+
+
 def _load_npz_trajectory(
     path: Path,
     *,
@@ -818,6 +876,8 @@ def _load_npz_trajectory(
 ) -> SourceTrajectory:
     with np.load(path, allow_pickle=False) as data:
         keys = set(data.files)
+        zip_obj = getattr(data, "zip", None)
+        zip_names = set(zip_obj.namelist()) if zip_obj is not None else set()
         jq_key = next((k for k in ("joint_q", "qpos", "q") if k in keys), None)
         meta = {}
         if jq_key is None:
@@ -840,44 +900,35 @@ def _load_npz_trajectory(
             if "hhtools_export" in keys and "meta_json" in keys:
                 import json
 
-                # Match NpzFile.__getitem__ precedence (bare name first, then .npy) and
-                # read directly from the exact size-checked ZipInfo so check & read never diverge.
-                zip_obj = getattr(data, "zip", None)
-                if zip_obj is not None:
-                    zip_names = set(zip_obj.namelist())
-                    member_name = (
-                        "meta_json"
-                        if "meta_json" in zip_names
-                        else ("meta_json.npy" if "meta_json.npy" in zip_names else None)
+                mj_raw = _read_bounded_npz_scalar(
+                    zip_obj,
+                    zip_names,
+                    "meta_json",
+                    allowed_kinds=("U", "S"),
+                    max_payload_bytes=_MAX_R2R_CALIBRATION_BYTES * 4,
+                    allow_raw_utf8=True,
+                )
+                mj_str: str | None = None
+                if mj_raw is not None:
+                    mj_str = (
+                        bytes(mj_raw).decode("utf-8", errors="ignore")
+                        if isinstance(mj_raw, (bytes, np.bytes_))
+                        else str(mj_raw)
                     )
-                    if member_name is not None:
-                        info = zip_obj.getinfo(member_name)
-                        max_raw_bytes = _MAX_R2R_CALIBRATION_BYTES * 4 + 4096
-                        if int(info.file_size) <= max_raw_bytes:
-                            mj_str: str | None = None
-                            try:
-                                with zip_obj.open(info, "r") as zfp:
-                                    raw_bytes = zfp.read(max_raw_bytes + 1)
-                                if len(raw_bytes) <= max_raw_bytes:
-                                    mj_str = _decode_bounded_npy_scalar_str(
-                                        raw_bytes,
-                                        max_utf8_bytes=_MAX_R2R_CALIBRATION_BYTES,
-                                    )
-                            except Exception:  # noqa: BLE001
-                                mj_str = None
-                            if (
-                                mj_str is not None
-                                and len(mj_str.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES
-                            ):
-                                try:
-                                    parsed_meta = json.loads(mj_str)
-                                except json.JSONDecodeError:
-                                    parsed_meta = None
-                                if isinstance(parsed_meta, dict):
-                                    for mk, mv in parsed_meta.items():
-                                        if isinstance(mv, (bool, int, float, str)):
-                                            meta[str(mk)] = mv
-            # Dedicated top-level grounding flags are authoritative even if meta_json is large.
+                if (
+                    mj_str is not None
+                    and len(mj_str.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES
+                ):
+                    try:
+                        parsed_meta = json.loads(mj_str)
+                    except json.JSONDecodeError:
+                        parsed_meta = None
+                    if isinstance(parsed_meta, dict):
+                        for mk, mv in parsed_meta.items():
+                            if isinstance(mv, (bool, int, float, str)):
+                                meta[str(mk)] = mv
+            # Dedicated top-level grounding flags are authoritative even if meta_json is large;
+            # decode them with pre-allocation NPY header validation too.
             for flag_k in (
                 "flight_preserved",
                 "sole_grounded",
@@ -885,28 +936,86 @@ def _load_npz_trajectory(
                 "objects_grounded",
             ):
                 if flag_k in keys:
-                    flag_val = _parse_npz_bool_flag(np.asarray(data[flag_k]))
+                    raw_flag = _read_bounded_npz_scalar(
+                        zip_obj,
+                        zip_names,
+                        flag_k,
+                        allowed_kinds=("b", "i", "u", "f", "U", "S"),
+                        max_payload_bytes=256,
+                    )
+                    flag_val = _parse_npz_bool_scalar(raw_flag)
                     if flag_val is True:
                         meta[flag_k] = True
                     elif flag_val is False and flag_k in meta:
                         meta[flag_k] = False
             if "robot_name" in keys:
-                rn = str(np.asarray(data["robot_name"]).reshape(-1)[0]).strip()
-                if rn:
-                    meta["robot"] = rn
+                rn_raw = _read_bounded_npz_scalar(
+                    zip_obj,
+                    zip_names,
+                    "robot_name",
+                    allowed_kinds=("U", "S"),
+                    max_payload_bytes=_MAX_R2R_CALIBRATION_BYTES * 4,
+                )
+                if rn_raw is not None:
+                    rn = (
+                        bytes(rn_raw).decode("utf-8", errors="ignore")
+                        if isinstance(rn_raw, (bytes, np.bytes_))
+                        else str(rn_raw)
+                    ).strip()
+                    if rn and len(rn.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES:
+                        meta["robot"] = rn
             if "retarget_backend" in keys and "retarget_backend" not in meta:
-                rb = str(np.asarray(data["retarget_backend"]).reshape(-1)[0]).strip()
-                if rb:
-                    meta["retarget_backend"] = rb
+                rb_raw = _read_bounded_npz_scalar(
+                    zip_obj,
+                    zip_names,
+                    "retarget_backend",
+                    allowed_kinds=("U", "S"),
+                    max_payload_bytes=1024,
+                )
+                if rb_raw is not None:
+                    rb = (
+                        bytes(rb_raw).decode("utf-8", errors="ignore")
+                        if isinstance(rb_raw, (bytes, np.bytes_))
+                        else str(rb_raw)
+                    ).strip()
+                    if rb:
+                        meta["retarget_backend"] = rb
         declared = None
         for k in ("sample_rate", "fps", "framerate"):
             if k in keys:
-                declared = float(np.asarray(data[k]).reshape(-1)[0])
+                sr_raw = _read_bounded_npz_scalar(
+                    zip_obj,
+                    zip_names,
+                    k,
+                    allowed_kinds=("i", "u", "f", "U", "S"),
+                    max_payload_bytes=256,
+                )
+                if sr_raw is not None:
+                    try:
+                        declared = float(
+                            bytes(sr_raw).decode("utf-8", errors="ignore")
+                            if isinstance(sr_raw, (bytes, np.bytes_))
+                            else sr_raw
+                        )
+                    except (TypeError, ValueError):
+                        declared = None
                 break
         fps = _resolve_source_framerate(declared, source_fps)
         quat_fmt = "xyzw"
         if jq_key is not None and "root_quat_format" in keys:
-            quat_fmt = str(data["root_quat_format"]).lower()
+            qf_raw = _read_bounded_npz_scalar(
+                zip_obj,
+                zip_names,
+                "root_quat_format",
+                allowed_kinds=("U", "S"),
+                max_payload_bytes=256,
+            )
+            if qf_raw is not None:
+                quat_fmt = (
+                    bytes(qf_raw).decode("utf-8", errors="ignore")
+                    if isinstance(qf_raw, (bytes, np.bytes_))
+                    else str(qf_raw)
+                ).lower()
     if quat_fmt == "wxyz":
         joint_q = _wxyz_to_xyzw(joint_q)
     return SourceTrajectory(joint_q=joint_q, dof_names=dof_names, framerate=fps, meta=meta)

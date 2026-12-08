@@ -1023,6 +1023,7 @@ def _validate_export_target_against_source(
     source_path: str | Path | None = None,
     source_dir: str | Path | None = None,
     extra_source_files: tuple[str | Path, ...] | list[str | Path] = (),
+    extra_source_dirs: tuple[str | Path, ...] | list[str | Path] = (),
     will_wipe_clip_dir: bool = False,
 ) -> None:
     """Reject export destinations that would overwrite or recursively delete source inputs."""
@@ -1045,13 +1046,19 @@ def _validate_export_target_against_source(
                 f"export directory {clip_dir} would overwrite or delete source input "
                 f"{src_file}; choose a different output directory"
             )
-    if source_dir is not None and str(source_dir).strip() and will_wipe_clip_dir:
-        src_dir_raw = Path(source_dir).expanduser()
-        if _path_is_within_or_same_dir(src_dir_raw, clip_res):
-            raise ValueError(
-                f"export directory {clip_dir} would overwrite or delete source clip directory "
-                f"{src_dir_raw}; choose a different output directory"
-            )
+    if will_wipe_clip_dir:
+        all_source_dirs: list[Path] = []
+        if source_dir is not None and str(source_dir).strip():
+            all_source_dirs.append(Path(source_dir).expanduser())
+        for raw_dir in extra_source_dirs:
+            if raw_dir is not None and str(raw_dir).strip():
+                all_source_dirs.append(Path(raw_dir).expanduser())
+        for src_dir_raw in all_source_dirs:
+            if _path_is_within_or_same_dir(src_dir_raw, clip_res):
+                raise ValueError(
+                    f"export directory {clip_dir} would overwrite or delete source clip directory "
+                    f"{src_dir_raw}; choose a different output directory"
+                )
 
 
 def _plan_object_tracks(

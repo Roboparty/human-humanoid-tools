@@ -64,14 +64,15 @@ def sniff_robot_csv(path: Path) -> bool:  # noqa: PLR0911 - each format exit is 
         return False
     if first_row is None:
         return False
+    columns = [column.lower() for column in first_row]
+    # Authoritative robot header columns always win (matches load_robot_csv).
+    if "root_x" in columns or any(column.startswith("dof_") for column in columns):
+        return True
+    if "pos_x" in columns:
+        return False
     has_robot_meta = bool(comment_meta.keys() & {"robot", "source_robot", "retarget_backend"})
     if not has_robot_meta and comment_meta.get("frame") == "retarget_robot":
         return False
-    columns = [column.lower() for column in first_row]
-    if "pos_x" in columns and "root_x" not in columns:
-        return False
-    if "root_x" in columns or any(column.startswith("dof_") for column in columns):
-        return True
     try:
         numbers = [float(column) for column in first_row]
     except ValueError:

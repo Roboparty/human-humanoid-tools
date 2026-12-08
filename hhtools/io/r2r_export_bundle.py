@@ -666,17 +666,68 @@ def write_r2r_export_bundle(
         raise IsADirectoryError(
             f"primary export destination {primary_path} exists and is a directory"
         )
-    source_mesh_files = [
+    raw_source_files: list[str | Path] = [
         str(getattr(ob, "mesh_path", "") or "").strip()
         for ob in (getattr(source_motion, "objects", None) or ())
         if str(getattr(ob, "mesh_path", "") or "").strip()
     ]
+    raw_source_dirs: list[str | Path] = []
+    raw_entry_src = str(entry.get("source_path") or "").strip()
+    if raw_entry_src:
+        raw_src_p = Path(raw_entry_src).expanduser()
+        raw_source_files.append(raw_src_p)
+        raw_source_dirs.append(raw_src_p.parent)
+    raw_entry_clip_dir = str(entry.get("clip_dir") or "").strip()
+    if raw_entry_clip_dir:
+        raw_source_dirs.append(Path(raw_entry_clip_dir).expanduser())
+    raw_upload_drop = str(entry.get("upload_drop") or "").strip()
+    raw_seq_id = str(entry.get("sequence_id") or "").strip()
+    if raw_upload_drop and raw_seq_id:
+        raw_seq_p = Path(raw_upload_drop).expanduser() / raw_seq_id
+        raw_source_files.append(raw_seq_p)
+        raw_source_dirs.append(raw_seq_p.parent)
+    if resolved_source_clip_dir is not None:
+        raw_source_dirs.append(resolved_source_clip_dir)
+    sm_meta = getattr(source_motion, "meta", None) or {}
+    if isinstance(sm_meta, Mapping) and str(sm_meta.get("terrain_mesh") or "").strip():
+        raw_source_files.append(str(sm_meta["terrain_mesh"]).strip())
+
+    # Also protect all discovered source object-track & terrain/mesh sidecars (preserving
+    # un-dereferenced symlink locations inside any candidate source directory).
+    from hhtools.io.r2r_scene import (
+        _iter_object_track_paths,
+        _parse_comment_meta,
+        resolve_object_mesh_path,
+    )
+
+    seen_src_dirs: set[str] = set()
+    for raw_d in raw_source_dirs:
+        cand_d = Path(raw_d)
+        d_key = str(cand_d)
+        if d_key in seen_src_dirs or not cand_d.is_dir():
+            continue
+        seen_src_dirs.add(d_key)
+        for tr_p in _iter_object_track_paths(cand_d, exclude_path=source_robot_path):
+            raw_source_files.append(tr_p)
+            tr_meta = _parse_comment_meta(tr_p) if tr_p.suffix.lower() == ".csv" else {}
+            mp = resolve_object_mesh_path(tr_p, tr_meta)
+            if mp is not None:
+                raw_source_files.append(mp)
+        terr_p = _terrain_src_path(cand_d, stem)
+        if terr_p is not None:
+            raw_source_files.append(terr_p)
+        for pattern in ("*_terrain.obj", "terrain.obj", "*_cleaned_simplified.obj"):
+            for m_p in sorted(cand_d.glob(pattern)):
+                if m_p.is_file():
+                    raw_source_files.append(m_p)
+
     _validate_export_target_against_source(
         clip_dir,
         primary_path,
-        source_path=source_robot_path,
+        source_path=raw_entry_src or source_robot_path,
         source_dir=resolved_source_clip_dir,
-        extra_source_files=source_mesh_files,
+        extra_source_files=raw_source_files,
+        extra_source_dirs=raw_source_dirs,
         will_wipe_clip_dir=bool(has_scene),
     )
 

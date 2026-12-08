@@ -1187,3 +1187,204 @@ def test_r5_robot_csv_comment_precedence_and_corrupt_sidecar(tmp_path: Path) -> 
     (bad_drop / "object_0_corrupt.csv").write_bytes(b"\xff\xfe\x00\x80\x81")
     assert detect_r2r_profile(bad_drop) == "mimic"
     assert clip_has_export_scene(bad_drop, stem="walk", profile="mimic") is False
+
+
+# --------------------------------------------------------------------------- R6 P0-1: Adapter sidecars
+def test_r6_cli_protects_holosoma_and_adapter_terrain_sidecars(tmp_path: Path) -> None:
+    """CLI input guard must protect Holosoma/PARC/OMOMO terrain and object sidecars."""
+    from hhtools.cli.retarget import _resolve_cli_output_path
+
+    clip = tmp_path / "parkour_1"
+    clip.mkdir()
+    npy_p = clip / "parkour_1.npy"
+    pkl_p = clip / "parkour_1.pkl"
+    terr_p = clip / "terrain.obj"
+    yaml_p = clip / "source.yaml"
+    npy_p.write_bytes(b"\x93NUMPY")
+    pkl_p.write_bytes(b"terrain-sidecar")
+    terr_p.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+    yaml_p.write_text("clip_layout:\n  terrain_file: terrain.obj\n", encoding="utf-8")
+
+    with pytest.raises(typer.BadParameter, match="aliases an input"):
+        _validate_cli_output_against_inputs([npy_p], pkl_p, "pkl", output_is_file=True)
+
+    with pytest.raises(typer.BadParameter, match="would overwrite input"):
+        _validate_cli_output_against_inputs([npy_p], clip, "pkl", output_is_file=False)
+
+    # Also verify _resolve_cli_output_path rejects pkl_p directly when given protected sets.
+    ps, ks = _validate_cli_output_against_inputs(
+        [npy_p], tmp_path / "safe.npz", "npz", output_is_file=True
+    )
+    assert pkl_p.resolve() in {p.resolve() for p in ps}
+    assert terr_p.resolve() in {p.resolve() for p in ps}
+    assert yaml_p.resolve() in {p.resolve() for p in ps}
+    with pytest.raises(typer.BadParameter, match="aliases an input"):
+        _resolve_cli_output_path(
+            pkl_p,
+            npy_p,
+            npy_p.stem,
+            "pkl",
+            output_is_file=True,
+            input_paths=ps,
+            input_keys=ks,
+            used_destinations=set(),
+            used_paths=[],
+        )
+
+
+# --------------------------------------------------------------------------- R6 P0-2: R2R symlink/sidecar
+def test_r6_r2r_export_preserves_unres_source_dir_symlink_and_sidecars(tmp_path: Path) -> None:
+    """R2R preflight rejects wiping a source dir symlink inside clip_dir or linked sidecars."""
+    outside = tmp_path / "outside_src"
+    outside.mkdir()
+    ret = _dummy_retargeted(name="clip_a", meta={"robot": "src_bot", "sole_grounded": True})
+    src_npz = outside / "clip_a.npz"
+    save_robot_npz(src_npz, ret, ret.joint_q, ret.sample_rate, ret.meta, robot_name="src_bot")
+    obj_csv = outside / "object_0_box.csv"
+    obj_csv.write_text(
+        "# object: box\n# frame: retarget_robot\n"
+        "time,pos_x,pos_y,pos_z,quat_x,quat_y,quat_z,quat_w,ext_x,ext_y,ext_z\n"
+        "0.0,0,0,0.5,0,0,0,1,0.2,0.2,0.2\n",
+        encoding="utf-8",
+    )
+
+    # Case A: entry["clip_dir"] is a directory symlink sitting INSIDE out_root/clip_a.
+    out_root = tmp_path / "out_a"
+    clip_dir = out_root / "clip_a"
+    clip_dir.mkdir(parents=True)
+    src_dir_link = clip_dir / "src_dir_link"
+    src_dir_link.symlink_to(outside, target_is_directory=True)
+
+    fake_target = SimpleNamespace(preset=SimpleNamespace(name="tgt_bot"))
+    with pytest.raises(ValueError, match="overwrite or delete"):
+        write_r2r_export_bundle(
+            ret,
+            fake_target,
+            _dummy_motion("clip_a", 10),
+            scene_scale_ratio=1.0,
+            entry={
+                "source_path": str(src_dir_link / "clip_a.npz"),
+                "clip_dir": str(src_dir_link),
+                "upload_profile": "intermimic",
+            },
+            out_root=out_root,
+            stem="clip_a",
+            fps=None,
+            fmt="npz",
+            resample_fn=identity_resample,
+            pack_scene=False,
+        )
+    assert src_dir_link.is_symlink()
+
+    # Case B: a source object track in outside2 is a symlink whose backing file lives inside clip_b.
+    outside2 = tmp_path / "outside_src2"
+    outside2.mkdir()
+    src_npz2 = outside2 / "clip_b.npz"
+    save_robot_npz(src_npz2, ret, ret.joint_q, ret.sample_rate, ret.meta, robot_name="src_bot")
+    out_root2 = tmp_path / "out_b"
+    clip_dir2 = out_root2 / "clip_b"
+    clip_dir2.mkdir(parents=True)
+    backing_track = clip_dir2 / "backing_box.csv"
+    backing_track.write_text(obj_csv.read_text(encoding="utf-8"), encoding="utf-8")
+    (outside2 / "object_0_box.csv").symlink_to(backing_track)
+
+    with pytest.raises(ValueError, match="overwrite or delete"):
+        write_r2r_export_bundle(
+            ret,
+            fake_target,
+            _dummy_motion("clip_b", 10),
+            scene_scale_ratio=1.0,
+            entry={
+                "source_path": str(src_npz2),
+                "clip_dir": str(outside2),
+                "upload_profile": "intermimic",
+            },
+            out_root=out_root2,
+            stem="clip_b",
+            fps=None,
+            fmt="npz",
+            resample_fn=identity_resample,
+            pack_scene=False,
+        )
+    assert backing_track.is_file()
+
+
+# --------------------------------------------------------------------------- R6 P1-1 & P1-2: CSV edge cases
+def test_r6_robot_columns_beat_frame_comment_and_corrupt_sidecars_skipped(tmp_path: Path) -> None:
+    """Robot columns beat '# frame: retarget_robot' and corrupt CSV tracks never raise."""
+    from hhtools.io.r2r_export_bundle import clip_has_export_scene
+    from hhtools.io.robot_trajectory_detect import is_robot_export_trajectory
+
+    drop = tmp_path / "r6_csv"
+    drop.mkdir()
+    robot_csv = drop / "clip.csv"
+    robot_csv.write_text(
+        "# frame: retarget_robot\n"
+        "time,root_x,root_y,root_z,quat_x,quat_y,quat_z,quat_w,dof_hip\n"
+        "0.0,0,0,1,0,0,0,1,0.1\n",
+        encoding="utf-8",
+    )
+    assert is_robot_export_trajectory(robot_csv) is True
+
+    # Header declares ext_x/y/z, but data rows only have 8 columns -> skip without IndexError.
+    (drop / "object_0_short.csv").write_text(
+        "time,pos_x,pos_y,pos_z,quat_x,quat_y,quat_z,quat_w,ext_x,ext_y,ext_z\n"
+        "0.0,0,0,0.5,0,0,0,1\n",
+        encoding="utf-8",
+    )
+    # Single-frame track with invalid '# sample_rate: unknown' -> skip without ValueError.
+    (drop / "object_1_badsr.csv").write_text(
+        "# sample_rate: unknown\n"
+        "time,pos_x,pos_y,pos_z,quat_x,quat_y,quat_z,quat_w\n"
+        "0.0,0,0,0.5,0,0,0,1\n",
+        encoding="utf-8",
+    )
+    assert clip_has_export_scene(drop, stem="clip", profile="mimic") is False
+
+
+# --------------------------------------------------------------------------- R6 P1-4: NPZ scalar flags
+def test_r6_npz_bounded_top_level_flags_and_empty_shape_rejected(tmp_path: Path) -> None:
+    """Shape (0,) returns None and forged huge top-level flag/metadata headers do not allocate."""
+    import struct
+    import zipfile
+
+    from hhtools.retarget.robot_to_robot import (
+        _decode_bounded_npy_scalar_str,
+        load_source_trajectory,
+    )
+
+    def _forged_npy(descr: str, shape_repr: str) -> bytes:
+        hdr = f"{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_repr}, }}\n".encode(
+            "latin1"
+        )
+        return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr)) + hdr + b"\x00" * 16
+
+    # Shape (0,) must be rejected (returns None, not "").
+    assert _decode_bounded_npy_scalar_str(_forged_npy("<U4", "(0,)"), max_utf8_bytes=4096) is None
+
+    # End-to-end NPZ with forged 1-billion-element flight_preserved/robot_name/sample_rate headers.
+    base_npz = tmp_path / "base_r6.npz"
+    ret = _dummy_retargeted(name="forged_flags", meta={"robot": "src_bot"}, n_frames=4)
+    save_robot_npz(base_npz, ret, ret.joint_q, ret.sample_rate, ret.meta, robot_name="src_bot")
+
+    forged_npz = tmp_path / "forged_flags.npz"
+    with zipfile.ZipFile(base_npz, "r") as zin, zipfile.ZipFile(forged_npz, "w") as zout:
+        for item in zin.infolist():
+            if item.filename in {
+                "flight_preserved.npy",
+                "sole_grounded.npy",
+                "robot_name.npy",
+                "sample_rate.npy",
+            }:
+                continue
+            zout.writestr(item, zin.read(item.filename))
+        zout.writestr("flight_preserved.npy", _forged_npy("|b1", "(1000000000,)"))
+        zout.writestr("sole_grounded.npy", _forged_npy("|b1", "(1000000000,)"))
+        zout.writestr("robot_name.npy", _forged_npy("<U1", "(1000000000,)"))
+        zout.writestr("sample_rate.npy", _forged_npy("<f8", "(1000000000,)"))
+
+    fake_src_model = SimpleNamespace(dof_names=lambda: list(ret.dof_names))
+    traj = load_source_trajectory(forged_npz, source_model=fake_src_model, source_fps=50.0)
+    assert traj.joint_q.shape == ret.joint_q.shape
+    assert traj.framerate == pytest.approx(50.0)
+    assert "flight_preserved" not in traj.meta

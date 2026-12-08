@@ -32,7 +32,7 @@ from hhtools.robot.base import JointInfo, LinkInfo
 
 _log = logging.getLogger(__name__)
 
-_HAND_CACHE_VERSION = 6
+_HAND_CACHE_VERSION = 7
 _MIN_FINGER_BRANCHES = 3
 
 _FINGER_TOKENS: dict[str, tuple[str, ...]] = {
@@ -1258,7 +1258,7 @@ def _hand_geometry_hash(
     h.update(f"args:{pad_samples}:{centerline_nodes}:{hull_samples}:{hull_planes}".encode())
     urdf_obj = getattr(robot_model, "urdf", None) if robot_model is not None else None
     fn_handler = getattr(urdf_obj, "_filename_handler", None) if urdf_obj is not None else None
-    mesh_files: set[Path] = set()
+    mesh_files: set[str] = set()
     if urdf_obj is not None and isinstance(getattr(urdf_obj, "link_map", None), Mapping):
         link_map = urdf_obj.link_map
         for lname in sorted(spec.all_links):
@@ -1284,13 +1284,11 @@ def _hand_geometry_hash(
                         h.update(np.asarray(scale, dtype=np.float64).tobytes())
                     if callable(fn_handler):
                         try:
-                            # Match trimesh FilePathResolver (abspath without resolving symlinks)
-                            # so relative external buffers resolve from the same parent directory.
-                            mesh_p = Path(
-                                os.path.abspath(os.path.expanduser(str(fn_handler(raw_fn))))
-                            )
-                            if mesh_p.is_file():
-                                mesh_files.add(mesh_p)
+                            # Keep exact OS pathname returned by fn_handler so open() and
+                            # FilePathResolver match trimesh.load(fname) bit-for-bit.
+                            raw_mesh = os.path.expanduser(str(fn_handler(raw_fn)))
+                            if os.path.isfile(raw_mesh):
+                                mesh_files.add(raw_mesh)
                         except Exception:
                             pass
     if spec.urdf_path.is_file():
@@ -1311,23 +1309,21 @@ def _hand_geometry_hash(
                             continue
                         if callable(fn_handler):
                             try:
-                                mesh_p = Path(
-                                    os.path.abspath(os.path.expanduser(str(fn_handler(fn))))
-                                )
-                                if mesh_p.is_file():
-                                    mesh_files.add(mesh_p)
+                                raw_mesh = os.path.expanduser(str(fn_handler(fn)))
+                                if os.path.isfile(raw_mesh):
+                                    mesh_files.add(raw_mesh)
                                     continue
                             except Exception:
                                 pass
                         rel = fn.removeprefix("package://")
                         if fn.startswith("package://") and "/" in rel:
                             rel = rel.split("/", 1)[1]
-                        cand = Path(os.path.abspath(str(urdf_dir / rel)))
-                        if cand.is_file():
+                        cand = str(urdf_dir / rel)
+                        if os.path.isfile(cand):
                             mesh_files.add(cand)
                         else:
-                            cand2 = Path(os.path.abspath(str(urdf_dir.parent / rel)))
-                            if cand2.is_file():
+                            cand2 = str(urdf_dir.parent / rel)
+                            if os.path.isfile(cand2):
                                 mesh_files.add(cand2)
             except Exception:
                 pass
@@ -1345,38 +1341,48 @@ def _hand_geometry_hash(
                 return doc if isinstance(doc, dict) else None
         return None
 
-    for mf in sorted(mesh_files, key=lambda p: p.as_posix()):
+    for raw_mf in sorted(mesh_files):
         try:
-            raw_bytes = mf.read_bytes()
-            h.update(mf.as_posix().encode())
+            with open(raw_mf, "rb") as mfp:
+                raw_bytes = mfp.read()
+            h.update(os.path.realpath(raw_mf).encode())
             h.update(raw_bytes)
-            ext = mf.suffix.lower()
+            ext = os.path.splitext(raw_mf)[1].lower()
             if ext in {".gltf", ".glb"}:
                 doc = _gltf_or_glb_doc(raw_bytes, ext)
                 if doc is not None:
+                    # Exact parent directory computed by trimesh.resolvers.FilePathResolver.
+                    clean_mf = os.path.expanduser(os.path.abspath(raw_mf))
+                    parent_dir = (
+                        clean_mf if os.path.isdir(clean_mf) else os.path.split(clean_mf)[0]
+                    )
                     for buf in doc.get("buffers", ()) or ():
                         if not isinstance(buf, Mapping):
                             continue
                         uri = str(buf.get("uri") or "").strip()
-                        if not uri or uri.startswith("data:"):
+                        if not uri or "base64," in uri or uri.startswith("data:"):
                             continue
-                        # Mirror trimesh.resolvers.FilePathResolver.get(uri) lookup order beside
-                        # the un-dereferenced mesh parent, with unquoted/symlink-target fallbacks.
+                        # Exact FilePathResolver.get(uri) lookup order WITHOUT collapsing '..'
+                        # before OS symlink traversal (abspath would misresolve symlink/../file).
                         raw_u = uri.strip()
                         unq_u = unquote(raw_u)
-                        parent_dir = str(mf.parent)
-                        buf_candidates: list[Path] = []
+                        buf_candidates: list[str] = []
                         for name_u in (raw_u, unq_u):
                             for rel_u in (name_u, name_u.lstrip("/"), os.path.split(name_u)[-1]):
                                 if rel_u:
-                                    buf_candidates.append(
-                                        Path(os.path.abspath(os.path.join(parent_dir, rel_u)))
-                                    )
-                        buf_candidates.append((mf.resolve().parent / unq_u).resolve())
-                        resolved_buf = next((c for c in buf_candidates if c.is_file()), None)
-                        if resolved_buf is not None:
-                            h.update(f"gltf_buf:{resolved_buf.as_posix()}".encode())
-                            h.update(resolved_buf.read_bytes())
+                                    buf_candidates.append(os.path.join(parent_dir, rel_u))
+                        buf_candidates.append(
+                            os.path.join(os.path.dirname(os.path.realpath(raw_mf)), unq_u)
+                        )
+                        chosen_buf = next(
+                            (c for c in buf_candidates if os.path.isfile(c)),
+                            None,
+                        )
+                        if chosen_buf is not None:
+                            with open(chosen_buf, "rb") as bfp:
+                                buf_bytes = bfp.read()
+                            h.update(f"gltf_buf:{os.path.realpath(chosen_buf)}".encode())
+                            h.update(buf_bytes)
                         else:
                             h.update(f"gltf_buf_missing:{uri}".encode())
         except Exception:

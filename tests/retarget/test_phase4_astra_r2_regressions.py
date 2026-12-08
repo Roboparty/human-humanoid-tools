@@ -979,3 +979,58 @@ def test_r5_hand_geometry_hash_tracks_symlink_parent_gltf_buffer(tmp_path: Path)
         hull_planes=16,
     )
     assert h1 != h2, "hand geometry cache hash failed to track buffer beside symlinked .gltf"
+
+
+# --------------------------------------------------------------------------- R6 P1-3: symlink/.. URI
+def test_r6_hand_geometry_hash_matches_trimesh_symlink_dotdot_buffer(tmp_path: Path) -> None:
+    """Buffer URI 'sublink/../buf.bin' hashes the OS-traversed file that trimesh actually reads."""
+    import json
+
+    from hhtools.retarget.dexterous.model import _hand_geometry_hash
+
+    robot = write_dexterous_hand_urdf(tmp_path, name="sym_dotdot", side="right", coupled=True)
+    spec = discover_robot_hands(robot)["right"]
+
+    tgt_parent = tmp_path / "tgt_parent"
+    tgt_sub = tgt_parent / "sub"
+    tgt_sub.mkdir(parents=True)
+    tgt_buf = tgt_parent / "buf.bin"
+    tgt_buf.write_bytes(b"\x01" * 16)
+
+    mesh_dir = tmp_path / "mesh_dir"
+    mesh_dir.mkdir()
+    (mesh_dir / "sublink").symlink_to(tgt_sub, target_is_directory=True)
+    lexical_buf = mesh_dir / "buf.bin"
+    lexical_buf.write_bytes(b"\xaa" * 16)
+
+    gltf_p = mesh_dir / "palm.gltf"
+    gltf_p.write_text(
+        json.dumps(
+            {
+                "asset": {"version": "2.0"},
+                "buffers": [{"uri": "sublink/../buf.bin", "byteLength": 16}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    palm_link = spec.palm_link
+    fake_geom = SimpleNamespace(
+        origin=None,
+        geometry=SimpleNamespace(mesh=SimpleNamespace(filename="palm.gltf", scale=None)),
+    )
+    fake_urdf = SimpleNamespace(
+        _filename_handler=lambda fn: str(mesh_dir / fn),
+        link_map={palm_link: SimpleNamespace(collisions=[fake_geom], visuals=[])},
+    )
+    fake_robot = SimpleNamespace(urdf=fake_urdf)
+
+    h1 = _hand_geometry_hash(spec, robot_model=fake_robot)
+    # Editing the lexical abspath target (mesh_dir/buf.bin, NOT read by trimesh) keeps hash same.
+    lexical_buf.write_bytes(b"\xbb" * 16)
+    h_lex = _hand_geometry_hash(spec, robot_model=fake_robot)
+    assert h_lex == h1
+    # Editing tgt_parent/buf.bin (what trimesh FilePathResolver actually loads) MUST change hash!
+    tgt_buf.write_bytes(b"\x09" * 16)
+    h2 = _hand_geometry_hash(spec, robot_model=fake_robot)
+    assert h2 != h1

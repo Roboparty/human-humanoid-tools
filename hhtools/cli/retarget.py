@@ -47,9 +47,12 @@ def _collect_protected_input_files(files: list[Path]) -> tuple[list[Path], set[s
             k = _export_path_key(cand)
             if k not in keys:
                 keys.add(k)
-        protected.append(rp)
+        protected.append(p)
+        if rp != p:
+            protected.append(rp)
 
     visited_caps: set[tuple[int, int] | str] = set()
+    visited_sidecar_dirs: set[tuple[tuple[int, int] | str, str, str]] = set()
 
     def _dir_identity(d: Path) -> tuple[int, int] | str:
         try:
@@ -59,6 +62,91 @@ def _collect_protected_input_files(files: list[Path]) -> tuple[list[Path], set[s
         except OSError:
             pass
         return str(d.resolve())
+
+    def _add_if_file(p: Path) -> None:
+        try:
+            if p.is_file():
+                _add(p)
+        except OSError:
+            pass
+
+    def _add_adapter_sidecars(file_path: Path) -> None:
+        """Protect terrain/object/manifest sidecars consumed by dataset adapters for ``file_path``."""
+        parent = file_path.parent
+        if not parent.is_dir():
+            return
+        suf = file_path.suffix.lower()
+        stem = file_path.stem
+        visit_key = (_dir_identity(parent), stem, suf)
+        if visit_key in visited_sidecar_dirs:
+            return
+        visited_sidecar_dirs.add(visit_key)
+
+        if is_omnicontact_capture(parent):
+            _add_omnicontact_dir(parent)
+
+        if suf == ".npy":
+            # Holosoma / MeshMimic: <clip_dir.name>.pkl, <stem>.pkl, source.yaml, terrain_file.
+            _add_if_file(parent / f"{parent.name}.pkl")
+            _add_if_file(parent / f"{stem}.pkl")
+            terrain_name = "terrain.obj"
+            cur = parent
+            for _ in range(4):
+                manifest_p = cur / "source.yaml"
+                if manifest_p.is_file():
+                    _add(manifest_p)
+                    try:
+                        import yaml
+
+                        mdata = yaml.safe_load(manifest_p.read_text(encoding="utf-8"))
+                        if isinstance(mdata, dict):
+                            cl = mdata.get("clip_layout") or {}
+                            if isinstance(cl, dict) and str(cl.get("terrain_file") or "").strip():
+                                terrain_name = str(cl["terrain_file"]).strip()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+            _add_if_file(parent / terrain_name)
+            _add_if_file(parent / "terrain.obj")
+            _add_if_file(parent / f"{stem}_terrain.obj")
+        elif suf == ".pkl":
+            # PARC MS & OMOMO: legacy <stem>.npz, terrain OBJ, and *_cleaned_simplified.obj.
+            _add_if_file(parent / f"{stem}.npz")
+            _add_if_file(parent / f"{stem}_terrain.obj")
+            _add_if_file(parent / "terrain.obj")
+            for obj_p in sorted(parent.glob("*_cleaned_simplified.obj")):
+                _add_if_file(obj_p)
+        elif suf == ".npz":
+            # Unified NPZ: <stem>.pkl, <npz_name>.pkl, terrain OBJ, and referenced object meshes.
+            _add_if_file(parent / f"{stem}.pkl")
+            _add_if_file(parent / f"{parent.name}.pkl")
+            _add_if_file(parent / f"{stem}_terrain.obj")
+            _add_if_file(parent / "terrain.obj")
+            _add_if_file(parent / "terrain.pkl")
+            try:
+                import numpy as np
+
+                from hhtools.io.npz import resolve_npz_mesh_paths
+
+                with np.load(file_path, allow_pickle=False) as arc:
+                    arc_keys = set(arc.files)
+                    if "name" in arc_keys:
+                        npz_name = str(arc["name"].item()).strip()
+                        if npz_name:
+                            _add_if_file(parent / f"{npz_name}.pkl")
+                    if "objects_mesh_paths" in arc_keys:
+                        raw_mp = [str(x) for x in arc["objects_mesh_paths"].tolist()]
+                        for mp in resolve_npz_mesh_paths(raw_mp, parent):
+                            if mp:
+                                _add_if_file(Path(mp))
+                        for raw in raw_mp:
+                            if raw and not Path(raw).is_absolute():
+                                _add_if_file(parent / raw)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _add_omnicontact_dir(cap_dir: Path) -> None:
         if not cap_dir.is_dir():
@@ -110,11 +198,10 @@ def _collect_protected_input_files(files: list[Path]) -> tuple[list[Path], set[s
                     if child.is_file():
                         _add(child)
         elif src.is_file():
-            if is_omnicontact_capture(src.parent):
-                _add_omnicontact_dir(src.parent)
-            res_parent = src.resolve().parent
-            if is_omnicontact_capture(res_parent):
-                _add_omnicontact_dir(res_parent)
+            _add_adapter_sidecars(src)
+            resolved_src = src.resolve()
+            if resolved_src.is_file():
+                _add_adapter_sidecars(resolved_src)
     return protected, keys
 
 

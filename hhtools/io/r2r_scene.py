@@ -394,6 +394,7 @@ def _load_object_track_csv(path: Path) -> dict[str, Any] | None:
         return None
     if arr.ndim != 2 or arr.shape[1] < 8 or (not header and arr.shape[1] > 11):
         return None
+    ncols = int(arr.shape[1])
     col = {name: i for i, name in enumerate(header)} if header else {}
 
     def _cols(names: tuple[str, ...], fallback: tuple[int, ...]) -> list[int]:
@@ -404,18 +405,44 @@ def _load_object_track_csv(path: Path) -> dict[str, Any] | None:
     t_i = col.get("time", 0)
     pos_i = _cols(("pos_x", "pos_y", "pos_z"), (1, 2, 3))
     quat_i = _cols(("quat_x", "quat_y", "quat_z", "quat_w"), (4, 5, 6, 7))
+    if t_i >= ncols or any(i >= ncols for i in (*pos_i, *quat_i)):
+        return None
     times = arr[:, t_i]
     positions = arr[:, pos_i].astype(np.float32)
     quats = arr[:, quat_i].astype(np.float32)  # xyzw
+    if not (
+        np.all(np.isfinite(times))
+        and np.all(np.isfinite(positions))
+        and np.all(np.isfinite(quats))
+    ):
+        return None
 
     if times.shape[0] > 1:
-        fps = float(1.0 / max(times[1] - times[0], 1e-6))
+        dt = float(times[1] - times[0])
+        if not np.isfinite(dt):
+            return None
+        fps = float(1.0 / max(dt, 1e-6))
     else:
-        fps = float(meta.get("sample_rate", 30.0) or 30.0)
+        raw_sr = str(meta.get("sample_rate") or "").strip()
+        if not raw_sr:
+            fps = 30.0
+        else:
+            try:
+                fps = float(raw_sr)
+            except ValueError:
+                return None
+            if not np.isfinite(fps) or fps <= 0.0:
+                return None
     mesh_path = resolve_object_mesh_path(path, meta)
 
-    if all(n in col for n in ("ext_x", "ext_y", "ext_z")):
-        extents = arr[0, [col["ext_x"], col["ext_y"], col["ext_z"]]].astype(np.float32)
+    ext_cols = ("ext_x", "ext_y", "ext_z")
+    if all(n in col for n in ext_cols):
+        ext_idx = [col[n] for n in ext_cols]
+        if any(i >= ncols for i in ext_idx):
+            return None
+        extents = arr[0, ext_idx].astype(np.float32)
+        if not np.all(np.isfinite(extents)):
+            return None
     elif mesh_path is not None:
         extents = _mesh_bbox_extents(mesh_path)
     else:
