@@ -752,6 +752,63 @@ def test_compute_scaled_scene_matches_export_under_root_trajectory_scale(monkeyp
     assert compact_doc["framerate"] == pytest.approx(60.0)
     assert compact_doc["duration"] == pytest.approx(1.0, abs=1e-6)
 
+    # Short (4-frame @ 60 Hz) clip through the shared builder: skeleton overlay must adopt the
+    # robot trajectory's clamped 0.100 s playback duration so 50 ms lands at the same row.
+    short_motion = Motion(
+        name="short_60hz",
+        hierarchy=Hierarchy.from_parent_indices(dense_names, dense_parents),
+        positions=long_pos[:4].copy(),
+        quaternions=long_quat[:4].copy(),
+        framerate=60.0,
+        up_axis="Z",
+        objects=[
+            SceneObject(
+                name="moving_box",
+                positions=long_obj.positions[:4].copy(),
+                quaternions=long_obj.quaternions[:4].copy(),
+                extents=long_obj.extents.copy(),
+            )
+        ],
+    )
+    short_ret = SimpleNamespace(
+        num_frames=4,
+        sample_rate=60.0,
+        joint_q=np.zeros((4, 8), dtype=np.float32),
+        root_trajectory=long_ret.root_trajectory[:4].copy(),
+        dof_trajectory=long_ret.dof_trajectory[:4].copy(),
+        dof_names=("j0",),
+        meta={
+            "scene_solver": "frax",
+            "objects_grounded": True,
+            "smpl_scale": 0.5,
+            "source_z_min": 0.0,
+            "object_feedback": {
+                "raw_object_poses": {
+                    "positions": (long_obj.positions[:4, None, :] * 0.5).astype(np.float32),
+                    "quaternions_xyzw": long_obj.quaternions[:4, None, :].astype(np.float32),
+                },
+            },
+        },
+    )
+    s_traj, s_skel, _s_diag, s_scene = _build_h2r_result_preview_bundle(
+        long_model,
+        "rp1",
+        short_motion,
+        "smpl",
+        1.7,
+        short_ret,
+        max_frames=600,
+        use_refined_object_poses=False,
+    )
+    assert s_scene is not None
+    assert float(s_traj["duration"]) == pytest.approx(0.1, abs=1e-6)
+    assert float(s_skel["duration"]) == pytest.approx(float(s_traj["duration"]), abs=1e-6)
+    assert float(s_skel["playback_duration"]) == pytest.approx(0.1, abs=1e-6)
+    t50 = 0.05
+    r_robot_50 = (t50 / float(s_traj["duration"])) * (len(s_traj["frames"]) - 1)
+    r_skel_50 = (t50 / float(s_skel["duration"])) * (len(s_skel["positions"]) - 1)
+    assert r_skel_50 == pytest.approx(r_robot_50, abs=1e-6)
+
     # Solved PARC-MS terrain preview must match export height (no extra pre-solve 0.05*scale lift),
     # while pre-solve preview (retargeted=None) retains the viewer lift.
     from hhtools.core.scene import TerrainHeightfield

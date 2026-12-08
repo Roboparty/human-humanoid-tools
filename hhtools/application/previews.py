@@ -484,6 +484,14 @@ def _build_h2r_result_preview_bundle(
         scaled,
         trajectory,
     )
+    if "duration" in trajectory:
+        scaled = {
+            **scaled,
+            "duration": trajectory["duration"],
+            "framerate": trajectory.get("framerate", scaled.get("framerate")),
+        }
+        if "playback_duration" in trajectory:
+            scaled["playback_duration"] = trajectory["playback_duration"]
     diagnostics = build_result_diagnostics(
         trajectory,
         scaled,

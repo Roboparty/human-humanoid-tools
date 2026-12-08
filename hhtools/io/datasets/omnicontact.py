@@ -174,7 +174,7 @@ def _object_entries(
     has_declared = bool(declared_files)
     consumed_files: set[int] = set()
     local_csvs: list[Path] = []
-    local_seen: set[Path] = set()
+    local_names: set[str] = set()
     for pattern in ("prop_*.csv", "object_pose_*.csv", "object_poses_*.csv"):
         for p in sorted(capture_dir.glob(pattern)):
             if p.name.lower() == _ACTOR_CSV or not p.is_file():
@@ -182,8 +182,8 @@ def _object_entries(
             rp = p.resolve()
             if rp.parent != resolved_dir:
                 continue
-            if rp not in local_seen:
-                local_seen.add(rp)
+            if p.name not in local_names:
+                local_names.add(p.name)
                 local_csvs.append(p)
 
     def _strip_csv_ext(raw_name: str) -> str:

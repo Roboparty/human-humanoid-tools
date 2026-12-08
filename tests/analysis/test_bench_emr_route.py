@@ -792,3 +792,22 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
     )
     assert entries_sym == []
     assert any("prop_Box.001.csv" in msg for msg in missing_sym)
+
+    # Capture-local alias symlink (`prop_Crate.csv -> prop_042.csv` in the SAME capture_dir)
+    # must stay discoverable for name-only `Crate` declarations while pure globs still dedup.
+    alias_dir = tmp_path / "alias_cap"
+    alias_dir.mkdir()
+    real_track = alias_dir / "prop_042.csv"
+    real_track.write_text("0,0,0,0,0,0,0,1\n", encoding="utf-8")
+    alias_track = alias_dir / "prop_Crate.csv"
+    alias_track.symlink_to(real_track)
+    missing_alias: list[str] = []
+    entries_alias = _object_entries(
+        alias_dir,
+        {"objects": [{"object_name": "Crate"}]},
+        missing_declared=missing_alias,
+    )
+    assert len(entries_alias) == 1
+    assert entries_alias[0][0] == alias_track
+    assert missing_alias == []
+    assert len(_object_entries(alias_dir, {})) == 1
