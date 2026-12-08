@@ -49,13 +49,24 @@ def _collect_protected_input_files(files: list[Path]) -> tuple[list[Path], set[s
                 keys.add(k)
         protected.append(rp)
 
-    visited_caps: set[str] = set()
+    visited_caps: set[tuple[int, int] | str] = set()
+
+    def _dir_identity(d: Path) -> tuple[int, int] | str:
+        try:
+            st = d.stat()
+            if st.st_ino:
+                return (int(st.st_dev), int(st.st_ino))
+        except OSError:
+            pass
+        return str(d.resolve())
 
     def _add_omnicontact_dir(cap_dir: Path) -> None:
-        cap_key = _export_path_key(cap_dir)
-        if cap_key in visited_caps or not cap_dir.is_dir():
+        if not cap_dir.is_dir():
             return
-        visited_caps.add(cap_key)
+        cap_id = _dir_identity(cap_dir)
+        if cap_id in visited_caps:
+            return
+        visited_caps.add(cap_id)
         for child in cap_dir.rglob("*"):
             if child.is_file():
                 _add(child)
@@ -86,7 +97,7 @@ def _collect_protected_input_files(files: list[Path]) -> tuple[list[Path], set[s
         actor_bvh = cap_dir / "motion_actor.bvh"
         if actor_bvh.is_file():
             resolved_parent = actor_bvh.resolve().parent
-            if _export_path_key(resolved_parent) not in visited_caps:
+            if _dir_identity(resolved_parent) not in visited_caps:
                 _add_omnicontact_dir(resolved_parent)
 
     for src in files:

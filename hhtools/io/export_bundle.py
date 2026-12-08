@@ -993,14 +993,27 @@ def _paths_same_or_alias(a: Path, b: Path) -> bool:
 
 
 def _path_is_within_or_same_dir(path: Path, directory: Path) -> bool:
-    """True if ``path`` equals or lies inside ``directory`` (case/Unicode/inode aware)."""
-    dir_key = _export_path_key(directory).rstrip(os.sep)
-    path_key = _export_path_key(path).rstrip(os.sep)
-    if path_key == dir_key or path_key.startswith(dir_key + os.sep):
-        return True
-    p_res = Path(path).resolve()
+    """True if ``path`` (or its symlink location) equals or lies inside ``directory``."""
     d_res = Path(directory).resolve()
-    return any(_paths_same_or_alias(anc, d_res) for anc in (p_res, *p_res.parents))
+    dir_key = _export_path_key(d_res).rstrip(os.sep)
+    p_raw = Path(path).expanduser()
+    # Keep un-dereferenced abspath (catches files beneath symlinked subdirs inside clip_dir),
+    # un-dereferenced leaf location (symlink inside clip_dir pointing outside), and resolved target.
+    candidates = [
+        Path(os.path.abspath(str(p_raw))),
+        p_raw.parent.resolve() / p_raw.name,
+        p_raw.resolve(),
+    ]
+    for cand in candidates:
+        cand_key = os.path.normcase(str(cand))
+        cand_norm = unicodedata.normalize(
+            "NFC", unicodedata.normalize("NFD", cand_key).casefold()
+        ).rstrip(os.sep)
+        if cand_norm == dir_key or cand_norm.startswith(dir_key + os.sep):
+            return True
+        if any(_paths_same_or_alias(anc, d_res) for anc in (cand, *cand.parents)):
+            return True
+    return False
 
 
 def _validate_export_target_against_source(
@@ -1016,10 +1029,10 @@ def _validate_export_target_against_source(
     clip_res = Path(clip_dir).resolve()
     all_source_files: list[Path] = []
     if source_path is not None and str(source_path).strip():
-        all_source_files.append(Path(source_path).expanduser().resolve())
+        all_source_files.append(Path(source_path).expanduser())
     for raw_extra in extra_source_files:
         if raw_extra is not None and str(raw_extra).strip():
-            all_source_files.append(Path(raw_extra).expanduser().resolve())
+            all_source_files.append(Path(raw_extra).expanduser())
 
     for src_file in all_source_files:
         if _paths_same_or_alias(primary_path, src_file):
@@ -1033,11 +1046,11 @@ def _validate_export_target_against_source(
                 f"{src_file}; choose a different output directory"
             )
     if source_dir is not None and str(source_dir).strip() and will_wipe_clip_dir:
-        src_dir_res = Path(source_dir).expanduser().resolve()
-        if _path_is_within_or_same_dir(src_dir_res, clip_res):
+        src_dir_raw = Path(source_dir).expanduser()
+        if _path_is_within_or_same_dir(src_dir_raw, clip_res):
             raise ValueError(
                 f"export directory {clip_dir} would overwrite or delete source clip directory "
-                f"{src_dir_res}; choose a different output directory"
+                f"{src_dir_raw}; choose a different output directory"
             )
 
 
@@ -1196,7 +1209,12 @@ def _export_scaled_object_mesh(ob, dst: Path, mesh_scale: float) -> bool:
     try:
         import trimesh
 
-        loaded = trimesh.load(str(src), force="mesh", process=False)
+        from hhtools.io.r2r_scene import _ALLOWED_OBJECT_MESH_EXTS, _load_confined_trimesh
+
+        if src.suffix.lower() in _ALLOWED_OBJECT_MESH_EXTS:
+            loaded = _load_confined_trimesh(src)
+        else:
+            loaded = trimesh.load(str(src), force="mesh", process=False)
         verts = np.asarray(getattr(loaded, "vertices", np.zeros((0, 3))), dtype=np.float64)
         faces = np.asarray(getattr(loaded, "faces", np.zeros((0, 3))), dtype=np.int64)
         if verts.size == 0 or faces.size == 0:

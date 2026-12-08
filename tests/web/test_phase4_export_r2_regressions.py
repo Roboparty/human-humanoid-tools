@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from hhtools.io.export_bundle import (
     _save_object_track_npz,
     identity_resample,
     save_robot_npz,
+    write_retarget_export_bundle,
 )
 from hhtools.io.r2r_export_bundle import (
     _plan_r2r_scene_meshes,
@@ -913,3 +915,275 @@ def test_r2r_export_time_window_and_fps_resample_aligns_object_tracks(tmp_path: 
     )
     with np.load(out_nu / "object_0_box.npz", allow_pickle=False) as onu:
         assert float(onu["positions"][0, 0]) == pytest.approx(2.0, abs=1e-4)
+
+
+# --------------------------------------------------------------------------- R5 P0-1: OmniContact
+def test_r5_omnicontact_visited_caps_uses_filesystem_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Case-distinct OmniContact symlink dirs (different inodes) must both be traversed."""
+    from hhtools.cli.retarget import _collect_protected_input_files
+    from hhtools.io import export_bundle as eb
+
+    dir_a = tmp_path / "cap_a"
+    dir_b = tmp_path / "cap_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    ext_ts = tmp_path / "external_timestamps.txt"
+    ext_ts.write_text("0.0\n0.033\n", encoding="utf-8")
+
+    bvh_b = dir_b / "motion_actor.bvh"
+    bvh_b.write_text("HIERARCHY\n", encoding="utf-8")
+    (dir_b / "capture_meta.json").write_text(
+        json.dumps({"timestamps": "../external_timestamps.txt"}),
+        encoding="utf-8",
+    )
+    (dir_a / "motion_actor.bvh").symlink_to(bvh_b)
+
+    # Simulate case-sensitive filesystem collision in _export_path_key (Clip vs clip):
+    # even if _export_path_key maps dir_a and dir_b to the same string, visited_caps
+    # uses filesystem (st_dev, st_ino) so dir_b/capture_meta.json is still traversed!
+    orig_key = eb._export_path_key
+
+    def _folding_key(p: Path) -> str:
+        return orig_key(p).replace("cap_b", "cap_a")
+
+    monkeypatch.setattr(eb, "_export_path_key", _folding_key)
+    protected, _ = _collect_protected_input_files([dir_a])
+    resolved_protected = {p.resolve() for p in protected}
+    assert ext_ts.resolve() in resolved_protected
+    assert (dir_b / "capture_meta.json").resolve() in resolved_protected
+
+
+# --------------------------------------------------------------------------- R5 P0-2: Mesh symlink
+def test_r5_export_rejects_source_mesh_symlink_inside_clip_dir(tmp_path: Path) -> None:
+    """Preflight rejects wiping clip_dir when a source mesh symlink lives inside clip_dir."""
+    from hhtools.core.scene import SceneObject
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_mesh = outside / "chair.obj"
+    real_mesh.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+
+    out_root = tmp_path / "exports"
+    clip_dir = out_root / "clip_a"
+    clip_dir.mkdir(parents=True)
+    mesh_link = clip_dir / "chair_link.obj"
+    mesh_link.symlink_to(real_mesh)
+
+    sub_link = clip_dir / "meshes_link"
+    sub_link.symlink_to(outside, target_is_directory=True)
+
+    src_motion = _dummy_motion("clip_a", 4)
+    src_motion.objects = [
+        SceneObject(
+            name="chair",
+            positions=np.zeros((4, 3), dtype=np.float32),
+            quaternions=np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (4, 1)),
+            extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+            mesh_path=str(mesh_link),
+            scale=1.0,
+        )
+    ]
+    ret = _dummy_retargeted(name="clip_a", meta={"robot": "g1", "sole_grounded": True}, n_frames=4)
+    fake_model = SimpleNamespace(preset=SimpleNamespace(name="g1"))
+
+    with pytest.raises(ValueError, match="overwrite or delete"):
+        write_retarget_export_bundle(
+            ret,
+            fake_model,
+            src_motion,
+            out_root,
+            stem="clip_a",
+            fps=None,
+            fmt="npz",
+            backend="frax",
+            resample_fn=identity_resample,
+            pack_scene=False,
+        )
+    # Symlink inside clip_dir must remain completely intact!
+    assert mesh_link.is_symlink()
+    assert mesh_link.resolve() == real_mesh.resolve()
+
+    # Also test a source mesh accessed through a directory symlink inside clip_dir.
+    src_motion.objects[0].mesh_path = str(sub_link / "chair.obj")
+    with pytest.raises(ValueError, match="overwrite or delete"):
+        write_retarget_export_bundle(
+            ret,
+            fake_model,
+            src_motion,
+            out_root,
+            stem="clip_a",
+            fps=None,
+            fmt="npz",
+            backend="frax",
+            resample_fn=identity_resample,
+            pack_scene=False,
+        )
+    assert sub_link.is_symlink()
+    assert real_mesh.is_file()
+
+
+# --------------------------------------------------------------------------- R5 P0-3: R2R preview
+def test_r5_r2r_scene_glb_rejects_external_uri_glb_and_gltf(tmp_path: Path) -> None:
+    """/api/r2r/scene_glb and object_mesh_glb(confined=True) reject external-URI GLB and .gltf."""
+    import struct
+
+    import trimesh
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from hhtools.io.scene_serialize import object_mesh_glb
+    from hhtools.web.server.routes.r2r import register_r2r_routes
+
+    clip_dir = tmp_path / "r2r_clip"
+    clip_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.bin").write_bytes(b"\x00" * 64)
+    (outside / "secret.obj").write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+
+    # 1. Valid self-contained GLB.
+    valid_glb = clip_dir / "valid_box.glb"
+    trimesh.creation.box(extents=(0.2, 0.2, 0.2)).export(str(valid_glb))
+    assert object_mesh_glb(SimpleNamespace(mesh_path=str(valid_glb), scale=1.0), confined=True)
+
+    # 2. Malicious GLB referencing external buffer URI.
+    evil_json = json.dumps(
+        {
+            "asset": {"version": "2.0"},
+            "buffers": [{"uri": "../outside/secret.bin", "byteLength": 64}],
+        }
+    ).encode("utf-8")
+    pad = (4 - (len(evil_json) % 4)) % 4
+    evil_json_padded = evil_json + b" " * pad
+    evil_glb = clip_dir / "evil_ext.glb"
+    evil_glb.write_bytes(
+        b"glTF"
+        + struct.pack("<III", 2, 12 + 8 + len(evil_json_padded), len(evil_json_padded))
+        + b"JSON"
+        + evil_json_padded
+    )
+    assert (
+        object_mesh_glb(SimpleNamespace(mesh_path=str(evil_glb), scale=1.0), confined=True)
+        is None
+    )
+
+    # 3. Disallowed .gltf referencing external buffer.
+    evil_gltf = clip_dir / "evil_ext.gltf"
+    evil_gltf.write_bytes(evil_json)
+    assert (
+        object_mesh_glb(SimpleNamespace(mesh_path=str(evil_gltf), scale=1.0), confined=True)
+        is None
+    )
+
+    # 4. Escaping symlink inside clip_dir.
+    esc_link = clip_dir / "escape.obj"
+    esc_link.symlink_to(outside / "secret.obj")
+
+    app = FastAPI()
+    fake_state = SimpleNamespace(
+        r2r_sources={"tok1": {"clip_dir": str(clip_dir), "source_path": str(clip_dir / "r.npz")}}
+    )
+    fake_jobs = SimpleNamespace(schedule=lambda *a, **k: None, reserve_slot=lambda *a, **k: None)
+    fake_uploads = SimpleNamespace(store=lambda *a, **k: None)
+    register_r2r_routes(app, state=fake_state, jobs=fake_jobs, uploads=fake_uploads)
+    client = TestClient(app)
+
+    r_ok = client.get("/api/r2r/scene_glb", params={"token": "tok1", "mesh": "valid_box.glb"})
+    assert r_ok.status_code == 200
+    assert r_ok.content[:4] == b"glTF"
+
+    for bad_name in ("evil_ext.glb", "evil_ext.gltf", "escape.obj", "../outside/secret.obj"):
+        r_bad = client.get("/api/r2r/scene_glb", params={"token": "tok1", "mesh": bad_name})
+        assert r_bad.status_code == 404, f"expected 404 for {bad_name}, got {r_bad.status_code}"
+
+
+# --------------------------------------------------------------------------- R5 P1-22: Forged NPY
+def test_r5_forged_huge_npy_shape_rejected_without_allocation(tmp_path: Path) -> None:
+    """A tiny ZIP entry with a forged huge NPY shape/itemsize must be rejected pre-allocation."""
+    import struct
+    import zipfile
+
+    from hhtools.retarget.robot_to_robot import (
+        _decode_bounded_npy_scalar_str,
+        load_source_trajectory,
+    )
+
+    def _forged_npy(descr: str, shape_repr: str) -> bytes:
+        hdr = f"{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_repr}, }}\n".encode(
+            "latin1"
+        )
+        return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr)) + hdr + b"\x00" * 16
+
+    # Direct helper checks: forged huge shape, huge itemsize, and object dtype all return None.
+    assert (
+        _decode_bounded_npy_scalar_str(_forged_npy("<U1", "(1000000000,)"), max_utf8_bytes=4096)
+        is None
+    )
+    assert (
+        _decode_bounded_npy_scalar_str(_forged_npy("<U1000000000", "()"), max_utf8_bytes=4096)
+        is None
+    )
+    assert _decode_bounded_npy_scalar_str(_forged_npy("|O", "(1,)"), max_utf8_bytes=4096) is None
+    # Valid empty <U0 and valid v3.0 scalar string succeed cleanly.
+    assert _decode_bounded_npy_scalar_str(_forged_npy("<U0", "()"), max_utf8_bytes=4096) == ""
+    hdr3 = b"{'descr': '<U2', 'fortran_order': False, 'shape': (), }\n"
+    raw3 = b"\x93NUMPY\x03\x00" + struct.pack("<I", len(hdr3)) + hdr3 + "ok".encode("utf-32-le")
+    assert _decode_bounded_npy_scalar_str(raw3, max_utf8_bytes=4096) == "ok"
+
+    # End-to-end NPZ: forged 1-billion-element meta_json.npy must not allocate and must still
+    # recover top-level flight_preserved=True.
+    base_npz = tmp_path / "base.npz"
+    ret = _dummy_retargeted(
+        name="forged",
+        meta={"robot": "src_bot", "flight_preserved": True},
+        n_frames=4,
+    )
+    save_robot_npz(base_npz, ret, ret.joint_q, ret.sample_rate, ret.meta, robot_name="src_bot")
+
+    forged_npz = tmp_path / "forged.npz"
+    with zipfile.ZipFile(base_npz, "r") as zin, zipfile.ZipFile(forged_npz, "w") as zout:
+        for item in zin.infolist():
+            if item.filename in {"meta_json", "meta_json.npy"}:
+                continue
+            zout.writestr(item, zin.read(item.filename))
+        zout.writestr("meta_json.npy", _forged_npy("<U1", "(1000000000,)"))
+
+    fake_src_model = SimpleNamespace(dof_names=lambda: list(ret.dof_names))
+    traj = load_source_trajectory(forged_npz, source_model=fake_src_model)
+    assert traj.joint_q.shape == ret.joint_q.shape
+    assert traj.meta.get("flight_preserved") is True
+
+
+# --------------------------------------------------------------------------- R5 P1-24: CSV comments
+def test_r5_robot_csv_comment_precedence_and_corrupt_sidecar(tmp_path: Path) -> None:
+    """Exact comment-key parsing preserves robot CSVs and survives non-UTF-8 sidecars."""
+    from hhtools.io.r2r_export_bundle import clip_has_export_scene
+    from hhtools.io.robot_trajectory_detect import is_robot_export_trajectory
+
+    drop = tmp_path / "comment_drop"
+    drop.mkdir()
+    csv_body = (
+        "\n"
+        "# note: object: box\n"
+        "# robot: g1\n"
+        "time,root_x,root_y,root_z,quat_x,quat_y,quat_z,quat_w,dof_0,dof_1\n"
+        "0.0,0,0,1,0,0,0,1,0.1,0.2\n"
+    )
+    robot_csv = drop / "track_object_0_box.csv"
+    robot_csv.write_text(csv_body, encoding="utf-8")
+
+    assert is_robot_export_trajectory(robot_csv) is True
+    assert detect_r2r_profile(drop) == "mimic"
+    assert clip_has_export_scene(drop, stem="track_object_0_box", profile="mimic") is False
+    refs = enumerate_r2r_clips(drop, profile="auto")
+    assert [r.path.name for r in refs] == ["track_object_0_box.csv"]
+
+    # Corrupt non-UTF-8 object sidecar must NOT raise UnicodeDecodeError in clip_has_export_scene.
+    bad_drop = tmp_path / "corrupt_sidecar_drop"
+    bad_drop.mkdir()
+    (bad_drop / "walk.csv").write_text(csv_body, encoding="utf-8")
+    (bad_drop / "object_0_corrupt.csv").write_bytes(b"\xff\xfe\x00\x80\x81")
+    assert detect_r2r_profile(bad_drop) == "mimic"
+    assert clip_has_export_scene(bad_drop, stem="walk", profile="mimic") is False

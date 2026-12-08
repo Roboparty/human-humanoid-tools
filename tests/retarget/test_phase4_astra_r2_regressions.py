@@ -922,3 +922,60 @@ def test_align_keypoints_to_achieved_palms_helper_succeeds(tmp_path: Path) -> No
     aligned = _align_keypoints_to_achieved_palms(kp, palms, dhm)
     assert aligned.shape == (3, 21, 3)
     assert np.all(np.isfinite(aligned))
+
+
+# --------------------------------------------------------------------------- R5 P1-6: glTF symlink
+def test_r5_hand_geometry_hash_tracks_symlink_parent_gltf_buffer(tmp_path: Path) -> None:
+    """Editing the external .bin beside a symlinked .gltf invalidates the geometry cache hash."""
+    import json
+
+    from hhtools.retarget.dexterous.model import _hand_geometry_hash
+
+    robot = write_dexterous_hand_urdf(tmp_path, name="sym_gltf", side="right", coupled=True)
+    spec = discover_robot_hands(robot)["right"]
+
+    real_dir = tmp_path / "real_meshes"
+    link_dir = tmp_path / "link_meshes"
+    real_dir.mkdir()
+    link_dir.mkdir()
+
+    real_gltf = real_dir / "palm.gltf"
+    gltf_doc = {"asset": {"version": "2.0"}, "buffers": [{"uri": "buf.bin", "byteLength": 16}]}
+    real_gltf.write_text(json.dumps(gltf_doc), encoding="utf-8")
+    (real_dir / "buf.bin").write_bytes(b"\x01" * 16)
+    link_gltf = link_dir / "palm.gltf"
+    link_gltf.symlink_to(real_gltf)
+    link_buf = link_dir / "buf.bin"
+    link_buf.write_bytes(b"\x02" * 16)
+
+    # Wire palm link mesh to the symlink pathname returned by _filename_handler.
+    palm_link = spec.palm_link
+    fake_geom = SimpleNamespace(
+        origin=None,
+        geometry=SimpleNamespace(mesh=SimpleNamespace(filename="palm.gltf", scale=None)),
+    )
+    fake_urdf = SimpleNamespace(
+        _filename_handler=lambda fn: str(link_dir / fn),
+        link_map={palm_link: SimpleNamespace(collisions=[fake_geom], visuals=[])},
+    )
+    fake_robot = SimpleNamespace(urdf=fake_urdf)
+
+    h1 = _hand_geometry_hash(
+        spec,
+        robot_model=fake_robot,
+        pad_samples=64,
+        centerline_nodes=8,
+        hull_samples=64,
+        hull_planes=16,
+    )
+    # Editing link_dir/buf.bin (which trimesh.load(link_dir/palm.gltf) reads) MUST change hash!
+    link_buf.write_bytes(b"\x09" * 16)
+    h2 = _hand_geometry_hash(
+        spec,
+        robot_model=fake_robot,
+        pad_samples=64,
+        centerline_nodes=8,
+        hull_samples=64,
+        hull_planes=16,
+    )
+    assert h1 != h2, "hand geometry cache hash failed to track buffer beside symlinked .gltf"

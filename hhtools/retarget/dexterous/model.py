@@ -32,7 +32,7 @@ from hhtools.robot.base import JointInfo, LinkInfo
 
 _log = logging.getLogger(__name__)
 
-_HAND_CACHE_VERSION = 5
+_HAND_CACHE_VERSION = 6
 _MIN_FINGER_BRANCHES = 3
 
 _FINGER_TOKENS: dict[str, tuple[str, ...]] = {
@@ -1284,9 +1284,13 @@ def _hand_geometry_hash(
                         h.update(np.asarray(scale, dtype=np.float64).tobytes())
                     if callable(fn_handler):
                         try:
-                            resolved = Path(fn_handler(raw_fn)).resolve()
-                            if resolved.is_file():
-                                mesh_files.add(resolved)
+                            # Match trimesh FilePathResolver (abspath without resolving symlinks)
+                            # so relative external buffers resolve from the same parent directory.
+                            mesh_p = Path(
+                                os.path.abspath(os.path.expanduser(str(fn_handler(raw_fn))))
+                            )
+                            if mesh_p.is_file():
+                                mesh_files.add(mesh_p)
                         except Exception:
                             pass
     if spec.urdf_path.is_file():
@@ -1307,20 +1311,22 @@ def _hand_geometry_hash(
                             continue
                         if callable(fn_handler):
                             try:
-                                resolved = Path(fn_handler(fn)).resolve()
-                                if resolved.is_file():
-                                    mesh_files.add(resolved)
+                                mesh_p = Path(
+                                    os.path.abspath(os.path.expanduser(str(fn_handler(fn))))
+                                )
+                                if mesh_p.is_file():
+                                    mesh_files.add(mesh_p)
                                     continue
                             except Exception:
                                 pass
                         rel = fn.removeprefix("package://")
                         if fn.startswith("package://") and "/" in rel:
                             rel = rel.split("/", 1)[1]
-                        cand = (urdf_dir / rel).resolve()
+                        cand = Path(os.path.abspath(str(urdf_dir / rel)))
                         if cand.is_file():
                             mesh_files.add(cand)
                         else:
-                            cand2 = (urdf_dir.parent / rel).resolve()
+                            cand2 = Path(os.path.abspath(str(urdf_dir.parent / rel)))
                             if cand2.is_file():
                                 mesh_files.add(cand2)
             except Exception:
@@ -1354,10 +1360,23 @@ def _hand_geometry_hash(
                         uri = str(buf.get("uri") or "").strip()
                         if not uri or uri.startswith("data:"):
                             continue
-                        buf_path = (mf.parent / unquote(uri)).resolve()
-                        if buf_path.is_file():
-                            h.update(f"gltf_buf:{buf_path.as_posix()}".encode())
-                            h.update(buf_path.read_bytes())
+                        # Mirror trimesh.resolvers.FilePathResolver.get(uri) lookup order beside
+                        # the un-dereferenced mesh parent, with unquoted/symlink-target fallbacks.
+                        raw_u = uri.strip()
+                        unq_u = unquote(raw_u)
+                        parent_dir = str(mf.parent)
+                        buf_candidates: list[Path] = []
+                        for name_u in (raw_u, unq_u):
+                            for rel_u in (name_u, name_u.lstrip("/"), os.path.split(name_u)[-1]):
+                                if rel_u:
+                                    buf_candidates.append(
+                                        Path(os.path.abspath(os.path.join(parent_dir, rel_u)))
+                                    )
+                        buf_candidates.append((mf.resolve().parent / unq_u).resolve())
+                        resolved_buf = next((c for c in buf_candidates if c.is_file()), None)
+                        if resolved_buf is not None:
+                            h.update(f"gltf_buf:{resolved_buf.as_posix()}".encode())
+                            h.update(resolved_buf.read_bytes())
                         else:
                             h.update(f"gltf_buf_missing:{uri}".encode())
         except Exception:

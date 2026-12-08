@@ -34,6 +34,8 @@ def _parse_comment_meta(path: Path) -> dict[str, str]:
         with path.open(encoding="utf-8") as fp:
             for line in fp:
                 s = line.strip()
+                if not s:
+                    continue
                 if not s.startswith("#"):
                     break
                 body = s.lstrip("#").strip()
@@ -360,24 +362,27 @@ def _load_object_track_csv(path: Path) -> dict[str, Any] | None:
         return None
     header: list[str] | None = None
     rows: list[list[str]] = []
-    with path.open(encoding="utf-8") as fp:
-        reader = csv.reader(fp)
-        for raw in reader:
-            if not raw:
-                continue
-            if raw[0].startswith("#"):
-                continue
-            if header is None:
-                if _looks_like_object_header(raw):
+    try:
+        with path.open(encoding="utf-8") as fp:
+            reader = csv.reader(fp)
+            for raw in reader:
+                if not raw:
+                    continue
+                if raw[0].startswith("#"):
+                    continue
+                if header is None:
+                    if _looks_like_object_header(raw):
+                        header = [c.strip() for c in raw]
+                        continue
+                    if _row_looks_numeric(raw):
+                        header = []
+                        rows.append(list(raw))
+                        continue
                     header = [c.strip() for c in raw]
                     continue
-                if _row_looks_numeric(raw):
-                    header = []
-                    rows.append(list(raw))
-                    continue
-                header = [c.strip() for c in raw]
-                continue
-            rows.append(list(raw))
+                rows.append(list(raw))
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return None
     if header is None or not rows:
         return None
     header_low = {h.lower() for h in header}

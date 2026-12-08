@@ -492,19 +492,37 @@ def serialize_scaled_preview(
 # --------------------------------------------------------------------------- GLB helpers
 
 
-def object_mesh_glb(obj, *, scale: float | None = None) -> bytes | None:
+def object_mesh_glb(
+    obj,
+    *,
+    scale: float | None = None,
+    confined: bool = False,
+) -> bytes | None:
     """Export a SceneObject's mesh to GLB bytes, or ``None`` if unavailable.
 
     Centres on the mesh geometric centroid then applies ``scale`` (override or
     ``obj.scale``), matching OMOMO ``positions`` semantics. Pass an explicit
     ``scale`` for robot-frame scaled props (``obj.scale * uniform_ratio``).
+    When ``confined=True`` (or for single-file formats), loads strictly from
+    in-memory bytes with ``resolver=None`` so external URIs cannot be read.
     """
     if not obj.mesh_path:
         return None
     try:
         import trimesh
 
-        loaded = trimesh.load(obj.mesh_path, force="mesh", process=False)
+        from hhtools.io.r2r_scene import _ALLOWED_OBJECT_MESH_EXTS, _load_confined_trimesh
+
+        mpath = Path(str(obj.mesh_path))
+        ext = mpath.suffix.lower()
+        if confined:
+            if ext not in _ALLOWED_OBJECT_MESH_EXTS:
+                return None
+            loaded = _load_confined_trimesh(mpath)
+        elif ext in _ALLOWED_OBJECT_MESH_EXTS:
+            loaded = _load_confined_trimesh(mpath)
+        else:
+            loaded = trimesh.load(str(mpath), force="mesh", process=False)
         verts = np.asarray(getattr(loaded, "vertices", np.zeros((0, 3))), dtype=np.float64)
         faces = np.asarray(
             getattr(loaded, "faces", np.zeros((0, 3), dtype=np.int64)),

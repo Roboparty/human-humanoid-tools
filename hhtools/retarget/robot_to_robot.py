@@ -750,6 +750,44 @@ def _load_pkl_trajectory(
     )
 
 
+def _decode_bounded_npy_scalar_str(raw_bytes: bytes, *, max_utf8_bytes: int) -> str | None:
+    """Decode a scalar/1-element NPY string array with strict pre-allocation header validation."""
+    import io
+
+    if not raw_bytes.startswith(b"\x93NUMPY"):
+        return raw_bytes.decode("utf-8", errors="ignore")
+    bio = io.BytesIO(raw_bytes)
+    try:
+        version = np.lib.format.read_magic(bio)
+        if version == (1, 0):
+            shape, _fortran, dtype = np.lib.format.read_array_header_1_0(bio)
+        elif version in {(2, 0), (3, 0)}:
+            shape, _fortran, dtype = np.lib.format.read_array_header_2_0(bio)
+        else:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    if dtype.hasobject or dtype.kind not in ("U", "S"):
+        return None
+    if len(shape) > 1 or any(int(dim) < 0 or int(dim) > 1 for dim in shape):
+        return None
+    n_elem = 1
+    for dim in shape:
+        n_elem *= int(dim)
+    if n_elem == 0 or int(dtype.itemsize) == 0:
+        return ""
+    nbytes = int(n_elem) * int(dtype.itemsize)
+    avail = len(raw_bytes) - bio.tell()
+    if nbytes < 0 or nbytes > avail or nbytes > int(max_utf8_bytes) * 4:
+        return None
+    payload = raw_bytes[bio.tell() : bio.tell() + nbytes]
+    arr = np.frombuffer(payload, dtype=dtype, count=n_elem)
+    val = arr[0]
+    if isinstance(val, (bytes, np.bytes_)):
+        return bytes(val).decode("utf-8", errors="ignore")
+    return str(val)
+
+
 def _parse_npz_bool_flag(arr: np.ndarray) -> bool | None:
     """Strictly parse a scalar NPZ boolean flag (rejects ``"False"`` / ``"0"`` as False)."""
     if arr.size < 1:
@@ -814,23 +852,17 @@ def _load_npz_trajectory(
                     )
                     if member_name is not None:
                         info = zip_obj.getinfo(member_name)
-                        if int(info.file_size) <= _MAX_R2R_CALIBRATION_BYTES * 4 + 4096:
+                        max_raw_bytes = _MAX_R2R_CALIBRATION_BYTES * 4 + 4096
+                        if int(info.file_size) <= max_raw_bytes:
                             mj_str: str | None = None
                             try:
                                 with zip_obj.open(info, "r") as zfp:
-                                    raw_bytes = zfp.read()
-                                if raw_bytes.startswith(b"\x93NUMPY"):
-                                    import io
-
-                                    raw_mj = np.asarray(
-                                        np.lib.format.read_array(
-                                            io.BytesIO(raw_bytes), allow_pickle=False
-                                        )
+                                    raw_bytes = zfp.read(max_raw_bytes + 1)
+                                if len(raw_bytes) <= max_raw_bytes:
+                                    mj_str = _decode_bounded_npy_scalar_str(
+                                        raw_bytes,
+                                        max_utf8_bytes=_MAX_R2R_CALIBRATION_BYTES,
                                     )
-                                    if raw_mj.size >= 1:
-                                        mj_str = str(raw_mj.reshape(-1)[0])
-                                else:
-                                    mj_str = raw_bytes.decode("utf-8", errors="ignore")
                             except Exception:  # noqa: BLE001
                                 mj_str = None
                             if (
