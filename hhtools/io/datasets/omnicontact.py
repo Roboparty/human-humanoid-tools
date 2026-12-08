@@ -140,8 +140,17 @@ def _object_entries(
     """Return ``(csv_path, object_name)`` pairs from ``capture_meta.json`` or globs."""
     resolved_dir = capture_dir.resolve()
     entries: list[tuple[Path, str]] = []
-    seen: set[Path] = set()
+    seen: set[Any] = set()
     seen_missing: set[str] = set()
+
+    def _file_identity(path: Path, resolved: Path) -> Any:
+        try:
+            st = path.stat()
+            if st.st_ino:
+                return (st.st_dev, st.st_ino)
+        except OSError:
+            pass
+        return resolved
 
     def _add(
         path: Path,
@@ -167,9 +176,10 @@ def _object_entries(
                         f"{label}: object track escapes capture directory"
                     )
             return
-        if key in seen:
+        ident = _file_identity(path, key)
+        if ident in seen:
             return
-        seen.add(key)
+        seen.add(ident)
         clean = name or _object_name_from_csv(path)
         if clean.lower().startswith("prop_"):
             clean = clean[5:]
@@ -209,31 +219,50 @@ def _object_entries(
             s = s[:-4]
         return s
 
-    def _norm_obj_key(raw_name: str) -> str:
-        s = _strip_csv_ext(raw_name).lower()
+    def _strip_obj_prefix(stem: str) -> str:
+        low = stem.lower()
         for prefix in ("object_pose_", "object_poses_", "object_", "prop_pose_", "prop_"):
-            if s.startswith(prefix):
-                s = s[len(prefix) :]
-                break
-        return s
+            if low.startswith(prefix):
+                return stem[len(prefix) :]
+        return stem
 
-    def _name_matches_file(label: str, label_key: str, fname: str) -> bool:
+    def _name_matches_file(
+        label: str,
+        label_exact: str,
+        label_key: str,
+        fname: str,
+        *,
+        exact_case: bool,
+    ) -> bool:
+        stem = _strip_csv_ext(fname)
+        if exact_case:
+            return (
+                fname == label
+                or stem == label
+                or (bool(label_exact) and _strip_obj_prefix(stem) == label_exact)
+            )
         fname_l = fname.lower()
         label_l = label.lower()
         return (
             fname_l == label_l
-            or _strip_csv_ext(fname).lower() == label_l
-            or (bool(label_key) and _norm_obj_key(fname) == label_key)
+            or stem.lower() == label_l
+            or (bool(label_key) and _strip_obj_prefix(stem).lower() == label_key)
         )
 
     def _resolve_named_entry(label: str) -> None:
-        label_key = _norm_obj_key(label)
+        label_exact = _strip_obj_prefix(_strip_csv_ext(label))
+        label_key = label_exact.lower()
         matched_idx: int | None = None
-        for idx_f, rel_f in enumerate(declared_files):
-            if idx_f in consumed_files:
-                continue
-            if _name_matches_file(label, label_key, Path(rel_f).name):
-                matched_idx = idx_f
+        for exact_case in (True, False):
+            for idx_f, rel_f in enumerate(declared_files):
+                if idx_f in consumed_files:
+                    continue
+                if _name_matches_file(
+                    label, label_exact, label_key, Path(rel_f).name, exact_case=exact_case
+                ):
+                    matched_idx = idx_f
+                    break
+            if matched_idx is not None:
                 break
         if matched_idx is not None:
             consumed_files.add(matched_idx)
@@ -249,14 +278,21 @@ def _object_entries(
             cand = capture_dir / csv_name
             if cand.is_file() and cand.resolve().parent == resolved_dir:
                 direct = cand
-        local_hit = (
-            direct
-            if direct is not None
-            else next(
-                (p for p in local_csvs if _name_matches_file(label, label_key, p.name)),
-                None,
-            )
-        )
+        local_hit = direct
+        if local_hit is None:
+            for exact_case in (True, False):
+                local_hit = next(
+                    (
+                        p
+                        for p in local_csvs
+                        if _name_matches_file(
+                            label, label_exact, label_key, p.name, exact_case=exact_case
+                        )
+                    ),
+                    None,
+                )
+                if local_hit is not None:
+                    break
         if local_hit is not None:
             _add(local_hit, label, declared=True)
         elif missing_declared is not None:

@@ -859,3 +859,34 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
         )
     assert [p.name for p, _ in entries_cs] == ["prop_BOX.csv", "prop_box.csv"]
     assert missing_cs == []
+
+    # Same physical file referenced with mixed case on a case-insensitive volume must load ONCE.
+    same_case_entries = _object_entries(
+        dot_dir,
+        {"objects": ["prop_Box.001.csv"], "object_files": ["prop_box.001.csv"]},
+    )
+    if (dot_dir / "prop_box.001.csv").is_file() and (dot_dir / "prop_box.001.csv").samefile(
+        dot_csv
+    ):
+        assert len(same_case_entries) == 1
+
+    # Name-only declarations prefer exact-case matches before case-insensitive fallback so
+    # distinct case-sensitive siblings (`BOX` vs `box`) both resolve.
+    missing_cs_named: list[str] = []
+    with (
+        patch.object(Path, "is_file", lambda p: p in (upper_p, lower_p)),
+        patch.object(Path, "is_symlink", lambda p: False),
+        patch.object(Path, "resolve", lambda p: p),
+        patch.object(
+            Path,
+            "glob",
+            lambda p, pat: iter((upper_p, lower_p)) if pat == "prop_*.csv" else iter(()),
+        ),
+    ):
+        entries_cs_named = _object_entries(
+            cs_cap,
+            {"objects": ["BOX", "box"]},
+            missing_declared=missing_cs_named,
+        )
+    assert [p.name for p, _ in entries_cs_named] == ["prop_BOX.csv", "prop_box.csv"]
+    assert missing_cs_named == []
