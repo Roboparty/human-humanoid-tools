@@ -272,7 +272,14 @@ class MotionXAdapter(DatasetAdapter):
         align_world_up: bool = True,
     ) -> SmplMotionParams:
         path = self._resolve(sequence_id)
-        raw = np.load(path, allow_pickle=True).astype(np.float32)
+        arr = np.load(path, allow_pickle=False)
+        if not isinstance(arr, np.ndarray) or not (
+            np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
+        ):
+            raise ValueError(
+                f"Expected real numeric Motion-X ndarray, got dtype={getattr(arr, 'dtype', None)}"
+            )
+        raw = arr.astype(np.float32, copy=False)
         if raw.ndim != 2:
             raise ValueError(f"Expected 2D Motion-X array, got shape={raw.shape}")
         lay = layout if isinstance(layout, MotionXLayout) else _named_layout(layout)

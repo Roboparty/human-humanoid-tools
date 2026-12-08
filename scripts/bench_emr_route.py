@@ -127,6 +127,10 @@ def _extract_scene_telemetry(
     *,
     robot_name: str,
     clip_name: str,
+    role: str = "baseline",
+    profile_label: str | None = None,
+    qp_solve_s: float | None = None,
+    route_solve_s: float | None = None,
 ) -> dict[str, Any] | None:
     """Extract structured terrain/HOI telemetry from a ``FraxScenePipeline`` result."""
     meta = getattr(result, "meta", None)
@@ -135,7 +139,6 @@ def _extract_scene_telemetry(
     frax_m = meta.get("frax") if isinstance(meta.get("frax"), dict) else {}
     smoother = frax_m.get("smoother") if isinstance(frax_m.get("smoother"), dict) else None
     fb = meta.get("object_feedback") if isinstance(meta.get("object_feedback"), dict) else None
-    fb_diag = fb.get("diagnostics") if isinstance(fb, dict) else None
 
     def _mm(val: Any) -> float | None:
         if val is None:
@@ -146,7 +149,32 @@ def _extract_scene_telemetry(
             return None
         return round(fval * 1000.0, 2) if math.isfinite(fval) else None
 
+    def _sec(val: Any) -> float | None:
+        if val is None:
+            return None
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return None
+        return round(fval, 4) if math.isfinite(fval) and fval >= 0.0 else None
+
+    n_frames = int(getattr(result, "num_frames", 0) or 0)
+    if n_frames <= 0:
+        jq = getattr(result, "joint_q", None)
+        if jq is not None and hasattr(jq, "shape") and len(jq.shape) >= 1:
+            n_frames = int(jq.shape[0])
+    eff_qp_s = _sec(qp_solve_s if qp_solve_s is not None else frax_m.get("solve_s"))
+    eff_route_s = _sec(route_solve_s)
+    qp_fps = round(n_frames / eff_qp_s, 1) if n_frames > 0 and eff_qp_s and eff_qp_s > 0 else None
+    route_fps = (
+        round(n_frames / eff_route_s, 1)
+        if n_frames > 0 and eff_route_s and eff_route_s > 0
+        else None
+    )
+
     return {
+        "role": role,
+        "profile_label": profile_label or frax_m.get("profile") or role,
         "robot_name": robot_name,
         "clip_name": clip_name,
         "profile": frax_m.get("profile"),
@@ -160,16 +188,20 @@ def _extract_scene_telemetry(
         if meta.get("objects_grounded")
         else None,
         "qp_converged_ratio": frax_m.get("qp_converged_ratio"),
+        "qp_solve_s": eff_qp_s,
+        "route_solve_s": eff_route_s,
+        "qp_fps": qp_fps,
+        "route_fps": route_fps,
         "object_modes": list(frax_m.get("object_modes") or []),
         "object_sdf_build_s": frax_m.get("object_sdf_build_s"),
         "smoother_viol_before": smoother.get("violated_frames_before") if smoother else None,
         "smoother_viol_after": smoother.get("violated_frames_after") if smoother else None,
-        "smoother_windows": smoother.get("windows_projected") if smoother else None,
+        "smoother_windows": smoother.get("projected_windows") if smoother else None,
         "object_feedback_active": bool(
             isinstance(fb, dict) and isinstance(fb.get("refined_object_poses"), dict)
         ),
         "object_feedback_max_pos_mm": (
-            _mm(fb_diag.get("max_pos_correction_m")) if isinstance(fb_diag, dict) else None
+            _mm(fb.get("max_pos_delta_m")) if isinstance(fb, dict) else None
         ),
     }
 
@@ -178,21 +210,29 @@ def _infer_calibration_reference(motion, requested: str = "auto") -> str:
     """Resolve an explicit calibration reference or infer one from ``motion``."""
     from hhtools.cli.retarget import _bvh_dialect_reference, _calibration_reference_for_motion
     from hhtools.io.bvh_detect import infer_bvh_dataset_from_joints
+    from hhtools.io.dataset_naming import DATASET_DIR_TO_ADAPTER, normalize_dataset_dirname
+    from hhtools.services.routing import DATASET_REFERENCE
 
     req = str(requested or "auto").strip().lower()
     if req != "auto":
         return _calibration_reference_for_motion(motion, req)
     fmt = str(getattr(motion, "source_format", "") or "").lower()
     meta = getattr(motion, "meta", {}) or {}
-    dataset = str(meta.get("dataset") or "").lower()
-    if fmt == "smplx" or "smplx" in dataset:
+    dataset_raw = str(meta.get("dataset") or "").strip().lower()
+    dataset = DATASET_DIR_TO_ADAPTER.get(normalize_dataset_dirname(dataset_raw), dataset_raw)
+    resolved: str | None = None
+    if dataset in DATASET_REFERENCE:
+        mapped = DATASET_REFERENCE[dataset]
+        if mapped.endswith("_bvh") or dataset in ("lafan", "soma", "omnicontact", "mocap"):
+            resolved = _bvh_dialect_reference(motion)
+        else:
+            resolved = mapped
+    elif "smplx" in fmt or "smplx" in dataset:
         resolved = "smplx"
-    elif fmt in ("smpl", "smplh") or dataset in ("amass", "omomo"):
+    elif fmt in ("smpl", "smplh") or fmt.endswith("/smpl") or fmt.endswith("/smplh"):
         resolved = "smpl"
     elif fmt == "glb":
         resolved = "glb"
-    elif dataset == "gvhmr":
-        resolved = "gvhmr"
     elif (
         fmt == "bvh"
         or dataset in ("lafan", "lafan1", "soma", "omnicontact", "xsens", "mocap")
@@ -285,6 +325,7 @@ def _run_one(
     clip_path: Path,
     profile_label: str,
     *,
+    role: str = "baseline",
     max_frames: int | None,
     self_collision_stride: int,
     reference: str = "auto",
@@ -292,7 +333,8 @@ def _run_one(
     extra_robot_dirs: Sequence[Path] = (),
     scene_overrides: dict[str, Any] | None = None,
     object_convex_parts: str = "auto",
-) -> tuple[EMREvalResult, Any, dict[str, Any], dict[str, Any] | None]:
+) -> tuple[EMREvalResult, Any, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    from hhtools.core.coord import to_up_axis
     from hhtools.retarget.calibration import (
         RobotRetargetCalibration,
         load_calibration,
@@ -336,7 +378,9 @@ def _run_one(
     frax_cfg = frax_config_for_preset(preset, **overrides)
 
     has_scene = bool(motion.terrain is not None or getattr(motion, "objects", None))
+    scene_cfg_dict: dict[str, Any] | None = None
     if has_scene:
+        from hhtools.retarget.interaction_mesh.config import InteractionMeshPipelineConfig
         from hhtools.retarget.newton_basic.scaler import HumanToRobotScaler
 
         scene_cfg = _preset_scene_config(
@@ -344,13 +388,33 @@ def _run_one(
             scene_overrides=scene_overrides,
             object_convex_parts=object_convex_parts,
         )
-        scaler = HumanToRobotScaler(motion.hierarchy, scaler_cfg, human_height=human_height)
-        pipe: Any = FraxScenePipeline(
-            robot,
-            scaler,
-            frax_config=frax_cfg,
-            scene_config=scene_cfg,
-        )
+        scene_cfg_dict = {
+            f.name: getattr(scene_cfg, f.name)
+            for f in dataclasses.fields(scene_cfg)
+            if not f.name.startswith("_")
+        }
+        # Mirror production H2R scene route (`hhtools/application/retarget.py`):
+        # explicit InteractionMeshPipelineConfig() and from_calibration when available.
+        front_cfg = InteractionMeshPipelineConfig()
+        if cal_path is not None:
+            pipe: Any = FraxScenePipeline.from_calibration(
+                robot,
+                motion,
+                str(cal_path),
+                human_height=human_height,
+                front_config=front_cfg,
+                frax_config=frax_cfg,
+                scene_config=scene_cfg,
+            )
+        else:
+            scaler = HumanToRobotScaler(motion.hierarchy, scaler_cfg, human_height=human_height)
+            pipe = FraxScenePipeline(
+                robot,
+                scaler,
+                front_config=front_cfg,
+                frax_config=frax_cfg,
+                scene_config=scene_cfg,
+            )
     else:
         pipe = FraxPipeline(
             robot,
@@ -369,12 +433,21 @@ def _run_one(
 
     t1 = time.perf_counter()
     result = pipe.run(motion)
-    steady_s = float(result.meta.get("frax", {}).get("solve_s", time.perf_counter() - t1))
+    route_wall_s = time.perf_counter() - t1
+    qp_solve_raw = result.meta.get("frax", {}).get("solve_s")
+    qp_solve_s = float(qp_solve_raw) if qp_solve_raw is not None else None
+    # For scene routes, SteadyFPS must reflect the completed pipeline wall time
+    # (including temporal smoothing and object feedback), while QP-only solve_s
+    # is preserved separately in scene_telemetry.
+    steady_s = (
+        route_wall_s if has_scene else (qp_solve_s if qp_solve_s is not None else route_wall_s)
+    )
 
+    eval_motion = to_up_axis(motion, "Z") if getattr(motion, "up_axis", "Z") != "Z" else motion
     ev = evaluate_retargeted_motion(
         robot,
         result,
-        source_motion=motion,
+        source_motion=eval_motion,
         raw_ik_targets=raw_ik_targets if raw_ik_targets is not None else result.ik_targets,
         compile_s=compile_s,
         solve_s=steady_s,
@@ -385,8 +458,16 @@ def _run_one(
         for f in dataclasses.fields(frax_cfg)
         if not f.name.startswith("_")
     }
-    scene_tel = _extract_scene_telemetry(result, robot_name=robot_name, clip_name=ev.clip_name)
-    return ev, result.ik_targets, cfg_dict, scene_tel
+    scene_tel = _extract_scene_telemetry(
+        result,
+        robot_name=robot_name,
+        clip_name=ev.clip_name,
+        role=role,
+        profile_label=profile_label,
+        qp_solve_s=qp_solve_s,
+        route_solve_s=route_wall_s,
+    )
+    return ev, result.ik_targets, cfg_dict, scene_cfg_dict, scene_tel
 
 
 def _build_r2r_source_motion(
@@ -431,6 +512,12 @@ def _build_r2r_source_motion(
         return src_robot, src_motion
 
     motion, ref = _load_clip(clip_path, max_frames, reference=reference)
+    if motion.terrain is not None or getattr(motion, "objects", None):
+        raise ValueError(
+            f"R2R benchmark does not support scene-bearing human clip {clip_path} "
+            "(terrain/objects would be dropped by FK conversion); "
+            "use flat human clips or source CSV trajectories"
+        )
     human_height = default_human_height(src_preset, ref)
     cal_path = resolve_preset_calibration_file(src_preset, ref)
     calibration = load_calibration(cal_path) if cal_path is not None else None
@@ -476,7 +563,8 @@ def _run_one_r2r(
     self_collision_stride: int,
     raw_ik_targets=None,
     extra_robot_dirs: Sequence[Path] = (),
-) -> tuple[EMREvalResult, Any, dict[str, Any]]:
+) -> tuple[EMREvalResult, Any, dict[str, Any], str]:
+    from hhtools.core.coord import to_up_axis
     from hhtools.retarget import robot_to_robot as r2r
     from hhtools.retarget.frax_backend.config import frax_config_for_preset
     from hhtools.robot.loader import load_robot
@@ -492,8 +580,11 @@ def _run_one_r2r(
         if tgt_preset.urdf_path is not None
         else None
     )
-    if not cal:
+    if cal:
+        cal_source = "saved"
+    else:
         cal = tgt_robot.zero_configuration()
+        cal_source = "zero_pose_fallback"
     overrides = _preset_frax_overrides(profile_label)
     frax_cfg = frax_config_for_preset(tgt_preset, **overrides)
 
@@ -520,10 +611,13 @@ def _run_one_r2r(
     )
     steady_s = float(result.meta.get("frax", {}).get("solve_s", time.perf_counter() - t1))
 
+    eval_motion = (
+        to_up_axis(src_motion, "Z") if getattr(src_motion, "up_axis", "Z") != "Z" else src_motion
+    )
     ev = evaluate_retargeted_motion(
         tgt_robot,
         result,
-        source_motion=src_motion,
+        source_motion=eval_motion,
         raw_ik_targets=raw_ik_targets if raw_ik_targets is not None else result.ik_targets,
         compile_s=compile_s,
         solve_s=steady_s,
@@ -535,7 +629,7 @@ def _run_one_r2r(
         for f in dataclasses.fields(frax_cfg)
         if not f.name.startswith("_")
     }
-    return ev, result.ik_targets, cfg_dict
+    return ev, result.ik_targets, cfg_dict, cal_source
 
 
 def _format_markdown(
@@ -547,7 +641,10 @@ def _format_markdown(
     *,
     git_info: dict[str, Any] | None = None,
     resolved_configs: dict[str, dict[str, Any]] | None = None,
+    resolved_scene_configs: dict[str, dict[str, Any]] | None = None,
     scene_telemetry: dict[str, list[dict[str, Any]]] | None = None,
+    r2r_calibrations: dict[str, str] | None = None,
+    gate_skip_reason: tuple[str, str] | None = None,
 ) -> str:
     title = (
         f"# EMR Route A/B Benchmark (`{baseline_label}` vs `{candidate_label}`)"
@@ -559,9 +656,15 @@ def _format_markdown(
         dirty_tag = " (dirty)" if git_info.get("dirty") else ""
         lines.append(f"- **Commit**: `{git_info.get('commit', 'unknown')}`{dirty_tag}")
     if resolved_configs:
-        for cfg_label, per_robot in resolved_configs.items():
+        for role_key, entry in resolved_configs.items():
+            if isinstance(entry, dict) and "robots" in entry:
+                display_lbl = f"{role_key} ({entry.get('label', role_key)})"
+                per_robot = entry.get("robots") or {}
+            else:
+                display_lbl = role_key
+                per_robot = entry if isinstance(entry, dict) else {}
             sample_cfg = next(iter(per_robot.values()), None)
-            if sample_cfg is not None:
+            if isinstance(sample_cfg, dict):
                 key_subset = {
                     k: sample_cfg[k]
                     for k in (
@@ -581,8 +684,23 @@ def _format_markdown(
                     )
                     if k in sample_cfg
                 }
-                lines.append(f"- **Resolved `{cfg_label}` config**: `{json.dumps(key_subset)}`")
-    if git_info or resolved_configs:
+                lines.append(f"- **Resolved `{display_lbl}` config**: `{json.dumps(key_subset)}`")
+    if resolved_scene_configs:
+        for role_key, entry in resolved_scene_configs.items():
+            per_robot = entry.get("robots") if isinstance(entry, dict) else None
+            if not isinstance(per_robot, dict) or not per_robot:
+                continue
+            display_lbl = f"{role_key} ({entry.get('label', role_key)})"
+            sample_sc = next(iter(per_robot.values()), None)
+            if isinstance(sample_sc, dict):
+                lines.append(
+                    f"- **Resolved `{display_lbl}` scene config**: "
+                    f"`{json.dumps(sample_sc, sort_keys=True)}`"
+                )
+    if r2r_calibrations:
+        for pair_key, cal_src in r2r_calibrations.items():
+            lines.append(f"- **R2R calibration (`{pair_key}`)**: `{cal_src}`")
+    if git_info or resolved_configs or resolved_scene_configs or r2r_calibrations:
         lines.append("")
 
     def _table(label: str, rows: Sequence[EMREvalResult]) -> None:
@@ -619,11 +737,12 @@ def _format_markdown(
         lines.append("## Scene / HOI Solver Telemetry")
         lines.append("")
         lines.append(
-            "| Profile | Robot | Clip | Align(mm) | Wrist(mm) | Ankle(mm) | "
-            "TerrainGap(mm) | ObjGap(mm) | QPConv | ObjModes | Smoother(b->a) | FeedbackMax(mm) |"
+            "| Role | Profile | Robot | Clip | Align(mm) | Wrist(mm) | Ankle(mm) | "
+            "TerrainGap(mm) | ObjGap(mm) | QPConv | QPFPS | RouteFPS | ObjModes | "
+            "Smoother(b->a,win) | FeedbackMax(mm) |"
         )
-        lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---:|")
-        for lbl, rows in scene_telemetry.items():
+        lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|")
+        for role_key, rows in scene_telemetry.items():
             for row in rows:
                 tgap = (
                     f"{row['terrain_min_gap_mm']:.2f}"
@@ -655,20 +774,28 @@ def _format_markdown(
                     if row.get("qp_converged_ratio") is not None
                     else "-"
                 )
-                modes = ",".join(str(m) for m in (row.get("object_modes") or ())) or "-"
-                sm = (
-                    f"{row['smoother_viol_before']}->{row['smoother_viol_after']}"
-                    if row.get("smoother_viol_before") is not None
-                    else "-"
+                qpfps = f"{float(row['qp_fps']):.1f}" if row.get("qp_fps") is not None else "-"
+                rtfps = (
+                    f"{float(row['route_fps']):.1f}" if row.get("route_fps") is not None else "-"
                 )
+                modes = ",".join(str(m) for m in (row.get("object_modes") or ())) or "-"
+                if row.get("smoother_viol_before") is not None:
+                    win = row.get("smoother_windows")
+                    win_s = f",{win}w" if win is not None else ""
+                    sm = f"{row['smoother_viol_before']}->{row['smoother_viol_after']}{win_s}"
+                else:
+                    sm = "-"
                 fbm = (
                     f"{row['object_feedback_max_pos_mm']:.2f}"
                     if row.get("object_feedback_max_pos_mm") is not None
                     else "-"
                 )
+                role_s = str(row.get("role") or role_key)
+                prof_s = str(row.get("profile_label") or row.get("profile") or role_key)
                 lines.append(
-                    f"| {lbl} | {row['robot_name']} | {row['clip_name']} | {align} | {wrist} | "
-                    f"{ankle} | {tgap} | {ogap} | {qpc} | {modes} | {sm} | {fbm} |"
+                    f"| {role_s} | {prof_s} | {row['robot_name']} | {row['clip_name']} | {align} | "
+                    f"{wrist} | {ankle} | {tgap} | {ogap} | {qpc} | {qpfps} | {rtfps} | "
+                    f"{modes} | {sm} | {fbm} |"
                 )
         lines.append("")
 
@@ -732,6 +859,12 @@ def _format_markdown(
                     for m in sorted(gate.applied_rel_tols)
                 )
                 lines.append(f"- **Applied p95 tolerances**: {tol_desc}")
+            lines.append("")
+        elif gate_skip_reason is not None:
+            reason_code, detail = gate_skip_reason
+            lines.append("## Pareto Gate: **SKIPPED**")
+            lines.append("")
+            lines.append(f"- **Reason**: `{reason_code}` — {detail}")
             lines.append("")
 
     return "\n".join(lines)
@@ -811,11 +944,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--fail-on-gate",
         action="store_true",
-        help="Return non-zero exit code when the Pareto gate fails.",
+        help="Return non-zero exit code when the Pareto gate fails or cannot be evaluated.",
     )
     parser.add_argument("--out-md", type=Path, default=None, help="Write Markdown report here.")
     parser.add_argument("--out-json", type=Path, default=None, help="Write JSON report here.")
     args = parser.parse_args(argv)
+
+    if args.max_frames is not None and int(args.max_frames) <= 0:
+        parser.error(f"--max-frames must be a positive integer, got {args.max_frames!r}")
 
     robots = [r.strip() for r in args.robots.split(",") if r.strip()]
     r2r_pairs = _parse_r2r_pairs(args.r2r_pairs)
@@ -833,18 +969,26 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     baseline_rows: list[EMREvalResult] = []
     candidate_rows: list[EMREvalResult] = []
-    resolved_configs: dict[str, dict[str, Any]] = {args.baseline: {}}
-    scene_telemetry: dict[str, list[dict[str, Any]]] = {args.baseline: []}
+    resolved_configs: dict[str, dict[str, Any]] = {
+        "baseline": {"label": args.baseline, "robots": {}},
+    }
+    resolved_scene_configs: dict[str, dict[str, Any]] = {
+        "baseline": {"label": args.baseline, "robots": {}},
+    }
+    scene_telemetry: dict[str, list[dict[str, Any]]] = {"baseline": []}
+    r2r_calibrations: dict[str, str] = {}
     if args.candidate:
-        resolved_configs[args.candidate] = {}
-        scene_telemetry[args.candidate] = []
+        resolved_configs["candidate"] = {"label": args.candidate, "robots": {}}
+        resolved_scene_configs["candidate"] = {"label": args.candidate, "robots": {}}
+        scene_telemetry["candidate"] = []
 
     for rname in robots:
         for clip in clips:
-            base_ev, base_raw_targets, base_cfg, base_tel = _run_one(
+            base_ev, base_raw_targets, base_cfg, base_sc_cfg, base_tel = _run_one(
                 rname,
                 clip,
                 args.baseline,
+                role="baseline",
                 max_frames=args.max_frames,
                 self_collision_stride=args.sc_stride,
                 reference=args.reference,
@@ -852,14 +996,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 object_convex_parts=args.object_convex_parts,
             )
             baseline_rows.append(base_ev)
-            resolved_configs[args.baseline][rname] = base_cfg
+            resolved_configs["baseline"]["robots"][rname] = base_cfg
+            if base_sc_cfg is not None:
+                resolved_scene_configs["baseline"]["robots"][rname] = base_sc_cfg
             if base_tel is not None:
-                scene_telemetry[args.baseline].append(base_tel)
+                scene_telemetry["baseline"].append(base_tel)
             if args.candidate:
-                cand_ev, _, cand_cfg, cand_tel = _run_one(
+                cand_ev, _, cand_cfg, cand_sc_cfg, cand_tel = _run_one(
                     rname,
                     clip,
                     args.candidate,
+                    role="candidate",
                     max_frames=args.max_frames,
                     self_collision_stride=args.sc_stride,
                     reference=args.reference,
@@ -869,9 +1016,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     object_convex_parts=args.object_convex_parts,
                 )
                 candidate_rows.append(cand_ev)
-                resolved_configs[args.candidate][rname] = cand_cfg
+                resolved_configs["candidate"]["robots"][rname] = cand_cfg
+                if cand_sc_cfg is not None:
+                    resolved_scene_configs["candidate"]["robots"][rname] = cand_sc_cfg
                 if cand_tel is not None:
-                    scene_telemetry[args.candidate].append(cand_tel)
+                    scene_telemetry["candidate"].append(cand_tel)
 
     for src_name, tgt_name in r2r_pairs:
         pair_key = f"{src_name}->{tgt_name}"
@@ -883,7 +1032,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reference=args.reference,
                 extra_robot_dirs=extra_dirs,
             )
-            base_ev, base_raw_targets, base_cfg = _run_one_r2r(
+            base_ev, base_raw_targets, base_cfg, cal_src = _run_one_r2r(
                 src_robot,
                 src_motion,
                 tgt_name,
@@ -892,9 +1041,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 extra_robot_dirs=extra_dirs,
             )
             baseline_rows.append(base_ev)
-            resolved_configs[args.baseline][pair_key] = base_cfg
+            resolved_configs["baseline"]["robots"][pair_key] = base_cfg
+            r2r_calibrations[pair_key] = cal_src
             if args.candidate:
-                cand_ev, _, cand_cfg = _run_one_r2r(
+                cand_ev, _, cand_cfg, _ = _run_one_r2r(
                     src_robot,
                     src_motion,
                     tgt_name,
@@ -904,19 +1054,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                     extra_robot_dirs=extra_dirs,
                 )
                 candidate_rows.append(cand_ev)
-                resolved_configs[args.candidate][pair_key] = cand_cfg
+                resolved_configs["candidate"]["robots"][pair_key] = cand_cfg
 
-    gate = (
-        check_pareto_gate(
-            baseline_rows,
-            candidate_rows,
-            p95_rel_tols={"steady_fps": float(args.steady_fps_rel_tol)},
-            min_improvements=int(args.min_improvements),
-            allow_underground_baseline_datum=bool(args.allow_underground_baseline_datum),
-        )
-        if candidate_rows
-        else None
+    has_scene_runs = any(scene_telemetry.values())
+    missing_tracking = any(
+        r.mpjpe_mm is None or r.g_mpjpe_mm is None for r in (*baseline_rows, *candidate_rows)
     )
+    gate: ParetoGateResult | None = None
+    gate_skip_reason: tuple[str, str] | None = None
+    if candidate_rows:
+        if has_scene_runs:
+            gate_skip_reason = (
+                "scene_tracking_and_terrain_datum_unmeasured",
+                "FraxScenePipeline does not emit raw ik_targets (MPJPE/gMPJPE unmeasured) and "
+                "flat evaluate_retargeted_motion evaluates support against ground_z=0 rather than "
+                "terrain height; inspect Scene / HOI Solver Telemetry and self-collision/jerk "
+                "deltas directly instead of a flat Pareto verdict.",
+            )
+        elif missing_tracking:
+            gate_skip_reason = (
+                "tracking_metrics_unmeasured",
+                "One or more benchmark rows lack MPJPE/gMPJPE tracking targets; flat Pareto gate "
+                "verdict withheld.",
+            )
+        else:
+            gate = check_pareto_gate(
+                baseline_rows,
+                candidate_rows,
+                p95_rel_tols={"steady_fps": float(args.steady_fps_rel_tol)},
+                min_improvements=int(args.min_improvements),
+                allow_underground_baseline_datum=bool(args.allow_underground_baseline_datum),
+            )
     md = _format_markdown(
         args.baseline,
         baseline_rows,
@@ -925,7 +1093,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         gate=gate,
         git_info=git_info,
         resolved_configs=resolved_configs,
+        resolved_scene_configs=resolved_scene_configs if has_scene_runs else None,
         scene_telemetry=scene_telemetry,
+        r2r_calibrations=r2r_calibrations or None,
+        gate_skip_reason=gate_skip_reason,
     )
     print(md)
 
@@ -939,13 +1110,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             "baseline_label": args.baseline,
             "baseline": [r.to_dict() for r in baseline_rows],
         }
-        if any(scene_telemetry.values()):
+        if has_scene_runs:
+            payload["resolved_scene_configs"] = resolved_scene_configs
             payload["scene_telemetry"] = scene_telemetry
+        if r2r_calibrations:
+            payload["r2r_calibrations"] = dict(r2r_calibrations)
         if args.candidate:
             payload["candidate_label"] = args.candidate
             payload["candidate"] = [r.to_dict() for r in candidate_rows]
         if gate is not None:
             payload["pareto_gate"] = {
+                "status": "passed" if gate.passed else "failed",
                 "passed": gate.passed,
                 "hard_failures": list(gate.hard_failures),
                 "regressions": list(gate.regressions),
@@ -962,11 +1137,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if s.worst_clips
                 },
             }
+        elif gate_skip_reason is not None:
+            reason_code, detail = gate_skip_reason
+            payload["pareto_gate"] = {
+                "status": "skipped",
+                "passed": None,
+                "reason": reason_code,
+                "detail": detail,
+            }
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(
             json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
         )
-    if args.fail_on_gate and gate is not None and not gate.passed:
+    if args.fail_on_gate and candidate_rows and (gate is None or not gate.passed):
         return 1
     return 0
 

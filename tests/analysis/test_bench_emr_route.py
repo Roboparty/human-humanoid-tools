@@ -31,6 +31,7 @@ def test_parse_r2r_pairs() -> None:
 
 
 def test_preset_scene_config_and_convex_parts_override() -> None:
+    pytest.importorskip("frax")
     bench = _load_bench_module()
     cfg_leg = bench._preset_scene_config("legacy")
     assert cfg_leg.profile == "legacy"
@@ -56,6 +57,7 @@ def test_extract_scene_telemetry_and_markdown() -> None:
     assert bench._extract_scene_telemetry(flat_res, robot_name="rp1", clip_name="walk") is None
 
     scene_res = SimpleNamespace(
+        num_frames=120,
         meta={
             "scene_solver": "frax",
             "terrain_grounded": True,
@@ -67,30 +69,44 @@ def test_extract_scene_telemetry_and_markdown() -> None:
             "alignment_ankle_m": 0.034,
             "frax": {
                 "profile": "emr",
+                "solve_s": 0.12,
                 "qp_converged_ratio": 1.0,
                 "object_modes": ["convex_parts"],
                 "object_sdf_build_s": 0.42,
                 "smoother": {
                     "violated_frames_before": 5,
                     "violated_frames_after": 0,
-                    "windows_projected": 2,
+                    "projected_windows": 2,
                 },
             },
             "object_feedback": {
+                "changed": True,
+                "max_pos_delta_m": 0.012,
+                "max_rot_delta_rad": 0.02,
                 "refined_object_poses": {"positions": []},
-                "diagnostics": {"max_pos_correction_m": 0.012},
             },
-        }
+        },
     )
-    tel = bench._extract_scene_telemetry(scene_res, robot_name="rp1", clip_name="box")
+    tel = bench._extract_scene_telemetry(
+        scene_res,
+        robot_name="rp1",
+        clip_name="box",
+        role="candidate",
+        profile_label="emr",
+        qp_solve_s=0.12,
+        route_solve_s=0.24,
+    )
     assert tel is not None
     assert tel["terrain_min_gap_mm"] == pytest.approx(-0.5)
     assert tel["object_min_gap_mm"] == pytest.approx(-1.0)
     assert tel["object_modes"] == ["convex_parts"]
     assert tel["smoother_viol_before"] == 5
     assert tel["smoother_viol_after"] == 0
+    assert tel["smoother_windows"] == 2
     assert tel["object_feedback_active"] is True
     assert tel["object_feedback_max_pos_mm"] == pytest.approx(12.0)
+    assert tel["qp_fps"] == pytest.approx(1000.0)
+    assert tel["route_fps"] == pytest.approx(500.0)
 
     ev = EMREvalResult(
         clip_name="box",
@@ -98,9 +114,81 @@ def test_extract_scene_telemetry_and_markdown() -> None:
         num_frames=120,
         fps=30.0,
         contact_source="source_h2r",
-        raw_targets_provided=True,
+        raw_targets_provided=False,
     )
-    md = bench._format_markdown("emr", [ev], scene_telemetry={"emr": [tel]})
+    md = bench._format_markdown(
+        "emr",
+        [ev],
+        candidate_label="emr",
+        candidate=[ev],
+        gate=None,
+        resolved_configs={
+            "baseline": {"label": "emr", "robots": {"rp1": {"profile": "emr"}}},
+            "candidate": {"label": "emr", "robots": {"rp1": {"profile": "emr"}}},
+        },
+        resolved_scene_configs={
+            "baseline": {"label": "emr", "robots": {"rp1": {"object_convex_parts": False}}},
+            "candidate": {"label": "emr", "robots": {"rp1": {"object_convex_parts": True}}},
+        },
+        scene_telemetry={"baseline": [tel], "candidate": [tel]},
+        r2r_calibrations={"rp1->h2": "zero_pose_fallback"},
+        gate_skip_reason=("scene_tracking_and_terrain_datum_unmeasured", "unmeasured"),
+    )
     assert "## Scene / HOI Solver Telemetry" in md
     assert "convex_parts" in md
-    assert "5->0" in md
+    assert "5->0,2w" in md
+    assert "12.00" in md
+    assert "Resolved `candidate (emr)` scene config" in md
+    assert "zero_pose_fallback" in md
+    assert "## Pareto Gate: **SKIPPED**" in md
+
+
+def test_infer_calibration_reference_uses_shared_dataset_mapping() -> None:
+    bench = _load_bench_module()
+    empty_h = SimpleNamespace(bone_names=("pelvis", "left_ankle", "right_ankle"))
+    m_mx = SimpleNamespace(
+        source_format="motion_x/smplx_322",
+        meta={"dataset": "motion_x"},
+        hierarchy=empty_h,
+    )
+    assert bench._infer_calibration_reference(m_mx) == "smplx"
+
+    m_phuma = SimpleNamespace(
+        source_format="phuma/smpl",
+        meta={"dataset": "phuma"},
+        hierarchy=empty_h,
+    )
+    assert bench._infer_calibration_reference(m_phuma) == "smpl"
+
+    m_omomo = SimpleNamespace(
+        source_format="smplx",
+        meta={"dataset": "omomo"},
+        hierarchy=empty_h,
+    )
+    assert bench._infer_calibration_reference(m_omomo) == "smplx"
+
+
+def test_npy_loaders_reject_pickled_object_arrays(tmp_path: Path) -> None:
+    import numpy as np
+
+    from hhtools.io.datasets.motion_x import MotionXAdapter
+    from hhtools.io.datasets.phuma import PhumaAdapter
+    from hhtools.io.mimic_detect import sniff_npy_dataset
+
+    evil = tmp_path / "evil.npy"
+    np.save(evil, np.array([{"exploit": 1}], dtype=object), allow_pickle=True)
+
+    # Sniffer must not deserialize pickled payloads.
+    assert sniff_npy_dataset(evil) == "meshmimic_holosoma"
+    with pytest.raises(ValueError):
+        MotionXAdapter(root=tmp_path).load_motion("evil.npy")
+    with pytest.raises(ValueError):
+        PhumaAdapter(root=tmp_path).load_motion("evil.npy")
+
+
+def test_bench_main_rejects_non_positive_max_frames(tmp_path: Path) -> None:
+    bench = _load_bench_module()
+    clip = tmp_path / "dummy.csv"
+    clip.write_text("0\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        bench.main(["--r2r-pairs", "rp1:h2", "--clips", str(clip), "--max-frames", "-1"])

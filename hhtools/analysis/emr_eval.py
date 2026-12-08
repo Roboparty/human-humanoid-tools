@@ -1301,6 +1301,10 @@ def _resolve_contact_mask(
         return arr, "explicit"
 
     if source_motion is not None and source_motion.num_frames >= n_frames:
+        if getattr(source_motion, "up_axis", "Z") != "Z":
+            from hhtools.core.coord import to_up_axis
+
+            source_motion = to_up_axis(source_motion, "Z")
         names = [str(b) for b in source_motion.hierarchy.bone_names]
         low = [n.lower() for n in names]
 
