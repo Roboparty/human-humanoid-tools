@@ -138,6 +138,11 @@ def test_retarget_single_scene_forwards_frax_profile(monkeypatch, tmp_path: Path
         _FakeScenePipeline,
     )
     monkeypatch.setattr(
+        "hhtools.retarget.frax_backend.FraxScenePipeline",
+        _FakeScenePipeline,
+        raising=False,
+    )
+    monkeypatch.setattr(
         "hhtools.retarget.frax_backend.frax_config_for_preset",
         lambda preset, *, profile="legacy": SimpleNamespace(profile=profile),
     )
@@ -476,6 +481,11 @@ def test_r2r_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(
         "hhtools.retarget.frax_backend.scene_pipeline.FraxScenePipeline",
         _FakeScenePipeline,
+    )
+    monkeypatch.setattr(
+        "hhtools.retarget.frax_backend.FraxScenePipeline",
+        _FakeScenePipeline,
+        raising=False,
     )
     monkeypatch.setattr(
         "hhtools.retarget.frax_backend.frax_config_for_preset",
