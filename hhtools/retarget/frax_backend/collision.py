@@ -747,7 +747,11 @@ def _slot_segments(ik_map: dict[str, str], urdf_root: ET.Element) -> dict[str, s
     return out
 
 
-def auto_collision_spec(robot: URDFRobotModel) -> CollisionSpec:
+def auto_collision_spec(
+    robot: URDFRobotModel,
+    *,
+    exclude_links: frozenset[str] | set[str] | None = None,
+) -> CollisionSpec:
     """Spheres fitted to the robot's collision geometry, plus foot-sole spheres.
 
     Links without MuJoCo collision geometry fall back to the Newton backend's
@@ -762,7 +766,10 @@ def auto_collision_spec(robot: URDFRobotModel) -> CollisionSpec:
     mj_model = _mujoco_model_for(robot)
     urdf_root = ET.parse(urdf_path).getroot()
     ik_map = {str(k): str(v) for k, v in (preset.ik_map or {}).items()}
+    excluded = frozenset(exclude_links) if exclude_links else frozenset()
     segments = _slot_segments(ik_map, urdf_root)
+    if excluded:
+        segments = {slot: seg - excluded for slot, seg in segments.items()}
     body_links = set().union(*segments.values()) if segments else set()
     feet = _foot_links(preset)
     zero_pose = zero_pose_link_transforms(urdf_root)
@@ -830,9 +837,14 @@ def auto_collision_spec(robot: URDFRobotModel) -> CollisionSpec:
     )
 
 
-def collision_spec_for_robot(robot: URDFRobotModel) -> CollisionSpec:
+def collision_spec_for_robot(
+    robot: URDFRobotModel,
+    *,
+    exclude_links: frozenset[str] | set[str] | None = None,
+) -> CollisionSpec:
     """Collision model for ``robot``: override file, frax's G1 model, or automatic."""
     preset = robot.preset
+    excluded = frozenset(exclude_links) if exclude_links else frozenset()
     if preset.root_dir is not None:
         path = Path(preset.root_dir) / COLLISION_FILENAME
         if path.is_file():
@@ -841,12 +853,37 @@ def collision_spec_for_robot(robot: URDFRobotModel) -> CollisionSpec:
                 spec.sole_links = tuple(
                     link for link in _foot_links(preset) if link in spec.spheres
                 )
+            if excluded:
+                spec = CollisionSpec(
+                    spheres={k: v for k, v in spec.spheres.items() if k not in excluded},
+                    self_collision_pairs=[
+                        (a, b)
+                        for a, b in spec.self_collision_pairs
+                        if a not in excluded and b not in excluded
+                    ],
+                    source=spec.source,
+                    sole_links=tuple(k for k in spec.sole_links if k not in excluded),
+                    floor_points={k: v for k, v in spec.floor_points.items() if k not in excluded},
+                    capsules={k: v for k, v in spec.capsules.items() if k not in excluded},
+                    exclude_pairs=spec.exclude_pairs,
+                )
             return spec
     if preset.urdf_path is not None:
         spec = frax_g1_collision_spec(Path(preset.urdf_path), robot)
         if spec is not None:
+            if excluded:
+                spec = CollisionSpec(
+                    spheres={k: v for k, v in spec.spheres.items() if k not in excluded},
+                    self_collision_pairs=[
+                        (a, b)
+                        for a, b in spec.self_collision_pairs
+                        if a not in excluded and b not in excluded
+                    ],
+                    source=spec.source,
+                    sole_links=tuple(k for k in spec.sole_links if k not in excluded),
+                )
             return spec
-    return auto_collision_spec(robot)
+    return auto_collision_spec(robot, exclude_links=excluded)
 
 
 # ---------------------------------------------------------------------------

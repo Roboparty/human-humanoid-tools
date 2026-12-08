@@ -400,22 +400,45 @@ def _frax_model_for(robot: URDFRobotModel, config: FraxConfig) -> FraxRobotModel
     content-addressed EMR geometry proxies.
     """
     preset = robot.preset
-    spec = collision_spec_for_robot(robot) if (config.floor or config.self_collision) else None
+    excl_hand_links: frozenset[str] = frozenset()
+    hand_joint_names: frozenset[str] = frozenset()
+    if config.hand_retarget_mode != "off":
+        from hhtools.retarget.dexterous.model import discover_robot_hands, hand_descendant_links
+
+        hand_specs = discover_robot_hands(robot)
+        if hand_specs:
+            excl_hand_links = hand_descendant_links(robot)
+            hand_joint_names = frozenset(j for sp in hand_specs.values() for j in sp.moving_joints)
+
+    spec = (
+        collision_spec_for_robot(robot, exclude_links=excl_hand_links or None)
+        if (config.floor or config.self_collision)
+        else None
+    )
     proxies: RobotGeometryProxies | None = None
     if _needs_proxies(config):
-        proxies = _apply_yaml_proxy_overrides(build_robot_geometry_proxies(robot), spec)
-    key = (
+        proxies = _apply_yaml_proxy_overrides(
+            build_robot_geometry_proxies(robot, exclude_links=excl_hand_links or None), spec
+        )
+    key: tuple[Any, ...] = (
         _file_digest(preset.urdf_path),
         tuple(robot.dof_names()),
         None if spec is None else (spec.source, spec.signature()),
         None if proxies is None else proxies.signature(),
     )
+    if hand_joint_names:
+        key = (*key, tuple(sorted(hand_joint_names)))
     with _CACHE_LOCK:
         model = _MODEL_CACHE.get(key)
         if model is not None:
             _MODEL_CACHE.move_to_end(key)
             return model
-        model = build_frax_robot_model(robot, collision=spec, proxies=proxies)
+        model = build_frax_robot_model(
+            robot,
+            collision=spec,
+            proxies=proxies,
+            hand_joint_names=hand_joint_names or None,
+        )
         model.cache_key = key
         _MODEL_CACHE[key] = model
         while len(_MODEL_CACHE) > _MAX_CACHED_MODELS:
@@ -677,6 +700,12 @@ def _actuated_limits(model: FraxRobotModel, config: FraxConfig) -> tuple[NDArray
     frozen = list(model.frozen_joints)
     lower[frozen] = 0.0
     upper[frozen] = 0.0
+    # Dexterous finger joints stay neutral during Stage 2 body solve; Stage 3 fills them.
+    if model.hand_moving_joints:
+        hj = list(model.hand_moving_joints)
+        neutral = np.clip(0.0, lower[hj], upper[hj])
+        lower[hj] = neutral
+        upper[hj] = neutral
     return lower, upper
 
 
@@ -1753,6 +1782,7 @@ class FraxPipeline(IKPipelineBase):
             "accel_weight": cfg.accel_weight,
             "sca_decay": cfg.sca_decay,
             "scale_normalize_weights": cfg.scale_normalize_weights,
+            "hand_retarget_mode": cfg.hand_retarget_mode,
             "constraints": list(self._last_stats.get("constraints", ())),
             "collision_source": model.collision_source,
             "collision_spheres": model.num_collision_spheres,
@@ -2110,6 +2140,38 @@ class FraxPipeline(IKPipelineBase):
         self._last_stats = stats
         _notify(progress_callback, n, n)
         return self.frax_model.joint_q_from_frax_q(q)
+
+    def _finalize_solved_joint_q(
+        self,
+        joint_q_all: NDArray,
+        motion: Motion,
+        prepared: PreparedIKTargets,
+    ) -> RetargetedMotion:
+        result = super()._finalize_solved_joint_q(joint_q_all, motion, prepared)
+        if self.frax_config.hand_retarget_mode == "off" or result.joint_q.shape[0] == 0:
+            return result
+        from hhtools.retarget.frax_backend.hoi_two_stage import (
+            solve_and_merge_hands_for_body_motion,
+        )
+
+        merged_q, hand_diag = solve_and_merge_hands_for_body_motion(
+            self.robot,
+            self.frax_model,
+            motion,
+            result.joint_q,
+            mode=self.frax_config.hand_retarget_mode,
+        )
+        meta = dict(result.meta)
+        meta["hand_retarget"] = hand_diag
+        return RetargetedMotion(
+            name=result.name,
+            joint_q=merged_q,
+            sample_rate=result.sample_rate,
+            dof_names=result.dof_names,
+            root_coord_count=result.root_coord_count,
+            meta=meta,
+            ik_targets=result.ik_targets,
+        )
 
     def _run_with_active_ik_map(
         self,

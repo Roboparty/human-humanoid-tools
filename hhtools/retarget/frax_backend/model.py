@@ -62,6 +62,9 @@ class FraxRobotModel:
     #: frax actuated-joint indices left out of ``dof_order``.  They are not
     #: exported, so the solver holds them at 0, where playback FK puts them.
     frozen_joints: tuple[int, ...] = ()
+    #: Optional frax actuated-joint indices belonging to dexterous hand subtrees
+    #: (locked neutral during Stage 2 body solve when hand_retarget_mode != "off").
+    hand_moving_joints: tuple[int, ...] = ()
     #: Optional automatic (or YAML-overridden) EMR floor-point & capsule proxies.
     proxies: RobotGeometryProxies | None = None
 
@@ -239,6 +242,7 @@ def build_frax_robot_model(
     *,
     collision: Any = None,
     proxies: RobotGeometryProxies | None = None,
+    hand_joint_names: frozenset[str] | set[str] | None = None,
 ) -> FraxRobotModel:
     """Build the frax model for ``robot``.
 
@@ -305,6 +309,8 @@ def build_frax_robot_model(
     dof_to_frax = np.asarray([frax_actuated.index(name) for name in dof_names], dtype=np.int64)
     exported = set(int(i) for i in dof_to_frax)
     frozen = tuple(i for i in range(len(frax_actuated)) if i not in exported)
+    hand_jset = frozenset(hand_joint_names) if hand_joint_names else frozenset()
+    hand_moving = tuple(i for i, jname in enumerate(frax_actuated) if jname in hand_jset)
     if frozen:
         _log.info(
             "robot %r: holding joints outside dof_order at 0 in FRAX: %s",
@@ -321,6 +327,7 @@ def build_frax_robot_model(
         has_collision=bool(model.has_collision_data),
         has_self_collision=bool(model.has_collision_data and model.has_sc_data),
         frozen_joints=frozen,
+        hand_moving_joints=hand_moving,
         collision_source=collision.source if model is not kinematic else "none",
         floor_sphere_idxs=layout.floor_sphere_idxs if model is not kinematic else (),
         sole_sphere_idxs=layout.sole_sphere_idxs if model is not kinematic else (),

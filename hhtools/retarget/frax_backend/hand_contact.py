@@ -72,18 +72,28 @@ def farthest_point_sample(points: NDArray, count: int) -> NDArray[np.float64]:
     return pts[chosen]
 
 
-def hand_surface_points(mj_model, count: int = 24) -> list[RobotMpcPoint]:
+def hand_surface_points(
+    mj_model,
+    count: int = 24,
+    *,
+    exclude_bodies: frozenset[str] | set[str] | None = None,
+) -> list[RobotMpcPoint]:
     """Surface points of the collision geometry of every hand body of ``mj_model``.
 
     A body is a hand when its name contains one of :data:`HAND_TAGS`.  Per body, ``count``
     points are farthest-point sampled from the vertices of its mesh geoms and surface samples of
     its primitive geoms (the colliding ones, or all if none collides), in the body's frame.
+    Bodies in ``exclude_bodies`` (e.g., dexterous finger phalanx descendants during Stage 2
+    two-stage HOI body solving) are skipped.
     """
     import mujoco
 
+    excluded = exclude_bodies or frozenset()
     out: list[RobotMpcPoint] = []
     for bid in range(1, int(mj_model.nbody)):
         name = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, bid) or ""
+        if name in excluded:
+            continue
         if not any(tag in name.lower() for tag in HAND_TAGS):
             continue
         pts = _body_points(mj_model, name)

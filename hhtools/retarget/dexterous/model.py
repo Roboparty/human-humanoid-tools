@@ -841,33 +841,55 @@ def discover_robot_hands(
         return out
 
     # Case 2: Standalone single-hand URDF (root link forks directly into >=3 finger chains).
-    root_link = getattr(robot_model, "base_link", None) or links[0].name
-    palm = _find_palm_link(root_link, children_of)
-    branches = [
-        j
-        for j in children_of.get(palm, ())
-        if _subtree_has_moving_joint(j.child_link, children_of, j)
-    ]
-    if len(branches) >= _MIN_FINGER_BRANCHES:
-        blob = " ".join(lk.name for lk in links).lower()
-        side_guess: Side = (
-            "left" if ("left_" in blob or "lh_" in blob) and "right_" not in blob else "right"
-        )
-        try:
-            spec = _build_hand_spec_from_palm(
-                robot_model,
-                name=f"{preset.name}_{side_guess}",
-                side=side_guess,
-                palm_link=palm,
-                mount_parent_link=None,
-                children_of=children_of,
-                zero_tfs=zero_tfs,
+    # Never classify a full-body / humanoid / legged URDF as a standalone hand!
+    _body_tokens = (
+        "pelvis",
+        "torso",
+        "chest",
+        "waist",
+        "thigh",
+        "shin",
+        "calf",
+        "knee",
+        "ankle",
+        "foot",
+        "hip",
+        "shoulder",
+        "elbow",
+    )
+    is_whole_body = (
+        any(wrist_candidates.values())
+        or any(any(tok in str(k).lower() for tok in _body_tokens) for k in ik_map)
+        or any(any(tok in lk.name.lower() for tok in _body_tokens) for lk in links)
+    )
+    if not is_whole_body:
+        root_link = getattr(robot_model, "base_link", None) or links[0].name
+        palm = _find_palm_link(root_link, children_of)
+        branches = [
+            j
+            for j in children_of.get(palm, ())
+            if _subtree_has_moving_joint(j.child_link, children_of, j)
+        ]
+        if len(branches) >= _MIN_FINGER_BRANCHES:
+            blob = " ".join(lk.name for lk in links).lower()
+            side_guess: Side = (
+                "left" if ("left_" in blob or "lh_" in blob) and "right_" not in blob else "right"
             )
-        except Exception as exc:
-            _log.warning("robot %s standalone hand discovery failed: %s", preset.name, exc)
-            spec = None
-        if spec is not None:
-            out[side_guess] = spec
+            try:
+                spec = _build_hand_spec_from_palm(
+                    robot_model,
+                    name=f"{preset.name}_{side_guess}",
+                    side=side_guess,
+                    palm_link=palm,
+                    mount_parent_link=None,
+                    children_of=children_of,
+                    zero_tfs=zero_tfs,
+                )
+            except Exception as exc:
+                _log.warning("robot %s standalone hand discovery failed: %s", preset.name, exc)
+                spec = None
+            if spec is not None:
+                out[side_guess] = spec
     return out
 
 

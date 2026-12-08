@@ -15,7 +15,11 @@ from __future__ import annotations
 import importlib
 import importlib.util
 
-from hhtools.retarget.frax_backend.config import FraxConfig, frax_config_for_preset
+from hhtools.retarget.frax_backend.config import (
+    FraxConfig,
+    HandRetargetMode,
+    frax_config_for_preset,
+)
 
 __all__ = [
     "FRAX_DEPENDENCIES",
@@ -23,6 +27,7 @@ __all__ = [
     "FraxPipeline",
     "FraxSceneConfig",
     "FraxScenePipeline",
+    "HandRetargetMode",
     "default_backend_for_motion",
     "default_ik_backend",
     "default_scene_backend",
@@ -65,9 +70,7 @@ def default_scene_backend() -> str:
 
 def motion_has_scene(motion) -> bool:
     """True when ``motion`` carries terrain or interaction objects."""
-    return bool(
-        getattr(motion, "terrain", None) is not None or getattr(motion, "objects", None)
-    )
+    return bool(getattr(motion, "terrain", None) is not None or getattr(motion, "objects", None))
 
 
 def default_backend_for_motion(has_scene: bool) -> str:

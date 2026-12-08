@@ -18,14 +18,16 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-__all__ = ["FraxConfig", "frax_config_for_preset"]
+__all__ = ["FraxConfig", "HandRetargetMode", "frax_config_for_preset"]
 
 FloorMode = Literal["spheres", "points"]
 SelfCollisionMode = Literal["spheres", "links", "capsules"]
+HandRetargetMode = Literal["off", "auto", "kp", "hm", "two_stage"]
 
 _VALID_FLOOR_MODES: frozenset[str] = frozenset({"spheres", "points"})
 _VALID_SC_MODES: frozenset[str] = frozenset({"spheres", "links", "capsules"})
 _VALID_PROFILES: frozenset[str] = frozenset({"legacy", "emr"})
+_VALID_HAND_MODES: frozenset[str] = frozenset({"off", "auto", "kp", "hm", "two_stage"})
 
 
 @dataclass(frozen=True)
@@ -141,6 +143,7 @@ class FraxConfig:
     accel_weight: float = 0.0
     sca_decay: float = 0.85
     scale_normalize_weights: bool = False
+    hand_retarget_mode: HandRetargetMode = "off"
     _explicit_fields: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
 
     def __new__(cls, *args: Any, **kwargs: Any) -> FraxConfig:
@@ -175,6 +178,13 @@ class FraxConfig:
         ):
             raise ValueError(
                 f"retarget.frax.self_collision_mode must be one of {sorted(_VALID_SC_MODES)}"
+            )
+        if (
+            not isinstance(self.hand_retarget_mode, str)
+            or self.hand_retarget_mode not in _VALID_HAND_MODES
+        ):
+            raise ValueError(
+                f"retarget.frax.hand_retarget_mode must be one of {sorted(_VALID_HAND_MODES)}"
             )
         for bname in (
             "velocity_limits",
@@ -402,6 +412,14 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
                 f"got {block['self_collision_mode']!r}"
             )
         values["self_collision_mode"] = scm
+    if "hand_retarget_mode" in block:
+        hm = str(block["hand_retarget_mode"]).strip().lower()
+        if hm not in _VALID_HAND_MODES:
+            raise ValueError(
+                f"retarget.frax.hand_retarget_mode must be one of {sorted(_VALID_HAND_MODES)}, "
+                f"got {block['hand_retarget_mode']!r}"
+            )
+        values["hand_retarget_mode"] = hm
 
     if "joint_regularization" in block or "joint_damping" in block:
         joint_reg = block.get("joint_regularization") or block.get("joint_damping") or {}
@@ -459,6 +477,7 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "joint_damping",
         "joint_limit_overrides",
         "profile",
+        "hand_retarget_mode",
     }
     unknown = sorted(set(block) - known_yaml_keys)
     if unknown:
