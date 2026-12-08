@@ -199,26 +199,68 @@ class WebJobRuntime:
         backend = str(request.get("backend") or "newton").strip().lower()
         # A terrain / object clip on FRAX runs the FRAX scene solver, which the CLI
         # exposes as ``interaction-mesh run --solver frax``.
-        entry_scene_flags = (
-            [bool(e.get("has_scene")) for e in entries if isinstance(e, dict)]
-            if kind == "batch" and isinstance(entries, list)
-            else []
-        )
-        if (
-            backend == "frax"
-            and entry_scene_flags
-            and any(entry_scene_flags)
-            and not all(entry_scene_flags)
-        ):
-            return {
-                "available": False,
-                "command": None,
-                "reason": (
-                    "该 FRAX 批次同时包含平地与场景动作，单条 CLI 命令无法区分求解路径，"
-                    "请分别运行。"
-                ),
-            }
-        has_scene = bool(request.get("has_scene")) or any(entry_scene_flags)
+        has_scene = bool(request.get("has_scene"))
+        if backend == "frax" and kind == "batch":
+            recorded_routes = request.get("frax_routes")
+            norm_routes = (
+                [r for r in recorded_routes if r in ("flat", "scene")]
+                if isinstance(recorded_routes, list)
+                else []
+            )
+            if norm_routes:
+                unique_routes = set(norm_routes)
+                if len(unique_routes) > 1:
+                    return {
+                        "available": False,
+                        "command": None,
+                        "reason": (
+                            "该 FRAX 批次同时包含平地与场景动作，单条 CLI 命令无法区分求解路径，"
+                            "请分别运行。"
+                        ),
+                    }
+                has_scene = unique_routes == {"scene"}
+            elif isinstance(entries, list) and entries:
+                entry_routes: list[bool | None] = []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    if isinstance(entry.get("has_scene"), bool):
+                        entry_routes.append(entry["has_scene"])
+                        continue
+                    cat = str(entry.get("motion_category") or "").strip().lower()
+                    if cat in ("object", "terrain"):
+                        entry_routes.append(True)
+                    elif cat == "motion":
+                        entry_routes.append(False)
+                    else:
+                        entry_routes.append(None)
+                if any(r is True for r in entry_routes) and any(r is False for r in entry_routes):
+                    return {
+                        "available": False,
+                        "command": None,
+                        "reason": (
+                            "该 FRAX 批次同时包含平地与场景动作，单条 CLI 命令无法区分求解路径，"
+                            "请分别运行。"
+                        ),
+                    }
+                if any(r is None for r in entry_routes):
+                    if not isinstance(request.get("has_scene"), bool):
+                        return {
+                            "available": False,
+                            "command": None,
+                            "reason": (
+                                "无法确认该 FRAX 批次各条目的平地/场景求解路径，请分别运行。"
+                            ),
+                        }
+                    has_scene = bool(request["has_scene"])
+                else:
+                    has_scene = bool(entry_routes) and all(r is True for r in entry_routes)
+            elif not isinstance(request.get("has_scene"), bool):
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": "无法确认该 FRAX 批次各条目的平地/场景求解路径，请分别运行。",
+                }
         frax_scene = backend == "frax" and has_scene
         if (
             backend in ("newton", "frax")

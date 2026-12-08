@@ -320,12 +320,47 @@ def _resolve_robot_preset(robot_name: str, extra_robot_dirs: Sequence[Path] = ()
     raise KeyError(f"unknown robot preset {robot_name!r}")
 
 
+def _unique_clip_labels(clips: Sequence[Path]) -> list[str]:
+    """Assign a unique benchmark clip label per input path without stem collisions."""
+    stems = [p.stem for p in clips]
+    counts: dict[str, int] = {}
+    for s in stems:
+        counts[s] = counts.get(s, 0) + 1
+    labels: list[str] = []
+    seen: set[str] = set()
+    for idx, path in enumerate(clips):
+        if counts[path.stem] == 1:
+            label = path.stem
+        else:
+            parts = [part for part in path.with_suffix("").parts if part not in ("", "/")]
+            label = path.stem
+            for depth in range(2, len(parts) + 1):
+                cand = "/".join(parts[-depth:])
+                # Check if this suffix is unique among colliding paths
+                others = {
+                    "/".join([pt for pt in o.with_suffix("").parts if pt not in ("", "/")][-depth:])
+                    for j, o in enumerate(clips)
+                    if j != idx and o.stem == path.stem
+                }
+                if cand not in others:
+                    label = cand
+                    break
+            else:
+                label = str(path)
+        if label in seen:
+            label = f"{label}#{idx}"
+        seen.add(label)
+        labels.append(label)
+    return labels
+
+
 def _run_one(
     robot_name: str,
     clip_path: Path,
     profile_label: str,
     *,
     role: str = "baseline",
+    clip_label: str | None = None,
     max_frames: int | None,
     self_collision_stride: int,
     reference: str = "auto",
@@ -453,6 +488,8 @@ def _run_one(
         solve_s=steady_s,
         self_collision_stride=self_collision_stride,
     )
+    if clip_label:
+        ev = dataclasses.replace(ev, clip_name=clip_label)
     cfg_dict = {
         f.name: getattr(frax_cfg, f.name)
         for f in dataclasses.fields(frax_cfg)
@@ -474,11 +511,13 @@ def _build_r2r_source_motion(
     src_robot_name: str,
     clip_path: Path,
     *,
+    clip_label: str | None = None,
     max_frames: int | None,
     reference: str,
     extra_robot_dirs: Sequence[Path],
 ):
     """Build a canonical source-robot Motion from a CSV trajectory or human clip."""
+    from hhtools.io.r2r_export_bundle import clip_has_export_scene
     from hhtools.retarget import robot_to_robot as r2r
     from hhtools.retarget.calibration import (
         RobotRetargetCalibration,
@@ -499,6 +538,11 @@ def _build_r2r_source_motion(
     src_preset = _resolve_robot_preset(src_robot_name, extra_robot_dirs)
     src_robot = load_robot(src_preset)
     if clip_path.suffix.lower() == ".csv":
+        if clip_has_export_scene(clip_path.parent, stem=clip_path.stem):
+            raise ValueError(
+                f"R2R benchmark does not support scene-bearing source CSV {clip_path} "
+                "(terrain/object sidecars detected alongside CSV); use scene-free R2R clips"
+            )
         traj = r2r.load_source_trajectory(clip_path, source_model=src_robot)
         if max_frames is not None and traj.joint_q.shape[0] > max_frames:
             traj = dataclasses.replace(traj, joint_q=traj.joint_q[:max_frames].copy())
@@ -507,7 +551,7 @@ def _build_r2r_source_motion(
             traj.joint_q,
             traj.dof_names,
             framerate=traj.framerate,
-            name=clip_path.stem,
+            name=clip_label or clip_path.stem,
         )
         return src_robot, src_motion
 
@@ -549,7 +593,7 @@ def _build_r2r_source_motion(
         src_ret.joint_q,
         src_ret.dof_names,
         framerate=float(src_ret.sample_rate),
-        name=motion.name or clip_path.stem,
+        name=clip_label or motion.name or clip_path.stem,
     )
     return src_robot, src_motion
 
@@ -952,12 +996,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.max_frames is not None and int(args.max_frames) <= 0:
         parser.error(f"--max-frames must be a positive integer, got {args.max_frames!r}")
+    if args.fail_on_gate and not args.candidate:
+        parser.error("--fail-on-gate requires --candidate")
 
     robots = [r.strip() for r in args.robots.split(",") if r.strip()]
     r2r_pairs = _parse_r2r_pairs(args.r2r_pairs)
     if not robots and not r2r_pairs:
         parser.error("provide at least one of --robots or --r2r-pairs")
     clips = [Path(c).expanduser().resolve() for c in args.clips]
+    clip_labels = _unique_clip_labels(clips)
     extra_dirs = [p.expanduser().resolve() for p in args.extra_robots_dir]
     cand_scene_overrides: dict[str, Any] | None = None
     if args.scene_config_json:
@@ -983,12 +1030,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         scene_telemetry["candidate"] = []
 
     for rname in robots:
-        for clip in clips:
+        for clip, clip_label in zip(clips, clip_labels, strict=True):
             base_ev, base_raw_targets, base_cfg, base_sc_cfg, base_tel = _run_one(
                 rname,
                 clip,
                 args.baseline,
                 role="baseline",
+                clip_label=clip_label,
                 max_frames=args.max_frames,
                 self_collision_stride=args.sc_stride,
                 reference=args.reference,
@@ -1007,6 +1055,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     clip,
                     args.candidate,
                     role="candidate",
+                    clip_label=clip_label,
                     max_frames=args.max_frames,
                     self_collision_stride=args.sc_stride,
                     reference=args.reference,
@@ -1024,10 +1073,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     for src_name, tgt_name in r2r_pairs:
         pair_key = f"{src_name}->{tgt_name}"
-        for clip in clips:
+        for clip, clip_label in zip(clips, clip_labels, strict=True):
             src_robot, src_motion = _build_r2r_source_motion(
                 src_name,
                 clip,
+                clip_label=clip_label,
                 max_frames=args.max_frames,
                 reference=args.reference,
                 extra_robot_dirs=extra_dirs,

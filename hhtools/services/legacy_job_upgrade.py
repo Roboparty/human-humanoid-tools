@@ -45,7 +45,7 @@ from hhtools.contracts import (
     PreflightStatus,
     RetargetPreflightRequest,
 )
-from hhtools.contracts.legacy_jobs import JobSpecError, build_job_spec, normalize_job_spec
+from hhtools.contracts.legacy_jobs import JobSpecError, normalize_job_spec
 from hhtools.retarget.calibration.calibration import normalize_calibration_reference
 
 from .assets import AssetServiceError
@@ -622,7 +622,17 @@ def _strict_canonical_v1(payload: Any) -> tuple[dict[str, Any], bytes]:
                     "The downloaded envelope kind and request are invalid.",
                     field="request",
                 )
-            if build_job_spec(outer_kind, outer_request) != normalized:
+            try:
+                outer_normalized = normalize_job_spec(
+                    {
+                        "schema_version": 1,
+                        "kind": outer_kind,
+                        "request": outer_request,
+                    }
+                )
+            except JobSpecError as exc:
+                raise _invalid(str(exc), field="request") from exc
+            if outer_normalized != normalized:
                 raise _invalid(
                     "The downloaded envelope conflicts with its nested JobSpec.",
                     field="spec",

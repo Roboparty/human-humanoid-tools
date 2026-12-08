@@ -113,6 +113,7 @@ def test_retarget_single_rejects_frax_profile_on_non_frax() -> None:
 
 
 def test_retarget_single_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
+    pytest.importorskip("frax")
     captured: dict[str, object] = {}
 
     class _FakeScenePipeline:
@@ -397,6 +398,12 @@ def test_batch_and_export_routes_handle_emr_options(tmp_path: Path, monkeypatch)
         r_bad = client.get("/api/export/newton_tok?use_refined_object_poses=true")
         assert r_bad.status_code == 422
 
+        # Unsatisfiable Range header (416 early return in Starlette FileResponse) must still
+        # clean up its temporary staging directory.
+        r_range = client.get("/api/export/frax_tok", headers={"Range": "bytes=999999-"})
+        assert r_range.status_code == 416
+        assert not any(tmp_path.glob("dl-*"))
+
 
 def test_compute_scaled_scene_applies_refined_poses_with_limit_frames(monkeypatch) -> None:
     from hhtools.retarget.newton_basic.config import ScalerConfig
@@ -505,8 +512,57 @@ def test_cli_reproduction_includes_emr_flags(tmp_path: Path) -> None:
     )
     assert mixed_batch["available"] is False
 
+    # Enriched entries carrying motion_category (without has_scene) must also block mixed routes.
+    mixed_cat = runtime.cli_reproduction(
+        "batch",
+        {
+            "robot": "rp1",
+            "backend": "frax",
+            "entries": [
+                {"source_path": str(clip), "motion_category": "motion"},
+                {"source_path": str(clip), "motion_category": "terrain"},
+            ],
+        },
+    )
+    assert mixed_cat["available"] is False
+
+    # Persisted frax_routes from batch execution governs CLI reproduction.
+    mixed_routes = runtime.cli_reproduction(
+        "batch",
+        {
+            "robot": "rp1",
+            "backend": "frax",
+            "frax_routes": ["flat", "scene"],
+            "entries": [{"source_path": str(clip)}],
+        },
+    )
+    assert mixed_routes["available"] is False
+
+    unknown_routes = runtime.cli_reproduction(
+        "batch",
+        {
+            "robot": "rp1",
+            "backend": "frax",
+            "entries": [{"source_path": str(clip)}],
+        },
+    )
+    assert unknown_routes["available"] is False
+
+    all_flat = runtime.cli_reproduction(
+        "batch",
+        {
+            "robot": "rp1",
+            "backend": "frax",
+            "frax_routes": ["flat"],
+            "entries": [{"source_path": str(clip)}],
+        },
+    )
+    assert all_flat["available"] is True
+    assert "hhtools retarget run" in str(all_flat["command"])
+
 
 def test_r2r_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
+    pytest.importorskip("frax")
     from hhtools.retarget import robot_to_robot as r2r
 
     captured: dict[str, object] = {}
@@ -545,7 +601,13 @@ def test_r2r_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
     motion = _scene_motion_with_object(4)
     src_model = SimpleNamespace(preset=SimpleNamespace(name="src"))
     tgt_model = SimpleNamespace(
-        preset=SimpleNamespace(name="tgt", urdf_path=tmp_path / "tgt.urdf", ik_map={})
+        preset=SimpleNamespace(
+            name="tgt",
+            urdf_path=tmp_path / "tgt.urdf",
+            ik_map={},
+            feet={},
+            meta={},
+        )
     )
     r2r.retarget_robot_to_robot(
         src_model,
@@ -671,7 +733,13 @@ def test_r2r_public_api_rejects_frax_profile_on_non_frax(tmp_path: Path) -> None
     motion = _scene_motion_with_object(4)
     src_model = SimpleNamespace(preset=SimpleNamespace(name="src"))
     tgt_model = SimpleNamespace(
-        preset=SimpleNamespace(name="tgt", urdf_path=tmp_path / "tgt.urdf", ik_map={})
+        preset=SimpleNamespace(
+            name="tgt",
+            urdf_path=tmp_path / "tgt.urdf",
+            ik_map={},
+            feet={},
+            meta={},
+        )
     )
     with pytest.raises(ValueError, match="frax_profile"):
         r2r.retarget_robot_to_robot(
@@ -725,3 +793,137 @@ def test_legacy_job_spec_validation_rejects_string_bool_and_r2r_refined() -> Non
                 },
             }
         )
+
+    with pytest.raises(JobSpecError, match="use_refined_object_poses"):
+        normalize_job_spec(
+            {
+                "schema_version": 1,
+                "kind": "r2r_retarget",
+                "request": {
+                    "backend": "frax",
+                    "use_refined_object_poses": True,
+                },
+            }
+        )
+
+
+def test_serialize_motion_handles_single_pose_prop() -> None:
+    from hhtools.io.scene_serialize import serialize_motion
+
+    motion = _scene_motion_with_object(num_frames=6)
+    motion.objects[0].positions = motion.objects[0].positions[:1].copy()
+    motion.objects[0].quaternions = motion.objects[0].quaternions[:1].copy()
+
+    payload = serialize_motion(motion)
+    objs = payload["objects"]
+    assert len(objs) == 1
+    assert len(objs[0]["positions"]) == 6
+    np.testing.assert_allclose(objs[0]["positions"][-1], objs[0]["positions"][0], atol=1e-4)
+
+
+def test_mesh_playback_z_lift_serializes_concurrent_model_mutations(monkeypatch) -> None:
+    import threading
+    import time
+
+    from hhtools.io import scene_serialize
+
+    class _SharedModel:
+        def __init__(self) -> None:
+            self.active_dof = 0.0
+
+        def trimesh_scene(self):
+            val = self.active_dof
+            time.sleep(0.02)
+            # Without per-model locking, another thread would overwrite active_dof here.
+            return SimpleNamespace(bounds=np.array([[0.0, 0.0, val], [0.0, 0.0, val + 1.0]]))
+
+    model = _SharedModel()
+    monkeypatch.setattr(
+        scene_serialize,
+        "apply_retarget_dof",
+        lambda m, names, vals: setattr(m, "active_dof", float(vals[0])),
+    )
+    monkeypatch.setattr(
+        scene_serialize,
+        "scene_min_mesh_z",
+        lambda scene, rot=None: float(scene.bounds[0, 2]),
+    )
+
+    results: dict[int, float] = {}
+
+    def _worker(idx: int, z_val: float) -> None:
+        results[idx] = scene_serialize._mesh_playback_z_lift(
+            model,
+            ["j0"],
+            np.array([z_val], dtype=np.float32),
+            np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+            sole_depth_ref=None,
+            ik_map={},
+        )
+
+    t1 = threading.Thread(target=_worker, args=(1, -0.25))
+    t2 = threading.Thread(target=_worker, args=(2, -0.75))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert results[1] == pytest.approx(0.25)
+    assert results[2] == pytest.approx(0.75)
+
+
+def test_r2r_flat_whitespace_frax_profile_normalizes_to_none(monkeypatch, tmp_path: Path) -> None:
+    from hhtools.retarget import frax_backend
+    from hhtools.retarget import robot_to_robot as r2r
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+
+    captured: dict[str, object] = {}
+
+    class _FakeFlatPipeline:
+        def __init__(self, *args, **kwargs) -> None:
+            captured["frax_config"] = kwargs.get("frax_config")
+
+        def run(self, motion, *, progress_callback=None):
+            return SimpleNamespace(name=motion.name, num_frames=motion.num_frames, meta={})
+
+    monkeypatch.setitem(vars(frax_backend), "FraxPipeline", _FakeFlatPipeline)
+    monkeypatch.setitem(
+        vars(frax_backend),
+        "frax_config_for_preset",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not call with blank")),
+    )
+    monkeypatch.setattr(
+        r2r,
+        "_build_scaler_config",
+        lambda *args, **kwargs: (
+            ScalerConfig(
+                model_height=1.7,
+                human_height_assumption=1.7,
+                root_joint="pelvis",
+                joint_scales={"pelvis": 1.0},
+            ),
+            SimpleNamespace(height_m=1.7, joint_names=("pelvis",)),
+        ),
+    )
+
+    motion = _scene_motion_with_object(4)
+    motion.terrain = None
+    motion.objects = []
+    src_model = SimpleNamespace(preset=SimpleNamespace(name="src"))
+    tgt_model = SimpleNamespace(
+        preset=SimpleNamespace(
+            name="tgt",
+            urdf_path=tmp_path / "tgt.urdf",
+            ik_map={},
+            feet={},
+            meta={},
+        )
+    )
+    r2r.retarget_robot_to_robot(
+        src_model,
+        tgt_model,
+        source_motion=motion,
+        calibrated_joint_q={"hip": 0.0},
+        backend="frax",
+        frax_profile="   ",
+    )
+    assert captured["frax_config"] is None

@@ -1539,7 +1539,17 @@ class FraxScenePipeline:
         self.frax_config = (
             frax_config if frax_config is not None else frax_config_for_preset(robot.preset)
         )
-        self.scene_config = scene_config or FraxSceneConfig()
+        if scene_config is not None:
+            self.scene_config = scene_config
+        else:
+            resolved_prof = (
+                str(getattr(self.frax_config, "profile", "legacy") or "legacy").strip().lower()
+            )
+            self.scene_config = (
+                FraxSceneConfig.from_profile("emr")
+                if resolved_prof == "emr"
+                else FraxSceneConfig()
+            )
         # Collision spheres are needed for the terrain barrier even with the flat floor off.
         self.frax_model = _frax_model_for(robot, self.frax_config.with_overrides(floor=True))
         self._scene: MujocoScene | None = None

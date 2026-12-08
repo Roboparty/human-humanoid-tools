@@ -564,6 +564,23 @@ def test_collision_spec_and_scene_pipeline_compile_deferred_mujoco_model(tmp_pat
     pipe = FraxScenePipeline(deferred2, SimpleNamespace())
     assert deferred2.mujoco_model is not None
     assert len(pipe.frax_model.sole_sphere_idxs) == 8
+    assert pipe.scene_config.profile == "legacy"
+
+    # A robot preset configured with ``retarget.frax.profile: emr`` must also
+    # default ``FraxScenePipeline.scene_config`` to the EMR scene profile when
+    # ``scene_config`` is omitted (e.g. UI "Auto (robot preset)").
+    from dataclasses import replace
+
+    emr_preset = replace(
+        compiled_ref.preset,
+        meta={**compiled_ref.preset.meta, "retarget": {"frax": {"profile": "emr"}}},
+    )
+    emr_robot = load_robot(emr_preset, compile_mjcf=False)
+    emr_pipe = FraxScenePipeline(emr_robot, SimpleNamespace())
+    assert emr_pipe.frax_config.profile == "emr"
+    assert emr_pipe.scene_config.profile == "emr"
+    assert emr_pipe.scene_config.object_feedback is True
+    assert emr_pipe.scene_config.sole_edge_points is True
 
 
 def test_solver_run_offline_serializes_concurrent_calls_and_bounds_cache(monkeypatch) -> None:

@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import base64
 import gzip
+import threading
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +33,28 @@ from hhtools.robot.foot_geometry import (
     quat_xyzw_to_rotmat,
     scene_min_mesh_z,
 )
+
+_MODEL_LOCKS_GUARD = threading.Lock()
+_MODEL_LOCKS: weakref.WeakKeyDictionary[object, threading.RLock] = weakref.WeakKeyDictionary()
+_MODEL_FALLBACK_LOCKS: dict[int, threading.RLock] = {}
+
+
+def _model_pose_lock(model: object) -> threading.RLock:
+    """Return a re-entrant lock protecting mutable URDF pose/mesh state on ``model``."""
+    with _MODEL_LOCKS_GUARD:
+        try:
+            lock = _MODEL_LOCKS.get(model)
+            if lock is None:
+                lock = threading.RLock()
+                _MODEL_LOCKS[model] = lock
+            return lock
+        except TypeError:
+            key = id(model)
+            lock = _MODEL_FALLBACK_LOCKS.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                _MODEL_FALLBACK_LOCKS[key] = lock
+            return lock
 
 # Playback frame cap for browser payloads.  ``0`` = send every source frame
 # (no downsampling).  Set to e.g. 600 to bound JSON size on slow links.
@@ -268,8 +292,17 @@ def _safe_meta(meta: dict) -> dict[str, Any]:
 
 
 def _serialize_object_meta(obj, idx: np.ndarray) -> dict[str, Any]:
-    pos = np.asarray(obj.positions, dtype=np.float32)[idx]
-    quat = np.asarray(obj.quaternions, dtype=np.float32)[idx]
+    pos_all = np.asarray(obj.positions, dtype=np.float32)
+    quat_all = np.asarray(obj.quaternions, dtype=np.float32)
+    idx_arr = np.asarray(idx, dtype=np.int64)
+    if pos_all.shape[0] > 0:
+        pos = pos_all[np.clip(idx_arr, 0, pos_all.shape[0] - 1)]
+    else:
+        pos = pos_all
+    if quat_all.shape[0] > 0:
+        quat = quat_all[np.clip(idx_arr, 0, quat_all.shape[0] - 1)]
+    else:
+        quat = quat_all
     return {
         "name": obj.name,
         "extents": np.asarray(obj.extents, dtype=np.float32).tolist(),
@@ -539,24 +572,25 @@ def serialize_robot(model, *, name: str) -> dict[str, Any]:
     links = [link.name for link in model.links]
 
     # Per-link world transforms at zero configuration (Z-up, metres).
-    model.apply_configuration(model.zero_configuration())
-    link_transforms: dict[str, list[float]] = {}
-    for link in links:
-        try:
-            T = model.urdf.get_transform(link)
-            link_transforms[link] = np.asarray(T, dtype=np.float32).flatten().tolist()
-        except Exception:
-            link_transforms[link] = np.eye(4, dtype=np.float32).flatten().tolist()
+    with _model_pose_lock(model):
+        model.apply_configuration(model.zero_configuration())
+        link_transforms: dict[str, list[float]] = {}
+        for link in links:
+            try:
+                T = model.urdf.get_transform(link)
+                link_transforms[link] = np.asarray(T, dtype=np.float32).flatten().tolist()
+            except Exception:
+                link_transforms[link] = np.eye(4, dtype=np.float32).flatten().tolist()
 
-    glb_b64: str | None = None
-    ground_offset_z = 0.0
-    try:
-        scene = model.trimesh_scene()
-        glb_bytes = scene.export(file_type="glb")
-        glb_b64 = base64.b64encode(glb_bytes).decode("ascii")
-        ground_offset_z = _ground_offset_z(scene)
-    except Exception:
-        glb_b64 = None
+        glb_b64: str | None = None
+        ground_offset_z = 0.0
+        try:
+            scene = model.trimesh_scene()
+            glb_bytes = scene.export(file_type="glb")
+            glb_b64 = base64.b64encode(glb_bytes).decode("ascii")
+            ground_offset_z = _ground_offset_z(scene)
+        except Exception:
+            glb_b64 = None
 
     ik_map = dict(model.preset.ik_map) if model.preset.ik_map else {}
     return {
@@ -585,13 +619,14 @@ def _ground_offset_z(scene) -> float:
 
 def _sole_depth_reference(model, ik_map: dict[str, Any]) -> float | None:
     """Ankle→sole distance at the zero pose (metres, positive when sole is below ankle)."""
-    model.apply_configuration(model.zero_configuration())
-    scene = model.trimesh_scene()
-    ankle_z = lowest_ankle_z(model, ik_map, np.eye(3, dtype=np.float64))
-    min_mesh_z = scene_min_mesh_z(scene)
-    if ankle_z is None or min_mesh_z is None:
-        return None
-    return float(ankle_z - min_mesh_z)
+    with _model_pose_lock(model):
+        model.apply_configuration(model.zero_configuration())
+        scene = model.trimesh_scene()
+        ankle_z = lowest_ankle_z(model, ik_map, np.eye(3, dtype=np.float64))
+        min_mesh_z = scene_min_mesh_z(scene)
+        if ankle_z is None or min_mesh_z is None:
+            return None
+        return float(ankle_z - min_mesh_z)
 
 
 def _mesh_playback_z_lift(
@@ -622,27 +657,28 @@ def _mesh_playback_z_lift(
 
     Without overlay data, fall back to scheme A (ankle→sole at ``cfg`` only).
     """
-    apply_retarget_dof(model, dof_names, dof_values)
-    root_rot = quat_xyzw_to_rotmat(root_xyzw[3:7])
-    align = str(yellow_align or "sole").strip().lower()
-    if yellow_foot_z is not None and align == "ankle":
+    with _model_pose_lock(model):
+        apply_retarget_dof(model, dof_names, dof_values)
+        root_rot = quat_xyzw_to_rotmat(root_xyzw[3:7])
+        align = str(yellow_align or "sole").strip().lower()
+        if yellow_foot_z is not None and align == "ankle":
+            ankle_z = lowest_ankle_z(model, ik_map, root_rot)
+            if ankle_z is not None:
+                return float(yellow_foot_z - float(root_xyzw[2]) - ankle_z)
+        scene = model.trimesh_scene()
+        min_mesh_z = scene_min_mesh_z(scene, root_rot)
+        if min_mesh_z is None:
+            return 0.0
+        if yellow_foot_z is not None:
+            return float(yellow_foot_z - float(root_xyzw[2]) - min_mesh_z)
+        if sole_depth_ref is None:
+            # Robots without ankle links in ik_map: rest the lowest mesh vertex on z=0.
+            return float(-float(root_xyzw[2]) - min_mesh_z)
         ankle_z = lowest_ankle_z(model, ik_map, root_rot)
-        if ankle_z is not None:
-            return float(yellow_foot_z - float(root_xyzw[2]) - ankle_z)
-    scene = model.trimesh_scene()
-    min_mesh_z = scene_min_mesh_z(scene, root_rot)
-    if min_mesh_z is None:
-        return 0.0
-    if yellow_foot_z is not None:
-        return float(yellow_foot_z - float(root_xyzw[2]) - min_mesh_z)
-    if sole_depth_ref is None:
-        # Robots without ankle links in ik_map: rest the lowest mesh vertex on z=0.
-        return float(-float(root_xyzw[2]) - min_mesh_z)
-    ankle_z = lowest_ankle_z(model, ik_map, root_rot)
-    if ankle_z is None:
-        return 0.0
-    expected_min_mesh = float(ankle_z - sole_depth_ref)
-    return float(expected_min_mesh - min_mesh_z)
+        if ankle_z is None:
+            return 0.0
+        expected_min_mesh = float(ankle_z - sole_depth_ref)
+        return float(expected_min_mesh - min_mesh_z)
 
 
 def _scaled_overlay_foot_z(scaled_preview: dict[str, Any], playback_i: int) -> float | None:
@@ -721,13 +757,14 @@ def constant_playback_mesh_z_lift(
     if preserve_absolute_z:
         return float(lift0) if sole_depth_ref is not None else 0.0
 
-    apply_retarget_dof(model, ret_dof_names, dof[f0])
-    root_rot0 = quat_xyzw_to_rotmat(root0[3:7])
-    min_mesh_z0 = scene_min_mesh_z(model.trimesh_scene(), root_rot0)
-    if min_mesh_z0 is not None:
-        world_min = float(root0[2]) + lift0 + min_mesh_z0
-        return float(lift0 - world_min)
-    return float(lift0)
+    with _model_pose_lock(model):
+        apply_retarget_dof(model, ret_dof_names, dof[f0])
+        root_rot0 = quat_xyzw_to_rotmat(root0[3:7])
+        min_mesh_z0 = scene_min_mesh_z(model.trimesh_scene(), root_rot0)
+        if min_mesh_z0 is not None:
+            world_min = float(root0[2]) + lift0 + min_mesh_z0
+            return float(lift0 - world_min)
+        return float(lift0)
 
 
 def bake_playback_mesh_z_lift_into_joint_q(
@@ -851,40 +888,41 @@ def serialize_robot_trajectory(
         )
 
     frames: list[dict[str, Any]] = []
-    for pi, f in enumerate(idx):
-        apply_retarget_dof(model, ret_dof_names, dof[f])
-        link_T: dict[str, list[float]] = {}
-        for link in links:
-            try:
-                T = np.asarray(model.urdf.get_transform(link), dtype=np.float32)
-            except Exception:
-                T = np.eye(4, dtype=np.float32)
-            link_T[link] = T.flatten().tolist()
-        if ground_follow:
-            yellow_foot = (
-                _scaled_overlay_foot_z(scaled_preview, pi)
-                if scaled_preview is not None
-                else None
+    with _model_pose_lock(model):
+        for pi, f in enumerate(idx):
+            apply_retarget_dof(model, ret_dof_names, dof[f])
+            link_T: dict[str, list[float]] = {}
+            for link in links:
+                try:
+                    T = np.asarray(model.urdf.get_transform(link), dtype=np.float32)
+                except Exception:
+                    T = np.eye(4, dtype=np.float32)
+                link_T[link] = T.flatten().tolist()
+            if ground_follow:
+                yellow_foot = (
+                    _scaled_overlay_foot_z(scaled_preview, pi)
+                    if scaled_preview is not None
+                    else None
+                )
+                mesh_z_lift = _mesh_playback_z_lift(
+                    model,
+                    ret_dof_names,
+                    dof[f],
+                    root[f],
+                    sole_depth_ref=sole_depth_ref,
+                    ik_map=ik_map,
+                    yellow_foot_z=yellow_foot,
+                    yellow_align=yellow_align,
+                )
+            else:
+                mesh_z_lift = const_lift
+            frames.append(
+                {
+                    "root": np.round(root[f], 5).tolist(),
+                    "links": link_T,
+                    "mesh_z_lift": round(mesh_z_lift, 5),
+                }
             )
-            mesh_z_lift = _mesh_playback_z_lift(
-                model,
-                ret_dof_names,
-                dof[f],
-                root[f],
-                sole_depth_ref=sole_depth_ref,
-                ik_map=ik_map,
-                yellow_foot_z=yellow_foot,
-                yellow_align=yellow_align,
-            )
-        else:
-            mesh_z_lift = const_lift
-        frames.append(
-            {
-                "root": np.round(root[f], 5).tolist(),
-                "links": link_T,
-                "mesh_z_lift": round(mesh_z_lift, 5),
-            }
-        )
 
     # Do **not** post-shift root z here.  Playback adds per-frame ``mesh_z_lift``
     # on the browser ``group`` (mesh sole ↔ yellow overlay foot, or scheme A).

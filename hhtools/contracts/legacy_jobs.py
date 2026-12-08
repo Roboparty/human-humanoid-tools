@@ -91,7 +91,7 @@ def normalize_job_spec(payload: Any) -> dict[str, Any]:
         else:
             norm_request.pop("frax_profile", None)
     if "use_refined_object_poses" in norm_request:
-        if kind in ("r2r", "r2r_batch"):
+        if kind in ("r2r", "r2r_retarget", "r2r_batch"):
             raise JobSpecError("use_refined_object_poses 仅适用于 H2R 重定向。")
         from .execution import parse_strict_bool
 

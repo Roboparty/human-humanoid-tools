@@ -289,7 +289,9 @@ def _run_batch_entries_sequential(
                 clip_progress=1.0,
             )
             continue
-        entry_backend = backend or default_backend_for_motion(motion_has_scene(motion))
+        entry_has_scene = motion_has_scene(motion)
+        entry_dict["has_scene"] = entry_has_scene
+        entry_backend = backend or default_backend_for_motion(entry_has_scene)
         try:
             ret = _retarget_single(
                 model,
@@ -331,6 +333,7 @@ def _run_batch_entries_sequential(
                 {
                     "stem": str(entry_dict.get("stem", "?")),
                     "backend": entry_backend,
+                    "has_scene": entry_has_scene,
                     "gpu_parallel": False,
                 }
             )

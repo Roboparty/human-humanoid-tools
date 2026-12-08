@@ -131,9 +131,7 @@ def sniff_npy_dataset(path: Path) -> str:
     hint = path_dataset_hint(path)
     try:
         arr = np.load(path, mmap_mode="r", allow_pickle=False)
-        if getattr(arr, "ndim", 0) == 2 and (
-            np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
-        ):
+        if getattr(arr, "ndim", 0) == 2 and arr.dtype.kind in ("i", "u", "f"):
             width = int(arr.shape[1])
             if width == 322:
                 return "motion_x"

@@ -1496,6 +1496,20 @@ _DEFAULT_AB_METRICS: tuple[tuple[str, bool], ...] = (
 )
 
 
+def _index_eval_results(
+    rows: Sequence[EMREvalResult],
+    *,
+    role: str,
+) -> dict[tuple[str, str], EMREvalResult]:
+    out: dict[tuple[str, str], EMREvalResult] = {}
+    for r in rows:
+        key = (r.robot_name, r.clip_name)
+        if key in out:
+            raise ValueError(f"duplicate (robot_name, clip_name) key {key!r} in {role}")
+        out[key] = r
+    return out
+
+
 def summarize_ab_comparison(
     baseline: Sequence[EMREvalResult],
     candidate: Sequence[EMREvalResult],
@@ -1503,8 +1517,8 @@ def summarize_ab_comparison(
     worst_n: int = 3,
 ) -> dict[str, PairedMetricSummary]:
     """Compute paired median, p95, and worst-N deltas across matched clips."""
-    base_by_key = {(r.robot_name, r.clip_name): r for r in baseline}
-    cand_by_key = {(r.robot_name, r.clip_name): r for r in candidate}
+    base_by_key = _index_eval_results(baseline, role="baseline")
+    cand_by_key = _index_eval_results(candidate, role="candidate")
     keys = sorted(set(base_by_key) & set(cand_by_key))
     if not keys:
         raise ValueError("baseline and candidate share no matched (robot_name, clip_name) clips")
@@ -1570,8 +1584,8 @@ def check_pareto_gate(
             grounded clips still strictly gate raw ``g_mpjpe_mm``.
     """
     summaries = summarize_ab_comparison(baseline, candidate)
-    base_by_key = {(r.robot_name, r.clip_name): r for r in baseline}
-    cand_by_key = {(r.robot_name, r.clip_name): r for r in candidate}
+    base_by_key = _index_eval_results(baseline, role="baseline")
+    cand_by_key = _index_eval_results(candidate, role="candidate")
     matched_keys = sorted(set(base_by_key) & set(cand_by_key))
     abs_tols = {
         "floor_pen_rate_2mm": 0.005,

@@ -1892,8 +1892,8 @@ def retarget_robot_to_robot(
         from hhtools.retarget.frax_backend import FraxPipeline, frax_config_for_preset
 
         eff_frax_cfg = frax_config
-        if eff_frax_cfg is None and frax_profile is not None:
-            eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=frax_profile)
+        if eff_frax_cfg is None and norm_profile is not None:
+            eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_profile)
 
         pipeline = FraxPipeline(
             target_model,

@@ -12,7 +12,6 @@ from pathlib import Path
 
 from fastapi import HTTPException
 from fastapi.responses import FileResponse
-from starlette.background import BackgroundTask
 
 from hhtools.application.export import (
     _parse_csv_header,
@@ -41,6 +40,20 @@ from hhtools.web.server.library_runtime import (
 )
 
 _log = logging.getLogger(__name__)
+
+
+class _TempDirFileResponse(FileResponse):
+    """FileResponse that always removes its staging directory after sending."""
+
+    def __init__(self, *args, cleanup_dir: Path, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._cleanup_dir = cleanup_dir
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            shutil.rmtree(self._cleanup_dir, ignore_errors=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,6 +481,20 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
 
             zip_path = zip_directory(out_dir, out_name, compress=False)
             gpu_note = _solver_mode_summary(solver_log)
+            frax_routes = sorted(
+                {
+                    "scene" if bool(item.get("has_scene")) else "flat"
+                    for item in solver_log
+                    if item.get("backend") == "frax" and isinstance(item.get("has_scene"), bool)
+                }
+            )
+            if frax_routes or source_root is None:
+                updated_request = dict(effective_request)
+                if source_root is None:
+                    updated_request["entries"] = entries
+                if frax_routes:
+                    updated_request["frax_routes"] = frax_routes
+                job.request = _snapshot_job_request(updated_request)
             job.result = {
                 "written": written,
                 "errors": errors,
@@ -663,14 +690,18 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
         except Exception as err:  # noqa: BLE001
             shutil.rmtree(dl_dir, ignore_errors=True)
             raise HTTPException(status_code=400, detail=f"export failed: {err}") from err
-        cleanup = BackgroundTask(shutil.rmtree, dl_dir, True)
         if path.suffix == ".zip":
-            return FileResponse(
+            return _TempDirFileResponse(
                 path,
                 filename=f"{stem}_export.zip",
                 media_type="application/zip",
-                background=cleanup,
+                cleanup_dir=dl_dir,
             )
-        return FileResponse(path, filename=path.name, media_type="text/csv", background=cleanup)
+        return _TempDirFileResponse(
+            path,
+            filename=path.name,
+            media_type="text/csv",
+            cleanup_dir=dl_dir,
+        )
 
     return BatchRouteOperations(run_batch_job=_run_batch_job)

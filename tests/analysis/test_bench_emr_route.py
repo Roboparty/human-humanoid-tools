@@ -185,10 +185,65 @@ def test_npy_loaders_reject_pickled_object_arrays(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         PhumaAdapter(root=tmp_path).load_motion("evil.npy")
 
+    # Non-coordinate integer-like dtypes (timedelta64) must also be rejected.
+    td_mx = tmp_path / "td_mx.npy"
+    np.save(td_mx, np.zeros((4, 322), dtype="timedelta64[ms]"))
+    assert sniff_npy_dataset(td_mx) == "meshmimic_holosoma"
+    with pytest.raises(ValueError, match="numeric"):
+        MotionXAdapter(root=tmp_path).load_motion("td_mx.npy")
 
-def test_bench_main_rejects_non_positive_max_frames(tmp_path: Path) -> None:
+    td_ph = tmp_path / "td_ph.npy"
+    np.save(td_ph, np.zeros((4, 69), dtype="timedelta64[ms]"))
+    assert sniff_npy_dataset(td_ph) == "meshmimic_holosoma"
+    with pytest.raises(ValueError, match="numeric"):
+        PhumaAdapter(root=tmp_path).load_motion("td_ph.npy")
+
+
+def test_bench_main_rejects_non_positive_max_frames_and_baseline_only_fail_on_gate(
+    tmp_path: Path,
+) -> None:
     bench = _load_bench_module()
     clip = tmp_path / "dummy.csv"
     clip.write_text("0\n", encoding="utf-8")
     with pytest.raises(SystemExit):
         bench.main(["--r2r-pairs", "rp1:h2", "--clips", str(clip), "--max-frames", "-1"])
+    with pytest.raises(SystemExit):
+        bench.main(["--robots", "rp1", "--clips", str(clip), "--fail-on-gate"])
+
+
+def test_unique_clip_labels_and_duplicate_key_rejection(tmp_path: Path) -> None:
+    from hhtools.analysis.emr_eval import check_pareto_gate
+
+    bench = _load_bench_module()
+    a = tmp_path / "a" / "walk.csv"
+    b = tmp_path / "b" / "walk.csv"
+    labels = bench._unique_clip_labels([a, b])
+    assert labels == ["a/walk", "b/walk"]
+
+    dup = EMREvalResult(
+        clip_name="walk",
+        robot_name="rp1->h2",
+        num_frames=10,
+        fps=30.0,
+        contact_source="source_r2r",
+        raw_targets_provided=True,
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        check_pareto_gate([dup, dup], [dup, dup])
+
+
+def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> None:
+    bench = _load_bench_module()
+    csv_path = tmp_path / "carry.csv"
+    csv_path.write_text("0\n", encoding="utf-8")
+    (tmp_path / "object_box.csv").write_text("0\n", encoding="utf-8")
+    monkeypatch.setattr(
+        bench, "_resolve_robot_preset", lambda *a, **kw: SimpleNamespace(name="rp1")
+    )
+    monkeypatch.setattr(
+        "hhtools.robot.loader.load_robot", lambda preset: SimpleNamespace(preset=preset)
+    )
+    with pytest.raises(ValueError, match="scene-bearing source CSV"):
+        bench._build_r2r_source_motion(
+            "rp1", csv_path, max_frames=None, reference="auto", extra_robot_dirs=()
+        )

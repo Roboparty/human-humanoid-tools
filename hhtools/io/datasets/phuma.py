@@ -68,9 +68,7 @@ class PhumaAdapter(DatasetAdapter):
     ) -> SmplMotionParams:
         path = self._resolve(sequence_id)
         arr = np.load(path, allow_pickle=False)
-        if not isinstance(arr, np.ndarray) or not (
-            np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
-        ):
+        if not isinstance(arr, np.ndarray) or arr.dtype.kind not in ("i", "u", "f"):
             raise ValueError(
                 f"Expected real numeric PHUMA ndarray, got dtype={getattr(arr, 'dtype', None)}"
             )

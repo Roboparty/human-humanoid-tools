@@ -924,3 +924,27 @@ def test_backend_omitted_spec_defers_frax_option_check_until_default_backend_kno
     with pytest.raises(LegacyJobUpgradeError) as no_frax:
         harness.service.upgrade(payload)
     assert no_frax.value.error.code == "INVALID_JOB_SPEC"
+
+
+def test_downloaded_envelope_accepts_identical_unnormalized_frax_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hhtools.retarget import frax_backend
+
+    monkeypatch.setattr(frax_backend, "frax_available", lambda: True)
+    harness = _harness(tmp_path)
+    req = dict(_payload(harness)["request"])
+    req["backend"] = "frax"
+    req["frax_profile"] = " EMR "
+    envelope = {
+        "schema_version": 1,
+        "kind": "retarget",
+        "request": dict(req),
+        "spec": {
+            "schema_version": 1,
+            "kind": "retarget",
+            "request": dict(req),
+        },
+    }
+    harness.service.upgrade(envelope)
+    assert harness.boundaries.preflight_calls[-1].parameters["frax_profile"] == "emr"
