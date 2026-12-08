@@ -470,6 +470,18 @@ def _collect_joints(urdf: yourdfpy.URDF) -> tuple[JointInfo, ...]:
     for joint in urdf.robot.joints:
         axis = tuple(float(x) for x in (joint.axis if joint.axis is not None else (0.0, 0.0, 1.0)))
         lim = joint.limit
+        mimic = getattr(joint, "mimic", None)
+        mimic_joint: str | None = None
+        mimic_multiplier = 1.0
+        mimic_offset = 0.0
+        if mimic is not None:
+            raw_driver = getattr(mimic, "joint", None)
+            if raw_driver:
+                mimic_joint = str(raw_driver)
+                raw_mult = getattr(mimic, "multiplier", None)
+                raw_off = getattr(mimic, "offset", None)
+                mimic_multiplier = 1.0 if raw_mult is None else float(raw_mult)
+                mimic_offset = 0.0 if raw_off is None else float(raw_off)
         out.append(
             JointInfo(
                 name=joint.name,
@@ -481,6 +493,9 @@ def _collect_joints(urdf: yourdfpy.URDF) -> tuple[JointInfo, ...]:
                 limit_upper=getattr(lim, "upper", None) if lim is not None else None,
                 velocity_limit=getattr(lim, "velocity", None) if lim is not None else None,
                 effort_limit=getattr(lim, "effort", None) if lim is not None else None,
+                mimic_joint=mimic_joint,
+                mimic_multiplier=mimic_multiplier,
+                mimic_offset=mimic_offset,
             )
         )
     return tuple(out)
