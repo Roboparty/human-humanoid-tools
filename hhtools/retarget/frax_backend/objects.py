@@ -810,9 +810,18 @@ def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
 
         def _refine_exposed(_):
             ks = jnp.arange(K, dtype=jnp.int32)
+            ss = jnp.arange(local.shape[0], dtype=jnp.int32)
+            ray_len = jnp.asarray(1.0e-3, dtype=normals.dtype)
+            ray_tol = jnp.asarray(1.0e-5, dtype=normals.dtype)
+            # Any point on the 7 rays x_face + u_s + t * nk (||u_s|| <= 2e-4, t <= 1e-3)
+            # can change a unit-normal half-space residual by at most 1.2e-3 m.
+            reach_bound = ray_len + jnp.asarray(2.0e-4, dtype=normals.dtype) + ray_tol
+            P = int(normals.shape[1])
+            empty_lo = jnp.full((7, P), jnp.inf, dtype=normals.dtype)
+            empty_hi = jnp.full((7, P), -jnp.inf, dtype=normals.dtype)
 
             def _scan_k(_, k):
-                base_k = jnp.broadcast_to(use_ext[k][None, :], (local.shape[0], r.shape[2]))
+                base_k_all = jnp.broadcast_to(use_ext[k][None, :], (local.shape[0], P))
                 k_needed = part_active[k] & jnp.any(~outside_part[:, k])
 
                 def _check_k(__):
@@ -832,68 +841,97 @@ def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
                         2.0e-4 * hex_sin[:, None, None]
                     ) * e2_k[None, :, :]  # (7, P, 3)
 
-                    step_face_k = jnp.maximum(-r[:, k, :], 0.0)  # (S, P)
-                    x_face_k = (
-                        local[:, None, :] + step_face_k[:, :, None] * nk[None, :, :]
-                    )  # (S, P, 3)
-                    ray_len = jnp.asarray(1.0e-3, dtype=nk.dtype)
-                    ray_tol = jnp.asarray(1.0e-5, dtype=nk.dtype)
-                    empty_lo = jnp.full((7,) + step_face_k.shape, jnp.inf, dtype=nk.dtype)
-                    empty_hi = jnp.full((7,) + step_face_k.shape, -jnp.inf, dtype=nk.dtype)
+                    def _scan_point(_carry_s, s):
+                        s_needed = ~outside_part[s, k]
 
-                    def _scan_m(_carry, m):
-                        m_needed = part_active[m] & (m != k)
+                        def _check_point(___):
+                            step_face_s = jnp.maximum(-r[s, k, :], 0.0)  # (P,)
+                            x_face_s = local[s][None, :] + step_face_s[:, None] * nk  # (P, 3)
 
-                        def _check_m(___):
-                            nm = normals[m]
-                            # Exact 1-D convex interval [lo, hi] along each of the 7 tangent rays
-                            # x(t) = x_face + u_s + t * nk, t in [0, 1 mm], using ONE (S, P, P)
-                            # residual buffer (r_face_km).
-                            r_face_km = (
-                                jnp.einsum("npi,qi->npq", x_face_k, nm) - offsets[m][None, None, :]
+                            def _scan_m(_carry_m, m):
+                                m_needed = part_active[m] & (m != k)
+
+                                def _check_m(____):
+                                    nm = normals[m]  # (P, 3)
+                                    r_face_km = (
+                                        jnp.einsum("pi,qi->pq", x_face_s, nm)
+                                        - offsets[m][None, :]
+                                    )  # (P, P)
+                                    near_m = jnp.any(jnp.max(r_face_km, axis=-1) <= reach_bound)
+
+                                    def _eval_rays(_____):
+                                        g_km = jnp.einsum("pi,qi->pq", nk, nm)  # (P, P)
+                                        pos_g = g_km > 1e-12
+                                        neg_g = g_km < -1e-12
+                                        safe_g = jnp.where(pos_g | neg_g, g_km, 1.0)
+                                        shifts_km = jnp.einsum("spi,qi->spq", u7_k, nm)  # (7, P, P)
+
+                                        def _scan_ray(_c, sh_s):
+                                            r_s = r_face_km + sh_s
+                                            t_b = (ray_tol - r_s) / safe_g
+                                            par_bad = (~pos_g) & (~neg_g) & (r_s > ray_tol)
+                                            lo_q = jnp.where(
+                                                neg_g, t_b, jnp.where(par_bad, jnp.inf, 0.0)
+                                            )
+                                            hi_q = jnp.where(
+                                                pos_g, t_b, jnp.where(par_bad, -jnp.inf, ray_len)
+                                            )
+                                            lo_s = jnp.maximum(jnp.max(lo_q, axis=-1), 0.0)
+                                            hi_s = jnp.minimum(jnp.min(hi_q, axis=-1), ray_len)
+                                            return None, (lo_s, hi_s)
+
+                                        _, (lo_m, hi_m) = jax.lax.scan(_scan_ray, None, shifts_km)
+                                        return lo_m, hi_m
+
+                                    return jax.lax.cond(
+                                        near_m,
+                                        _eval_rays,
+                                        lambda _____: (empty_lo, empty_hi),
+                                        None,
+                                    )
+
+                                return None, jax.lax.cond(
+                                    m_needed,
+                                    _check_m,
+                                    lambda ____: (empty_lo, empty_hi),
+                                    None,
+                                )
+
+                            _, (los, his) = jax.lax.scan(_scan_m, None, ks)  # (K, 7, P) each
+
+                            def _cond_sweep(state):
+                                _reach, changed, it = state
+                                return changed & (it < K)
+
+                            def _body_sweep(state):
+                                reach, _changed, it = state
+
+                                def _absorb_m(r_acc, lohi):
+                                    lo_i, hi_i = lohi
+                                    valid = (lo_i <= hi_i) & (lo_i <= r_acc)
+                                    return jnp.where(valid, jnp.maximum(r_acc, hi_i), r_acc), None
+
+                                r_next, _ = jax.lax.scan(_absorb_m, reach, (los, his))
+                                return r_next, jnp.any(r_next > reach), it + 1
+
+                            init_reach = jnp.zeros((7, P), dtype=nk.dtype)
+                            reach, _, _ = jax.lax.while_loop(
+                                _cond_sweep,
+                                _body_sweep,
+                                (init_reach, jnp.asarray(True), jnp.asarray(0, dtype=jnp.int32)),
                             )
-                            g_km = jnp.einsum("pi,qi->pq", nk, nm)  # (P, P)
-                            pos_g = g_km[None, :, :] > 1e-12
-                            neg_g = g_km[None, :, :] < -1e-12
-                            safe_g = jnp.where(pos_g | neg_g, g_km[None, :, :], 1.0)
-                            shifts_km = jnp.einsum("spi,qi->spq", u7_k, nm)  # (7, P, P)
-
-                            def _scan_s(_c, sh_s):
-                                r_s = r_face_km + sh_s[None, :, :]
-                                t_b = (ray_tol - r_s) / safe_g
-                                par_bad = (~pos_g) & (~neg_g) & (r_s > ray_tol)
-                                lo_q = jnp.where(neg_g, t_b, jnp.where(par_bad, jnp.inf, 0.0))
-                                hi_q = jnp.where(pos_g, t_b, jnp.where(par_bad, -jnp.inf, ray_len))
-                                lo_s = jnp.maximum(jnp.max(lo_q, axis=-1), 0.0)
-                                hi_s = jnp.minimum(jnp.min(hi_q, axis=-1), ray_len)
-                                return None, (lo_s, hi_s)
-
-                            _, (lo_m, hi_m) = jax.lax.scan(_scan_s, None, shifts_km)
-                            return lo_m, hi_m
+                            inside_other_s = jnp.all(reach >= ray_len, axis=0)  # (P,)
+                            exposed_s = use_ext[k] & (~inside_other_s)
+                            return jnp.where(jnp.any(exposed_s), exposed_s, use_ext[k])
 
                         return None, jax.lax.cond(
-                            m_needed, _check_m, lambda ___: (empty_lo, empty_hi), None
+                            s_needed, _check_point, lambda ___: use_ext[k], None
                         )
 
-                    _, (los, his) = jax.lax.scan(_scan_m, None, ks)  # (K, 7, S, P) each
+                    _, per_s = jax.lax.scan(_scan_point, None, ss)  # (S, P)
+                    return per_s
 
-                    def _sweep_once(reach, _):
-                        def _absorb_m(r_acc, lohi):
-                            lo_i, hi_i = lohi
-                            valid = (lo_i <= hi_i) & (lo_i <= r_acc)
-                            return jnp.where(valid, jnp.maximum(r_acc, hi_i), r_acc), None
-
-                        r_next, _ = jax.lax.scan(_absorb_m, reach, (los, his))
-                        return r_next, None
-
-                    init_reach = jnp.zeros((7,) + step_face_k.shape, dtype=nk.dtype)
-                    reach, _ = jax.lax.scan(_sweep_once, init_reach, ks)
-                    inside_other_k = jnp.all(reach >= ray_len, axis=0)
-                    exposed_k = base_k & (~inside_other_k)
-                    has_exposed_k = jnp.any(exposed_k, axis=-1, keepdims=True)
-                    return jnp.where(has_exposed_k, exposed_k, base_k)
-
-                return None, jax.lax.cond(k_needed, _check_k, lambda __: base_k, None)
+                return None, jax.lax.cond(k_needed, _check_k, lambda __: base_k_all, None)
 
             _, per_k = jax.lax.scan(_scan_k, None, ks)  # (K, S, P)
             return jnp.swapaxes(per_k, 0, 1)  # (S, K, P)
