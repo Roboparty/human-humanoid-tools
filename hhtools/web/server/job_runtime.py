@@ -239,12 +239,29 @@ class WebJobRuntime:
         human_height = float(request.get("human_height") or 1.7)
         ik_iterations = int(request.get("ik_iterations") or 24)
 
+        frax_profile = request.get("frax_profile")
+        if isinstance(frax_profile, str):
+            frax_profile = frax_profile.strip().lower() or None
+        else:
+            frax_profile = None
+        use_refined_object_poses = bool(request.get("use_refined_object_poses"))
+
         if backend == "interaction_mesh" or frax_scene:
+            if not frax_scene and (frax_profile is not None or use_refined_object_poses):
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": "FRAX 配置项仅适用于 FRAX 场景求解器。",
+                }
             args = ["hhtools", "retarget", "interaction-mesh", "run", *source_paths]
             # Always name the scene solver: the CLI default ('auto') picks FRAX
             # whenever it is installed, so omitting '--solver osqp' would run
             # FRAX instead of reproducing an interaction_mesh job.
             args.extend(["--solver", "frax" if frax_scene else "osqp"])
+            if frax_scene and frax_profile is not None:
+                args.extend(["--frax-profile", frax_profile])
+            if frax_scene and use_refined_object_poses:
+                args.append("--use-refined-object-poses")
             args.extend(
                 [
                     "--robot",
@@ -260,10 +277,18 @@ class WebJobRuntime:
             if request.get("limit_frames") is not None:
                 args.extend(["--limit-frames", str(int(request["limit_frames"]))])
         elif backend in ("newton", "frax"):
+            if backend != "frax" and (frax_profile is not None or use_refined_object_poses):
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": "FRAX 配置项仅适用于 FRAX 后端。",
+                }
             args = ["hhtools", "retarget", "run", *source_paths]
             # Always name the backend: the CLI default depends on what is
             # installed, so the command must not rely on it to reproduce the job.
             args.extend(["--robot", robot, "--output", output, "--backend", backend])
+            if backend == "frax" and frax_profile is not None:
+                args.extend(["--frax-profile", frax_profile])
             if backend == "newton":
                 args.extend(["--ik-iterations", str(ik_iterations)])
             args.extend(

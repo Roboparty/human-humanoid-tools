@@ -18,7 +18,11 @@ from hhtools.application.previews import (
     _compute_scaled_preview,
     _compute_scaled_scene,
 )
-from hhtools.application.retarget import _request_human_height, _retarget_single
+from hhtools.application.retarget import (
+    _normalize_frax_profile,
+    _request_human_height,
+    _retarget_single,
+)
 from hhtools.application.state import Job, _snapshot_job_request
 from hhtools.io.export_bundle import ensure_export_path, sanitize_export_stem
 from hhtools.services.routing import default_backend_for_motion, motion_has_scene
@@ -339,6 +343,8 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
             reference = body.get("reference", "smpl")
             ik_iters = int(body.get("ik_iterations", 24))
             foot_clamp_anti_penetration = bool(body.get("foot_clamp_anti_penetration", False))
+            frax_profile = _normalize_frax_profile(body.get("frax_profile"))
+            use_refined_object_poses = bool(body.get("use_refined_object_poses", False))
             from hhtools.robot.registry import get as _get_preset
 
             human_height = _request_human_height(body, _get_preset(robot), reference)
@@ -351,22 +357,34 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
             backend = body.get("backend") or default_backend_for_motion(
                 motion_has_scene(rec["motion"])
             )
+            if backend != "frax":
+                if frax_profile is not None:
+                    raise ValueError(
+                        f"frax_profile={frax_profile!r} requires backend='frax', got {backend!r}"
+                    )
+                if use_refined_object_poses:
+                    raise ValueError(
+                        f"use_refined_object_poses requires backend='frax', got {backend!r}"
+                    )
             source_entry = rec.get("library_entry")
-            job.request = _snapshot_job_request(
-                {
-                    **job.request,
-                    "source_path": rec.get("source_path"),
-                    "source_entry": source_entry,
-                    "robot": robot,
-                    "reference": reference,
-                    "backend": backend,
-                    "has_scene": motion_has_scene(rec["motion"]),
-                    "ik_iterations": ik_iters,
-                    "human_height": human_height,
-                    "limit_frames": limit_frames,
-                    "retarget_fps": retarget_fps,
-                }
-            )
+            snap_req = {
+                **job.request,
+                "source_path": rec.get("source_path"),
+                "source_entry": source_entry,
+                "robot": robot,
+                "reference": reference,
+                "backend": backend,
+                "has_scene": motion_has_scene(rec["motion"]),
+                "ik_iterations": ik_iters,
+                "human_height": human_height,
+                "limit_frames": limit_frames,
+                "retarget_fps": retarget_fps,
+            }
+            if frax_profile is not None:
+                snap_req["frax_profile"] = frax_profile
+            if use_refined_object_poses:
+                snap_req["use_refined_object_poses"] = True
+            job.request = _snapshot_job_request(snap_req)
             motion_src = rec["motion"]
             motion_source_fps = float(motion_src.framerate)
             motion, motion_retarget_fps = _motion_for_retarget(motion_src, retarget_fps)
@@ -387,6 +405,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 job,
                 state=state,
                 foot_clamp_anti_penetration=foot_clamp_anti_penetration,
+                frax_profile=frax_profile,
             )
             from hhtools.io.scene_serialize import serialize_robot_trajectory
 
@@ -428,8 +447,16 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 motion,
                 reference,
                 human_height,
+                retargeted=ret,
+                use_refined_object_poses=use_refined_object_poses,
             )
             from hhtools.io.scene_serialize import _scaled_overlay_foot_z
+
+            ret_meta = getattr(ret, "meta", None) or {}
+            fb_meta = ret_meta.get("object_feedback") if isinstance(ret_meta, dict) else None
+            has_refined_object_poses = isinstance(fb_meta, dict) and isinstance(
+                fb_meta.get("refined_object_poses"), dict
+            )
 
             # Keep the retarget result + source motion in memory so the export
             # endpoint can render CSV or PKL at any target fps on demand.
@@ -446,6 +473,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 "source_path": rec.get("source_path"),
                 # Same yellow-foot Z the viewer used so CSV/PKL bake matches playback.
                 "yellow_foot_z": yellow_foot_z,
+                "use_refined_object_poses": use_refined_object_poses,
             }
             artifact_dir = ensure_export_path(
                 state.export_root,
@@ -465,6 +493,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                     csv_header=True,
                     source_path=rec.get("source_path"),
                     yellow_foot_z=yellow_foot_z,
+                    use_refined_object_poses=use_refined_object_poses,
                 ),
             )
             from hhtools.services.execution import build_execution_provenance
@@ -480,6 +509,8 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 "retarget_fps": float(motion_retarget_fps),
                 "source_fps": float(ret.sample_rate),
                 "has_scene": bool(motion.terrain is not None or motion.objects),
+                "has_refined_object_poses": has_refined_object_poses,
+                "use_refined_object_poses": use_refined_object_poses,
                 "num_frames": ret.num_frames,
                 "format": "csv",
                 "artifact_path": str(artifact_path),
@@ -493,6 +524,8 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                     reference=reference,
                 ).model_dump(mode="json", exclude_none=True),
             }
+            if frax_profile is not None:
+                job.result["frax_profile"] = frax_profile
             job.progress = 1.0
             job.message = "done"
             job.mark_terminal("done")
@@ -527,6 +560,21 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
         body["backend"] = body["backend"] or default_backend_for_motion(
             motion_has_scene(state.motions[request.motion_token]["motion"])
         )
+        if body["backend"] != "frax":
+            if body.get("frax_profile") is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="frax_profile requires backend='frax'",
+                )
+            if body.get("use_refined_object_poses"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="use_refined_object_poses requires backend='frax'",
+                )
+        if body.get("frax_profile") is None:
+            body.pop("frax_profile", None)
+        if not body.get("use_refined_object_poses"):
+            body.pop("use_refined_object_poses", None)
         job = _schedule_job("retarget", body, _run_retarget_job, args=(body,))
         return {"job_id": job.id}
 

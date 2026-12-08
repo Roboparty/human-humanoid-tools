@@ -83,6 +83,24 @@ def _scene_progress(job, *, compiled: bool):
     return _cb
 
 
+def _normalize_frax_profile(frax_profile: str | None) -> str | None:
+    """Validate an optional FRAX profile name without importing JAX."""
+    if frax_profile is None:
+        return None
+    if not isinstance(frax_profile, str):
+        raise ValueError(f"frax_profile must be a string, got {type(frax_profile).__name__}")
+    norm = frax_profile.strip().lower()
+    if not norm:
+        return None
+    from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
+
+    if norm not in PROFILE_EXPANSIONS:
+        raise ValueError(
+            f"frax_profile must be one of {sorted(PROFILE_EXPANSIONS)}, got {frax_profile!r}"
+        )
+    return norm
+
+
 def _retarget_scene_clip(
     model,
     motion,
@@ -94,6 +112,7 @@ def _retarget_scene_clip(
     preset,
     cal_path,
     foot_clamp_anti_penetration,
+    frax_profile: str | None = None,
 ):
     """Run a terrain / object clip on the FRAX scene solver or interaction-mesh."""
     from hhtools.retarget.interaction_mesh.config import InteractionMeshPipelineConfig
@@ -112,7 +131,17 @@ def _retarget_scene_clip(
                 0.04,
                 "正在初始化 FRAX 场景求解器（首次会编译求解器，之后会复用缓存）…",
             )
-        from hhtools.retarget.frax_backend import FraxScenePipeline
+        from hhtools.retarget.frax_backend import (
+            FraxSceneConfig,
+            FraxScenePipeline,
+            frax_config_for_preset,
+        )
+
+        frax_cfg = None
+        scene_cfg = None
+        if frax_profile is not None:
+            frax_cfg = frax_config_for_preset(preset, profile=frax_profile)
+            scene_cfg = FraxSceneConfig.from_profile(frax_profile)  # type: ignore[arg-type]
 
         if cal_path is not None:
             pipe = FraxScenePipeline.from_calibration(
@@ -121,12 +150,20 @@ def _retarget_scene_clip(
                 str(cal_path),
                 human_height=human_height,
                 front_config=im_cfg,
+                frax_config=frax_cfg,
+                scene_config=scene_cfg,
             )
         else:
             scaler = _scene_pipeline_scaler(
                 preset, reference, model, motion, human_height, cal_path
             )
-            pipe = FraxScenePipeline(model, scaler, front_config=im_cfg)
+            pipe = FraxScenePipeline(
+                model,
+                scaler,
+                front_config=im_cfg,
+                frax_config=frax_cfg,
+                scene_config=scene_cfg,
+            )
         result = pipe.run(motion, progress_callback=_scene_progress(job, compiled=True))
         if foot_clamp_anti_penetration:
             # The FRAX scene solver has no post-solve foot clamp: it keeps the feet
@@ -191,11 +228,15 @@ def _retarget_single(
 ):
     """Run one clip through the requested backend, returning RetargetedMotion.
 
-    ``frax_profile`` applies to flat FRAX retargeting (``'legacy'`` or ``'emr'``);
-    scene clips (terrain/objects) route to :class:`FraxScenePipeline` (Phase 3).
+    ``frax_profile`` applies to both flat FRAX retargeting and scene FRAX
+    retargeting (``'legacy'`` or ``'emr'``).
     """
     from hhtools.retarget.calibration import resolve_preset_calibration_file
     from hhtools.robot.retarget_profile import bundled_scaler_path
+
+    norm_profile = _normalize_frax_profile(frax_profile)
+    if norm_profile is not None and backend != "frax":
+        raise ValueError(f"frax_profile={norm_profile!r} requires backend='frax', got {backend!r}")
 
     if preset is None:
         from hhtools.robot.registry import get as get_preset
@@ -233,6 +274,7 @@ def _retarget_single(
             preset=preset,
             cal_path=cal_path,
             foot_clamp_anti_penetration=foot_clamp_anti_penetration,
+            frax_profile=norm_profile,
         )
 
     use_frax = backend == "frax"
@@ -281,8 +323,8 @@ def _retarget_single(
         from hhtools.retarget.frax_backend import FraxPipeline, frax_config_for_preset
 
         frax_cfg = (
-            frax_config_for_preset(preset, profile=frax_profile)
-            if frax_profile is not None
+            frax_config_for_preset(preset, profile=norm_profile)
+            if norm_profile is not None
             else None
         )
         frax_pipeline = FraxPipeline(
@@ -355,4 +397,4 @@ def _retarget_single(
         return pipeline.run(motion)
 
 
-__all__ = ["_request_human_height", "_retarget_single"]
+__all__ = ["_normalize_frax_profile", "_request_human_height", "_retarget_single"]

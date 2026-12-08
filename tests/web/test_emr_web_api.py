@@ -1,0 +1,541 @@
+"""Tests for Phase 0-3 EMR profile & refined object poses wiring in Web/application APIs."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from hhtools.application.previews import _compute_scaled_scene
+from hhtools.application.retarget import _normalize_frax_profile, _retarget_single
+from hhtools.core.hierarchy import Hierarchy
+from hhtools.core.motion import Motion
+from hhtools.core.scene import SceneObject, TerrainHeightfield
+from hhtools.io.export_bundle import _object_track_blob
+from hhtools.web.server.job_runtime import WebJobRuntime
+from hhtools.web.server.routes.batch import register_batch_routes
+from hhtools.web.server.routes.h2r import register_h2r_routes
+from hhtools.web.server.routes.r2r import register_r2r_routes
+
+
+class _RecordingJobs:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def schedule(self, kind, request, target, *, args=(), **kwargs):
+        self.calls.append((kind, dict(request)))
+        return SimpleNamespace(id="queued-job")
+
+    def reserve_slot(self):
+        raise AssertionError("admission route must not reserve an upload slot")
+
+
+class _UnusedUploads:
+    async def store(self, *args, **kwargs):
+        raise AssertionError("retarget route must not store uploads")
+
+
+def _scene_motion_with_object(num_frames: int = 6) -> Motion:
+    names = ("pelvis", "torso", "right_foot", "left_foot")
+    parents = (-1, 0, 0, 0)
+    hierarchy = Hierarchy(
+        bone_names=list(names),
+        parent_indices=list(parents),
+        parent_names=[None, "pelvis", "pelvis", "pelvis"],
+    )
+    pos = np.zeros((num_frames, 4, 3), dtype=np.float32)
+    pos[:, 0, 2] = 0.9
+    pos[:, 1, 2] = 1.3
+    quat = np.zeros((num_frames, 4, 4), dtype=np.float32)
+    quat[..., 3] = 1.0
+    obj_pos = np.zeros((num_frames, 3), dtype=np.float32)
+    obj_pos[:, 0] = np.linspace(0.5, 1.0, num_frames, dtype=np.float32)
+    obj_pos[:, 2] = 0.6
+    obj_quat = np.zeros((num_frames, 4), dtype=np.float32)
+    obj_quat[:, 3] = 1.0
+    obj = SceneObject(
+        name="box",
+        positions=obj_pos,
+        quaternions=obj_quat,
+        extents=np.array([0.3, 0.3, 0.3], dtype=np.float32),
+        scale=1.0,
+    )
+    hf = np.zeros((4, 4), dtype=np.float32)
+    terrain = TerrainHeightfield(
+        hf=hf,
+        hf_maxmin=np.stack([hf, hf], axis=-1),
+        min_point=np.array([-1.0, -1.0], dtype=np.float32),
+        dx=0.5,
+    )
+    return Motion(
+        name="hoi_clip",
+        hierarchy=hierarchy,
+        positions=pos,
+        quaternions=quat,
+        framerate=30.0,
+        terrain=terrain,
+        objects=[obj],
+        meta={"dataset": "omomo"},
+    )
+
+
+def test_normalize_frax_profile_validation() -> None:
+    assert _normalize_frax_profile(None) is None
+    assert _normalize_frax_profile("  ") is None
+    assert _normalize_frax_profile("EMR") == "emr"
+    assert _normalize_frax_profile(" legacy ") == "legacy"
+    with pytest.raises(ValueError, match="frax_profile"):
+        _normalize_frax_profile("invalid")
+    with pytest.raises(ValueError, match="string"):
+        _normalize_frax_profile(123)  # type: ignore[arg-type]
+
+
+def test_retarget_single_rejects_frax_profile_on_non_frax() -> None:
+    motion = _scene_motion_with_object(4)
+    model = SimpleNamespace(preset=SimpleNamespace(name="rp1"))
+    with pytest.raises(ValueError, match="requires backend='frax'"):
+        _retarget_single(
+            model,
+            "rp1",
+            motion,
+            "smpl",
+            "newton",
+            10,
+            1.7,
+            None,
+            None,
+            frax_profile="emr",
+        )
+
+
+def test_retarget_single_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
+    captured: dict[str, object] = {}
+
+    class _FakeScenePipeline:
+        def __init__(self, *args, **kwargs) -> None:
+            captured["kwargs"] = kwargs
+
+        @classmethod
+        def from_calibration(cls, *args, **kwargs):
+            captured["from_calibration"] = kwargs
+            return cls(**kwargs)
+
+        def run(self, motion, *, progress_callback=None):
+            return SimpleNamespace(name=motion.name, num_frames=motion.num_frames)
+
+    cal_file = tmp_path / "cal.yaml"
+    cal_file.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        "hhtools.retarget.calibration.resolve_preset_calibration_file",
+        lambda *args: cal_file,
+    )
+    monkeypatch.setattr(
+        "hhtools.retarget.frax_backend.scene_pipeline.FraxScenePipeline",
+        _FakeScenePipeline,
+    )
+    monkeypatch.setattr(
+        "hhtools.retarget.frax_backend.frax_config_for_preset",
+        lambda preset, *, profile="legacy": SimpleNamespace(profile=profile),
+    )
+
+    motion = _scene_motion_with_object(4)
+    model = SimpleNamespace(
+        preset=SimpleNamespace(name="rp1", urdf_path=tmp_path / "rp1.urdf", ik_map={})
+    )
+    _retarget_single(
+        model,
+        "rp1",
+        motion,
+        "smpl",
+        "frax",
+        24,
+        1.7,
+        None,
+        None,
+        frax_profile="emr",
+    )
+    assert "from_calibration" in captured
+    kw = captured["from_calibration"]
+    assert isinstance(kw, dict)
+    assert kw["frax_config"].profile == "emr"
+    assert kw["scene_config"].object_feedback is True
+    assert kw["scene_config"].sole_edge_points is True
+    assert kw["scene_config"].object_convex_parts is True
+
+
+def test_h2r_route_accepts_and_rejects_emr_options(tmp_path: Path, monkeypatch) -> None:
+    state = SimpleNamespace(
+        motions={"loaded": {"motion": _scene_motion_with_object(4)}},
+        robots={"robot": SimpleNamespace(preset=SimpleNamespace())},
+    )
+    jobs = _RecordingJobs()
+    app = FastAPI()
+    register_h2r_routes(app, state=state, jobs=jobs)
+    monkeypatch.setattr(
+        "hhtools.retarget.calibration.resolve_preset_calibration_file",
+        lambda *args: tmp_path / "cal.yaml",
+    )
+
+    with TestClient(app) as client:
+        ok = client.post(
+            "/api/retarget",
+            json={
+                "robot": "robot",
+                "motion_token": "loaded",
+                "backend": "frax",
+                "frax_profile": "emr",
+                "use_refined_object_poses": True,
+            },
+        )
+        assert ok.status_code == 200
+        assert jobs.calls[-1][1]["frax_profile"] == "emr"
+        assert jobs.calls[-1][1]["use_refined_object_poses"] is True
+
+        bad_backend = client.post(
+            "/api/retarget",
+            json={
+                "robot": "robot",
+                "motion_token": "loaded",
+                "backend": "newton",
+                "frax_profile": "emr",
+            },
+        )
+        assert bad_backend.status_code == 422
+
+        bad_refined = client.post(
+            "/api/retarget",
+            json={
+                "robot": "robot",
+                "motion_token": "loaded",
+                "backend": "interaction_mesh",
+                "use_refined_object_poses": True,
+            },
+        )
+        assert bad_refined.status_code == 422
+
+        bad_profile = client.post(
+            "/api/retarget",
+            json={
+                "robot": "robot",
+                "motion_token": "loaded",
+                "backend": "frax",
+                "frax_profile": "bogus",
+            },
+        )
+        assert bad_profile.status_code == 422
+
+
+def test_r2r_routes_accept_and_reject_frax_profile(tmp_path: Path, monkeypatch) -> None:
+    target = SimpleNamespace(
+        preset=SimpleNamespace(name="target", urdf_path=tmp_path / "target" / "robot.urdf")
+    )
+    state = SimpleNamespace(
+        r2r_sources={"loaded": {"source_robot": "source"}},
+        robots={"source": SimpleNamespace(), "target": target},
+    )
+    jobs = _RecordingJobs()
+    app = FastAPI()
+    register_r2r_routes(app, state=state, jobs=jobs, uploads=_UnusedUploads())
+    monkeypatch.setattr(
+        "hhtools.retarget.robot_to_robot.load_r2r_calibration",
+        lambda *args, **kwargs: {"hip": 0.0},
+    )
+
+    with TestClient(app) as client:
+        ok = client.post(
+            "/api/r2r/retarget",
+            json={
+                "source": "source",
+                "target": "target",
+                "source_token": "loaded",
+                "backend": "frax",
+                "frax_profile": "emr",
+            },
+        )
+        assert ok.status_code == 200
+        assert jobs.calls[-1][1]["frax_profile"] == "emr"
+
+        bad = client.post(
+            "/api/r2r/retarget",
+            json={
+                "source": "source",
+                "target": "target",
+                "source_token": "loaded",
+                "backend": "newton",
+                "frax_profile": "emr",
+            },
+        )
+        assert bad.status_code == 422
+
+        ok_batch = client.post(
+            "/api/r2r/batch/retarget",
+            json={"source": "source", "target": "target", "backend": "frax", "frax_profile": "emr"},
+        )
+        assert ok_batch.status_code == 200
+        assert jobs.calls[-1][1]["frax_profile"] == "emr"
+
+        bad_batch = client.post(
+            "/api/r2r/batch/retarget",
+            json={
+                "source": "source",
+                "target": "target",
+                "backend": "newton",
+                "frax_profile": "emr",
+            },
+        )
+        assert bad_batch.status_code == 422
+
+
+def test_batch_and_export_routes_handle_emr_options(tmp_path: Path, monkeypatch) -> None:
+    exported_calls: list[dict[str, object]] = []
+    out_csv = tmp_path / "clip.csv"
+    out_csv.write_text("0,0\n", encoding="utf-8")
+
+    def _fake_write_export(*args, **kwargs):
+        exported_calls.append(kwargs)
+        return out_csv
+
+    monkeypatch.setattr("hhtools.web.server.routes.batch._write_export", _fake_write_export)
+
+    state = SimpleNamespace(
+        motions={
+            "export::frax_tok": {
+                "retargeted": SimpleNamespace(),
+                "robot": "rp1",
+                "source_motion": SimpleNamespace(),
+                "backend": "frax",
+                "stem": "clip",
+                "use_refined_object_poses": True,
+            },
+            "export::newton_tok": {
+                "retargeted": SimpleNamespace(),
+                "robot": "rp1",
+                "source_motion": SimpleNamespace(),
+                "backend": "newton",
+                "stem": "clip",
+            },
+        },
+        robots={"rp1": SimpleNamespace()},
+        export_root=tmp_path,
+    )
+    jobs = _RecordingJobs()
+    app = FastAPI()
+    register_batch_routes(app, state=state, jobs=jobs)
+
+    with TestClient(app) as client:
+        ok = client.post(
+            "/api/batch/retarget",
+            json={
+                "robot": "rp1",
+                "backend": "frax",
+                "frax_profile": "emr",
+                "use_refined_object_poses": True,
+            },
+        )
+        assert ok.status_code == 200
+        assert jobs.calls[-1][1]["frax_profile"] == "emr"
+        assert jobs.calls[-1][1]["use_refined_object_poses"] is True
+
+        bad_bool = client.post(
+            "/api/batch/retarget",
+            json={"robot": "rp1", "backend": "frax", "use_refined_object_poses": "false"},
+        )
+        assert bad_bool.status_code == 422
+
+        bad_backend = client.post(
+            "/api/batch/retarget",
+            json={"robot": "rp1", "backend": "newton", "frax_profile": "emr"},
+        )
+        assert bad_backend.status_code == 422
+
+        # Default export uses stored use_refined_object_poses=True
+        r_def = client.get("/api/export/frax_tok")
+        assert r_def.status_code == 200
+        assert exported_calls[-1]["use_refined_object_poses"] is True
+
+        # Query override to False
+        r_raw = client.get("/api/export/frax_tok?use_refined_object_poses=false")
+        assert r_raw.status_code == 200
+        assert exported_calls[-1]["use_refined_object_poses"] is False
+
+        # Non-FRAX token rejects use_refined_object_poses=true
+        r_bad = client.get("/api/export/newton_tok?use_refined_object_poses=true")
+        assert r_bad.status_code == 422
+
+
+def test_compute_scaled_scene_applies_refined_poses_with_limit_frames(monkeypatch) -> None:
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+
+    motion = _scene_motion_with_object(num_frames=6)
+    scaler_cfg = ScalerConfig(
+        model_height=1.7,
+        human_height_assumption=1.7,
+        root_joint="pelvis",
+        joint_scales={"pelvis": 1.0},
+    )
+    monkeypatch.setattr(
+        "hhtools.analysis.scaled_preview.resolve_web_scaler_config",
+        lambda *args, **kwargs: scaler_cfg,
+    )
+    model = SimpleNamespace(preset=SimpleNamespace(name="rp1", ik_map={}))
+
+    # Simulate limit_frames=4 (retargeted shorter than motion)
+    raw_pos = np.zeros((4, 1, 3), dtype=np.float32)
+    ref_pos = np.zeros((4, 1, 3), dtype=np.float32)
+    ref_pos[:, 0, 0] = 0.05  # +5 cm refinement in X
+    ref_quat = np.tile(np.array([[0.0, 0.0, 0.70710678, 0.70710678]], dtype=np.float32), (4, 1, 1))
+    retargeted = SimpleNamespace(
+        num_frames=4,
+        meta={
+            "object_feedback": {
+                "raw_object_poses": {"positions": raw_pos},
+                "refined_object_poses": {"positions": ref_pos, "quaternions_xyzw": ref_quat},
+            }
+        },
+    )
+
+    scene_raw = _compute_scaled_scene(
+        model, "rp1", motion, "smpl", 1.7, retargeted=retargeted, use_refined_object_poses=False
+    )
+    scene_ref = _compute_scaled_scene(
+        model, "rp1", motion, "smpl", 1.7, retargeted=retargeted, use_refined_object_poses=True
+    )
+    assert scene_raw is not None and scene_ref is not None
+    assert scene_raw["object_poses_source"] == "raw"
+    assert scene_ref["object_poses_source"] == "refined"
+    assert len(scene_ref["objects"][0]["positions"]) == 4
+    pos_raw = np.asarray(scene_raw["objects"][0]["positions"], dtype=np.float32)
+    pos_ref = np.asarray(scene_ref["objects"][0]["positions"], dtype=np.float32)
+    np.testing.assert_allclose(pos_ref[:, 0] - pos_raw[:, 0], 0.05, atol=1e-4)
+    q_ref = np.asarray(scene_ref["objects"][0]["quaternions"], dtype=np.float32)
+    np.testing.assert_allclose(q_ref[0], [0.0, 0.0, 0.70711, 0.70711], atol=1e-4)
+
+
+def test_cli_reproduction_includes_emr_flags(tmp_path: Path) -> None:
+    clip = tmp_path / "clip.npz"
+    clip.write_bytes(b"npz")
+    state = SimpleNamespace(upload_root=tmp_path / "uploads")
+    runtime = WebJobRuntime(
+        state=state, scheduler=SimpleNamespace(), max_retained_jobs=10, job_ttl_seconds=60.0
+    )
+
+    flat = runtime.cli_reproduction(
+        "retarget",
+        {
+            "robot": "rp1",
+            "backend": "frax",
+            "source_path": str(clip),
+            "frax_profile": "emr",
+        },
+    )
+    assert flat["available"] is True
+    assert "--backend frax --frax-profile emr" in str(flat["command"])
+
+    scene = runtime.cli_reproduction(
+        "retarget",
+        {
+            "robot": "rp1",
+            "backend": "frax",
+            "has_scene": True,
+            "source_path": str(clip),
+            "frax_profile": "emr",
+            "use_refined_object_poses": True,
+        },
+    )
+    assert scene["available"] is True
+    assert "--solver frax --frax-profile emr --use-refined-object-poses" in str(scene["command"])
+
+    invalid = runtime.cli_reproduction(
+        "retarget",
+        {
+            "robot": "rp1",
+            "backend": "newton",
+            "source_path": str(clip),
+            "frax_profile": "emr",
+        },
+    )
+    assert invalid["available"] is False
+
+
+def test_r2r_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
+    from hhtools.retarget import robot_to_robot as r2r
+
+    captured: dict[str, object] = {}
+
+    class _FakeScenePipeline:
+        def __init__(self, *args, **kwargs) -> None:
+            captured["kwargs"] = kwargs
+
+        def run(self, motion, *, progress_callback=None):
+            return SimpleNamespace(name=motion.name, num_frames=motion.num_frames, meta={})
+
+    monkeypatch.setattr(
+        "hhtools.retarget.frax_backend.scene_pipeline.FraxScenePipeline",
+        _FakeScenePipeline,
+    )
+    monkeypatch.setattr(
+        "hhtools.retarget.frax_backend.frax_config_for_preset",
+        lambda preset, *, profile="legacy": SimpleNamespace(profile=profile),
+    )
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+
+    monkeypatch.setattr(
+        r2r,
+        "_build_scaler_config",
+        lambda *args, **kwargs: (
+            ScalerConfig(
+                model_height=1.7,
+                human_height_assumption=1.7,
+                root_joint="pelvis",
+                joint_scales={"pelvis": 1.0},
+            ),
+            SimpleNamespace(height_m=1.7, joint_names=("pelvis",)),
+        ),
+    )
+
+    motion = _scene_motion_with_object(4)
+    src_model = SimpleNamespace(preset=SimpleNamespace(name="src"))
+    tgt_model = SimpleNamespace(
+        preset=SimpleNamespace(name="tgt", urdf_path=tmp_path / "tgt.urdf", ik_map={})
+    )
+    r2r.retarget_robot_to_robot(
+        src_model,
+        tgt_model,
+        source_motion=motion,
+        calibrated_joint_q={"hip": 0.0},
+        backend="frax",
+        frax_profile="emr",
+    )
+    kw = captured["kwargs"]
+    assert isinstance(kw, dict)
+    assert kw["frax_config"].profile == "emr"
+    assert kw["scene_config"].object_feedback is True
+
+
+def test_object_track_blob_resampled_without_source_num_frames() -> None:
+    ob = SceneObject(
+        name="box",
+        positions=np.array([[0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [2.0, 0.0, 0.5]], dtype=np.float32),
+        quaternions=np.tile(np.array([[0.0, 0.0, 0.0, 1.0]], dtype=np.float32), (3, 1)),
+        extents=np.array([0.2, 0.2, 0.2], dtype=np.float32),
+        scale=1.0,
+    )
+    retargeted = SimpleNamespace(
+        sample_rate=60.0,
+        joint_q=np.zeros((5, 7), dtype=np.float32),
+    )
+    blob = _object_track_blob(
+        ob,
+        retargeted,
+        smpl_scale=1.0,
+        z_offset=0.0,
+        source_rate=30.0,
+        source_num_frames=None,
+    )
+    pos = np.asarray(blob["positions"], dtype=np.float32)
+    assert pos.shape == (5, 3)
+    np.testing.assert_allclose(pos[:, 0], [0.0, 0.5, 1.0, 1.5, 2.0], atol=1e-4)

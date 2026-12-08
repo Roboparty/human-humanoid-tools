@@ -1765,7 +1765,11 @@ def retarget_robot_to_robot(
     if backend == "frax" and (
         effective_motion.terrain is not None or bool(effective_motion.objects)
     ):
-        from hhtools.retarget.frax_backend import FraxScenePipeline
+        from hhtools.retarget.frax_backend import (
+            FraxSceneConfig,
+            FraxScenePipeline,
+            frax_config_for_preset,
+        )
         from hhtools.retarget.interaction_mesh.config import InteractionMeshPipelineConfig
         from hhtools.retarget.newton_basic.scaler import HumanToRobotScaler
 
@@ -1774,6 +1778,13 @@ def retarget_robot_to_robot(
             cfg,
             human_height=float(ref.height_m),
         )
+        eff_frax_cfg = frax_config
+        eff_scene_cfg = None
+        if frax_profile is not None:
+            norm_prof = str(frax_profile).strip().lower()
+            if eff_frax_cfg is None:
+                eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_prof)
+            eff_scene_cfg = FraxSceneConfig.from_profile(norm_prof)  # type: ignore[arg-type]
 
         def _scene_cb(stage: str, cur: int, tot: int) -> None:
             if progress_callback is None:
@@ -1795,6 +1806,8 @@ def retarget_robot_to_robot(
             target_model,
             scaler,
             front_config=InteractionMeshPipelineConfig(clip_floor_snap_robust=True),
+            frax_config=eff_frax_cfg,
+            scene_config=eff_scene_cfg,
         ).run(effective_motion, progress_callback=_scene_cb)
         return _mark_r2r_sole_grounded(ret, effective_motion)
 

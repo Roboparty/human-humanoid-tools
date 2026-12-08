@@ -341,7 +341,7 @@ def _object_track_blob(
                 op = np.repeat(op, n_robot, axis=0)
                 oq_xyzw = np.repeat(oq_xyzw, n_robot, axis=0)
             else:
-                src_est = int(round(n_robot * float(source_rate) / max(dst_rate, 1e-6)))
+                src_est = int(round((n_robot - 1) * float(source_rate) / max(dst_rate, 1e-6))) + 1
                 src_target = (
                     int(source_num_frames)
                     if source_num_frames is not None and int(source_num_frames) > 0
@@ -424,6 +424,8 @@ def _object_track_blobs(
             poses_source = "raw"
 
     src_n_raw = int(np.asarray(getattr(source_motion, "positions", np.zeros((0,)))).shape[0])
+    if src_n_raw <= 0:
+        src_n_raw = int(getattr(source_motion, "num_frames", 0) or 0)
     n_robot = int(np.asarray(getattr(retargeted, "joint_q", np.zeros((0,)))).shape[0])
     blobs: list[dict[str, object]] = []
     for k, ob in enumerate(objects):

@@ -175,6 +175,8 @@ def _compute_scaled_scene(
     human_height: float,
     *,
     max_frames: int | None = None,
+    retargeted=None,
+    use_refined_object_poses: bool = False,
 ) -> dict | None:
     """Scale terrain and objects into the robot retarget frame."""
     import numpy as np
@@ -232,23 +234,77 @@ def _compute_scaled_scene(
     z_min = float(human_source_floor_z_world(motion))
     z_terrain = float(terrain_heightfield_z_offset_world(motion, z_min))
     z_correction = float(resolve_scaled_overlay_z_correction(motion, scaler, ratio))
+    ret_frames = (
+        int(getattr(retargeted, "num_frames", 0) or 0) if retargeted is not None else 0
+    )
+    scene_frames = (
+        ret_frames if 0 < ret_frames < motion.num_frames else int(motion.num_frames)
+    )
     idx = _downsample_indices(
-        motion.num_frames,
+        scene_frames,
         _MAX_PLAYBACK_FRAMES if max_frames is None else max_frames,
         motion=motion,
     )
 
-    payload: dict = {"scale_ratio": round(ratio, 5), "objects": [], "terrain": None}
+    fb_meta = (
+        (getattr(retargeted, "meta", None) or {}).get("object_feedback")
+        if retargeted is not None
+        else None
+    )
+    ref_pos_arr = None
+    raw_pos_arr = None
+    ref_quat_arr = None
+    if (
+        use_refined_object_poses
+        and isinstance(fb_meta, dict)
+        and isinstance(fb_meta.get("refined_object_poses"), dict)
+        and isinstance(fb_meta.get("raw_object_poses"), dict)
+    ):
+        ref_d = fb_meta["refined_object_poses"]
+        raw_d = fb_meta["raw_object_poses"]
+        if "positions" in ref_d and "quaternions_xyzw" in ref_d and "positions" in raw_d:
+            ref_pos_arr = np.asarray(ref_d["positions"], dtype=np.float32)
+            raw_pos_arr = np.asarray(raw_d["positions"], dtype=np.float32)
+            ref_quat_arr = np.asarray(ref_d["quaternions_xyzw"], dtype=np.float32)
+
+    payload: dict = {
+        "scale_ratio": round(ratio, 5),
+        "objects": [],
+        "terrain": None,
+        "object_poses_source": "raw",
+    }
     for i, ob in enumerate(motion.objects):
         op = ob.positions.astype(np.float32, copy=True)
         op[:, 2] -= z_min
         op *= ratio
         if abs(z_correction) > 1e-6:
             op[:, 2] += np.float32(z_correction)
+        oq = ob.quaternions.astype(np.float32, copy=True)
+        obj_source = "raw"
+        if (
+            ref_pos_arr is not None
+            and raw_pos_arr is not None
+            and ref_quat_arr is not None
+            and ref_pos_arr.ndim == 3
+            and i < ref_pos_arr.shape[1]
+            and ref_pos_arr.shape[0] >= scene_frames > 0
+            and raw_pos_arr.shape == ref_pos_arr.shape
+            and ref_quat_arr.shape[:2] == ref_pos_arr.shape[:2]
+        ):
+            if op.shape[0] != scene_frames:
+                align_i = np.minimum(np.arange(scene_frames), max(0, op.shape[0] - 1))
+                op = op[align_i].copy()
+            if oq.shape[0] != scene_frames:
+                align_q = np.minimum(np.arange(scene_frames), max(0, oq.shape[0] - 1))
+                oq = oq[align_q].copy()
+            op = op + (ref_pos_arr[:scene_frames, i] - raw_pos_arr[:scene_frames, i])
+            oq = ref_quat_arr[:scene_frames, i].astype(np.float32, copy=True)
+            obj_source = "refined"
+            payload["object_poses_source"] = "refined"
         scaled_ob = SceneObject(
             name=f"scaled_{ob.name}",
             positions=op,
-            quaternions=ob.quaternions.copy(),
+            quaternions=oq,
             extents=ob.extents * ratio,
             mesh_path=ob.mesh_path,
             scale=ob.scale * ratio,
@@ -258,6 +314,7 @@ def _compute_scaled_scene(
         meta = _serialize_object_meta(scaled_ob, idx)
         meta["source_index"] = i
         meta["source_scale"] = float(ob.scale)
+        meta["object_poses_source"] = obj_source
         payload["objects"].append(meta)
 
     if motion.terrain is not None:

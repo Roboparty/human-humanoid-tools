@@ -229,6 +229,8 @@ def _run_batch_entries_sequential(
     done_offset: int = 0,
     total_override: int | None = None,
     solver_log: list[dict] | None = None,
+    frax_profile: str | None = None,
+    use_refined_object_poses: bool = False,
 ) -> BatchFailureLog | None:
     """Run ``entries`` one after another through the single-clip path.
 
@@ -301,6 +303,7 @@ def _run_batch_entries_sequential(
                 job,
                 state=state,
                 foot_clamp_anti_penetration=foot_clamp_anti_penetration,
+                frax_profile=frax_profile if entry_backend == "frax" else None,
             )
         except Exception as err:  # noqa: BLE001
             failure_log = _record_batch_failure(
@@ -347,6 +350,7 @@ def _run_batch_entries_sequential(
                 source_path=entry_dict.get("source_path"),
                 t_start=t_start,
                 t_end=t_end,
+                use_refined_object_poses=(use_refined_object_poses and entry_backend == "frax"),
             )
             written.append(str(out_path.relative_to(out_dir)))
             _set_batch_job_progress(
