@@ -279,6 +279,24 @@ def test_build_object_sdf_with_cavity_fill_and_hand_pocket(tmp_path: Path) -> No
     assert float(sdf_pocket.signed_distance(pocket_pt)) > 0.005
 
 
+def test_solid_mask_bypasses_trimesh_default_contains_ray_pyembree_bug(monkeypatch) -> None:
+    """_solid_mask must use exact ray_triangle containment rather than mesh.contains."""
+    from hhtools.retarget.frax_backend.objects import _solid_mask
+
+    mug = _mug_with_handle_mesh()
+    raw_mean = np.asarray(mug.vertices, dtype=np.float64).mean(axis=0)
+    mesh = trimesh.Trimesh(vertices=mug.vertices - raw_mean, faces=mug.faces, process=True)
+    cup_center = np.array([[0.0, 0.0, 0.0]]) - raw_mean
+    wall_pt = np.array([[0.0525, 0.0, 0.0]]) - raw_mean
+
+    def _poison_contains(self, points):
+        raise AssertionError("Trimesh.contains must not be called by _solid_mask")
+
+    monkeypatch.setattr(trimesh.Trimesh, "contains", _poison_contains)
+    mask = _solid_mask(mesh, np.vstack([cup_center, wall_pt]))
+    assert mask.tolist() == [False, True]
+
+
 def test_rotated_open_ended_tube_is_never_filled(tmp_path: Path) -> None:
     """An open-ended hollow tube rotated 45° or at arbitrary Euler angles stays hollow."""
     from scipy.spatial.transform import Rotation

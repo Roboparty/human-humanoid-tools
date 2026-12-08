@@ -319,7 +319,7 @@ def _build_box(half: NDArray, dx: float, pad: float, shape_bucket: int = 16) -> 
     )
 
 
-def _component_weights(parts) -> list[int]:
+def _component_weights(parts, intersectors) -> list[int]:
     """``+1`` for every solid component, ``-1`` for a cavity (nested in an odd number of others).
 
     A component is nested in another only if its bounding box and (a sample of) all of its
@@ -332,7 +332,7 @@ def _component_weights(parts) -> list[int]:
         for j, other in enumerate(parts):
             if j == i or not _in_bounds(part.bounds, other.bounds).all():
                 continue
-            depth += int(bool(other.contains(verts).all()))
+            depth += int(bool(intersectors[j].contains_points(verts).all()))
         weights.append(1 if depth % 2 == 0 else -1)
     return weights
 
@@ -348,15 +348,23 @@ def _solid_mask(mesh, pts: NDArray, chunk: int = 20000) -> NDArray:
     Per connected component, weighted by nesting (a cavity counts -1, a solid +1), summed over
     the components that contain the point: nested cavities, overlapping closed parts (a union)
     and disjoint parts of any winding all come out right.
+
+    Uses ``trimesh.ray.ray_triangle.RayMeshIntersector`` directly rather than ``part.contains``
+    so x86_64 environments with ``embreex`` installed do not hit ``trimesh.ray.ray_pyembree``'s
+    world-space ray-offset bug (``1e-4 * (100 / mesh.scale)``) that skips thin walls on small
+    objects and inverts cavity parity.
     """
+    from trimesh.ray.ray_triangle import RayMeshIntersector
+
     parts = mesh.split(only_watertight=False)
-    weights = _component_weights(parts)
+    intersectors = [RayMeshIntersector(part) for part in parts]
+    weights = _component_weights(parts, intersectors)
     total = np.zeros(len(pts), dtype=np.int64)
-    for part, weight in zip(parts, weights, strict=True):
+    for part, intersector, weight in zip(parts, intersectors, weights, strict=True):
         idx = np.flatnonzero(_in_bounds(pts, part.bounds))
         for start in range(0, len(idx), chunk):
             sel = idx[start : start + chunk]
-            total[sel] += weight * part.contains(pts[sel]).astype(np.int64)
+            total[sel] += weight * np.asarray(intersector.contains_points(pts[sel]), dtype=np.int64)
     return total > 0
 
 

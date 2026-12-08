@@ -399,13 +399,17 @@ def test_emr_profile_convex_parts_force_hull_end_to_end(
 
 
 def test_cli_exposes_frax_profile_option(toy, tmp_path: Path) -> None:
+    import re
+
     from hhtools.retarget.frax_backend.config import frax_config_for_preset
 
+    cli_env = {"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"}
     runner = CliRunner()
-    res = runner.invoke(cli_app, ["retarget", "interaction-mesh", "run", "--help"])
+    res = runner.invoke(cli_app, ["retarget", "interaction-mesh", "run", "--help"], env=cli_env)
     assert res.exit_code == 0
-    assert "--frax-profile" in res.output
-    assert "--use-refined-object-poses" in res.output
+    plain_help = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "--frax-profile" in plain_help
+    assert "--use-refined-object-poses" in plain_help
 
     # Passing --frax-profile with --solver osqp must fail fast with BadParameter.
     dummy_in = tmp_path / "dummy.pkl"
@@ -426,9 +430,11 @@ def test_cli_exposes_frax_profile_option(toy, tmp_path: Path) -> None:
             "--frax-profile",
             "emr",
         ],
+        env=cli_env,
     )
     assert res_bad.exit_code != 0
-    assert "--frax-profile requires --solver frax" in res_bad.output
+    plain_bad = re.sub(r"\x1b\[[0-9;]*m", "", res_bad.output)
+    assert "--frax-profile requires --solver frax" in plain_bad
 
     # Preset-level overrides survive explicit profile selection via frax_config_for_preset.
     preset = dataclasses.replace(

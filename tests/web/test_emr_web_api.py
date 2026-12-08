@@ -157,6 +157,7 @@ def test_retarget_single_scene_forwards_frax_profile(monkeypatch, tmp_path: Path
         1.7,
         None,
         None,
+        preset=model.preset,
         frax_profile="emr",
     )
     assert "from_calibration" in captured

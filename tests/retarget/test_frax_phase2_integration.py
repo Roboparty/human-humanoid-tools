@@ -199,13 +199,17 @@ def test_frax_pipeline_phase2_emr_single_batch_and_r2r_policies(tmp_path: Path):
 
 
 def test_cli_retarget_exposes_frax_profile_option():
+    import re
+
     from typer.testing import CliRunner
 
     from hhtools.cli.retarget import app
 
-    res = CliRunner().invoke(app, ["run", "--help"])
+    cli_env = {"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"}
+    res = CliRunner().invoke(app, ["run", "--help"], env=cli_env)
     assert res.exit_code == 0
-    assert "--frax-profile" in res.output
+    plain_help = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "--frax-profile" in plain_help
 
     # Opus Nit: invalid --frax-profile fails cleanly with BadParameter (no uncaught traceback).
     bad = CliRunner().invoke(
@@ -222,10 +226,12 @@ def test_cli_retarget_exposes_frax_profile_option():
             "--frax-profile",
             "bogus_profile",
         ],
+        env=cli_env,
     )
     assert bad.exit_code != 0
-    assert "bogus_profile" in bad.output or "frax-profile" in bad.output
-    assert "Traceback" not in bad.output
+    plain_bad = re.sub(r"\x1b\[[0-9;]*m", "", bad.output)
+    assert "bogus_profile" in plain_bad or "frax-profile" in plain_bad
+    assert "Traceback" not in plain_bad
 
 
 @pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
