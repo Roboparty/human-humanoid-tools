@@ -1014,3 +1014,45 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
         ("prop_box.csv", "box"),
     ]
     assert missing_cs_pref == []
+
+    # A directory `BOX.CSV` must not mask a valid file `box.csv` during case-insensitive fallback
+    # for declared `object_files`, and prefix discovery must keep `prop_` ahead of `object_pose_`.
+    missing_dir_mask: list[str] = []
+    with (
+        patch.object(
+            Path,
+            "iterdir",
+            lambda p: iter((box_upper, box_lower)) if p == cs_uext else iter(()),
+        ),
+        patch.object(Path, "is_file", lambda p: p == box_lower),
+        patch.object(Path, "is_symlink", lambda p: False),
+        patch.object(Path, "resolve", lambda p: p),
+    ):
+        entries_dir_mask = _object_entries(
+            cs_uext,
+            {"object_files": ["BOX.csv"]},
+            missing_declared=missing_dir_mask,
+        )
+    assert [(p.name, n) for p, n in entries_dir_mask] == [("box.csv", "box")]
+    assert missing_dir_mask == []
+
+    prop_crate = cs_uext / "prop_Crate.csv"
+    pose_crate = cs_uext / "object_pose_Crate.csv"
+    missing_pref_order: list[str] = []
+    with (
+        patch.object(
+            Path,
+            "iterdir",
+            lambda p: iter((pose_crate, prop_crate)) if p == cs_uext else iter(()),
+        ),
+        patch.object(Path, "is_file", lambda p: p in (pose_crate, prop_crate)),
+        patch.object(Path, "is_symlink", lambda p: False),
+        patch.object(Path, "resolve", lambda p: p),
+    ):
+        entries_pref_order = _object_entries(
+            cs_uext,
+            {"objects": ["Crate"]},
+            missing_declared=missing_pref_order,
+        )
+    assert [(p.name, n) for p, n in entries_pref_order] == [("prop_Crate.csv", "Crate")]
+    assert missing_pref_order == []

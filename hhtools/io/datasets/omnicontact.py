@@ -206,9 +206,9 @@ def _object_entries(
     if dir_entries is not None:
         candidate_locals = [
             p
+            for prefix in ("prop_", "object_pose_", "object_poses_")
             for p in dir_entries
-            if p.name.lower().endswith(".csv")
-            and p.name.lower().startswith(("prop_", "object_pose_", "object_poses_"))
+            if p.name.lower().startswith(prefix) and p.name.lower().endswith(".csv")
         ]
     else:
         candidate_locals = [
@@ -289,7 +289,14 @@ def _object_entries(
         return ordered
 
     def _actual_entry_name(fname: str) -> str:
-        return _ordered_entry_names(fname)[0]
+        if dir_names is None or fname in dir_names:
+            return fname
+        ranked = _ordered_entry_names(fname)
+        for cand_name in ranked:
+            cand = capture_dir / cand_name
+            if cand.is_file() and cand.resolve().parent == resolved_dir:
+                return cand_name
+        return ranked[0]
 
     def _resolve_named_entry(label: str) -> None:
         label_exact = _strip_obj_prefix(_strip_csv_ext(label))
