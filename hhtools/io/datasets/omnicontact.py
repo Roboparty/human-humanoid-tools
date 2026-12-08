@@ -256,6 +256,11 @@ def _object_entries(
             or (bool(label_key) and _strip_obj_prefix(stem).lower() == label_key)
         )
 
+    def _actual_entry_name(fname: str) -> str:
+        if dir_names is None or fname in dir_names:
+            return fname
+        return dir_names_ci.get(fname.lower(), fname)
+
     def _resolve_named_entry(label: str) -> None:
         label_exact = _strip_obj_prefix(_strip_csv_ext(label))
         label_key = label_exact.lower()
@@ -265,26 +270,26 @@ def _object_entries(
             csv_name = label if label.lower().endswith(".csv") else f"{label}.csv"
             cand = capture_dir / csv_name
             if cand.is_file() and cand.resolve().parent == resolved_dir:
-                direct_exact = dir_names is None or csv_name in dir_names
-                if direct_exact:
-                    direct = cand
-                else:
-                    actual_name = dir_names_ci.get(csv_name.lower(), csv_name)
-                    direct = capture_dir / actual_name
+                actual_name = _actual_entry_name(csv_name)
+                direct_exact = dir_names is None or actual_name == csv_name
+                direct = capture_dir / actual_name
         for exact_case in (True, False):
             matched_idx: int | None = None
+            matched_name = ""
             for idx_f, rel_f in enumerate(declared_files):
                 if idx_f in consumed_files:
                     continue
+                actual_f = _actual_entry_name(Path(rel_f).name)
                 if _name_matches_file(
-                    label, label_exact, label_key, Path(rel_f).name, exact_case=exact_case
+                    label, label_exact, label_key, actual_f, exact_case=exact_case
                 ):
                     matched_idx = idx_f
+                    matched_name = actual_f
                     break
             if matched_idx is not None:
                 consumed_files.add(matched_idx)
                 _add(
-                    capture_dir / Path(declared_files[matched_idx]).name,
+                    capture_dir / matched_name,
                     label,
                     declared=True,
                 )

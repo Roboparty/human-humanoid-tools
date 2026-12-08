@@ -921,14 +921,15 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
     ci_dir.mkdir()
     (ci_dir / "box.csv").write_text("0,0,0,0,0,0,0,1\n", encoding="utf-8")
     (ci_dir / "prop_BOX.csv").write_text("0,0,0,0,0,0,0,1\n", encoding="utf-8")
-    missing_ci_two: list[str] = []
-    entries_ci_two = _object_entries(
-        ci_dir,
-        {"objects": ["BOX", "box"], "object_files": ["box.csv"]},
-        missing_declared=missing_ci_two,
-    )
-    assert [(p.name, n) for p, n in entries_ci_two] == [
-        ("prop_BOX.csv", "BOX"),
-        ("box.csv", "box"),
-    ]
-    assert missing_ci_two == []
+    for declared_name in ("box.csv", "BOX.csv"):
+        missing_ci_two: list[str] = []
+        entries_ci_two = _object_entries(
+            ci_dir,
+            {"objects": ["BOX", "box"], "object_files": [declared_name]},
+            missing_declared=missing_ci_two,
+        )
+        assert [(p.name, n) for p, n in entries_ci_two] == [
+            ("prop_BOX.csv", "BOX"),
+            ("box.csv", "box"),
+        ], declared_name
+        assert missing_ci_two == [], declared_name
