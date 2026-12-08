@@ -394,6 +394,8 @@ def _run_one(
     preset = _resolve_robot_preset(robot_name, extra_robot_dirs)
     robot = load_robot(preset)
     motion, ref = _load_clip(clip_path, max_frames, reference=reference)
+    if getattr(motion, "up_axis", "Z") != "Z":
+        motion = to_up_axis(motion, "Z")
     human_height = default_human_height(preset, ref)
     cal_path = resolve_preset_calibration_file(preset, ref)
     calibration = load_calibration(cal_path) if cal_path is not None else None
@@ -483,11 +485,10 @@ def _run_one(
         route_wall_s if has_scene else (qp_solve_s if qp_solve_s is not None else route_wall_s)
     )
 
-    eval_motion = to_up_axis(motion, "Z") if getattr(motion, "up_axis", "Z") != "Z" else motion
     ev = evaluate_retargeted_motion(
         robot,
         result,
-        source_motion=eval_motion,
+        source_motion=motion,
         raw_ik_targets=raw_ik_targets if raw_ik_targets is not None else result.ik_targets,
         compile_s=compile_s,
         solve_s=steady_s,
@@ -541,12 +542,33 @@ def _has_matching_object_mesh(csv_path: Path) -> bool:
     return False
 
 
+def _is_object_track_header(cols: Sequence[str]) -> bool:
+    """Return True only when ``cols`` declares recognized object pose columns."""
+    if len(cols) not in (8, 11):
+        return False
+    if any(c.startswith(("root_", "dof_")) for c in cols):
+        return False
+    col_set = set(cols)
+    if len(col_set) != len(cols):
+        return False
+    has_pos = {"pos_x", "pos_y", "pos_z"}.issubset(col_set)
+    has_quat = {"quat_x", "quat_y", "quat_z", "quat_w"}.issubset(col_set) or {
+        "qx",
+        "qy",
+        "qz",
+        "qw",
+    }.issubset(col_set)
+    if not (has_pos and has_quat):
+        return False
+    if len(cols) == 11 and not {"ext_x", "ext_y", "ext_z"}.issubset(col_set):
+        return False
+    return cols[0] in ("time", "t", "frame")
+
+
 def _is_object_track_csv(path: Path) -> bool:
     """Return True when ``path`` looks like an exported object track CSV, not a robot CSV."""
     import csv
     import re
-
-    from hhtools.io.r2r_scene import _looks_like_object_header
 
     indexed_sidecar = bool(re.match(r"^(?:track_)?object_\d+_", path.stem, re.IGNORECASE))
     known_object_sidecar = indexed_sidecar or _has_matching_object_mesh(path)
@@ -556,31 +578,27 @@ def _is_object_track_csv(path: Path) -> bool:
     ext0: list[float] | None = None
     row_count = 0
     try:
-        with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-            for raw in csv.reader(fh):
-                if not raw or all(not c.strip() for c in raw):
+        with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+            for line in fh:
+                if not line.strip():
                     continue
-                first = raw[0].strip()
-                if first.startswith("#"):
-                    body = first.lstrip("#").strip()
+                stripped = line.lstrip()
+                if row_count == 0 and not seen_header and stripped.startswith("#"):
+                    body = stripped.lstrip("#").strip()
                     key = body.split(":", 1)[0].split("=", 1)[0].strip().lower()
                     if key in ("object", "object_poses_source", "mesh_filename"):
                         known_object_sidecar = True
                     continue
-                cols = [c.strip().lower() for c in raw]
+                rows = list(csv.reader([line], strict=True))
+                if len(rows) != 1:
+                    valid = False
+                    break
+                cols = [c.strip().lower() for c in rows[0]]
                 if row_count == 0 and not seen_header:
                     if any(c.startswith(("root_", "dof_")) for c in cols):
                         valid = False
                         break
-                    if _looks_like_object_header(cols) or cols[:4] == [
-                        "t",
-                        "pos_x",
-                        "pos_y",
-                        "pos_z",
-                    ]:
-                        if len(cols) not in (8, 11):
-                            valid = False
-                            break
+                    if _is_object_track_header(cols):
                         known_object_sidecar = True
                         seen_header = True
                         width = len(cols)
@@ -629,7 +647,7 @@ def _csv_has_scene_sidecars(csv_path: Path) -> bool:
 
     # 1. Inspect ALL leading `#` metadata comment lines (no arbitrary line cap).
     try:
-        with csv_resolved.open("r", encoding="utf-8", errors="replace") as fh:
+        with csv_resolved.open("r", encoding="utf-8-sig", errors="replace") as fh:
             for line in fh:
                 stripped = line.strip()
                 if not stripped:
@@ -711,6 +729,7 @@ def _build_r2r_source_motion(
         )
         return src_robot, src_motion
 
+    from hhtools.core.coord import to_up_axis
     from hhtools.retarget.calibration import (
         RobotRetargetCalibration,
         load_calibration,
@@ -727,6 +746,8 @@ def _build_r2r_source_motion(
     )
 
     motion, ref = _load_clip(clip_path, max_frames, reference=reference)
+    if getattr(motion, "up_axis", "Z") != "Z":
+        motion = to_up_axis(motion, "Z")
     if motion.terrain is not None or getattr(motion, "objects", None):
         raise ValueError(
             f"R2R benchmark does not support scene-bearing human clip {clip_path} "

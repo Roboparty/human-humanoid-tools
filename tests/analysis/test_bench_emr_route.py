@@ -423,3 +423,145 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
     )
     assert bench._has_matching_object_mesh(upper_csv) is True
     assert bench._csv_has_scene_sidecars(upper_dir / "walk.csv") is True
+
+    # 11. Metadata containing quotes after commas must not swallow header/data rows.
+    quoted_meta_dir = tmp_path / "quoted_meta"
+    quoted_meta_dir.mkdir()
+    qm_walk = quoted_meta_dir / "walk.csv"
+    qm_walk.write_text("0,0,0,0,0,0,1,0\n", encoding="utf-8")
+    qm_obj = quoted_meta_dir / "object_0_crate.csv"
+    qm_obj.write_text(
+        '# object: crate,"blue\n' + canon_hdr + valid_row,
+        encoding="utf-8",
+    )
+    assert bench._is_object_track_csv(qm_obj) is True
+    assert bench._csv_has_scene_sidecars(qm_walk) is True
+
+    # 12. Strict CSV parsing rejects unterminated quotes and delimiter-only rows,
+    #     and a generic `time,a,b,...` header without pose columns is rejected.
+    for label, fname, content in (
+        ("unterminated_quote", "object_0_box.csv", '0,0,0,0.5,0,0,0,"1\n'),
+        ("delimiter_row", "object_0_box.csv", valid_row + ",,,\n"),
+        ("empty_fields_8", "object_0_box.csv", valid_row + ",,,,,,,\n"),
+        (
+            "generic_time_hdr",
+            "object_stats.csv",
+            "time,a,b,c,d,e,f,g\n0,2,3,4,99,99,99,99\n",
+        ),
+    ):
+        cdir = tmp_path / f"strict_{label}"
+        cdir.mkdir()
+        w = cdir / "walk.csv"
+        w.write_text(robot_csv_txt, encoding="utf-8")
+        s = cdir / fname
+        s.write_text(content, encoding="utf-8")
+        assert bench._is_object_track_csv(s) is False, label
+        assert bench._csv_has_scene_sidecars(w) is False, label
+
+
+def test_run_one_converts_y_up_scene_motion_before_pipeline_and_eval(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import numpy as np
+
+    from hhtools.core.hierarchy import Hierarchy
+    from hhtools.core.motion import Motion
+    from hhtools.core.scene import SceneObject
+    from hhtools.retarget import frax_backend as fb
+    from hhtools.retarget.frax_backend import scene_pipeline as sp
+    from hhtools.robot import loader as robot_loader
+    from hhtools.robot import retarget_profile as rprof
+
+    bench = _load_bench_module()
+    obj = SceneObject(
+        "box",
+        np.array([[0.0, 0.5, 0.0]], dtype=np.float32),
+        np.array([[0.0, 0.0, 0.0, 1.0]], dtype=np.float32),
+    )
+    y_motion = Motion(
+        name="y_scene",
+        hierarchy=Hierarchy.from_parent_indices(["pelvis", "ankle"], [-1, 0]),
+        positions=np.array([[[0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]], dtype=np.float32),
+        quaternions=np.array([[[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]], dtype=np.float32),
+        framerate=30.0,
+        up_axis="Y",
+        objects=[obj],
+    )
+
+    seen: dict[str, list[Motion]] = {"scaler": [], "pipe_init": [], "pipe_run": [], "eval": []}
+    preset = SimpleNamespace(name="toy", meta={}, urdf_path=None)
+    robot = SimpleNamespace(preset=preset, zero_configuration=lambda: {})
+
+    class _FakePipe:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        @classmethod
+        def from_calibration(cls, _robot, motion, *args, **kwargs):
+            seen["pipe_init"].append(motion)
+            return cls()
+
+        def run(self, motion):
+            seen["pipe_run"].append(motion)
+            return SimpleNamespace(
+                num_frames=motion.num_frames,
+                ik_targets=None,
+                meta={"scene_solver": "frax", "frax": {"compile_s": 0.01, "solve_s": 0.02}},
+            )
+
+    monkeypatch.setattr(bench, "_resolve_robot_preset", lambda *a, **kw: preset)
+    monkeypatch.setattr(robot_loader, "load_robot", lambda _p: robot)
+    monkeypatch.setattr(bench, "_load_clip", lambda *a, **kw: (y_motion, "smplx"))
+    monkeypatch.setattr(rprof, "default_human_height", lambda *a, **kw: 1.7)
+    monkeypatch.setattr(rprof, "bundled_scaler_path", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        rprof,
+        "resolve_retarget_scaler_config",
+        lambda *a, **kw: (seen["scaler"].append(kw["motion"]) or SimpleNamespace()),
+    )
+    monkeypatch.setattr(rprof, "build_feet_stabilizer_config", lambda *a, **kw: None)
+    monkeypatch.setattr(rprof, "build_pipeline_config_for_preset", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        "hhtools.retarget.calibration.resolve_preset_calibration_file",
+        lambda *a, **kw: tmp_path / "cal.yaml",
+    )
+    monkeypatch.setattr(
+        "hhtools.retarget.calibration.load_calibration", lambda *a, **kw: SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        "hhtools.retarget.frax_backend.config.frax_config_for_preset",
+        lambda *a, **kw: fb.FraxConfig.from_profile("emr"),
+    )
+    monkeypatch.setattr(sp, "FraxScenePipeline", _FakePipe)
+    monkeypatch.setattr(
+        bench,
+        "evaluate_retargeted_motion",
+        lambda *a, **kw: (
+            seen["eval"].append(kw["source_motion"])
+            or EMREvalResult(
+                clip_name="y_scene",
+                robot_name="toy",
+                num_frames=1,
+                fps=30.0,
+                contact_source="source_h2r",
+                raw_targets_provided=False,
+            )
+        ),
+    )
+
+    bench._run_one(
+        "toy",
+        tmp_path / "y_scene.pkl",
+        "emr",
+        max_frames=None,
+        self_collision_stride=4,
+    )
+
+    assert len(seen["scaler"]) == 1
+    assert len(seen["pipe_init"]) == 1
+    assert len(seen["pipe_run"]) == 2
+    assert len(seen["eval"]) == 1
+    for m in (*seen["scaler"], *seen["pipe_init"], *seen["pipe_run"], *seen["eval"]):
+        assert m.up_axis == "Z"
+        assert float(m.positions[0, 0, 2]) == pytest.approx(1.0)
+        assert float(m.objects[0].positions[0, 2]) == pytest.approx(0.5)
