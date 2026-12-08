@@ -252,18 +252,18 @@ def _run_batch_entries_sequential(
             batch_t0,
             clip_progress=0.0,
         )
-        ref = _entry_reference(entry_dict, reference)
-        entry = library_entry_for_load(
-            dataset=entry_dict["dataset"],
-            folder_label=entry_dict["folder_label"],
-            sequence_id=entry_dict["sequence_id"],
-            source_path=entry_dict["source_path"],
-            upload_drop=entry_dict.get("upload_drop"),
-        )
-        # Clear any stale route flag from a replayed entry before loading so a
-        # load failure in this run cannot masquerade as a known flat/scene route.
+        # Clear any stale route flag from a replayed entry before resolution/loading so
+        # any path-resolution or decode failure records "unknown" instead of a stale route.
         entry_dict.pop("has_scene", None)
+        ref = _entry_reference(entry_dict, reference)
         try:
+            entry = library_entry_for_load(
+                dataset=entry_dict["dataset"],
+                folder_label=entry_dict["folder_label"],
+                sequence_id=entry_dict["sequence_id"],
+                source_path=entry_dict["source_path"],
+                upload_drop=entry_dict.get("upload_drop"),
+            )
             motion = _load_batch_motion(
                 entry_dict,
                 entry,

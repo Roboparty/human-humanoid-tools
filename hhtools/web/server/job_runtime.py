@@ -278,14 +278,31 @@ class WebJobRuntime:
             }
         from hhtools.web.server.library_runtime import _entry_reference
 
-        fallback_ref = str(request.get("reference") or "smpl").strip() or "smpl"
+        raw_top_ref = request.get("reference")
+        if raw_top_ref is not None and not isinstance(raw_top_ref, str):
+            return {
+                "available": False,
+                "command": None,
+                "reason": "任务的校准参考字段格式无效，无法生成 CLI 命令。",
+            }
+        fallback_ref = (raw_top_ref or "").strip() or "smpl"
         resolved_batch_reference: str | None = None
         if kind == "batch" and isinstance(entries, list):
-            references = {
-                _entry_reference(entry, fallback_ref)
-                for entry in entries
-                if isinstance(entry, dict)
-            }
+            references: set[str] = set()
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                raw_er = entry.get("reference")
+                raw_ds = entry.get("dataset")
+                if (raw_er is not None and not isinstance(raw_er, str)) or (
+                    raw_ds is not None and not isinstance(raw_ds, str)
+                ):
+                    return {
+                        "available": False,
+                        "command": None,
+                        "reason": "批次条目的校准参考字段格式无效，无法生成 CLI 命令。",
+                    }
+                references.add(_entry_reference(entry, fallback_ref))
             if len(references) > 1:
                 return {
                     "available": False,

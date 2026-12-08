@@ -19,8 +19,6 @@ from __future__ import annotations
 
 import base64
 import gzip
-import threading
-import weakref
 from pathlib import Path
 from typing import Any
 
@@ -28,41 +26,13 @@ import numpy as np
 
 from hhtools.core.motion import Motion
 from hhtools.robot.foot_geometry import (
+    _MODEL_LOCKS_BY_ID,  # noqa: F401 - re-exported for lock-lifetime checks
     apply_retarget_dof,
     lowest_ankle_z,
     quat_xyzw_to_rotmat,
     scene_min_mesh_z,
 )
-
-_MODEL_LOCKS_GUARD = threading.Lock()
-_MODEL_LOCKS_BY_ID: dict[int, threading.RLock] = {}
-_FALLBACK_LOCK_STRIPES = tuple(threading.RLock() for _ in range(64))
-
-
-def _model_pose_lock(model: object):
-    """Return a re-entrant lock with bounded/model-bound lifetime for URDF pose state."""
-    lock = getattr(model, "_hhtools_pose_lock", None)
-    if lock is not None:
-        return lock
-    with _MODEL_LOCKS_GUARD:
-        lock = getattr(model, "_hhtools_pose_lock", None)
-        if lock is not None:
-            return lock
-        lock = threading.RLock()
-        try:
-            model._hhtools_pose_lock = lock  # type: ignore[attr-defined]
-            return lock
-        except (AttributeError, TypeError):
-            key = id(model)
-            existing = _MODEL_LOCKS_BY_ID.get(key)
-            if existing is not None:
-                return existing
-            try:
-                weakref.finalize(model, _MODEL_LOCKS_BY_ID.pop, key, None)
-            except TypeError:
-                return _FALLBACK_LOCK_STRIPES[key % len(_FALLBACK_LOCK_STRIPES)]
-            _MODEL_LOCKS_BY_ID[key] = lock
-            return lock
+from hhtools.robot.foot_geometry import model_pose_lock as _model_pose_lock
 
 # Playback frame cap for browser payloads.  ``0`` = send every source frame
 # (no downsampling).  Set to e.g. 600 to bound JSON size on slow links.

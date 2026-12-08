@@ -509,6 +509,11 @@ def _run_one(
 
 def _is_object_track_csv(path: Path) -> bool:
     """Return True when ``path`` looks like an exported object track CSV, not a robot CSV."""
+    import re
+
+    from hhtools.io.r2r_scene import _looks_like_object_header, resolve_object_mesh_path
+
+    indexed_sidecar = bool(re.match(r"^(?:track_)?object_\d+_", path.stem, re.IGNORECASE))
     matched = False
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -524,15 +529,26 @@ def _is_object_track_csv(path: Path) -> bool:
                         break
                     continue
                 cols = [c.strip().lower() for c in stripped.split(",")]
-                if cols[:4] == ["t", "pos_x", "pos_y", "pos_z"]:
+                if any(c.startswith(("root_", "dof_")) for c in cols):
+                    matched = False
+                elif _looks_like_object_header(cols) or cols[:4] == [
+                    "t",
+                    "pos_x",
+                    "pos_y",
+                    "pos_z",
+                ]:
                     matched = True
-                elif not any(c.startswith(("root_", "dof_")) for c in cols) and len(cols) == 11:
+                elif len(cols) in (8, 11):
                     try:
-                        for c in cols:
-                            float(c)
-                        matched = True
+                        vals = [float(c) for c in cols]
                     except ValueError:
-                        matched = False
+                        vals = []
+                    if vals:
+                        if indexed_sidecar or resolve_object_mesh_path(path) is not None:
+                            matched = True
+                        elif len(vals) == 8:
+                            qnorm = math.sqrt(sum(v * v for v in vals[4:8]))
+                            matched = 0.9 <= qnorm <= 1.1
                 break
     except OSError:
         return False

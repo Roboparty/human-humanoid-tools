@@ -622,6 +622,17 @@ def test_cli_reproduction_includes_emr_flags(tmp_path: Path) -> None:
     )
     assert missing_path["available"] is False
 
+    # Non-string reference field must return available=False instead of raising AttributeError.
+    bad_ref_type = runtime.cli_reproduction(
+        "batch",
+        {
+            "robot": "rp1",
+            "backend": "frax",
+            "entries": [{"source_path": str(clip), "has_scene": False, "reference": 12}],
+        },
+    )
+    assert bad_ref_type["available"] is False
+
 
 def test_r2r_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
     pytest.importorskip("frax")
@@ -978,6 +989,62 @@ def test_mesh_playback_z_lift_serializes_concurrent_model_mutations(monkeypatch)
         _ = scene_serialize._model_pose_lock(m2)
     gc.collect()
     assert len(scene_serialize._MODEL_LOCKS_BY_ID) == before
+
+
+def test_batch_sequential_resolver_failure_clears_stale_has_scene(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from hhtools.web.server.batch_runtime import _run_batch_entries_sequential
+
+    entry_missing = {
+        "dataset": "amass",
+        "folder_label": "amass",
+        "sequence_id": "gone.npz",
+        "source_path": str(tmp_path / "gone.npz"),
+        "stem": "gone",
+        "has_scene": True,
+    }
+    monkeypatch.setattr(
+        "hhtools.services.motion_library_links.library_entry_for_load",
+        lambda **kwargs: (_ for _ in ()).throw(FileNotFoundError("gone.npz")),
+    )
+    errors: list[str] = []
+    failures: list[dict] = []
+    state = SimpleNamespace(export_root=tmp_path / "exp", save_dir=tmp_path / "save", cache={})
+    job = SimpleNamespace(
+        id="j-batch",
+        message="",
+        progress=0.0,
+        clip_progress=0.0,
+        eta_seconds=None,
+    )
+    _run_batch_entries_sequential(
+        [entry_missing],
+        SimpleNamespace(),
+        "rp1",
+        "smpl",
+        "frax",
+        24,
+        1.7,
+        None,
+        None,
+        None,
+        "csv",
+        True,
+        tmp_path / "out",
+        state,
+        job=job,
+        job_id="j-batch",
+        out_name="out",
+        written=[],
+        errors=errors,
+        failures=failures,
+        failure_log=None,
+        batch_t0=0.0,
+    )
+    assert "has_scene" not in entry_missing
+    assert len(failures) == 1
+    assert failures[0]["stage"] == "load"
 
 
 def test_r2r_flat_whitespace_frax_profile_normalizes_to_none(monkeypatch, tmp_path: Path) -> None:

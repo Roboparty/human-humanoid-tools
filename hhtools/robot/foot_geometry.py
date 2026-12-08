@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+import threading
+import weakref
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -13,6 +16,58 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
+_MODEL_LOCKS_GUARD = threading.Lock()
+_MODEL_LOCKS_BY_ID: dict[int, Any] = {}
+_FALLBACK_LOCK_STRIPES = tuple(threading.RLock() for _ in range(64))
+
+
+def model_pose_lock(model: object):
+    """Return a re-entrant lock with bounded/model-bound lifetime for URDF pose state."""
+    lock = getattr(model, "_hhtools_pose_lock", None)
+    if lock is not None:
+        return lock
+    with _MODEL_LOCKS_GUARD:
+        lock = getattr(model, "_hhtools_pose_lock", None)
+        if lock is not None:
+            return lock
+        lock = threading.RLock()
+        try:
+            model._hhtools_pose_lock = lock  # type: ignore[attr-defined]
+            return lock
+        except (AttributeError, TypeError):
+            key = id(model)
+            existing = _MODEL_LOCKS_BY_ID.get(key)
+            if existing is not None:
+                return existing
+            try:
+                weakref.finalize(model, _MODEL_LOCKS_BY_ID.pop, key, None)
+            except TypeError:
+                return _FALLBACK_LOCK_STRIPES[key % len(_FALLBACK_LOCK_STRIPES)]
+            _MODEL_LOCKS_BY_ID[key] = lock
+            return lock
+
+
+@contextmanager
+def model_pose_locks(*models: object) -> Iterator[None]:
+    """Acquire ``model_pose_lock`` for multiple models in deterministic order (deadlock-free)."""
+    unique: dict[int, Any] = {}
+    for m in models:
+        if m is None:
+            continue
+        lk = model_pose_lock(m)
+        unique[id(lk)] = lk
+    ordered = [unique[k] for k in sorted(unique)]
+    acquired: list[Any] = []
+    try:
+        for lk in ordered:
+            lk.acquire()
+            acquired.append(lk)
+        yield
+    finally:
+        for lk in reversed(acquired):
+            lk.release()
+
+
 __all__ = [
     "apply_retarget_dof",
     "estimate_min_lateral_foot_separation",
@@ -20,6 +75,8 @@ __all__ = [
     "foot_sole_points_in_ankle_frames",
     "ground_contact_zs",
     "lowest_ankle_z",
+    "model_pose_lock",
+    "model_pose_locks",
     "pelvis_offset_from_link_transforms",
     "pelvis_offset_in_link_frame",
     "quat_xyzw_to_rotmat",
