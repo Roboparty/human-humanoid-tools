@@ -473,6 +473,22 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
     )
     assert bench._is_object_track_csv(spoof_obj) is False
 
+    # 11c. Quoted CSV comment rows (matching r2r_scene._load_object_track_csv) are skipped
+    #      without bypassing leading-only metadata recognition.
+    qcmt_dir = tmp_path / "quoted_comment"
+    qcmt_dir.mkdir()
+    qcmt_walk = qcmt_dir / "walk.csv"
+    qcmt_walk.write_text("0,0,0,0,0,0,1,0\n", encoding="utf-8")
+    qcmt_obj = qcmt_dir / "object_0_box.csv"
+    qcmt_obj.write_text(
+        valid_row
+        + '"# coordinates in metres, xyzw"\n'
+        + "0.033,0.1,0,0.5,0,0,0,1,0.2,0.3,0.4\n",
+        encoding="utf-8",
+    )
+    assert bench._is_object_track_csv(qcmt_obj) is True
+    assert bench._csv_has_scene_sidecars(qcmt_walk) is True
+
     # 12. Strict CSV parsing rejects unterminated quotes and delimiter-only rows,
     #     and a generic `time,a,b,...` header without pose columns is rejected.
     for label, fname, content in (
@@ -601,3 +617,29 @@ def test_run_one_converts_y_up_scene_motion_before_pipeline_and_eval(
         assert m.up_axis == "Z"
         assert float(m.positions[0, 0, 2]) == pytest.approx(1.0)
         assert float(m.objects[0].positions[0, 2]) == pytest.approx(0.5)
+
+
+def test_load_clip_propagates_omnicontact_errors_instead_of_dropping_objects(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from hhtools.cli import retarget as cli_retarget
+    from hhtools.io import base as io_base
+
+    bench = _load_bench_module()
+    cap_dir = tmp_path / "omni_cap"
+    cap_dir.mkdir()
+    actor_bvh = cap_dir / "motion_actor.bvh"
+    actor_bvh.write_text("HIERARCHY\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        cli_retarget,
+        "_load_motion_any",
+        lambda _p: (_ for _ in ()).throw(ValueError("unsupported capture unit")),
+    )
+    monkeypatch.setattr(
+        io_base,
+        "load_motion",
+        lambda _p: (_ for _ in ()).throw(AssertionError("must not fall back to generic BVH")),
+    )
+    with pytest.raises(ValueError, match="unsupported capture unit"):
+        bench._load_clip(actor_bvh, max_frames=None)

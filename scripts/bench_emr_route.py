@@ -258,31 +258,35 @@ def _infer_calibration_reference(motion, requested: str = "auto") -> str:
 def _load_clip(path: Path, max_frames: int | None, reference: str = "auto"):
     from hhtools.cli.retarget import _load_input_motion, _load_motion_any
     from hhtools.io.base import load_motion
+    from hhtools.io.mimic_detect import is_omomo_pkl, is_parc_ms_pkl, sniff_npy_dataset
 
     if max_frames is not None and int(max_frames) <= 0:
         raise ValueError(f"--max-frames must be a positive integer, got {max_frames!r}")
-    try:
+    suf = path.suffix.lower()
+    if path.is_dir() or suf == ".bvh":
+        # Dedicated OmniContact / BVH dispatch: never swallow scene-load errors into flat BVH.
         motion = _load_motion_any(path)
-    except Exception:
-        suf = path.suffix.lower()
-        if suf == ".npz":
-            motion = _load_input_motion(path)
-        elif suf == ".npy":
-            from hhtools.io.mimic_detect import sniff_npy_dataset
-
-            ds = sniff_npy_dataset(path)
-            if ds == "motion_x":
-                from hhtools.io.datasets.motion_x import MotionXAdapter
-
-                motion = MotionXAdapter(root=path.parent).load_motion(path.name)
-            elif ds == "phuma":
-                from hhtools.io.datasets.phuma import PhumaAdapter
-
-                motion = PhumaAdapter(root=path.parent).load_motion(path.name)
-            else:
-                raise
+    elif suf == ".pkl":
+        if is_omomo_pkl(path) or is_parc_ms_pkl(path):
+            motion = _load_motion_any(path)
         else:
             motion = load_motion(path)
+    elif suf == ".npy":
+        ds = sniff_npy_dataset(path)
+        if ds == "motion_x":
+            from hhtools.io.datasets.motion_x import MotionXAdapter
+
+            motion = MotionXAdapter(root=path.parent).load_motion(path.name)
+        elif ds == "phuma":
+            from hhtools.io.datasets.phuma import PhumaAdapter
+
+            motion = PhumaAdapter(root=path.parent).load_motion(path.name)
+        else:
+            motion = _load_motion_any(path)
+    elif suf == ".npz":
+        motion = _load_input_motion(path)
+    else:
+        motion = load_motion(path)
     if max_frames is not None and motion.num_frames > max_frames:
         motion.positions = motion.positions[:max_frames]
         motion.quaternions = motion.quaternions[:max_frames]
@@ -601,6 +605,13 @@ def _is_object_track_csv(path: Path) -> bool:
                 if len(rows) != 1:
                     valid = False
                     break
+                if rows[0] and rows[0][0].lstrip().startswith("#"):
+                    if row_count == 0 and not seen_header:
+                        body = rows[0][0].lstrip().lstrip("#").strip()
+                        key = body.split(":", 1)[0].split("=", 1)[0].strip().lower()
+                        if key in ("object", "object_poses_source", "mesh_filename"):
+                            known_object_sidecar = True
+                    continue
                 cols = [c.strip().lower() for c in rows[0]]
                 if row_count == 0 and not seen_header:
                     if any(c.startswith(("root_", "dof_")) for c in cols):
