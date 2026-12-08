@@ -131,13 +131,24 @@ def _load_capture_meta(capture_dir: Path) -> dict[str, Any]:
     return _read_json(meta_path) if meta_path.is_file() else {}
 
 
-def _object_entries(capture_dir: Path, meta: dict[str, Any]) -> list[tuple[Path, str]]:
+def _object_entries(
+    capture_dir: Path,
+    meta: dict[str, Any],
+    *,
+    missing_declared: list[str] | None = None,
+) -> list[tuple[Path, str]]:
     """Return ``(csv_path, object_name)`` pairs from ``capture_meta.json`` or globs."""
     entries: list[tuple[Path, str]] = []
     seen: set[Path] = set()
+    seen_missing: set[str] = set()
 
-    def _add(path: Path, name: str) -> None:
+    def _add(path: Path, name: str, *, declared: bool = False) -> None:
         if not path.is_file():
+            if declared and missing_declared is not None:
+                label = path.name
+                if label not in seen_missing:
+                    seen_missing.add(label)
+                    missing_declared.append(f"{label}: declared object track file not found")
             return
         key = path.resolve()
         if key in seen:
@@ -149,18 +160,43 @@ def _object_entries(capture_dir: Path, meta: dict[str, Any]) -> list[tuple[Path,
         entries.append((path, clean))
 
     declared_objs = meta.get("objects")
+    has_declared = False
     if isinstance(declared_objs, list):
         for obj in declared_objs:
             if isinstance(obj, dict):
-                rel = obj.get("published_file") or obj.get("source_file") or obj.get("file") or obj.get("csv")
-                if rel:
-                    _add(capture_dir / Path(str(rel)).name, str(obj.get("object_name") or ""))
-            elif isinstance(obj, str):
-                _add(capture_dir / Path(obj).name, "")
+                raw_rels = [
+                    str(obj[k]).strip()
+                    for k in ("published_file", "source_file", "file", "csv")
+                    if str(obj.get(k) or "").strip()
+                ]
+                if raw_rels:
+                    has_declared = True
+                    chosen = next(
+                        (
+                            capture_dir / Path(r).name
+                            for r in raw_rels
+                            if (capture_dir / Path(r).name).is_file()
+                        ),
+                        capture_dir / Path(raw_rels[0]).name,
+                    )
+                    _add(chosen, str(obj.get("object_name") or ""), declared=True)
+                elif str(obj.get("object_name") or "").strip():
+                    has_declared = True
+                    if missing_declared is not None:
+                        label = str(obj["object_name"]).strip()
+                        if label not in seen_missing:
+                            seen_missing.add(label)
+                            missing_declared.append(
+                                f"{label}: declared object entry has no CSV file"
+                            )
+            elif isinstance(obj, str) and obj.strip():
+                has_declared = True
+                _add(capture_dir / Path(obj).name, "", declared=True)
     for rel in _as_str_list(meta.get("object_files")):
-        _add(capture_dir / Path(rel).name, "")
+        has_declared = True
+        _add(capture_dir / Path(rel).name, "", declared=True)
 
-    if entries:
+    if entries or has_declared:
         return entries
     for pattern in ("prop_*.csv", "object_pose_*.csv", "object_poses_*.csv"):
         for p in sorted(capture_dir.glob(pattern)):
@@ -698,7 +734,10 @@ class OmniContactAdapter(DatasetAdapter):
         source_up = str(meta.get("up_axis") or meta.get("object_up_axis") or "Y")
 
         objects: list[SceneObject] = []
-        for csv_path, object_name in _object_entries(capture_dir, meta):
+        missing_declared: list[str] = []
+        for csv_path, object_name in _object_entries(
+            capture_dir, meta, missing_declared=missing_declared
+        ):
             try:
                 objects.append(
                     _load_object_track(
@@ -714,6 +753,8 @@ class OmniContactAdapter(DatasetAdapter):
                 motion.meta.setdefault("object_load_errors", []).append(
                     f"{csv_path.name}: {exc}"
                 )
+        if missing_declared:
+            motion.meta.setdefault("object_load_errors", []).extend(missing_declared)
 
         domain = str(meta.get("domain") or "")
         case = str(meta.get("normalized_case") or "")

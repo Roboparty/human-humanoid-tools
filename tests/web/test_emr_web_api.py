@@ -453,6 +453,74 @@ def test_compute_scaled_scene_applies_refined_poses_with_limit_frames(monkeypatc
     np.testing.assert_allclose(q_ref[0], [0.0, 0.0, 0.70711, 0.70711], atol=1e-4)
 
 
+def test_compute_scaled_scene_matches_export_under_root_trajectory_scale(monkeypatch) -> None:
+    from hhtools.io.export_bundle import _object_track_blobs
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+    from hhtools.retarget.newton_basic.scaler import HumanToRobotScaler
+
+    motion = _scene_motion_with_object(num_frames=4)
+    obj = motion.objects[0]
+    cfg = ScalerConfig(
+        model_height=1.7,
+        human_height_assumption=1.7,
+        root_joint="pelvis",
+        joint_scales={"pelvis": 1.0},
+        root_trajectory_scale=0.5,
+    )
+    scale = float(HumanToRobotScaler(motion.hierarchy, cfg, human_height=1.7).trajectory_scale)
+    assert scale == pytest.approx(0.5)
+    pos = (obj.positions[:, None, :] * scale).astype(np.float32)
+    quat = obj.quaternions[:, None, :].astype(np.float32)
+    delta = np.array([0.05, 0.0, 0.0], dtype=np.float32)
+    fb = {
+        "raw_object_poses": {"positions": pos, "quaternions_xyzw": quat},
+        "refined_object_poses": {"positions": pos + delta, "quaternions_xyzw": quat},
+    }
+    ret = SimpleNamespace(
+        num_frames=4,
+        sample_rate=30.0,
+        joint_q=np.zeros((4, 8), dtype=np.float32),
+        meta={"object_feedback": fb, "smpl_scale": scale, "source_z_min": 0.0},
+    )
+    monkeypatch.setattr(
+        "hhtools.analysis.scaled_preview.resolve_web_scaler_config",
+        lambda *args, **kwargs: cfg,
+    )
+    model = SimpleNamespace(preset=SimpleNamespace(name="rp1", ik_map={}))
+
+    for use_ref, expected_x0 in ((False, 0.25), (True, 0.30)):
+        scene = _compute_scaled_scene(
+            model,
+            "rp1",
+            motion,
+            "smpl",
+            1.7,
+            retargeted=ret,
+            use_refined_object_poses=use_ref,
+        )
+        blob = _object_track_blobs(
+            ret,
+            motion,
+            smpl_scale=scale,
+            z_offset=0.0,
+            use_refined_object_poses=use_ref,
+        )[0]
+        assert scene is not None
+        assert scene["scale_ratio"] == pytest.approx(0.5)
+        assert float(scene["objects"][0]["positions"][0][0]) == pytest.approx(expected_x0, abs=1e-4)
+        assert float(blob["positions"][0, 0]) == pytest.approx(expected_x0, abs=1e-4)
+        np.testing.assert_allclose(
+            np.asarray(scene["objects"][0]["positions"], dtype=np.float32),
+            np.asarray(blob["positions"], dtype=np.float32),
+            atol=1e-4,
+        )
+        np.testing.assert_allclose(
+            np.asarray(scene["objects"][0]["extents"], dtype=np.float32),
+            obj.extents * scale,
+            atol=1e-4,
+        )
+
+
 def test_cli_reproduction_includes_emr_flags(tmp_path: Path) -> None:
     clip = tmp_path / "clip.npz"
     clip.write_bytes(b"npz")

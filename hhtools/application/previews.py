@@ -226,24 +226,50 @@ def _compute_scaled_scene(
         model.preset.ik_map,
         motion,
     )
-    ratio = float(
-        uniform_overlay_scale_for_motion(
-            scaler_cfg,
-            float(human_height),
-            motion,
-            ik_map_keys=ik_canons,
+    ret_meta = (getattr(retargeted, "meta", None) or {}) if retargeted is not None else {}
+    solver_scale = ret_meta.get("smpl_scale") if isinstance(ret_meta, dict) else None
+    if (
+        isinstance(solver_scale, (int, float))
+        and not isinstance(solver_scale, bool)
+        and np.isfinite(float(solver_scale))
+        and float(solver_scale) > 0.0
+    ):
+        ratio = float(solver_scale)
+    else:
+        ratio = float(
+            uniform_overlay_scale_for_motion(
+                scaler_cfg,
+                float(human_height),
+                motion,
+                ik_map_keys=ik_canons,
+            )
         )
-    )
 
-    z_min = float(human_source_floor_z_world(motion))
-    z_terrain = float(terrain_heightfield_z_offset_world(motion, z_min))
+    solver_z_min = ret_meta.get("source_z_min") if isinstance(ret_meta, dict) else None
+    if (
+        isinstance(solver_z_min, (int, float))
+        and not isinstance(solver_z_min, bool)
+        and np.isfinite(float(solver_z_min))
+    ):
+        z_min = float(solver_z_min)
+    else:
+        z_min = float(human_source_floor_z_world(motion))
+    solver_z_terrain = (
+        ret_meta.get("source_terrain_z_offset") if isinstance(ret_meta, dict) else None
+    )
+    if (
+        isinstance(solver_z_terrain, (int, float))
+        and not isinstance(solver_z_terrain, bool)
+        and np.isfinite(float(solver_z_terrain))
+    ):
+        z_terrain = float(solver_z_terrain)
+    else:
+        z_terrain = float(terrain_heightfield_z_offset_world(motion, z_min))
     z_correction = float(resolve_scaled_overlay_z_correction(motion, scaler, ratio))
     ret_frames = (
         int(getattr(retargeted, "num_frames", 0) or 0) if retargeted is not None else 0
     )
-    scene_frames = (
-        ret_frames if 0 < ret_frames < motion.num_frames else int(motion.num_frames)
-    )
+    scene_frames = ret_frames if ret_frames > 0 else int(motion.num_frames)
     if frame_indices is not None and len(frame_indices) > 0 and scene_frames > 0:
         idx = np.clip(np.asarray(frame_indices, dtype=np.int64), 0, scene_frames - 1)
     else:
@@ -253,26 +279,22 @@ def _compute_scaled_scene(
             motion=motion,
         )
 
-    fb_meta = (
-        (getattr(retargeted, "meta", None) or {}).get("object_feedback")
-        if retargeted is not None
-        else None
-    )
-    ref_pos_arr = None
-    raw_pos_arr = None
-    ref_quat_arr = None
-    if (
-        use_refined_object_poses
-        and isinstance(fb_meta, dict)
-        and isinstance(fb_meta.get("refined_object_poses"), dict)
-        and isinstance(fb_meta.get("raw_object_poses"), dict)
-    ):
-        ref_d = fb_meta["refined_object_poses"]
-        raw_d = fb_meta["raw_object_poses"]
-        if "positions" in ref_d and "quaternions_xyzw" in ref_d and "positions" in raw_d:
-            ref_pos_arr = np.asarray(ref_d["positions"], dtype=np.float32)
-            raw_pos_arr = np.asarray(raw_d["positions"], dtype=np.float32)
-            ref_quat_arr = np.asarray(ref_d["quaternions_xyzw"], dtype=np.float32)
+    fb_meta = ret_meta.get("object_feedback") if isinstance(ret_meta, dict) else None
+    pose_track_pos = None
+    pose_track_quat = None
+    pose_track_source = "raw"
+    if isinstance(fb_meta, dict):
+        selected_d = None
+        if use_refined_object_poses and isinstance(fb_meta.get("refined_object_poses"), dict):
+            selected_d = fb_meta["refined_object_poses"]
+            pose_track_source = "refined"
+        elif isinstance(fb_meta.get("raw_object_poses"), dict):
+            selected_d = fb_meta["raw_object_poses"]
+            pose_track_source = "raw"
+        if isinstance(selected_d, dict) and "positions" in selected_d:
+            pose_track_pos = np.asarray(selected_d["positions"], dtype=np.float32)
+            if "quaternions_xyzw" in selected_d:
+                pose_track_quat = np.asarray(selected_d["quaternions_xyzw"], dtype=np.float32)
 
     payload: dict = {
         "scale_ratio": round(ratio, 5),
@@ -298,19 +320,32 @@ def _compute_scaled_scene(
             oq = oq[align_q].copy()
         obj_source = "raw"
         if (
-            ref_pos_arr is not None
-            and raw_pos_arr is not None
-            and ref_quat_arr is not None
-            and ref_pos_arr.ndim == 3
-            and i < ref_pos_arr.shape[1]
-            and ref_pos_arr.shape[0] >= scene_frames > 0
-            and raw_pos_arr.shape == ref_pos_arr.shape
-            and ref_quat_arr.shape[:2] == ref_pos_arr.shape[:2]
+            pose_track_pos is not None
+            and pose_track_pos.ndim == 3
+            and i < pose_track_pos.shape[1]
+            and pose_track_pos.shape[0] > 0
+            and scene_frames > 0
         ):
-            op = op + (ref_pos_arr[:scene_frames, i] - raw_pos_arr[:scene_frames, i])
-            oq = ref_quat_arr[:scene_frames, i].astype(np.float32, copy=True)
-            obj_source = "refined"
-            payload["object_poses_source"] = "refined"
+            src_pos = pose_track_pos[:, i]
+            if src_pos.shape[0] >= scene_frames:
+                op = src_pos[:scene_frames].astype(np.float32, copy=True)
+            else:
+                align_p = np.minimum(np.arange(scene_frames), src_pos.shape[0] - 1)
+                op = src_pos[align_p].astype(np.float32, copy=True)
+            if (
+                pose_track_quat is not None
+                and pose_track_quat.ndim == 3
+                and pose_track_quat.shape[:2] == pose_track_pos.shape[:2]
+            ):
+                src_q = pose_track_quat[:, i]
+                if src_q.shape[0] >= scene_frames:
+                    oq = src_q[:scene_frames].astype(np.float32, copy=True)
+                else:
+                    align_q = np.minimum(np.arange(scene_frames), src_q.shape[0] - 1)
+                    oq = src_q[align_q].astype(np.float32, copy=True)
+            obj_source = pose_track_source
+            if obj_source == "refined":
+                payload["object_poses_source"] = "refined"
         scaled_ob = SceneObject(
             name=f"scaled_{ob.name}",
             positions=op,

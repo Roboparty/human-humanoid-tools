@@ -670,3 +670,49 @@ def test_load_clip_propagates_omnicontact_errors_instead_of_dropping_objects(
     monkeypatch.setattr(cli_retarget, "_load_motion_any", lambda _p: err_motion)
     with pytest.raises(ValueError, match="prop_Box_H_1.csv"):
         bench._load_clip(actor_bvh, max_frames=None)
+
+
+def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_path: Path) -> None:
+    import json
+
+    from hhtools.io.datasets.omnicontact import OmniContactAdapter, _object_entries
+
+    cap_dir = tmp_path / "case1"
+    cap_dir.mkdir()
+    meta = {
+        "objects": [
+            {
+                "object_name": "prop_Box_H_1",
+                "published_file": "prop_Box_H_1.csv",
+            }
+        ]
+    }
+    missing: list[str] = []
+    assert _object_entries(cap_dir, meta, missing_declared=missing) == []
+    assert any("prop_Box_H_1.csv" in msg for msg in missing)
+
+    # End-to-end check on a real bundled OmniContact capture with its prop CSV absent.
+    bundled_root = (
+        Path(__file__).resolve().parents[2] / "assets" / "motions" / "intermimic" / "OmniContact"
+    )
+    caps = sorted(bundled_root.glob("*/motion_actor.bvh"))
+    if not caps:
+        pytest.skip("bundled OmniContact capture not present")
+    src_cap = caps[0].parent
+    dst_cap = tmp_path / "incomplete_omni"
+    dst_cap.mkdir()
+    for name in ("motion_actor.bvh", "motion_actor.csv", "capture_meta.json"):
+        src = src_cap / name
+        if src.is_file():
+            (dst_cap / name).write_bytes(src.read_bytes())
+    raw_meta = json.loads((dst_cap / "capture_meta.json").read_text(encoding="utf-8"))
+    declared_file = Path(raw_meta["objects"][0]["published_file"]).name
+    assert not (dst_cap / declared_file).exists()
+
+    loaded = OmniContactAdapter(root=dst_cap).load_motion("motion_actor.bvh")
+    assert loaded.objects == []
+    assert any(declared_file in err for err in (loaded.meta.get("object_load_errors") or []))
+
+    bench = _load_bench_module()
+    with pytest.raises(ValueError, match=declared_file):
+        bench._load_clip(dst_cap / "motion_actor.bvh", max_frames=2)
