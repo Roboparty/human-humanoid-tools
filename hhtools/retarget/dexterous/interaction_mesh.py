@@ -105,6 +105,20 @@ class ObjectConvexParts:
             [half[0], half[0], half[1], half[1], half[2], half[2]], dtype=np.float64
         )
         planes = np.column_stack([normals, offsets])[None, :, :]  # (1, 6, 4)
+        # Uniform boundary samples across corners, edges, and 6 faces for bidirectional hull checks.
+        grid = np.linspace(-1.0, 1.0, 5)
+        u, v = np.meshgrid(grid, grid, indexing="ij")
+        uv = np.column_stack([u.ravel(), v.ravel()])
+        face_pts: list[NDArray[np.float64]] = []
+        for axis in range(3):
+            other = [i for i in range(3) if i != axis]
+            for sign in (-1.0, 1.0):
+                pts_f = np.empty((len(uv), 3), dtype=np.float64)
+                pts_f[:, axis] = sign * half[axis]
+                pts_f[:, other[0]] = uv[:, 0] * half[other[0]]
+                pts_f[:, other[1]] = uv[:, 1] * half[other[1]]
+                face_pts.append(pts_f)
+        samples = np.unique(np.vstack(face_pts), axis=0)[None, :, :]  # (1, S, 3)
         p = np.asarray(poses, dtype=np.float64)
         if p.ndim == 3:
             p = p[:, None, :, :]
@@ -113,6 +127,8 @@ class ObjectConvexParts:
             valid_parts=np.array([True], dtype=bool),
             part_poses=p,
             outer_plane_mask=np.ones((1, 6), dtype=bool),
+            part_samples_local=samples,
+            part_samples_mask=np.ones((1, samples.shape[1]), dtype=bool),
         )
 
     @classmethod
@@ -122,20 +138,45 @@ class ObjectConvexParts:
         poses: NDArray[np.float64],
     ) -> ObjectConvexParts:
         """Adapt a Phase 3 :class:`ConvexPartDecomposition` and rigid ``poses (T, 4, 4)``."""
-        P = int(decomp.num_parts)
-        H = max((len(part.planes) for part in decomp.parts), default=6)
+        parts = tuple(getattr(decomp, "parts", ()))
+        P = len(parts)
+        if P == 0:
+            raise ValueError("ConvexPartDecomposition contains no parts")
+
+        part_eqs: list[NDArray[np.float64]] = []
+        part_ext: list[NDArray[np.bool_]] = []
+        for part in parts:
+            if hasattr(part, "normals") and hasattr(part, "offsets"):
+                nrm = np.asarray(part.normals, dtype=np.float64)
+                off = np.asarray(part.offsets, dtype=np.float64).reshape(-1, 1)
+                # Phase 3 convention: normals @ x <= offsets  <=>  normals @ x - offsets <= 0.
+                eq = np.hstack([nrm, -off])
+                ext = getattr(part, "exterior_mask", None)
+                ext_arr = (
+                    np.asarray(ext, dtype=bool)
+                    if ext is not None and len(ext) == len(eq)
+                    else np.ones(len(eq), dtype=bool)
+                )
+            else:
+                eq = np.asarray(part.planes, dtype=np.float64)
+                seam = getattr(part, "internal_seam_mask", None)
+                ext_arr = (
+                    ~np.asarray(seam, dtype=bool)
+                    if seam is not None and len(seam) == len(eq)
+                    else np.ones(len(eq), dtype=bool)
+                )
+            part_eqs.append(eq)
+            part_ext.append(ext_arr)
+
+        H = max((len(eq) for eq in part_eqs), default=6)
         planes = np.zeros((P, H, 4), dtype=np.float64)
         planes[..., 3] = -1e3
         outer_mask = np.zeros((P, H), dtype=bool)
-        for pi, part in enumerate(decomp.parts):
-            eq = np.asarray(part.planes, dtype=np.float64)
+        for pi, (eq, ext_arr) in enumerate(zip(part_eqs, part_ext, strict=True)):
             m = len(eq)
             planes[pi, :m] = eq
-            seam = getattr(part, "internal_seam_mask", None)
-            if seam is not None and len(seam) == m:
-                outer_mask[pi, :m] = ~np.asarray(seam, dtype=bool)
-            else:
-                outer_mask[pi, :m] = True
+            outer_mask[pi, :m] = ext_arr
+
         p = np.asarray(poses, dtype=np.float64)
         if p.ndim == 3:
             p = np.broadcast_to(p[:, None, :, :], (p.shape[0], P, 4, 4)).copy()

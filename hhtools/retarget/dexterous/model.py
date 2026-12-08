@@ -1064,9 +1064,9 @@ def _link_surface_and_normals(
 
 
 def _default_hand_cache_dir() -> Path:
-    from hhtools.core.paths import cache_dir
+    from hhtools.utils.paths import hhtools_cache_dir
 
-    return cache_dir() / "frax-hands"
+    return hhtools_cache_dir() / "frax-hands"
 
 
 def _hand_geometry_hash(spec: DexterousHandSpec) -> str:
@@ -1191,8 +1191,9 @@ def derive_hand_geometry(
 ) -> HandGeometry:
     """Derive pads, capsules, surface samples, and link convex hulls (with `.npz` cache)."""
     chash = _hand_geometry_hash(spec)
-    cpath = (cache_dir or _default_hand_cache_dir()) / f"{spec.name}_{chash}.npz"
+    cpath: Path | None = None
     if use_cache:
+        cpath = (cache_dir or _default_hand_cache_dir()) / f"{spec.name}_{chash}.npz"
         cached = _load_hand_geometry_cache(cpath, chash)
         if cached is not None:
             return cached
@@ -1383,7 +1384,7 @@ def derive_hand_geometry(
         link_hull_radius=np.asarray(gh_rad, dtype=np.float64),
         content_hash=chash,
     )
-    if use_cache:
+    if use_cache and cpath is not None:
         try:
             _save_hand_geometry_cache(cpath, geom)
         except OSError as exc:

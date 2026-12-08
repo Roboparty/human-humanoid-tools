@@ -90,13 +90,9 @@ class HandContactAnchors:
             raise ValueError(f"active must be (T, R), got shape {act.shape}")
         T, R = act.shape
         if len(self.region_names) != R:
-            raise ValueError(
-                f"region_names length ({len(self.region_names)}) != R ({R})"
-            )
+            raise ValueError(f"region_names length ({len(self.region_names)}) != R ({R})")
         if pts.shape != (T, R, 3) or nrm.shape != (T, R, 3):
-            raise ValueError(
-                f"points {pts.shape} and normals {nrm.shape} must match ({T}, {R}, 3)"
-            )
+            raise ValueError(f"points {pts.shape} and normals {nrm.shape} must match ({T}, {R}, 3)")
         object.__setattr__(self, "active", act)
         object.__setattr__(self, "points", pts)
         object.__setattr__(self, "normals", nrm)
@@ -258,9 +254,7 @@ def extract_human_hand_keypoints(
     meta = dict(getattr(motion, "meta", None) or {})
     hierarchy = getattr(motion, "hierarchy", None)
     raw_names = (
-        getattr(hierarchy, "bone_names", None)
-        or getattr(hierarchy, "joint_names", None)
-        or ()
+        getattr(hierarchy, "bone_names", None) or getattr(hierarchy, "joint_names", None) or ()
     )
     names = list(raw_names)
     name_map = {n.lower(): i for i, n in enumerate(names)}
