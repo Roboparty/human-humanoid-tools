@@ -639,8 +639,13 @@ def frax_collision(
             "folder makes the FRAX backend use it instead of the automatic model."
         ),
     ),
+    emr: bool = typer.Option(
+        False,
+        "--emr/--no-emr",
+        help="Also include automatic EMR floor_points, capsules, and exclude_pairs.",
+    ),
 ) -> None:
-    """Print (or save) the sphere collision model the FRAX backend uses for a robot."""
+    """Print (or save) the collision model the FRAX backend uses for a robot."""
     refresh()
     preset = _get_preset(name)
     if preset.urdf_path is None or not preset.urdf_path.is_file():
@@ -651,16 +656,53 @@ def frax_collision(
         dump_collision_spec,
     )
 
-    spec = collision_spec_for_robot(load_robot(preset))
+    robot = load_robot(preset)
+    base_spec = collision_spec_for_robot(robot)
+    if emr:
+        from dataclasses import replace
+
+        from hhtools.retarget.frax_backend.proxies import build_robot_geometry_proxies
+
+        proxies = build_robot_geometry_proxies(robot)
+        merged_pts: dict[str, list[tuple[float, float, float]]] = {}
+        for src in (proxies.foot_floor_points, proxies.body_floor_points):
+            for link, arr in src.items():
+                pts_tuples = [(float(p[0]), float(p[1]), float(p[2])) for p in arr]
+                merged_pts.setdefault(link, []).extend(pts_tuples)
+        spec = replace(
+            base_spec,
+            floor_points=merged_pts,
+            capsules={
+                link: [
+                    (
+                        (float(c.p0[0]), float(c.p0[1]), float(c.p0[2])),
+                        (float(c.p1[0]), float(c.p1[1]), float(c.p1[2])),
+                        float(c.radius),
+                    )
+                    for c in caps
+                ]
+                for link, caps in proxies.capsules.items()
+            },
+            exclude_pairs=list(proxies.exclude_pairs),
+            source=f"{base_spec.source}+emr-proxies",
+        )
+    else:
+        spec = base_spec
     text = dump_collision_spec(spec)
     if out is None:
         typer.echo(text, nl=False)
         return
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding="utf-8")
+    extra = (
+        f", {sum(len(v) for v in spec.floor_points.values())} floor points, "
+        f"{sum(len(v) for v in spec.capsules.values())} capsules"
+        if emr
+        else ""
+    )
     _console.print(
         f"[green]wrote[/] {out}  [dim](source: {spec.source}, {spec.sphere_count} spheres, "
-        f"{len(spec.self_collision_pairs)} self-collision link pairs)[/]"
+        f"{len(spec.self_collision_pairs)} self-collision link pairs{extra})[/]"
     )
 
 

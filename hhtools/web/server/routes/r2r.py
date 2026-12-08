@@ -16,6 +16,7 @@ from hhtools.application.previews import (
     _anchor_scaled_preview_to_ik_root,
     _compute_r2r_scaled_preview,
 )
+from hhtools.application.retarget import _normalize_frax_profile
 from hhtools.application.robots import (
     _join_robot_prewarm,
     _require_frax_package,
@@ -23,7 +24,7 @@ from hhtools.application.robots import (
 )
 from hhtools.application.state import Job, _snapshot_job_request
 from hhtools.io.export_bundle import ensure_export_path, sanitize_export_stem
-from hhtools.services.routing import default_backend_for_motion
+from hhtools.services.routing import default_backend_for_motion, default_ik_backend
 from hhtools.web.server.r2r_runtime import (
     _build_r2r_calibration_session,
     _r2r_entry_from_upload,
@@ -229,6 +230,7 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             token = body["source_token"]
             ik_iters = int(body.get("ik_iterations", 24))
             retarget_fps = _parse_optional_fps(body.get("retarget_fps"))
+            frax_profile = _normalize_frax_profile(body.get("frax_profile"))
             rec = state.r2r_sources.get(token)
             if rec is None:
                 raise ValueError("source trajectory expired; re-upload the clip")
@@ -237,17 +239,22 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 .strip()
                 .lower()
             )
-            job.request = _snapshot_job_request(
-                {
-                    **job.request,
-                    "target": target,
-                    "source": source,
-                    "source_path": rec.get("source_path"),
-                    "backend": backend,
-                    "ik_iterations": ik_iters,
-                    "retarget_fps": retarget_fps,
-                }
-            )
+            if frax_profile is not None and backend != "frax":
+                raise ValueError(
+                    f"frax_profile={frax_profile!r} requires backend='frax', got {backend!r}"
+                )
+            r2r_req = {
+                **job.request,
+                "target": target,
+                "source": source,
+                "source_path": rec.get("source_path"),
+                "backend": backend,
+                "ik_iterations": ik_iters,
+                "retarget_fps": retarget_fps,
+            }
+            if frax_profile is not None:
+                r2r_req["frax_profile"] = frax_profile
+            job.request = _snapshot_job_request(r2r_req)
 
             from hhtools.retarget import robot_to_robot as r2r
 
@@ -292,6 +299,7 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 backend=backend,
                 ik_iterations=ik_iters,
                 progress_callback=_cb,
+                frax_profile=frax_profile,
             )
             from hhtools.io.r2r_export_bundle import r2r_entry_has_scene
             from hhtools.io.r2r_scene import compute_r2r_target_scaled_scene
@@ -462,6 +470,13 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
         body["backend"] = body["backend"] or default_backend_for_motion(
             bool(record.get("has_scene"))
         )
+        if body["backend"] != "frax" and body.get("frax_profile") is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="frax_profile requires backend='frax'",
+            )
+        if body.get("frax_profile") is None:
+            body.pop("frax_profile", None)
         job = _schedule_job(
             "r2r_retarget",
             body,
@@ -531,10 +546,33 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
 
     @app.post("/api/r2r/batch/retarget")
     async def r2r_batch_retarget(body: dict) -> dict:
+        request = dict(body)
+        if "use_refined_object_poses" in request:
+            raise HTTPException(
+                status_code=422,
+                detail="use_refined_object_poses is only supported for H2R retargeting",
+            )
+        try:
+            frax_profile = _normalize_frax_profile(request.get("frax_profile"))
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        raw_backend = str(request.get("backend") or "").strip().lower()
+        if raw_backend:
+            request["backend"] = raw_backend
+        effective_backend = raw_backend or default_ik_backend()
+        if frax_profile is not None and effective_backend != "frax":
+            raise HTTPException(
+                status_code=422,
+                detail="frax_profile requires backend='frax'",
+            )
+        if frax_profile is not None:
+            request["frax_profile"] = frax_profile
+        else:
+            request.pop("frax_profile", None)
         job = _schedule_job(
             "r2r_batch",
-            body,
+            request,
             _run_r2r_batch_job,
-            args=(body, state),
+            args=(request, state),
         )
         return {"job_id": job.id}

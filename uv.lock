@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'win32'",
@@ -12,14 +12,14 @@ resolution-markers = [
     "python_full_version == '3.13.*' and platform_machine == 'x86_64' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and platform_machine != 'AMD64' and platform_machine != 'x86_64' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
-    "(python_full_version == '3.13.*' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version == '3.13.*' and platform_machine == 'x86_64' and sys_platform == 'linux')",
-    "(python_full_version == '3.13.*' and platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux') or (python_full_version == '3.13.*' and platform_machine != 'arm64' and sys_platform == 'darwin') or (python_full_version == '3.13.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32')",
+    "python_full_version == '3.13.*' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux'))",
+    "python_full_version == '3.13.*' and ((platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux') or (platform_machine != 'arm64' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'))",
     "python_full_version < '3.13' and platform_machine == 'AMD64' and sys_platform == 'win32'",
     "python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'win32'",
     "python_full_version < '3.13' and platform_machine != 'AMD64' and platform_machine != 'x86_64' and sys_platform == 'win32'",
     "python_full_version < '3.13' and sys_platform == 'emscripten'",
-    "(python_full_version < '3.13' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.13' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'linux')",
-    "(python_full_version < '3.13' and platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.13' and platform_machine != 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.13' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32')",
+    "python_full_version < '3.13' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux'))",
+    "python_full_version < '3.13' and ((platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux') or (platform_machine != 'arm64' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'))",
 ]
 
 [[package]]
@@ -258,6 +258,20 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/bb/63/f9e1ea081ce35720d8b92acde70daaedace594dc93b693c869e0d5910718/click-8.3.3.tar.gz", hash = "sha256:398329ad4837b2ff7cbe1dd166a4c0f8900c3ca3a218de04466f38f6497f18a2", size = 328061, upload-time = "2026-04-22T15:11:27.506Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ae/44/c1221527f6a71a01ec6fbad7fa78f1d50dfa02217385cf0fa3eec7087d59/click-8.3.3-py3-none-any.whl", hash = "sha256:a2bf429bb3033c89fa4936ffb35d5cb471e3719e1f3c8a7c3fff0b8314305613", size = 110502, upload-time = "2026-04-22T15:11:25.044Z" },
+]
+
+[[package]]
+name = "coacd"
+version = "1.0.14"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3d/94/622a380a5c4cac78c1f19379b1d3fa193903f848311c200924309797abf8/coacd-1.0.14-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:4cd9e1f327af766f6364e79e384ebfe152780a3d8dbbd09ce0756ec14f9e1256", size = 3426003, upload-time = "2026-08-28T21:53:32.005Z" },
+    { url = "https://files.pythonhosted.org/packages/d6/3e/e930a366ec69a966f1a55307b52d036d266314e2f6c58e72e212fdc09182/coacd-1.0.14-cp39-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:1242941fc9d49ebcb0368c68f31c86e278b9a6f1a255d11da2f1668797e2626e", size = 2584591, upload-time = "2026-08-28T21:53:33.537Z" },
+    { url = "https://files.pythonhosted.org/packages/88/7c/ec7edfc77c48fe97434ae813eca7614103289105bb546952ed9a0a266ce8/coacd-1.0.14-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:6c135b717af096523bbebf1fd8d326e8950c024237fe9806ad46dedd8b4c31f0", size = 2651838, upload-time = "2026-08-28T21:53:34.776Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/28/edbc4d6766fb3504bf15dabe7340e5686c72b9e3be030b3c8c40469e7af6/coacd-1.0.14-cp39-abi3-win_amd64.whl", hash = "sha256:6b548f44d9a4694cde594dc8cc8fefa678fb7c88153583be4e8b2c707de8fbbd", size = 1487726, upload-time = "2026-08-28T21:53:36.6Z" },
 ]
 
 [[package]]
@@ -674,8 +688,8 @@ wheels = [
 name = "hhtools"
 source = { editable = "." }
 dependencies = [
-    { name = "frax", extra = ["ik"], marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32')" },
-    { name = "mujoco", marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32')" },
+    { name = "frax", extra = ["ik"], marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32'))" },
+    { name = "mujoco", marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32'))" },
     { name = "numpy" },
     { name = "pandas" },
     { name = "pillow" },
@@ -690,14 +704,14 @@ dependencies = [
     { name = "tqdm" },
     { name = "trimesh" },
     { name = "typer" },
-    { name = "yourdfpy", marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32')" },
+    { name = "yourdfpy", marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32'))" },
 ]
 
 [package.optional-dependencies]
 all = [
     { name = "chumpy" },
     { name = "fastapi" },
-    { name = "frax", extra = ["ik"], marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32')" },
+    { name = "frax", extra = ["ik"], marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32'))" },
     { name = "mcp" },
     { name = "mujoco" },
     { name = "newton" },
@@ -716,6 +730,9 @@ dev = [
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
+]
+emr-hoi = [
+    { name = "coacd", marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32'))" },
 ]
 formats = [
     { name = "pygltflib" },
@@ -737,9 +754,9 @@ retarget = [
     { name = "warp-lang" },
 ]
 retarget-frax = [
-    { name = "frax", extra = ["ik"], marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32')" },
-    { name = "mujoco", marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32')" },
-    { name = "yourdfpy", marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32')" },
+    { name = "frax", extra = ["ik"], marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32'))" },
+    { name = "mujoco", marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32'))" },
+    { name = "yourdfpy", marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32'))" },
 ]
 retarget-interaction = [
     { name = "mujoco" },
@@ -776,14 +793,15 @@ requires-dist = [
     { name = "chumpy", marker = "extra == 'mcp'", specifier = ">=0.70" },
     { name = "chumpy", marker = "extra == 'smpl'", specifier = ">=0.70" },
     { name = "chumpy", marker = "extra == 'web'", specifier = ">=0.70" },
+    { name = "coacd", marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'emr-hoi') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'emr-hoi') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'emr-hoi') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'emr-hoi') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'emr-hoi'))", specifier = ">=1.0" },
     { name = "fastapi", marker = "extra == 'web'", specifier = ">=0.111" },
-    { name = "frax", extras = ["ik"], marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32')", specifier = "==0.2.0" },
-    { name = "frax", extras = ["ik"], marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'retarget-frax') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'retarget-frax') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'retarget-frax') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'retarget-frax') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'retarget-frax')", specifier = "==0.2.0" },
+    { name = "frax", extras = ["ik"], marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32'))", specifier = "==0.2.0" },
+    { name = "frax", extras = ["ik"], marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'retarget-frax') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'retarget-frax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'retarget-frax') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'retarget-frax') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'retarget-frax'))", specifier = "==0.2.0" },
     { name = "hhtools", extras = ["formats", "mcp", "retarget", "retarget-frax", "retarget-interaction", "robot", "smpl", "web"], marker = "extra == 'all'" },
     { name = "mcp", marker = "extra == 'dev'", specifier = ">=2.1.1,<3" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.1.1,<3" },
-    { name = "mujoco", marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32')", specifier = ">=3.1" },
-    { name = "mujoco", marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'retarget-frax') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'retarget-frax') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'retarget-frax') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'retarget-frax') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'retarget-frax')", specifier = ">=3.1" },
+    { name = "mujoco", marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32'))", specifier = ">=3.1" },
+    { name = "mujoco", marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'retarget-frax') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'retarget-frax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'retarget-frax') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'retarget-frax') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'retarget-frax'))", specifier = ">=3.1" },
     { name = "mujoco", marker = "extra == 'mcp'", specifier = ">=3.1" },
     { name = "mujoco", marker = "extra == 'retarget-interaction'", specifier = ">=3.1" },
     { name = "mujoco", marker = "extra == 'robot'", specifier = ">=3.1" },
@@ -827,14 +845,14 @@ requires-dist = [
     { name = "warp-lang", marker = "extra == 'mcp'", specifier = ">=1.3" },
     { name = "warp-lang", marker = "extra == 'retarget'", specifier = ">=1.3" },
     { name = "warp-lang", marker = "extra == 'retarget-interaction'", specifier = ">=1.3" },
-    { name = "yourdfpy", marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32')", specifier = ">=0.0.56" },
-    { name = "yourdfpy", marker = "(python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'retarget-frax') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'retarget-frax') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'retarget-frax') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'retarget-frax') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'retarget-frax')", specifier = ">=0.0.56" },
+    { name = "yourdfpy", marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32'))", specifier = ">=0.0.56" },
+    { name = "yourdfpy", marker = "python_full_version < '3.14' and ((platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'retarget-frax') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'retarget-frax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'retarget-frax') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'retarget-frax') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'retarget-frax'))", specifier = ">=0.0.56" },
     { name = "yourdfpy", marker = "extra == 'mcp'", specifier = ">=0.0.56" },
     { name = "yourdfpy", marker = "extra == 'retarget-interaction'", specifier = ">=0.0.56" },
     { name = "yourdfpy", marker = "extra == 'robot'", specifier = ">=0.0.56" },
     { name = "yourdfpy", marker = "extra == 'web'", specifier = ">=0.0.56" },
 ]
-provides-extras = ["web", "formats", "smpl", "robot", "retarget", "retarget-interaction", "retarget-frax", "mcp", "dev", "all"]
+provides-extras = ["web", "formats", "smpl", "robot", "retarget", "retarget-interaction", "retarget-frax", "emr-hoi", "mcp", "dev", "all"]
 
 [[package]]
 name = "httpcore"

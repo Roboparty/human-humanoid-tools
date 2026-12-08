@@ -177,10 +177,12 @@ def _adopt_motion_library_root(
 
 def _entry_reference(entry: dict[str, Any], fallback: str) -> str:
     """Map a basket row to the calibration reference it needs."""
-    explicit = (entry.get("reference") or "").strip()
+    raw_ref = entry.get("reference")
+    explicit = raw_ref.strip() if isinstance(raw_ref, str) else ""
     if explicit:
         return explicit
-    dataset = (entry.get("dataset") or "").strip()
+    raw_ds = entry.get("dataset")
+    dataset = raw_ds.strip() if isinstance(raw_ds, str) else ""
     if dataset in _DATASET_TO_REFERENCE:
         return _DATASET_TO_REFERENCE[dataset]
     return fallback

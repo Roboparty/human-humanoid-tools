@@ -131,42 +131,269 @@ def _load_capture_meta(capture_dir: Path) -> dict[str, Any]:
     return _read_json(meta_path) if meta_path.is_file() else {}
 
 
-def _object_entries(capture_dir: Path, meta: dict[str, Any]) -> list[tuple[Path, str]]:
+def _object_entries(
+    capture_dir: Path,
+    meta: dict[str, Any],
+    *,
+    missing_declared: list[str] | None = None,
+) -> list[tuple[Path, str]]:
     """Return ``(csv_path, object_name)`` pairs from ``capture_meta.json`` or globs."""
+    resolved_dir = capture_dir.resolve()
+    try:
+        dir_entries: list[Path] | None = sorted(capture_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        dir_entries = None
+    dir_names: set[str] | None = (
+        {entry.name for entry in dir_entries} if dir_entries is not None else None
+    )
+    dir_names_ci: dict[str, list[str]] = {}
+    if dir_entries is not None:
+        for entry in dir_entries:
+            dir_names_ci.setdefault(entry.name.lower(), []).append(entry.name)
     entries: list[tuple[Path, str]] = []
-    seen: set[Path] = set()
+    seen: set[Any] = set()
+    seen_missing: set[str] = set()
 
-    def _add(path: Path, name: str) -> None:
+    def _file_identity(path: Path, resolved: Path) -> Any:
+        try:
+            st = path.stat()
+            if st.st_ino:
+                return (st.st_dev, st.st_ino)
+        except OSError:
+            pass
+        return resolved
+
+    def _add(
+        path: Path,
+        name: str,
+        *,
+        declared: bool = False,
+        report_invalid: bool = False,
+    ) -> None:
         if not path.is_file():
+            if (declared or report_invalid) and missing_declared is not None:
+                label = path.name
+                if label not in seen_missing:
+                    seen_missing.add(label)
+                    missing_declared.append(f"{label}: declared object track file not found")
             return
         key = path.resolve()
-        if key in seen:
+        if key.parent != resolved_dir:
+            if (declared or report_invalid) and missing_declared is not None:
+                label = path.name
+                if label not in seen_missing:
+                    seen_missing.add(label)
+                    missing_declared.append(
+                        f"{label}: object track escapes capture directory"
+                    )
             return
-        seen.add(key)
+        ident = _file_identity(path, key)
+        if ident in seen:
+            return
+        seen.add(ident)
         clean = name or _object_name_from_csv(path)
         if clean.lower().startswith("prop_"):
             clean = clean[5:]
         entries.append((path, clean))
 
     declared_objs = meta.get("objects")
+    declared_files = _as_str_list(meta.get("object_files"))
+    has_declared = bool(declared_files)
+    consumed_files: set[int] = set()
+    local_csvs: list[Path] = []
+    local_names: set[str] = set()
+    invalid_local_csvs: list[Path] = []
+    if dir_entries is not None:
+        candidate_locals = [
+            p
+            for prefix in ("prop_", "object_pose_", "object_poses_")
+            for p in dir_entries
+            if p.name.lower().startswith(prefix) and p.name.lower().endswith(".csv")
+        ]
+    else:
+        candidate_locals = [
+            p
+            for pattern in ("prop_*.csv", "object_pose_*.csv", "object_poses_*.csv")
+            for p in sorted(capture_dir.glob(pattern))
+        ]
+    for p in candidate_locals:
+        if p.name.lower() == _ACTOR_CSV:
+            continue
+        if p.is_symlink() and not p.is_file():
+            if p.name not in local_names:
+                local_names.add(p.name)
+                invalid_local_csvs.append(p)
+            continue
+        if not p.is_file():
+            continue
+        rp = p.resolve()
+        if rp.parent != resolved_dir:
+            if p.name not in local_names:
+                local_names.add(p.name)
+                invalid_local_csvs.append(p)
+            continue
+        if p.name not in local_names:
+            local_names.add(p.name)
+            local_csvs.append(p)
+
+    def _strip_csv_ext(raw_name: str) -> str:
+        s = str(raw_name).strip()
+        if s.lower().endswith(".csv"):
+            s = s[:-4]
+        return s
+
+    def _strip_obj_prefix(stem: str) -> str:
+        low = stem.lower()
+        for prefix in ("object_pose_", "object_poses_", "object_", "prop_pose_", "prop_"):
+            if low.startswith(prefix):
+                return stem[len(prefix) :]
+        return stem
+
+    def _name_matches_file(
+        label: str,
+        label_exact: str,
+        label_key: str,
+        fname: str,
+        *,
+        exact_case: bool,
+    ) -> bool:
+        stem = _strip_csv_ext(fname)
+        if exact_case:
+            return (
+                label in (fname, stem)
+                or (bool(label_exact) and _strip_obj_prefix(stem) == label_exact)
+            )
+        fname_l = fname.lower()
+        label_l = label.lower()
+        return (
+            label_l in (fname_l, stem.lower())
+            or (bool(label_key) and _strip_obj_prefix(stem).lower() == label_key)
+        )
+
+    def _ordered_entry_names(fname: str) -> list[str]:
+        if dir_names is None:
+            return [fname]
+        cands = dir_names_ci.get(fname.lower())
+        if not cands:
+            return [fname]
+        want_stem = _strip_csv_ext(fname)
+        ordered: list[str] = []
+        if fname in dir_names:
+            ordered.append(fname)
+        for cand_name in cands:
+            if cand_name not in ordered and _strip_csv_ext(cand_name) == want_stem:
+                ordered.append(cand_name)
+        for cand_name in cands:
+            if cand_name not in ordered:
+                ordered.append(cand_name)
+        return ordered
+
+    def _actual_entry_name(fname: str) -> str:
+        if dir_names is None or fname in dir_names:
+            return fname
+        ranked = _ordered_entry_names(fname)
+        for cand_name in ranked:
+            cand = capture_dir / cand_name
+            if cand.is_file() and cand.resolve().parent == resolved_dir:
+                return cand_name
+        return ranked[0]
+
+    def _resolve_named_entry(label: str) -> None:
+        label_exact = _strip_obj_prefix(_strip_csv_ext(label))
+        label_key = label_exact.lower()
+        direct: Path | None = None
+        direct_exact = False
+        if "/" not in label and "\\" not in label and label not in (".", ".."):
+            csv_name = label if label.lower().endswith(".csv") else f"{label}.csv"
+            for actual_name in _ordered_entry_names(csv_name):
+                cand = capture_dir / actual_name
+                if cand.is_file() and cand.resolve().parent == resolved_dir:
+                    direct_exact = _name_matches_file(
+                        label, label_exact, label_key, actual_name, exact_case=True
+                    )
+                    direct = cand
+                    break
+        for exact_case in (True, False):
+            matched_idx: int | None = None
+            matched_name = ""
+            for idx_f, rel_f in enumerate(declared_files):
+                if idx_f in consumed_files:
+                    continue
+                actual_f = _actual_entry_name(Path(rel_f).name)
+                if _name_matches_file(
+                    label, label_exact, label_key, actual_f, exact_case=exact_case
+                ):
+                    matched_idx = idx_f
+                    matched_name = actual_f
+                    break
+            if matched_idx is not None:
+                consumed_files.add(matched_idx)
+                _add(
+                    capture_dir / matched_name,
+                    label,
+                    declared=True,
+                )
+                return
+            if direct is not None and (not exact_case or direct_exact):
+                _add(direct, label, declared=True)
+                return
+            local_hit = next(
+                (
+                    p
+                    for p in local_csvs
+                    if _name_matches_file(
+                        label, label_exact, label_key, p.name, exact_case=exact_case
+                    )
+                ),
+                None,
+            )
+            if local_hit is not None:
+                _add(local_hit, label, declared=True)
+                return
+        if missing_declared is not None and label not in seen_missing:
+            seen_missing.add(label)
+            missing_declared.append(f"{label}: declared object entry has no CSV file")
+
     if isinstance(declared_objs, list):
         for obj in declared_objs:
             if isinstance(obj, dict):
-                rel = obj.get("published_file") or obj.get("source_file") or obj.get("file") or obj.get("csv")
-                if rel:
-                    _add(capture_dir / Path(str(rel)).name, str(obj.get("object_name") or ""))
-            elif isinstance(obj, str):
-                _add(capture_dir / Path(obj).name, "")
-    for rel in _as_str_list(meta.get("object_files")):
-        _add(capture_dir / Path(rel).name, "")
+                raw_rels = [
+                    str(obj[k]).strip()
+                    for k in ("published_file", "source_file", "file", "csv")
+                    if str(obj.get(k) or "").strip()
+                ]
+                if raw_rels:
+                    has_declared = True
+                    chosen = next(
+                        (
+                            capture_dir / _actual_entry_name(Path(r).name)
+                            for r in raw_rels
+                            if (capture_dir / _actual_entry_name(Path(r).name)).is_file()
+                        ),
+                        capture_dir / _actual_entry_name(Path(raw_rels[0]).name),
+                    )
+                    _add(chosen, str(obj.get("object_name") or ""), declared=True)
+                elif str(obj.get("object_name") or "").strip():
+                    has_declared = True
+                    _resolve_named_entry(str(obj["object_name"]).strip())
+            elif isinstance(obj, str) and obj.strip():
+                has_declared = True
+                raw_s = obj.strip()
+                if raw_s.lower().endswith(".csv"):
+                    _add(capture_dir / _actual_entry_name(Path(raw_s).name), "", declared=True)
+                else:
+                    _resolve_named_entry(raw_s)
+    for idx_f, rel in enumerate(declared_files):
+        if idx_f in consumed_files:
+            continue
+        _add(capture_dir / _actual_entry_name(Path(rel).name), "", declared=True)
 
-    if entries:
+    if entries or has_declared:
         return entries
-    for pattern in ("prop_*.csv", "object_pose_*.csv", "object_poses_*.csv"):
-        for p in sorted(capture_dir.glob(pattern)):
-            if p.name.lower() == _ACTOR_CSV:
-                continue
-            _add(p, "")
+    for p in local_csvs:
+        _add(p, "")
+    for p in invalid_local_csvs:
+        _add(p, "", report_invalid=True)
     return entries
 
 
@@ -698,7 +925,10 @@ class OmniContactAdapter(DatasetAdapter):
         source_up = str(meta.get("up_axis") or meta.get("object_up_axis") or "Y")
 
         objects: list[SceneObject] = []
-        for csv_path, object_name in _object_entries(capture_dir, meta):
+        missing_declared: list[str] = []
+        for csv_path, object_name in _object_entries(
+            capture_dir, meta, missing_declared=missing_declared
+        ):
             try:
                 objects.append(
                     _load_object_track(
@@ -714,6 +944,8 @@ class OmniContactAdapter(DatasetAdapter):
                 motion.meta.setdefault("object_load_errors", []).append(
                     f"{csv_path.name}: {exc}"
                 )
+        if missing_declared:
+            motion.meta.setdefault("object_load_errors", []).extend(missing_declared)
 
         domain = str(meta.get("domain") or "")
         case = str(meta.get("normalized_case") or "")

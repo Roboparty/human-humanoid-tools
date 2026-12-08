@@ -864,3 +864,87 @@ def test_historical_suggestion_incompatible_with_the_content_is_still_rejected(
         "LEGACY_METADATA_MISMATCH" in repr(raised.value)
         or getattr(raised.value, "code", "") == "LEGACY_METADATA_MISMATCH"
     )
+
+
+def test_web_emr_job_spec_with_has_scene_round_trips_and_checks_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hhtools.contracts.legacy_jobs import build_job_spec
+    from hhtools.retarget import frax_backend
+
+    monkeypatch.setattr(frax_backend, "frax_available", lambda: True)
+    harness = _harness(tmp_path)
+    base_req = dict(_payload(harness)["request"])
+    base_req["backend"] = "frax"
+    base_req["has_scene"] = False
+    base_req["frax_profile"] = "emr"
+    base_req["use_refined_object_poses"] = False
+
+    web_spec = build_job_spec("retarget", base_req)
+    harness.service.upgrade(web_spec)
+    preflight_req = harness.boundaries.preflight_calls[-1]
+    assert preflight_req.backend == "frax"
+    assert preflight_req.parameters["frax_profile"] == "emr"
+    assert "use_refined_object_poses" not in preflight_req.parameters
+
+    # Explicit True is preserved into canonical execution parameters.
+    web_spec_refined = build_job_spec("retarget", {**base_req, "use_refined_object_poses": True})
+    harness.service.upgrade(web_spec_refined)
+    assert harness.boundaries.preflight_calls[-1].parameters["use_refined_object_poses"] is True
+
+    # Mismatched top-level has_scene against inspected flat asset must fail.
+    bad_scene = build_job_spec("retarget", {**base_req, "has_scene": True})
+    with pytest.raises(LegacyJobUpgradeError) as mismatch:
+        harness.service.upgrade(bad_scene)
+    assert mismatch.value.error.code == "LEGACY_METADATA_MISMATCH"
+
+    # Non-boolean has_scene must fail validation.
+    bad_type = build_job_spec("retarget", {**base_req, "has_scene": "false"})
+    with pytest.raises(LegacyJobUpgradeError) as invalid_type:
+        harness.service.upgrade(bad_type)
+    assert invalid_type.value.error.code == "INVALID_JOB_SPEC"
+
+
+def test_backend_omitted_spec_defers_frax_option_check_until_default_backend_known(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hhtools.retarget import frax_backend
+
+    harness = _harness(tmp_path)
+    payload = _payload(harness)
+    payload["request"].pop("backend")
+    payload["request"]["frax_profile"] = "emr"
+
+    monkeypatch.setattr(frax_backend, "frax_available", lambda: True)
+    harness.service.upgrade(payload)
+    assert harness.boundaries.preflight_calls[-1].backend == "frax"
+    assert harness.boundaries.preflight_calls[-1].parameters["frax_profile"] == "emr"
+
+    monkeypatch.setattr(frax_backend, "frax_available", lambda: False)
+    with pytest.raises(LegacyJobUpgradeError) as no_frax:
+        harness.service.upgrade(payload)
+    assert no_frax.value.error.code == "INVALID_JOB_SPEC"
+
+
+def test_downloaded_envelope_accepts_identical_unnormalized_frax_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hhtools.retarget import frax_backend
+
+    monkeypatch.setattr(frax_backend, "frax_available", lambda: True)
+    harness = _harness(tmp_path)
+    req = dict(_payload(harness)["request"])
+    req["backend"] = "frax"
+    req["frax_profile"] = " EMR "
+    envelope = {
+        "schema_version": 1,
+        "kind": "retarget",
+        "request": dict(req),
+        "spec": {
+            "schema_version": 1,
+            "kind": "retarget",
+            "request": dict(req),
+        },
+    }
+    harness.service.upgrade(envelope)
+    assert harness.boundaries.preflight_calls[-1].parameters["frax_profile"] == "emr"

@@ -153,14 +153,19 @@ class WebJobRuntime:
 
         entries = request.get("entries")
         if kind == "batch" and isinstance(entries, list):
-            source_paths = [
-                str(entry.get("source_path"))
+            if not entries or any(
+                not isinstance(entry, dict) or not str(entry.get("source_path") or "").strip()
                 for entry in entries
-                if isinstance(entry, dict) and entry.get("source_path")
-            ]
+            ):
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": "批次包含缺少源文件路径的条目，无法生成完整的 CLI 命令。",
+                }
+            source_paths = [str(entry["source_path"]).strip() for entry in entries]
         else:
             source = request.get("source_path")
-            source_paths = [str(source)] if source else []
+            source_paths = [str(source).strip()] if str(source or "").strip() else []
         if not source_paths:
             return {
                 "available": False,
@@ -199,10 +204,65 @@ class WebJobRuntime:
         backend = str(request.get("backend") or "newton").strip().lower()
         # A terrain / object clip on FRAX runs the FRAX scene solver, which the CLI
         # exposes as ``interaction-mesh run --solver frax``.
-        has_scene = bool(request.get("has_scene")) or (
-            isinstance(entries, list)
-            and any(isinstance(e, dict) and e.get("has_scene") for e in entries)
-        )
+        has_scene = bool(request.get("has_scene"))
+        if backend == "frax" and kind == "batch":
+            recorded_routes = request.get("frax_routes")
+            norm_routes = (
+                [r for r in recorded_routes if r in ("flat", "scene", "unknown")]
+                if isinstance(recorded_routes, list)
+                else []
+            )
+            if "unknown" in norm_routes:
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": "无法确认该 FRAX 批次各条目的平地/场景求解路径，请分别运行。",
+                }
+            all_routes: set[str] = set(norm_routes)
+            if isinstance(entries, list) and entries:
+                batch_has_scene = (
+                    request.get("has_scene") if isinstance(request.get("has_scene"), bool) else None
+                )
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    if isinstance(entry.get("has_scene"), bool):
+                        all_routes.add("scene" if entry["has_scene"] else "flat")
+                        continue
+                    cat = str(entry.get("motion_category") or "").strip().lower()
+                    if cat in ("object", "terrain"):
+                        all_routes.add("scene")
+                    elif cat == "motion":
+                        all_routes.add("flat")
+                    elif batch_has_scene is not None:
+                        all_routes.add("scene" if batch_has_scene else "flat")
+                    else:
+                        return {
+                            "available": False,
+                            "command": None,
+                            "reason": (
+                                "无法确认该 FRAX 批次各条目的平地/场景求解路径，请分别运行。"
+                            ),
+                        }
+            elif not all_routes:
+                if isinstance(request.get("has_scene"), bool):
+                    all_routes.add("scene" if request["has_scene"] else "flat")
+                else:
+                    return {
+                        "available": False,
+                        "command": None,
+                        "reason": "无法确认该 FRAX 批次各条目的平地/场景求解路径，请分别运行。",
+                    }
+            if len(all_routes) > 1:
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": (
+                        "该 FRAX 批次同时包含平地与场景动作，单条 CLI 命令无法区分求解路径，"
+                        "请分别运行。"
+                    ),
+                }
+            has_scene = all_routes == {"scene"}
         frax_scene = backend == "frax" and has_scene
         if (
             backend in ("newton", "frax")
@@ -214,18 +274,41 @@ class WebJobRuntime:
                 "command": None,
                 "reason": "Newton / FRAX CLI 当前只直接接受 NPZ 输入。",
             }
-        if kind == "batch" and isinstance(entries, list):
-            references = {
-                str(entry.get("reference") or request.get("reference") or "smpl")
-                for entry in entries
-                if isinstance(entry, dict)
+        from hhtools.web.server.library_runtime import _entry_reference
+
+        raw_top_ref = request.get("reference")
+        if raw_top_ref is not None and not isinstance(raw_top_ref, str):
+            return {
+                "available": False,
+                "command": None,
+                "reason": "任务的校准参考字段格式无效，无法生成 CLI 命令。",
             }
+        fallback_ref = (raw_top_ref or "").strip() or "smpl"
+        resolved_batch_reference: str | None = None
+        if kind == "batch" and isinstance(entries, list):
+            references: set[str] = set()
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                raw_er = entry.get("reference")
+                raw_ds = entry.get("dataset")
+                if (raw_er is not None and not isinstance(raw_er, str)) or (
+                    raw_ds is not None and not isinstance(raw_ds, str)
+                ):
+                    return {
+                        "available": False,
+                        "command": None,
+                        "reason": "批次条目的校准参考字段格式无效，无法生成 CLI 命令。",
+                    }
+                references.add(_entry_reference(entry, fallback_ref))
             if len(references) > 1:
                 return {
                     "available": False,
                     "command": None,
                     "reason": "该批次包含多个校准参考，当前 CLI 需要按参考分别运行。",
                 }
+            if len(references) == 1:
+                resolved_batch_reference = next(iter(references))
         if request.get("csv_header") is False:
             return {
                 "available": False,
@@ -235,16 +318,33 @@ class WebJobRuntime:
         output = str(
             request.get("out_dir") or ("batch_export" if kind == "batch" else "retarget_output.csv")
         )
-        reference = str(request.get("reference") or "smpl")
+        reference = resolved_batch_reference or fallback_ref
         human_height = float(request.get("human_height") or 1.7)
         ik_iterations = int(request.get("ik_iterations") or 24)
 
+        frax_profile = request.get("frax_profile")
+        if isinstance(frax_profile, str):
+            frax_profile = frax_profile.strip().lower() or None
+        else:
+            frax_profile = None
+        use_refined_object_poses = bool(request.get("use_refined_object_poses"))
+
         if backend == "interaction_mesh" or frax_scene:
+            if not frax_scene and (frax_profile is not None or use_refined_object_poses):
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": "FRAX 配置项仅适用于 FRAX 场景求解器。",
+                }
             args = ["hhtools", "retarget", "interaction-mesh", "run", *source_paths]
             # Always name the scene solver: the CLI default ('auto') picks FRAX
             # whenever it is installed, so omitting '--solver osqp' would run
             # FRAX instead of reproducing an interaction_mesh job.
             args.extend(["--solver", "frax" if frax_scene else "osqp"])
+            if frax_scene and frax_profile is not None:
+                args.extend(["--frax-profile", frax_profile])
+            if frax_scene and use_refined_object_poses:
+                args.append("--use-refined-object-poses")
             args.extend(
                 [
                     "--robot",
@@ -260,10 +360,18 @@ class WebJobRuntime:
             if request.get("limit_frames") is not None:
                 args.extend(["--limit-frames", str(int(request["limit_frames"]))])
         elif backend in ("newton", "frax"):
+            if backend != "frax" and (frax_profile is not None or use_refined_object_poses):
+                return {
+                    "available": False,
+                    "command": None,
+                    "reason": "FRAX 配置项仅适用于 FRAX 后端。",
+                }
             args = ["hhtools", "retarget", "run", *source_paths]
             # Always name the backend: the CLI default depends on what is
             # installed, so the command must not rely on it to reproduce the job.
             args.extend(["--robot", robot, "--output", output, "--backend", backend])
+            if backend == "frax" and frax_profile is not None:
+                args.extend(["--frax-profile", frax_profile])
             if backend == "newton":
                 args.extend(["--ik-iterations", str(ik_iterations)])
             args.extend(

@@ -19,11 +19,9 @@ from hhtools.application.motions import (
     _motion_for_retarget,
 )
 from hhtools.application.previews import (
-    _align_scaled_preview_to_robot_playback,
     _anchor_scaled_preview_to_ik_root,
+    _build_h2r_result_preview_bundle,
     _compute_r2r_scaled_preview,
-    _compute_scaled_preview,
-    _compute_scaled_scene,
 )
 from hhtools.application.retarget import _retarget_single
 
@@ -548,6 +546,7 @@ def assemble_agent_services(
         progress_job: Any,
         *,
         foot_clamp_anti_penetration: bool,
+        frax_profile: str | None = None,
     ) -> Any:
         return _retarget_single(
             model,
@@ -562,6 +561,7 @@ def assemble_agent_services(
             state=None,
             foot_clamp_anti_penetration=foot_clamp_anti_penetration,
             preset=model.preset,
+            frax_profile=frax_profile,
         )
 
     def _agent_build_preview(
@@ -571,53 +571,20 @@ def assemble_agent_services(
         reference: str,
         human_height: float,
         retargeted: Any,
+        *,
+        use_refined_object_poses: bool = False,
     ) -> H2RPreview:
-        from hhtools.analysis.result_diagnostics import build_result_diagnostics
-        from hhtools.io.scene_serialize import (
-            _scaled_overlay_foot_z,
-            serialize_robot_trajectory,
-        )
+        from hhtools.io.scene_serialize import _scaled_overlay_foot_z
 
-        scaled = _anchor_scaled_preview_to_ik_root(
-            _compute_scaled_preview(
-                model,
-                robot_id,
-                motion,
-                reference,
-                human_height,
-                max_frames=agent_preview_max_frames,
-            ),
-            retargeted,
-            motion,
-        )
-        trajectory = serialize_robot_trajectory(
-            model,
-            retargeted,
-            scaled_preview=scaled,
-            max_frames=agent_preview_max_frames,
-        )
-        scaled = _align_scaled_preview_to_robot_playback(
-            model,
-            retargeted,
-            scaled,
-            trajectory,
-        )
-        from hhtools.robot.kinematics import effective_ik_map
-
-        diagnostics = build_result_diagnostics(
-            trajectory,
-            scaled,
-            ik_map=effective_ik_map(model.preset),
-            feet=model.preset.feet,
-            ik_targets=getattr(retargeted, "ik_targets", None),
-        )
-        scaled_scene = _compute_scaled_scene(
+        trajectory, scaled, diagnostics, scaled_scene = _build_h2r_result_preview_bundle(
             model,
             robot_id,
             motion,
             reference,
             human_height,
+            retargeted,
             max_frames=agent_preview_max_frames,
+            use_refined_object_poses=use_refined_object_poses,
         )
         return H2RPreview(
             document={
@@ -641,6 +608,7 @@ def assemble_agent_services(
         backend: str,
         source_path: Path,
         yellow_foot_z: float | None,
+        use_refined_object_poses: bool = False,
     ) -> Path:
         return Path(
             _write_export(
@@ -655,6 +623,7 @@ def assemble_agent_services(
                 csv_header=True,
                 source_path=source_path,
                 yellow_foot_z=yellow_foot_z,
+                use_refined_object_poses=use_refined_object_poses,
             )
         )
 
@@ -750,6 +719,7 @@ def assemble_agent_services(
         backend: str,
         ik_iterations: int,
         progress_callback: Callable[[int, int], None],
+        frax_profile: str | None = None,
     ) -> Any:
         from hhtools.retarget import robot_to_robot as r2r
 
@@ -761,6 +731,7 @@ def assemble_agent_services(
             backend=backend,
             ik_iterations=ik_iterations,
             progress_callback=progress_callback,
+            frax_profile=frax_profile,
         )
 
     def _agent_build_r2r_preview(

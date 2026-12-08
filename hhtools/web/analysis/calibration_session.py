@@ -188,12 +188,13 @@ def serialize_reference_skeleton(
 
 def _robot_ground_offset_z(model: URDFRobotModel, joint_q: dict[str, float] | None = None) -> float:
     """Lift so the lowest mesh vertex at ``joint_q`` rests on z=0."""
-    from hhtools.io.scene_serialize import _ground_offset_z
+    from hhtools.io.scene_serialize import _ground_offset_z, _model_pose_lock
 
     try:
-        if joint_q is not None:
-            model.apply_configuration(joint_q)
-        return float(_ground_offset_z(model.trimesh_scene()))
+        with _model_pose_lock(model):
+            if joint_q is not None:
+                model.apply_configuration(joint_q)
+            return float(_ground_offset_z(model.trimesh_scene()))
     except Exception:
         return 0.0
 
@@ -242,46 +243,50 @@ def build_calibration_session(
     if not getattr(ref, "joint_names", None):
         raise ValueError(f"reference pose {reference!r} has no joints")
 
-    model.apply_configuration(joint_q)
-    ground_z = _robot_ground_offset_z(model, joint_q)
-    heading = _reference_heading_rad(
-        model, ref, motion, reference, current_q=joint_q,
-    )
-    ref_payload = serialize_reference_skeleton(ref, heading_rad=heading)
-    from hhtools.core.anatomy import detect_virtual_root
+    from hhtools.io.scene_serialize import _model_pose_lock
 
-    exclude: list[int] = []
-    if reference == "glb" and motion is not None and motion.num_bones > 0:
-        if detect_virtual_root(list(motion.hierarchy.bone_names)):
-            exclude.append(0)
-    elif detect_virtual_root(list(ref.joint_names)):
-        exclude.append(0)
-    if exclude:
-        ref_payload["exclude_joint_indices"] = exclude
-
-    validation: dict[str, Any] | None = None
-    try:
-        from hhtools.retarget.calibration.assistant import (
-            assess_calibration_pose,
-            serialize_calibration_assessment,
-        )
-
-        assessment = assess_calibration_pose(
-            model,
-            reference,
-            joint_q,
-            reference_motion=motion,
-            reference_pose=ref,
-        )
-        validation = serialize_calibration_assessment(assessment)
+    with _model_pose_lock(model):
         model.apply_configuration(joint_q)
-    except Exception:  # noqa: BLE001 - keep session usable on minimal synthetic URDFs
-        validation = None
+        ground_z = _robot_ground_offset_z(model, joint_q)
+        heading = _reference_heading_rad(
+            model, ref, motion, reference, current_q=joint_q,
+        )
+        ref_payload = serialize_reference_skeleton(ref, heading_rad=heading)
+        from hhtools.core.anatomy import detect_virtual_root
 
+        exclude: list[int] = []
+        if reference == "glb" and motion is not None and motion.num_bones > 0:
+            if detect_virtual_root(list(motion.hierarchy.bone_names)):
+                exclude.append(0)
+        elif detect_virtual_root(list(ref.joint_names)):
+            exclude.append(0)
+        if exclude:
+            ref_payload["exclude_joint_indices"] = exclude
+
+        validation: dict[str, Any] | None = None
+        try:
+            from hhtools.retarget.calibration.assistant import (
+                assess_calibration_pose,
+                serialize_calibration_assessment,
+            )
+
+            assessment = assess_calibration_pose(
+                model,
+                reference,
+                joint_q,
+                reference_motion=motion,
+                reference_pose=ref,
+            )
+            validation = serialize_calibration_assessment(assessment)
+            model.apply_configuration(joint_q)
+        except Exception:  # noqa: BLE001 - keep session usable on minimal synthetic URDFs
+            validation = None
+
+        joint_world = joint_world_payload(model)
     payload: dict[str, Any] = {
         "joint_q": joint_q,
         "joint_limits": _joint_limits_payload(model),
-        "joint_world": joint_world_payload(model),
+        "joint_world": joint_world,
         "reference": ref_payload,
         "reference_name": reference,
         "ground_offset_z": ground_z,

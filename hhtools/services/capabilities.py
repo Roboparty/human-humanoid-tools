@@ -349,6 +349,8 @@ def _backend_capabilities(
                 "experimental": False,
                 "floor_constraint": True,
                 "self_collision": True,
+                "emr_profile": True,
+                "object_feedback": True,
             },
             {
                 "requires_cuda": False,

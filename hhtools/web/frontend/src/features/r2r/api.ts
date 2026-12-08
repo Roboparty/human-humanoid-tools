@@ -36,6 +36,7 @@ export { getRobotLibrary, loadRobot };
 export type { MotionLibraryEntry, RobotPayload, RobotSummary };
 
 export type R2rBackend = "newton" | "interaction_mesh" | "frax";
+export type R2rFraxProfile = "legacy" | "emr";
 
 export interface R2rRobotFrame {
   readonly root?: readonly [number, number, number, number, number, number, number];
@@ -270,6 +271,7 @@ export async function runR2rRetarget(
     readonly sourceToken: string;
     readonly backend: R2rBackend;
     readonly retargetFps?: number;
+    readonly fraxProfile?: R2rFraxProfile;
   },
   options: JobOptions<R2rRetargetResult> = {},
 ): Promise<R2rRetargetResult> {
@@ -281,6 +283,9 @@ export async function runR2rRetarget(
       source_token: request.sourceToken,
       backend: request.backend,
       retarget_fps: validFps(request.retargetFps),
+      ...(request.backend === "frax" && request.fraxProfile !== undefined
+        ? { frax_profile: request.fraxProfile }
+        : {}),
     },
     options,
   );

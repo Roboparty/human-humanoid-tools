@@ -9,6 +9,7 @@ import {
 import type { MotionLibraryEntry } from "@/features/motion/api";
 
 export type BatchBackend = "newton" | "interaction_mesh" | "frax";
+export type BatchFraxProfile = "legacy" | "emr";
 export type BatchFormat = "csv" | "pkl";
 
 export interface BatchFailure {
@@ -169,13 +170,25 @@ export interface HumanBatchRequest {
   readonly export_fps?: number;
   readonly t_start?: number;
   readonly t_end?: number;
+  readonly frax_profile?: BatchFraxProfile;
+  readonly use_refined_object_poses?: boolean;
 }
 
 export async function runHumanBatch(
   request: HumanBatchRequest,
   options: JobOptions<BatchResult> = {},
 ): Promise<CompletedBatch> {
-  return postJob("/api/batch/retarget", "batch", request, options);
+  const { frax_profile, use_refined_object_poses, ...rest } = request;
+  const payload: HumanBatchRequest = {
+    ...rest,
+    ...(request.backend === "frax" && frax_profile !== undefined
+      ? { frax_profile }
+      : {}),
+    ...(request.backend === "frax" && use_refined_object_poses
+      ? { use_refined_object_poses: true }
+      : {}),
+  };
+  return postJob("/api/batch/retarget", "batch", payload, options);
 }
 
 export interface R2rBatchRequest {
@@ -191,13 +204,21 @@ export interface R2rBatchRequest {
   readonly export_fps?: number;
   readonly t_start?: number;
   readonly t_end?: number;
+  readonly frax_profile?: BatchFraxProfile;
 }
 
 export async function runR2rBatch(
   request: R2rBatchRequest,
   options: JobOptions<BatchResult> = {},
 ): Promise<CompletedBatch> {
-  return postJob("/api/r2r/batch/retarget", "r2r_batch", request, options);
+  const { frax_profile, ...rest } = request;
+  const payload: R2rBatchRequest = {
+    ...rest,
+    ...(request.backend === "frax" && frax_profile !== undefined
+      ? { frax_profile }
+      : {}),
+  };
+  return postJob("/api/r2r/batch/retarget", "r2r_batch", payload, options);
 }
 
 export function batchDownloadUrl(jobId: string): string {

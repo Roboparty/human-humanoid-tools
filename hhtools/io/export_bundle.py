@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import csv
 import logging
+import os
 import pickle
 import shutil
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -201,13 +203,18 @@ def _bake_export_joint_q(
     and re-aligning against a yellow overlay joint would shift the robot off the floor,
     above the exported terrain, or away from the object it holds.
     """
-    from hhtools.core.grounding import SOLE_GROUNDED_META_KEY
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        is_meta_flag_true,
+    )
     from hhtools.io.scene_serialize import bake_playback_mesh_z_lift_into_joint_q
 
     grounded = (
-        meta.get("terrain_grounded")
-        or meta.get("objects_grounded")
-        or meta.get(SOLE_GROUNDED_META_KEY)
+        is_meta_flag_true(meta, "terrain_grounded")
+        or is_meta_flag_true(meta, "objects_grounded")
+        or is_meta_flag_true(meta, SOLE_GROUNDED_META_KEY)
+        or is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY)
     )
     if model is None or not hasattr(model, "trimesh_scene") or grounded:
         return np.asarray(joint_q, dtype=np.float32), 0.0
@@ -289,6 +296,8 @@ def _robot_pkl_blob(
     nq_act = joint_q.shape[1] - 7
     actuated_dof_names = dof_all[-nq_act:] if len(dof_all) >= nq_act else dof_all
 
+    from hhtools.core.grounding import serialize_meta_strings
+
     return {
         "joint_q": joint_q_wxyz,
         "dof_names": actuated_dof_names,
@@ -297,7 +306,7 @@ def _robot_pkl_blob(
         "root_quat_format": "wxyz",
         "smpl_scale": float(meta.get("smpl_scale", 1.0)),
         "z_offset": float(meta.get("source_z_min", 0.0)),
-        "meta": {k: str(v) for k, v in meta.items()},
+        "meta": serialize_meta_strings(meta),
     }
 
 
@@ -308,34 +317,64 @@ def _object_track_blob(
     smpl_scale: float,
     z_offset: float,
     source_rate: float | None = None,
+    source_num_frames: int | None = None,
 ) -> dict[str, object]:
     """One interaction object's trajectory in the retarget / robot frame.
 
-    ``retargeted`` is the exported (possibly resampled) result.  When ``source_rate``, the rate
-    of the object's own frames, differs from its ``sample_rate``, the track is resampled onto
-    the same timeline as the robot (:func:`~hhtools.io.scene_serialize.resample_joint_q`:
-    linear positions, normalised-lerp rotations on the short arc); otherwise the native
-    frames would be labelled with the robot's rate and drift against it.
+    ``retargeted`` is the exported (possibly resampled) result.  Short or single-pose
+    tracks are hold-extended to match the robot timeline before any rate conversion,
+    matching the solver's hold-last alignment rule.  When ``source_rate``, the rate
+    of the object's own frames, differs from ``retargeted.sample_rate``, the track is
+    resampled onto the same timeline as the robot
+    (:func:`~hhtools.io.scene_serialize.resample_joint_q`: linear positions,
+    normalised-lerp rotations on the short arc).
     """
     op = np.asarray(ob.positions, dtype=np.float32).copy()
     op[:, 2] -= float(z_offset)
     op *= float(smpl_scale)
     oq_xyzw = np.asarray(ob.quaternions, dtype=np.float32)
     dst_rate = float(retargeted.sample_rate)
-    if source_rate is not None and abs(float(source_rate) - dst_rate) > 1e-6 and len(op) >= 2:
-        from hhtools.io.scene_serialize import resample_joint_q
+    n_robot = int(np.asarray(getattr(retargeted, "joint_q", np.zeros((0,)))).shape[0])
+    if len(op) > 0 and n_robot > 0:
+        if source_rate is not None and abs(float(source_rate) - dst_rate) > 1e-6:
+            if len(op) == 1:
+                op = np.repeat(op, n_robot, axis=0)
+                oq_xyzw = np.repeat(oq_xyzw, n_robot, axis=0)
+            else:
+                src_est = int(round((n_robot - 1) * float(source_rate) / max(dst_rate, 1e-6))) + 1
+                if source_num_frames is not None and int(source_num_frames) > 0:
+                    src_target = int(source_num_frames)
+                else:
+                    # Without an explicit pre-resample source length, hold-extend short
+                    # tracks to ``src_est`` but never truncate a track whose terminal
+                    # frame was rounded down by the inverse-rate estimate (e.g. 6 @ 60 Hz
+                    # -> 3 @ 30 Hz yields src_est=5 while the real terminal frame is 6).
+                    src_target = max(len(op), src_est)
+                if len(op) != src_target:
+                    idx_src = np.minimum(np.arange(src_target), len(op) - 1)
+                    op = op[idx_src]
+                    oq_xyzw = oq_xyzw[idx_src]
+                from hhtools.io.scene_serialize import resample_joint_q
 
-        q = np.asarray(oq_xyzw, dtype=np.float64).copy()
-        for i in range(1, len(q)):  # one hemisphere, so the interpolation takes the short arc
-            if float(q[i] @ q[i - 1]) < 0.0:
-                q[i] = -q[i]
-        track = resample_joint_q(
-            np.concatenate([op.astype(np.float64), q], axis=1),
-            float(source_rate),
-            dst_rate,
-            root_coord_count=7,
-        )
-        op, oq_xyzw = track[:, :3].astype(np.float32), track[:, 3:7].astype(np.float32)
+                q = np.asarray(oq_xyzw, dtype=np.float64).copy()
+                for i in range(1, len(q)):  # one hemisphere, so interpolation takes short arc
+                    if float(q[i] @ q[i - 1]) < 0.0:
+                        q[i] = -q[i]
+                track = resample_joint_q(
+                    np.concatenate([op.astype(np.float64), q], axis=1),
+                    float(source_rate),
+                    dst_rate,
+                    root_coord_count=7,
+                )
+                op, oq_xyzw = track[:, :3].astype(np.float32), track[:, 3:7].astype(np.float32)
+                if len(op) != n_robot and len(op) > 0:
+                    idx_dst = np.minimum(np.arange(n_robot), len(op) - 1)
+                    op = op[idx_dst]
+                    oq_xyzw = oq_xyzw[idx_dst]
+        elif len(op) != n_robot:
+            idx_hold = np.minimum(np.arange(n_robot), len(op) - 1)
+            op = op[idx_hold]
+            oq_xyzw = oq_xyzw[idx_hold]
     oq_wxyz = np.empty_like(oq_xyzw)
     oq_wxyz[..., 0] = oq_xyzw[..., 3]
     oq_wxyz[..., 1:] = oq_xyzw[..., :3]
@@ -368,13 +407,84 @@ def _object_track_blobs(
     smpl_scale: float,
     z_offset: float,
     source_rate: float | None = None,
+    source_num_frames: int | None = None,
+    use_refined_object_poses: bool = False,
 ) -> list[dict[str, object]]:
-    return [
-        _object_track_blob(
-            ob, retargeted, smpl_scale=smpl_scale, z_offset=z_offset, source_rate=source_rate
+    objects = list(getattr(source_motion, "objects", []) or [])
+    if not objects:
+        return []
+    meta = getattr(retargeted, "meta", None) or {}
+    fb = meta.get("object_feedback") if isinstance(meta, dict) else None
+    pose_track = None
+    poses_source = "raw"
+    if isinstance(fb, dict):
+        if use_refined_object_poses and isinstance(fb.get("refined_object_poses"), dict):
+            pose_track = fb["refined_object_poses"]
+            poses_source = "refined"
+        elif isinstance(fb.get("raw_object_poses"), dict):
+            # Use the solver-aligned raw_object_poses track so raw and refined exports
+            # share the exact same timeline (including static/short-track hold extension).
+            pose_track = fb["raw_object_poses"]
+            poses_source = "raw"
+
+    src_n_raw = int(source_num_frames or 0)
+    if src_n_raw <= 0:
+        src_n_raw = int(np.asarray(getattr(source_motion, "positions", np.zeros((0,)))).shape[0])
+    if src_n_raw <= 0:
+        src_n_raw = int(getattr(source_motion, "num_frames", 0) or 0)
+    n_robot = int(np.asarray(getattr(retargeted, "joint_q", np.zeros((0,)))).shape[0])
+    blobs: list[dict[str, object]] = []
+    for k, ob in enumerate(objects):
+        blob = _object_track_blob(
+            ob,
+            retargeted,
+            smpl_scale=smpl_scale,
+            z_offset=z_offset,
+            source_rate=source_rate,
+            source_num_frames=src_n_raw or None,
         )
-        for ob in (getattr(source_motion, "objects", []) or [])
-    ]
+        if pose_track is not None:
+            trk_pos = np.asarray(pose_track["positions"], dtype=np.float32)
+            trk_quat_xyzw = np.asarray(pose_track["quaternions_xyzw"], dtype=np.float32)
+            if trk_pos.ndim == 3 and k < trk_pos.shape[1]:
+                op = trk_pos[:, k].copy()
+                oq_xyzw = trk_quat_xyzw[:, k].copy()
+                dst_rate = float(retargeted.sample_rate)
+                if (
+                    source_rate is not None
+                    and abs(float(source_rate) - dst_rate) > 1e-6
+                    and len(op) >= 2
+                ):
+                    from hhtools.io.scene_serialize import resample_joint_q
+
+                    q = oq_xyzw.astype(np.float64)
+                    for i in range(1, len(q)):
+                        if float(q[i] @ q[i - 1]) < 0.0:
+                            q[i] = -q[i]
+                    track = resample_joint_q(
+                        np.concatenate([op.astype(np.float64), q], axis=1),
+                        float(source_rate),
+                        dst_rate,
+                        root_coord_count=7,
+                    )
+                    op = track[:, :3].astype(np.float32)
+                    oq_xyzw = track[:, 3:7].astype(np.float32)
+                if n_robot > 0 and len(op) > 0 and len(op) != n_robot:
+                    idx_dst = np.minimum(np.arange(n_robot), len(op) - 1)
+                    op = op[idx_dst]
+                    oq_xyzw = oq_xyzw[idx_dst]
+                oq_wxyz = np.empty_like(oq_xyzw)
+                oq_wxyz[..., 0] = oq_xyzw[..., 3]
+                oq_wxyz[..., 1:] = oq_xyzw[..., :3]
+                blob["positions"] = op
+                blob["quaternions"] = oq_wxyz
+                blob["object_poses_source"] = poses_source
+            else:
+                blob["object_poses_source"] = "raw"
+        else:
+            blob["object_poses_source"] = "raw"
+        blobs.append(blob)
+    return blobs
 
 
 def _save_object_track_csv(
@@ -407,7 +517,9 @@ def _save_object_track_csv(
         writer = csv.writer(fp)
         if include_header:
             for key in sorted(header_meta):
-                fp.write(f"# {key}: {header_meta[key]}\n")
+                safe_key = " ".join(str(key).replace("\r", "\n").splitlines()).strip()
+                safe_val = " ".join(str(header_meta[key]).replace("\r", "\n").splitlines()).strip()
+                fp.write(f"# {safe_key}: {safe_val}\n")
             writer.writerow(OBJECT_CSV_HEADER)
         for frame in range(num_frames):
             q = quats_wxyz[frame]
@@ -430,6 +542,114 @@ def _save_object_track_csv(
     return path
 
 
+def _export_path_key(path: Path) -> str:
+    """Case-folded, Unicode-normalized resolved path key for cross-platform collision checks."""
+    resolved = os.path.normcase(str(Path(path).resolve()))
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", resolved).casefold())
+
+
+def _plan_object_tracks(
+    clip_dir: Path,
+    retargeted,
+    source_motion,
+    *,
+    smpl_scale: float,
+    z_offset: float,
+    fmt: str,
+    source_rate: float | None = None,
+    source_num_frames: int | None = None,
+    use_refined_object_poses: bool = False,
+    filename_prefix: str = "",
+    protected_paths: tuple[Path, ...] | list[Path] | set[Path] = (),
+) -> list[tuple[Path, dict]]:
+    """Plan and pre-validate ``<prefix>object_<i>_<name>.{csv|pkl}`` destinations.
+
+    Checks every planned sidecar against ``protected_paths`` and prior planned sidecars
+    using both canonical normalized path keys and ``os.path.samefile`` so colliding
+    aliases, symlinks, or pre-existing hard links fail BEFORE any file is opened.
+    """
+    use_csv = (fmt or "csv").lower() == "csv"
+    protected_list = [Path(p) for p in protected_paths]
+    protected = {_export_path_key(p) for p in protected_list}
+    planned: list[tuple[Path, dict]] = []
+    seen_keys: set[str] = set()
+    seen_paths: list[Path] = []
+    blobs = _object_track_blobs(
+        retargeted,
+        source_motion,
+        smpl_scale=smpl_scale,
+        z_offset=z_offset,
+        source_rate=source_rate,
+        source_num_frames=source_num_frames,
+        use_refined_object_poses=use_refined_object_poses,
+    )
+    ext = "csv" if use_csv else "pkl"
+    for idx, blob in enumerate(blobs):
+        safe_name = "".join(
+            (c if c.isalnum() or c in "._-" else "_" for c in str(blob["name"])),
+        )
+        obj_path = clip_dir / f"{filename_prefix}object_{idx}_{safe_name}.{ext}"
+        if obj_path.exists() and obj_path.is_dir():
+            raise IsADirectoryError(
+                f"object track destination {obj_path} exists and is a directory"
+            )
+        obj_key = _export_path_key(obj_path)
+        same_as_known = obj_path.exists() and any(
+            p.exists() and os.path.samefile(obj_path, p) for p in (*protected_list, *seen_paths)
+        )
+        if obj_key in protected or obj_key in seen_keys or same_as_known:
+            raise ValueError(
+                f"object track destination {obj_path} collides with protected or prior output path"
+            )
+        seen_keys.add(obj_key)
+        seen_paths.append(obj_path)
+        planned.append((obj_path, blob))
+    return planned
+
+
+def _write_planned_object_tracks(
+    clip_dir: Path,
+    planned: list[tuple[Path, dict]],
+    *,
+    fmt: str,
+    csv_header: bool = True,
+    protected_paths: tuple[Path, ...] | list[Path] | set[Path] = (),
+) -> list[str]:
+    """Write pre-validated ``(obj_path, blob)`` sidecars with just-in-time inode re-checks."""
+    written: list[str] = []
+    use_csv = (fmt or "csv").lower() == "csv"
+    ext = "csv" if use_csv else "pkl"
+    protected_list = [Path(p) for p in protected_paths]
+    written_paths: list[Path] = []
+    for obj_path, blob in planned:
+        if obj_path.exists() and any(
+            p.exists() and os.path.samefile(obj_path, p) for p in (*protected_list, *written_paths)
+        ):
+            raise ValueError(
+                f"object track destination {obj_path} collides with protected or prior output path"
+            )
+        if use_csv:
+            _save_object_track_csv(
+                obj_path,
+                blob,
+                meta={"object_poses_source": str(blob.get("object_poses_source", "raw"))},
+                include_header=csv_header,
+            )
+        else:
+            clip_dir.mkdir(parents=True, exist_ok=True)
+            with open(obj_path, "wb") as f:
+                pickle.dump(blob, f)
+        written_paths.append(obj_path)
+        written.append(obj_path.name)
+        _log.info(
+            "object track %s %s (frames=%d)",
+            ext,
+            obj_path.name,
+            int(np.asarray(blob["positions"]).shape[0]),
+        )
+    return written
+
+
 def _write_object_tracks(
     clip_dir: Path,
     retargeted,
@@ -440,32 +660,30 @@ def _write_object_tracks(
     fmt: str,
     csv_header: bool = True,
     source_rate: float | None = None,
+    use_refined_object_poses: bool = False,
+    filename_prefix: str = "",
+    protected_paths: tuple[Path, ...] | list[Path] | set[Path] = (),
 ) -> list[str]:
-    """Write ``object_<i>_<name>.{csv|pkl}`` sidecars in the robot frame."""
-    written: list[str] = []
-    use_csv = (fmt or "csv").lower() == "csv"
-    for idx, ob in enumerate(getattr(source_motion, "objects", []) or []):
-        blob = _object_track_blob(
-            ob, retargeted, smpl_scale=smpl_scale, z_offset=z_offset, source_rate=source_rate,
-        )
-        safe_name = "".join(
-            (c if c.isalnum() or c in "._-" else "_" for c in str(ob.name)),
-        )
-        ext = "csv" if use_csv else "pkl"
-        obj_path = clip_dir / f"object_{idx}_{safe_name}.{ext}"
-        if use_csv:
-            _save_object_track_csv(obj_path, blob, include_header=csv_header)
-        else:
-            with open(obj_path, "wb") as f:
-                pickle.dump(blob, f)
-        written.append(obj_path.name)
-        _log.info(
-            "object track %s %s (frames=%d)",
-            ext,
-            obj_path.name,
-            int(np.asarray(blob["positions"]).shape[0]),
-        )
-    return written
+    """Write ``<prefix>object_<i>_<name>.{csv|pkl}`` sidecars in the robot frame."""
+    planned = _plan_object_tracks(
+        clip_dir,
+        retargeted,
+        source_motion,
+        smpl_scale=smpl_scale,
+        z_offset=z_offset,
+        fmt=fmt,
+        source_rate=source_rate,
+        use_refined_object_poses=use_refined_object_poses,
+        filename_prefix=filename_prefix,
+        protected_paths=protected_paths,
+    )
+    return _write_planned_object_tracks(
+        clip_dir,
+        planned,
+        fmt=fmt,
+        csv_header=csv_header,
+        protected_paths=protected_paths,
+    )
 
 
 def _export_scaled_object_mesh(ob, dst: Path, mesh_scale: float) -> bool:
@@ -594,18 +812,31 @@ def resolve_export_frame_window(
 
 
 def _slice_scene_object(ob: Any, i0: int, i1: int) -> Any:
-    """Return a shallow copy of ``ob`` with per-frame arrays sliced to ``[i0, i1)``."""
+    """Return a shallow copy of ``ob`` with per-frame arrays sliced to ``[i0, i1)``.
+
+    Short or single-pose static object tracks (``len(ob.positions) < i1``) hold
+    their last pose across ``[i0, i1)`` to match ``FraxScenePipeline`` alignment.
+    """
     import dataclasses
 
-    n = int(np.asarray(ob.positions).shape[0])
-    a = max(0, min(int(i0), n))
-    b = max(a + 1 if n else a, min(int(i1), n)) if n else a
+    pos_arr = np.asarray(ob.positions, dtype=np.float32)
+    quat_arr = np.asarray(ob.quaternions, dtype=np.float32)
+    n = int(pos_arr.shape[0])
+    a = max(0, int(i0))
+    b = max(a + 1 if n else a, int(i1)) if n else a
     if a == 0 and b == n:
         return ob
+    if n == 0:
+        pos_s = pos_arr[0:0].copy()
+        quat_s = quat_arr[0:0].copy()
+    else:
+        idx = np.minimum(np.arange(a, b, dtype=np.int64), n - 1)
+        pos_s = pos_arr[idx].copy()
+        quat_s = quat_arr[np.minimum(idx, max(0, quat_arr.shape[0] - 1))].copy()
     kwargs = {
         "name": ob.name,
-        "positions": np.asarray(ob.positions, dtype=np.float32)[a:b].copy(),
-        "quaternions": np.asarray(ob.quaternions, dtype=np.float32)[a:b].copy(),
+        "positions": pos_s,
+        "quaternions": quat_s,
         "extents": np.asarray(getattr(ob, "extents", (0.3, 0.3, 0.3)), dtype=np.float32),
         "mesh_path": str(getattr(ob, "mesh_path", "") or ""),
         "scale": float(getattr(ob, "scale", 1.0)),
@@ -677,6 +908,16 @@ def apply_export_time_window(
     meta["export_t_end"] = f"{i1 / sr:.6f}"
     meta["export_frame_start"] = str(i0)
     meta["export_frame_end"] = str(i1)
+    if isinstance(meta.get("object_feedback"), dict):
+        fb_copy = dict(meta["object_feedback"])
+        for pose_key in ("raw_object_poses", "refined_object_poses"):
+            if isinstance(fb_copy.get(pose_key), dict):
+                pdict = dict(fb_copy[pose_key])
+                for arr_key in ("positions", "quaternions_xyzw"):
+                    if arr_key in pdict:
+                        pdict[arr_key] = np.asarray(pdict[arr_key])[i0:i1].copy()
+                fb_copy[pose_key] = pdict
+        meta["object_feedback"] = fb_copy
     ret2 = dataclasses.replace(
         retargeted,
         joint_q=jq[i0:i1].astype(np.float32, copy=True),
@@ -721,6 +962,7 @@ def write_retarget_export_bundle(
     pack_scene: bool = True,
     t_start: float | None = None,
     t_end: float | None = None,
+    use_refined_object_poses: bool = False,
 ) -> Path:
     """Write a clip bundle and return the path to a ``.zip`` (or bare file if no scene).
 
@@ -744,12 +986,23 @@ def write_retarget_export_bundle(
         retargeted, source_motion, t_start=t_start, t_end=t_end,
     )
 
+    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, is_meta_flag_true
+
+    fmt = (fmt or "csv").lower()
+    raw_meta = getattr(retargeted, "meta", {}) or {}
+    if fmt != "pkl" and not csv_header and is_meta_flag_true(raw_meta, FLIGHT_PRESERVED_META_KEY):
+        raise ValueError(
+            "cannot export a flight_preserved trajectory as a headerless CSV "
+            "(csv_header=False drops '# flight_preserved: True', causing reload "
+            "playback to ground the clip); export with csv_header=True or fmt='pkl'"
+        )
+
     out_root = Path(out_root)
     out_root.mkdir(parents=True, exist_ok=True)
     stem = sanitize_export_stem(stem)
-    fmt = (fmt or "csv").lower()
     has_scene = motion_has_scene(source_motion)
 
+    orig_robot_frames = int(np.asarray(getattr(retargeted, "joint_q", np.zeros((0,)))).shape[0])
     joint_q, sample_rate = resample_fn(retargeted, fps)
     meta = dict(getattr(retargeted, "meta", {}) or {})
     joint_q, playback_lift = _bake_export_joint_q(
@@ -773,21 +1026,83 @@ def write_retarget_export_bundle(
     )
     # Flat AMASS / LAFAN-style clips share one ``out_root`` (``clip_dir == out_root``).
     # Wiping ``clip_dir`` before each write would delete every prior CSV in a batch
-    # export — only replace dedicated per-clip bundle directories.
+    # export — only replace dedicated per-clip bundle directories, and only AFTER
+    # pre-validating primary + sidecar destinations so rejected exports leave existing
+    # bundles intact.
     flat_shared_dir = (
         not has_scene
         and clip_dir.resolve() == out_root.resolve()
     )
+
+    csv_meta = {"retarget_backend": backend}
+    if "playback_mesh_z_lift" in meta:
+        csv_meta["playback_mesh_z_lift"] = meta["playback_mesh_z_lift"]
+    if is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY):
+        csv_meta[FLIGHT_PRESERVED_META_KEY] = "True"
+    if getattr(source_motion, "objects", None):
+        has_refined = isinstance(meta.get("object_feedback"), dict) and isinstance(
+            meta["object_feedback"].get("refined_object_poses"), dict
+        )
+        csv_meta["object_poses_source"] = (
+            "refined" if (use_refined_object_poses and has_refined) else "raw"
+        )
+
+    primary_ext = "pkl" if fmt == "pkl" else "csv"
+    primary_path = ensure_export_path(out_root, clip_dir / f"{stem}.{primary_ext}")
+    if primary_path.exists() and primary_path.is_dir():
+        raise IsADirectoryError(
+            f"primary export destination {primary_path} exists and is a directory"
+        )
+    primary_key = _export_path_key(primary_path)
+
+    # Reserve primary artifact path before touching disk: if any object sidecar filename
+    # would collide with ``primary_path`` (including case/Unicode aliases), assign a
+    # non-colliding sidecar prefix upfront, then pre-validate all planned sidecars
+    # against existing hard links / directories BEFORE cleaning ``clip_dir``.
+    sidecar_prefix = ""
+    raw_objects = list(getattr(source_motion, "objects", None) or [])
+    if raw_objects:
+        safe_obj_names = [
+            "".join(c if c.isalnum() or c in "._-" else "_" for c in str(getattr(ob, "name", "")))
+            for ob in raw_objects
+        ]
+
+        def _collides_primary(pfx: str) -> bool:
+            return any(
+                _export_path_key(clip_dir / f"{pfx}object_{idx}_{sname}.{primary_ext}")
+                == primary_key
+                for idx, sname in enumerate(safe_obj_names)
+            )
+
+        if _collides_primary(sidecar_prefix):
+            sidecar_prefix = "track_"
+            suffix_n = 1
+            while _collides_primary(sidecar_prefix):
+                sidecar_prefix = f"track_{suffix_n}_"
+                suffix_n += 1
+
+    planned_object_tracks: list[tuple[Path, dict]] = []
+    if raw_objects:
+        planned_object_tracks = _plan_object_tracks(
+            clip_dir,
+            ret2,
+            source_motion,
+            smpl_scale=smpl_scale,
+            z_offset=z_offset,
+            fmt=fmt,
+            source_rate=float(retargeted.sample_rate),
+            source_num_frames=orig_robot_frames or None,
+            use_refined_object_poses=use_refined_object_poses,
+            filename_prefix=sidecar_prefix,
+            protected_paths=(primary_path,),
+        )
+
     if flat_shared_dir:
         clip_dir.mkdir(parents=True, exist_ok=True)
     else:
         if clip_dir.exists() and clip_dir.is_dir():
             shutil.rmtree(clip_dir, ignore_errors=True)
         clip_dir.mkdir(parents=True, exist_ok=True)
-
-    csv_meta = {"retarget_backend": backend}
-    if "playback_mesh_z_lift" in meta:
-        csv_meta["playback_mesh_z_lift"] = meta["playback_mesh_z_lift"]
 
     if fmt == "pkl":
         blob: dict[str, object] = {
@@ -801,20 +1116,21 @@ def write_retarget_export_bundle(
                 smpl_scale=smpl_scale,
                 z_offset=z_offset,
                 source_rate=float(retargeted.sample_rate),
+                source_num_frames=orig_robot_frames or None,
+                use_refined_object_poses=use_refined_object_poses,
             ),
+            "object_poses_source": csv_meta.get("object_poses_source", "raw"),
         }
         terrain_robot = _scaled_terrain(source_motion, smpl_scale, z_terrain)
         if terrain_robot is not None:
             blob["terrain_data"] = terrain_robot.to_ms_terrain_data_dict()
-        pkl_path = ensure_export_path(out_root, clip_dir / f"{stem}.pkl")
-        with open(pkl_path, "wb") as f:
+        with open(primary_path, "wb") as f:
             pickle.dump(blob, f)
     else:
         from hhtools.io.robot_csv import save_robot_csv
 
-        trajectory_path = ensure_export_path(out_root, clip_dir / f"{stem}.csv")
         save_robot_csv(
-            trajectory_path,
+            primary_path,
             robot=model,
             joint_q=joint_q,
             sample_rate=sample_rate,
@@ -823,16 +1139,13 @@ def write_retarget_export_bundle(
         )
 
     object_tracks: list[str] = []
-    if getattr(source_motion, "objects", None):
-        object_tracks = _write_object_tracks(
+    if raw_objects:
+        object_tracks = _write_planned_object_tracks(
             clip_dir,
-            ret2,
-            source_motion,
-            smpl_scale=smpl_scale,
-            z_offset=z_offset,
+            planned_object_tracks,
             fmt=fmt,
             csv_header=csv_header,
-            source_rate=float(retargeted.sample_rate),
+            protected_paths=(primary_path,),
         )
 
     mesh_names: list[str] = []
@@ -842,10 +1155,7 @@ def write_retarget_export_bundle(
         )
 
     if not has_scene:
-        return ensure_export_path(
-            out_root,
-            clip_dir / (f"{stem}.pkl" if fmt == "pkl" else f"{stem}.csv"),
-        )
+        return primary_path
 
     if not pack_scene:
         _log.info(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -262,6 +263,14 @@ def retarget(
         "--frax-self-collision/--no-frax-self-collision",
         help="FRAX only: avoid self-collision between limb spheres (default: robot.yaml).",
     ),
+    frax_profile: str | None = typer.Option(
+        None,
+        "--frax-profile",
+        help=(
+            "Flat FRAX only: solver profile ('legacy' or 'emr'; default: robot.yaml / legacy). "
+            "Scene clips use FraxScenePipeline."
+        ),
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Retarget one or more NPZ motion clips to ``robot`` and save CSVs."""
@@ -279,6 +288,15 @@ def retarget(
     backend = backend.strip().lower()
     if backend not in ("newton", "frax"):
         raise typer.BadParameter("--backend must be 'newton' or 'frax'")
+    if frax_profile is not None:
+        from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
+
+        norm_prof = frax_profile.strip().lower()
+        if norm_prof not in PROFILE_EXPANSIONS:
+            raise typer.BadParameter(
+                f"--frax-profile must be one of {sorted(PROFILE_EXPANSIONS)}, got {frax_profile!r}"
+            )
+        frax_profile = norm_prof
     if backend == "frax":
         from hhtools.retarget.frax_backend import missing_frax_dependencies
 
@@ -391,6 +409,8 @@ def retarget(
         from hhtools.retarget.frax_backend import frax_config_for_preset
 
         overrides = {}
+        if frax_profile is not None:
+            overrides["profile"] = frax_profile
         if frax_floor is not None:
             overrides["floor"] = frax_floor
         if frax_self_collision is not None:
@@ -508,6 +528,7 @@ def retarget(
         else:
             out_path = output / f"{motion.name or src.stem}.csv"
 
+        from hhtools.core.grounding import serialize_meta_strings
         from hhtools.io.export_bundle import bake_export_root_z
 
         joint_q, lift = bake_export_root_z(robot_model, retargeted, source_motion=motion)
@@ -516,7 +537,7 @@ def retarget(
             "source_format": motion.meta.get("source_format", ""),
             "retarget_backend": backend,
             **({"ik_iterations": str(ik_iterations)} if backend == "newton" else {}),
-            **{k: str(v) for k, v in retargeted.meta.items()},
+            **serialize_meta_strings(retargeted.meta),
         }
         if abs(lift) > 1e-12:
             meta_out["playback_mesh_z_lift"] = f"{lift:.6f}"
@@ -663,6 +684,19 @@ def interaction_mesh_run(
             "interaction-mesh SQP)."
         ),
     ),
+    frax_profile: str | None = typer.Option(
+        None,
+        "--frax-profile",
+        help="Optional FRAX scene profile ('legacy' or 'emr') when --solver frax is active.",
+    ),
+    use_refined_object_poses: bool = typer.Option(
+        False,
+        "--use-refined-object-poses",
+        help=(
+            "Write refined object pose sidecar tracks from EMR object_feedback instead of "
+            "raw scaled object tracks (requires --solver frax)."
+        ),
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Retarget with interaction-mesh (Laplacian SQP / RTI MPC) and write robot CSV."""
@@ -686,6 +720,15 @@ def interaction_mesh_run(
             raise typer.BadParameter(
                 f"--solver frax needs {', '.join(missing)}; install the retarget-frax extra"
             )
+    if frax_profile is not None:
+        if solver != "frax":
+            raise typer.BadParameter("--frax-profile requires --solver frax")
+        if frax_profile.strip().lower() not in ("legacy", "emr"):
+            raise typer.BadParameter(
+                f"--frax-profile must be 'legacy' or 'emr', got {frax_profile!r}"
+            )
+    if use_refined_object_poses and solver != "frax":
+        raise typer.BadParameter("--use-refined-object-poses requires --solver frax")
 
     from hhtools.io.robot_csv import save_robot_csv
     from hhtools.retarget.calibration import resolve_preset_calibration_file
@@ -707,6 +750,8 @@ def interaction_mesh_run(
     if not output_is_file:
         output.mkdir(parents=True, exist_ok=True)
 
+    used_destinations: set[str] = set()
+    used_paths: list[Path] = []
     for src in files:
         motion = _load_motion_any(src)
         ref = _calibration_reference_for_motion(motion, calibration_reference)
@@ -721,28 +766,129 @@ def interaction_mesh_run(
                     o.positions = o.positions[:limit_frames]
                     o.quaternions = o.quaternions[:limit_frames]
         if solver == "frax":
-            from hhtools.retarget.frax_backend import FraxScenePipeline
+            from hhtools.retarget.frax_backend import (
+                FraxSceneConfig,
+                FraxScenePipeline,
+            )
+            from hhtools.retarget.frax_backend.config import frax_config_for_preset
 
+            frax_cfg = None
+            scene_cfg = None
+            if frax_profile is not None:
+                prof = frax_profile.strip().lower()
+                frax_cfg = frax_config_for_preset(robot_model.preset, profile=prof)
+                scene_cfg = FraxSceneConfig.from_profile(prof)  # type: ignore[arg-type]
             pipe = FraxScenePipeline.from_calibration(
-                robot_model, motion, str(cal_path), human_height=human_height,
+                robot_model,
+                motion,
+                str(cal_path),
+                human_height=human_height,
+                frax_config=frax_cfg,
+                scene_config=scene_cfg,
             )
         else:
             pipe = InteractionMeshPipeline.from_calibration(
                 robot_model, motion, str(cal_path), human_height=human_height,
             )
         ret = pipe.run(motion, progress_callback=_scene_progress_echo(f"interaction-mesh/{solver}"))
-        out_path = output if output_is_file else output / f"{motion.name or src.stem}.csv"
-        from hhtools.io.export_bundle import bake_export_root_z
+        from hhtools.core.grounding import serialize_meta_strings
+        from hhtools.io.export_bundle import (
+            _export_path_key,
+            _plan_object_tracks,
+            _resolve_export_scene_params,
+            _write_planned_object_tracks,
+            bake_export_root_z,
+            sanitize_export_stem,
+        )
+
+        if output_is_file:
+            out_path = output
+        else:
+            base_stem = sanitize_export_stem(motion.name or src.stem)
+            cand_stem = base_stem
+
+            def _dest_taken(s: str) -> bool:
+                csv_p = output / f"{s}.csv"
+                dir_p = output / f"{s}_objects"
+                csv_k = _export_path_key(csv_p)
+                dir_k = _export_path_key(dir_p)
+                if csv_k in used_destinations or dir_k in used_destinations:
+                    return True
+                return any(
+                    cand.exists()
+                    and any(prev.exists() and os.path.samefile(cand, prev) for prev in used_paths)
+                    for cand in (csv_p, dir_p)
+                )
+
+            if _dest_taken(cand_stem):
+                parent_tag = sanitize_export_stem(src.parent.name) if src.parent.name else ""
+                if parent_tag and not _dest_taken(f"{base_stem}_{parent_tag}"):
+                    cand_stem = f"{base_stem}_{parent_tag}"
+                else:
+                    n_dup = 2
+                    while _dest_taken(f"{base_stem}_{n_dup}"):
+                        n_dup += 1
+                    cand_stem = f"{base_stem}_{n_dup}"
+            out_path = output / f"{cand_stem}.csv"
+        used_destinations.add(_export_path_key(out_path))
+        used_paths.append(out_path)
 
         joint_q, lift = bake_export_root_z(robot_model, ret, source_motion=motion)
+        # Keep only scalar feedback summaries in the robot CSV header; pose arrays
+        # are written through the object-track exporter so `#` comment lines stay valid.
+        csv_raw_meta = dict(ret.meta or {})
+        fb_meta = csv_raw_meta.pop("object_feedback", None)
+        if isinstance(fb_meta, dict):
+            csv_raw_meta["object_feedback_changed"] = bool(fb_meta.get("changed", False))
+            csv_raw_meta["object_feedback_grasp_frames"] = int(
+                fb_meta.get("grasp_feedback_frames", 0)
+            )
+            csv_raw_meta["object_feedback_rest_hold_frames"] = int(
+                fb_meta.get("rest_hold_frames", 0)
+            )
+            csv_raw_meta["object_feedback_max_pos_delta_m"] = (
+                f"{float(fb_meta.get('max_pos_delta_m', 0.0)):.6f}"
+            )
+        sidecar_dir: Path | None = None
+        if getattr(motion, "objects", None) and use_refined_object_poses:
+            has_ref = isinstance(fb_meta, dict) and isinstance(
+                fb_meta.get("refined_object_poses"), dict
+            )
+            csv_raw_meta["object_poses_source"] = "refined" if has_ref else "raw"
+            sidecar_dir = out_path.parent / f"{out_path.stem}_objects"
+            if sidecar_dir.exists() and not sidecar_dir.is_dir():
+                raise typer.BadParameter(
+                    f"object sidecar destination {sidecar_dir} exists and is not a directory"
+                )
+            used_destinations.add(_export_path_key(sidecar_dir))
+            used_paths.append(sidecar_dir)
+            csv_raw_meta["object_tracks_dir"] = sidecar_dir.name
         meta_out = {
             "source": str(src),
             # The solver that ran: "frax" for the FRAX scene solver.
             "retarget_backend": "frax" if solver == "frax" else "interaction_mesh",
-            **{k: str(v) for k, v in ret.meta.items()},
+            **serialize_meta_strings(csv_raw_meta),
         }
         if abs(lift) > 1e-12:
             meta_out["playback_mesh_z_lift"] = f"{lift:.6f}"
+        if out_path.exists() and out_path.is_dir():
+            raise IsADirectoryError(
+                f"robot output destination {out_path} exists and is a directory"
+            )
+        planned_tracks: list[tuple[Path, dict]] = []
+        if sidecar_dir is not None:
+            smpl_scale, z_off, _ = _resolve_export_scene_params(dict(ret.meta or {}), motion)
+            planned_tracks = _plan_object_tracks(
+                sidecar_dir,
+                ret,
+                motion,
+                smpl_scale=smpl_scale,
+                z_offset=z_off,
+                fmt="csv",
+                source_rate=float(ret.sample_rate),
+                use_refined_object_poses=True,
+                protected_paths=tuple(used_paths),
+            )
         save_robot_csv(
             out_path,
             robot=robot_model,
@@ -750,6 +896,15 @@ def interaction_mesh_run(
             sample_rate=ret.sample_rate,
             meta=meta_out,
         )
+        if sidecar_dir is not None:
+            written_tracks = _write_planned_object_tracks(
+                sidecar_dir,
+                planned_tracks,
+                fmt="csv",
+                csv_header=True,
+                protected_paths=tuple(used_paths),
+            )
+            used_paths.extend(sidecar_dir / name for name in written_tracks)
         typer.echo(f"[interaction-mesh] → {out_path} ({ret.num_frames} frames)", file=sys.stderr)
 
 

@@ -171,6 +171,7 @@ def _write_export(
     yellow_foot_z: float | None = None,
     t_start: float | None = None,
     t_end: float | None = None,
+    use_refined_object_poses: bool = False,
 ):
     """Write a browser-downloadable CSV/PKL bundle (zip when scene props exist)."""
     from hhtools.io.export_bundle import (
@@ -199,6 +200,7 @@ def _write_export(
         yellow_foot_z=yellow_foot_z,
         t_start=t_start,
         t_end=t_end,
+        use_refined_object_poses=use_refined_object_poses,
     )
     # Batch jobs unpack per-clip zips into the job tree (final zip later).
     if subdir is not None and path.suffix == ".zip":

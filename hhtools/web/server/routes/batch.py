@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ from hhtools.application.export import (
 )
 from hhtools.application.motions import _load_batch_motion
 from hhtools.application.progress import _BATCH_ZIP_PROGRESS, _set_batch_job_progress
-from hhtools.application.retarget import _request_human_height
+from hhtools.application.retarget import _normalize_frax_profile, _request_human_height
 from hhtools.application.state import Job, _snapshot_job_request
 from hhtools.services.routing import default_ik_backend, motion_has_scene
 from hhtools.web.server.batch_runtime import (
@@ -39,6 +40,20 @@ from hhtools.web.server.library_runtime import (
 )
 
 _log = logging.getLogger(__name__)
+
+
+class _TempDirFileResponse(FileResponse):
+    """FileResponse that always removes its staging directory after sending."""
+
+    def __init__(self, *args, cleanup_dir: Path, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._cleanup_dir = cleanup_dir
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            shutil.rmtree(self._cleanup_dir, ignore_errors=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +115,24 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
             export_t_end = _parse_optional_time(body.get("t_end"), name="t_end")
             limit_frames = body.get("limit_frames")
             foot_clamp_anti_penetration = bool(body.get("foot_clamp_anti_penetration", False))
+            frax_profile = _normalize_frax_profile(body.get("frax_profile"))
+            if "use_refined_object_poses" in body:
+                from hhtools.contracts.execution import parse_strict_bool
+
+                use_refined_object_poses = parse_strict_bool(
+                    body["use_refined_object_poses"], name="use_refined_object_poses"
+                )
+            else:
+                use_refined_object_poses = False
+            if backend != "frax":
+                if frax_profile is not None:
+                    raise ValueError(
+                        f"frax_profile={frax_profile!r} requires backend='frax', got {backend!r}"
+                    )
+                if use_refined_object_poses:
+                    raise ValueError(
+                        f"use_refined_object_poses requires backend='frax', got {backend!r}"
+                    )
             requested_batch = max(1, min(256, int(body.get("batch_size", 16))))
             batch_size = requested_batch
             source_root: Path | None = None
@@ -146,6 +179,10 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                 "csv_header": csv_header,
                 "out_dir": out_name,
             }
+            if frax_profile is not None:
+                effective_request["frax_profile"] = frax_profile
+            if use_refined_object_poses:
+                effective_request["use_refined_object_poses"] = True
             if source_root is None:
                 effective_request["entries"] = entries
             else:
@@ -213,6 +250,8 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     t_start=export_t_start,
                     t_end=export_t_end,
                     solver_log=solver_log,
+                    frax_profile=frax_profile,
+                    use_refined_object_poses=use_refined_object_poses,
                 )
             else:
                 from collections import defaultdict
@@ -424,6 +463,8 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     done_offset=total - len(scene_deferred),
                     total_override=total,
                     solver_log=solver_log,
+                    frax_profile=frax_profile,
+                    use_refined_object_poses=use_refined_object_poses,
                 )
 
             if failure_log is not None:
@@ -440,6 +481,27 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
 
             zip_path = zip_directory(out_dir, out_name, compress=False)
             gpu_note = _solver_mode_summary(solver_log)
+            route_set: set[str] = {
+                "scene" if bool(item.get("has_scene")) else "flat"
+                for item in solver_log
+                if item.get("backend") == "frax" and isinstance(item.get("has_scene"), bool)
+            }
+            if backend == "frax":
+                for entry_dict in entries:
+                    if isinstance(entry_dict, dict):
+                        hs = entry_dict.get("has_scene")
+                        if isinstance(hs, bool):
+                            route_set.add("scene" if hs else "flat")
+                        else:
+                            route_set.add("unknown")
+            frax_routes = sorted(route_set)
+            if frax_routes or source_root is None:
+                updated_request = dict(effective_request)
+                if source_root is None:
+                    updated_request["entries"] = entries
+                if frax_routes:
+                    updated_request["frax_routes"] = frax_routes
+                job.request = _snapshot_job_request(updated_request)
             job.result = {
                 "written": written,
                 "errors": errors,
@@ -471,6 +533,38 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
     @app.post("/api/batch/retarget")
     async def batch_retarget(body: dict) -> dict:
         request = dict(body)
+        try:
+            frax_profile = _normalize_frax_profile(request.get("frax_profile"))
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        if "use_refined_object_poses" in request:
+            from hhtools.contracts.execution import parse_strict_bool
+
+            try:
+                use_refined = parse_strict_bool(
+                    request["use_refined_object_poses"], name="use_refined_object_poses"
+                )
+            except ValueError as err:
+                raise HTTPException(status_code=422, detail=str(err)) from err
+        else:
+            use_refined = False
+        raw_backend = str(request.get("backend") or "").strip().lower()
+        if raw_backend:
+            request["backend"] = raw_backend
+        effective_backend = raw_backend or default_ik_backend()
+        if effective_backend != "frax":
+            if frax_profile is not None:
+                raise HTTPException(status_code=422, detail="frax_profile requires backend='frax'")
+            if use_refined:
+                raise HTTPException(
+                    status_code=422, detail="use_refined_object_poses requires backend='frax'"
+                )
+        if frax_profile is not None:
+            request["frax_profile"] = frax_profile
+        else:
+            request.pop("frax_profile", None)
+        if not use_refined:
+            request.pop("use_refined_object_poses", None)
         if "source" in request:
             try:
                 request["source"] = str(_resolve_batch_source(request.get("source")))
@@ -491,6 +585,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
         csv_header: bool = True,
         t_start: float | None = None,
         t_end: float | None = None,
+        use_refined_object_poses: bool | None = None,
     ):
         rec = state.motions.get(f"export::{export_token}")
         if rec is None:
@@ -499,10 +594,17 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
             path = Path(rec["path"])
             media = "application/zip" if path.suffix == ".zip" else "text/csv"
             return FileResponse(path, filename=path.name, media_type=media)
+        if use_refined_object_poses and (rec.get("r2r") or rec.get("backend") != "frax"):
+            raise HTTPException(
+                status_code=422,
+                detail="use_refined_object_poses requires H2R backend='frax'",
+            )
 
         ret = rec["retargeted"]
         stem = rec["stem"]
         fmt = (fmt or "csv").lower()
+        state.export_root.mkdir(parents=True, exist_ok=True)
+        dl_dir = Path(tempfile.mkdtemp(prefix=f"dl-{export_token}-", dir=state.export_root))
         try:
             t0 = _parse_optional_time(t_start, name="t_start")
             t1 = _parse_optional_time(t_end, name="t_end")
@@ -550,7 +652,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     ret,
                     model,
                     rec["source_motion"],
-                    state.export_root,
+                    dl_dir,
                     source_model=src_model,
                     calibrated_joint_q=calib,
                     entry=rec.get("r2r_entry")
@@ -568,11 +670,16 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     t_end=t1,
                 )
             else:
+                eff_refined = (
+                    bool(rec.get("use_refined_object_poses", False))
+                    if use_refined_object_poses is None
+                    else bool(use_refined_object_poses)
+                )
                 path = _write_export(
                     ret,
                     model,
                     rec["source_motion"],
-                    state.export_root,
+                    dl_dir,
                     stem=stem,
                     fps=fps,
                     fmt=fmt,
@@ -582,15 +689,26 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     yellow_foot_z=rec.get("yellow_foot_z"),
                     t_start=t0,
                     t_end=t1,
+                    use_refined_object_poses=eff_refined,
                 )
+        except HTTPException:
+            shutil.rmtree(dl_dir, ignore_errors=True)
+            raise
         except Exception as err:  # noqa: BLE001
+            shutil.rmtree(dl_dir, ignore_errors=True)
             raise HTTPException(status_code=400, detail=f"export failed: {err}") from err
         if path.suffix == ".zip":
-            return FileResponse(
+            return _TempDirFileResponse(
                 path,
                 filename=f"{stem}_export.zip",
                 media_type="application/zip",
+                cleanup_dir=dl_dir,
             )
-        return FileResponse(path, filename=path.name, media_type="text/csv")
+        return _TempDirFileResponse(
+            path,
+            filename=path.name,
+            media_type="text/csv",
+            cleanup_dir=dl_dir,
+        )
 
     return BatchRouteOperations(run_batch_job=_run_batch_job)

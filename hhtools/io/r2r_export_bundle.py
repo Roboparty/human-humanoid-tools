@@ -20,7 +20,9 @@ from typing import Any
 import numpy as np
 
 from hhtools.core.grounding import (
+    FLIGHT_PRESERVED_META_KEY,
     SOLE_GROUNDED_META_KEY,
+    is_meta_flag_true,
     resolve_r2r_scene_scale,
     resolve_r2r_scene_z_offsets,
 )
@@ -301,10 +303,18 @@ def write_r2r_export_bundle(
         retargeted, source_motion, t_start=t_start, t_end=t_end,
     )
 
+    fmt = (fmt or "csv").lower()
+    raw_meta = getattr(retargeted, "meta", {}) or {}
+    if fmt != "pkl" and not csv_header and is_meta_flag_true(raw_meta, FLIGHT_PRESERVED_META_KEY):
+        raise ValueError(
+            "cannot export a flight_preserved trajectory as a headerless CSV "
+            "(csv_header=False drops '# flight_preserved: True', causing reload "
+            "playback to ground the clip); export with csv_header=True or fmt='pkl'"
+        )
+
     out_root = Path(out_root)
     out_root.mkdir(parents=True, exist_ok=True)
     stem = sanitize_export_stem(stem)
-    fmt = (fmt or "csv").lower()
 
     source_path = entry.get("source_path")
     source_clip_dir = resolve_r2r_source_clip_dir(entry) or out_root
@@ -340,9 +350,10 @@ def write_r2r_export_bundle(
             float(yellow_foot_z),
         )
     grounded = bool(
-        meta.get("terrain_grounded")
-        or meta.get("objects_grounded")
-        or meta.get(SOLE_GROUNDED_META_KEY)
+        is_meta_flag_true(meta, "terrain_grounded")
+        or is_meta_flag_true(meta, "objects_grounded")
+        or is_meta_flag_true(meta, SOLE_GROUNDED_META_KEY)
+        or is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY)
     )
     if has_scene and not grounded:
         playback_lift = 0.0
