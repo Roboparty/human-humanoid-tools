@@ -57,6 +57,18 @@ def test_preset_scene_config_and_convex_parts_override() -> None:
     assert cfg_json_override.profile == "legacy"
     assert cfg_json_override.object_feedback is False
 
+    # Explicit "profile" inside --scene-config-json must not raise duplicate-kwarg TypeError.
+    cfg_scene_prof = bench._preset_scene_config("emr", scene_overrides={"profile": "emr"})
+    assert cfg_scene_prof.profile == "emr"
+    assert cfg_scene_prof.object_feedback is True
+
+    cfg_scene_prof_leg = bench._preset_scene_config("emr", scene_overrides={"profile": "legacy"})
+    assert cfg_scene_prof_leg.profile == "legacy"
+    assert cfg_scene_prof_leg.object_feedback is False
+
+    with pytest.raises(ValueError, match="profile"):
+        bench._preset_scene_config("emr", scene_overrides={"profile": None})
+
     with pytest.raises(ValueError, match="--object-convex-parts"):
         bench._preset_scene_config("emr", object_convex_parts="bogus")
 
@@ -436,6 +448,30 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
     )
     assert bench._is_object_track_csv(qm_obj) is True
     assert bench._csv_has_scene_sidecars(qm_walk) is True
+
+    # 11b. Mid-file comment lines (matching r2r_scene._load_object_track_csv) are skipped,
+    #      while metadata key recognition stays restricted to leading comment lines.
+    mid_dir = tmp_path / "mid_comment"
+    mid_dir.mkdir()
+    mid_walk = mid_dir / "walk.csv"
+    mid_walk.write_text("0,0,0,0,0,0,1,0\n", encoding="utf-8")
+    mid_obj = mid_dir / "object_0_box.csv"
+    mid_obj.write_text(
+        valid_row + "# metres\n0.033,0.1,0,0.5,0,0,0,1,0.2,0.3,0.4\n",
+        encoding="utf-8",
+    )
+    assert bench._is_object_track_csv(mid_obj) is True
+    assert bench._csv_has_scene_sidecars(mid_walk) is True
+
+    # Mid-file `# object: box` after non-object changing extents must NOT bypass checks.
+    spoof_dir = tmp_path / "spoof_meta"
+    spoof_dir.mkdir()
+    spoof_obj = spoof_dir / "object_walk_left.csv"
+    spoof_obj.write_text(
+        valid_row + "# object: box\n0.033,0,0,0.5,0,0,0,1,0.25,0.35,0.45\n",
+        encoding="utf-8",
+    )
+    assert bench._is_object_track_csv(spoof_obj) is False
 
     # 12. Strict CSV parsing rejects unterminated quotes and delimiter-only rows,
     #     and a generic `time,a,b,...` header without pose columns is rejected.

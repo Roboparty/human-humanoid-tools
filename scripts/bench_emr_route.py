@@ -98,6 +98,13 @@ def _preset_scene_config(
         if prof not in ("legacy", "emr"):
             prof = "legacy"
     overrides: dict[str, Any] = dict(scene_overrides or {})
+    if "profile" in overrides:
+        override_prof = overrides.pop("profile")
+        if not isinstance(override_prof, str) or not override_prof.strip():
+            raise ValueError(
+                f"scene override 'profile' must be a non-empty string, got {override_prof!r}"
+            )
+        prof = override_prof.strip().lower()
     mode = str(object_convex_parts or "auto").strip().lower()
     if mode == "true":
         overrides["object_convex_parts"] = True
@@ -583,11 +590,12 @@ def _is_object_track_csv(path: Path) -> bool:
                 if not line.strip():
                     continue
                 stripped = line.lstrip()
-                if row_count == 0 and not seen_header and stripped.startswith("#"):
-                    body = stripped.lstrip("#").strip()
-                    key = body.split(":", 1)[0].split("=", 1)[0].strip().lower()
-                    if key in ("object", "object_poses_source", "mesh_filename"):
-                        known_object_sidecar = True
+                if stripped.startswith("#"):
+                    if row_count == 0 and not seen_header:
+                        body = stripped.lstrip("#").strip()
+                        key = body.split(":", 1)[0].split("=", 1)[0].strip().lower()
+                        if key in ("object", "object_poses_source", "mesh_filename"):
+                            known_object_sidecar = True
                     continue
                 rows = list(csv.reader([line], strict=True))
                 if len(rows) != 1:
