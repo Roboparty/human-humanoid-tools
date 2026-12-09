@@ -322,6 +322,7 @@ export function CommonBatchSettings({
   sourceFps,
   batchSize,
   allowRefinedObjectPoses = false,
+  allowHandRetargetMode = false,
   onChange,
   onSourceFpsChange,
   onBatchSizeChange,
@@ -331,6 +332,7 @@ export function CommonBatchSettings({
   sourceFps?: string;
   batchSize?: string;
   allowRefinedObjectPoses?: boolean;
+  allowHandRetargetMode?: boolean;
   onChange(patch: Partial<CommonBatchSettingsValue>): void;
   onSourceFpsChange?(value: string): void;
   onBatchSizeChange?(value: string): void;
@@ -409,7 +411,7 @@ export function CommonBatchSettings({
               "局部跳变修复（21 帧 SQP）",
             )}
           </label>
-          {allowRefinedObjectPoses && (
+          {allowHandRetargetMode && (
             <Field label={text("Dexterous hands", "灵巧手重定向")}>
               <select
                 className={fieldClass}

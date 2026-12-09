@@ -438,6 +438,7 @@ export function HumanBatchView({
           value={settings}
           batchSize={batchSize}
           allowRefinedObjectPoses
+          allowHandRetargetMode
           disabled={busy}
           onChange={(patch) => {
             if (patch.backend !== undefined) setBackendTouched(true);

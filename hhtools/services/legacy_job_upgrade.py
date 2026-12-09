@@ -89,6 +89,7 @@ _REQUEST_FIELDS = frozenset(
         "frax_profile",
         "use_refined_object_poses",
         "hand_retarget_mode",
+        "window_repair",
     }
 )
 _SOURCE_ENTRY_FIELDS = frozenset(
@@ -804,6 +805,20 @@ def _parameters(
             )
         if norm_hand is not None:
             parameters["hand_retarget_mode"] = norm_hand
+    if "window_repair" in request and request["window_repair"] is not None:
+        win_repair = request["window_repair"]
+        if not isinstance(win_repair, bool):
+            raise _invalid(
+                "window_repair must be a boolean.",
+                field="window_repair",
+            )
+        if enforce_backend_options and backend != "frax":
+            raise _invalid(
+                "window_repair is only supported by the FRAX backend.",
+                field="window_repair",
+            )
+        if win_repair:
+            parameters["window_repair"] = True
     return parameters
 
 

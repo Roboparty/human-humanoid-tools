@@ -548,6 +548,7 @@ def assemble_agent_services(
         foot_clamp_anti_penetration: bool,
         frax_profile: str | None = None,
         hand_retarget_mode: str | None = None,
+        window_repair: bool = False,
     ) -> Any:
         return _retarget_single(
             model,
@@ -564,6 +565,7 @@ def assemble_agent_services(
             preset=model.preset,
             frax_profile=frax_profile,
             hand_retarget_mode=hand_retarget_mode,
+            window_repair=window_repair,
         )
 
     def _agent_build_preview(
@@ -722,6 +724,7 @@ def assemble_agent_services(
         ik_iterations: int,
         progress_callback: Callable[[int, int], None],
         frax_profile: str | None = None,
+        window_repair: bool = False,
     ) -> Any:
         from hhtools.retarget import robot_to_robot as r2r
 
@@ -734,6 +737,7 @@ def assemble_agent_services(
             ik_iterations=ik_iterations,
             progress_callback=progress_callback,
             frax_profile=frax_profile,
+            window_repair=window_repair,
         )
 
     def _agent_build_r2r_preview(

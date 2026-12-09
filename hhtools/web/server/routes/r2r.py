@@ -236,7 +236,16 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             ik_iters = int(body.get("ik_iterations", 24))
             retarget_fps = _parse_optional_fps(body.get("retarget_fps"))
             frax_profile = _normalize_frax_profile(body.get("frax_profile"))
-            if "window_repair" in body:
+            if "use_refined_object_poses" in body:
+                from hhtools.contracts.execution import parse_strict_bool
+
+                use_refined_object_poses = parse_strict_bool(
+                    body["use_refined_object_poses"], name="use_refined_object_poses"
+                )
+            else:
+                use_refined_object_poses = False
+            window_repair_present = "window_repair" in body and body["window_repair"] is not None
+            if window_repair_present:
                 from hhtools.contracts.execution import parse_strict_bool
 
                 window_repair = parse_strict_bool(body["window_repair"], name="window_repair")
@@ -254,7 +263,11 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 raise ValueError(
                     f"frax_profile={frax_profile!r} requires backend='frax', got {backend!r}"
                 )
-            if window_repair and backend != "frax":
+            if use_refined_object_poses and backend != "frax":
+                raise ValueError(
+                    f"use_refined_object_poses requires backend='frax', got {backend!r}"
+                )
+            if window_repair_present and backend != "frax":
                 raise ValueError(f"window_repair requires backend='frax', got {backend!r}")
             r2r_req = {
                 **job.request,
@@ -267,6 +280,8 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             }
             if frax_profile is not None:
                 r2r_req["frax_profile"] = frax_profile
+            if use_refined_object_poses:
+                r2r_req["use_refined_object_poses"] = True
             if window_repair:
                 r2r_req["window_repair"] = True
             job.request = _snapshot_job_request(r2r_req)
@@ -355,6 +370,11 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 feet=tgt.preset.feet,
                 ik_targets=getattr(ret, "ik_targets", None),
             )
+            ret_meta = getattr(ret, "meta", None)
+            fb_meta = ret_meta.get("object_feedback") if isinstance(ret_meta, dict) else None
+            has_refined_object_poses = isinstance(fb_meta, dict) and isinstance(
+                fb_meta.get("refined_object_poses"), dict
+            )
             tgt_scene = None
             if src_has_scene and rec.get("clip_dir") and rec.get("source_path"):
                 tgt_scene = compute_r2r_target_scaled_scene(
@@ -366,7 +386,8 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                     robot_path=Path(rec["source_path"]),
                     num_frames=int(ret.num_frames),
                     framerate=float(ret.sample_rate),
-                    retargeted_meta=getattr(ret, "meta", None),
+                    retargeted_meta=ret_meta,
+                    use_refined_object_poses=use_refined_object_poses,
                 )
             export_token = uuid.uuid4().hex[:10]
             has_scene = src_has_scene
@@ -390,6 +411,7 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 "source_robot": source,
                 "yellow_foot_z": yellow_foot_z,
                 "r2r_entry": r2r_entry,
+                "use_refined_object_poses": use_refined_object_poses,
             }
             artifact_dir = ensure_export_path(
                 state.export_root,
@@ -410,10 +432,22 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                     fmt="csv",
                     csv_header=True,
                     yellow_foot_z=yellow_foot_z,
+                    use_refined_object_poses=use_refined_object_poses,
                 ),
             )
             from hhtools.services.execution import build_execution_provenance
 
+            frax_meta = ret_meta.get("frax") if isinstance(ret_meta, dict) else None
+            wr_meta = (
+                ret_meta.get("window_repair")
+                if isinstance(ret_meta, dict) and isinstance(ret_meta.get("window_repair"), dict)
+                else (frax_meta.get("window_repair") if isinstance(frax_meta, dict) else None)
+            )
+            effective_window_repair = bool(
+                isinstance(wr_meta, dict)
+                and wr_meta.get("enabled")
+                and not wr_meta.get("skipped_reason")
+            )
             job.result = {
                 "trajectory": traj,
                 "export_token": export_token,
@@ -424,6 +458,8 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 "scaled_scene": tgt_scene,
                 "diagnostics": diagnostics,
                 "has_scene": has_scene,
+                "has_refined_object_poses": has_refined_object_poses,
+                "use_refined_object_poses": use_refined_object_poses,
                 "format": "csv",
                 "artifact_path": str(artifact_path),
                 "download_name": (
@@ -435,6 +471,12 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                     backend=backend,
                 ).model_dump(mode="json", exclude_none=True),
             }
+            if frax_profile is not None:
+                job.result["frax_profile"] = frax_profile
+            if effective_window_repair:
+                job.result["window_repair"] = True
+            elif window_repair:
+                job.result["window_repair"] = False
             job.progress = 1.0
             job.message = "done"
             job.mark_terminal("done")
@@ -492,13 +534,20 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                     status_code=422,
                     detail="frax_profile requires backend='frax'",
                 )
-            if body.get("window_repair"):
+            if body.get("use_refined_object_poses"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="use_refined_object_poses requires backend='frax'",
+                )
+            if "window_repair" in request.model_fields_set or body.get("window_repair"):
                 raise HTTPException(
                     status_code=422,
                     detail="window_repair requires backend='frax'",
                 )
         if body.get("frax_profile") is None:
             body.pop("frax_profile", None)
+        if not body.get("use_refined_object_poses"):
+            body.pop("use_refined_object_poses", None)
         if not body.get("window_repair"):
             body.pop("window_repair", None)
         job = _schedule_job(
@@ -571,11 +620,6 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
     @app.post("/api/r2r/batch/retarget")
     async def r2r_batch_retarget(body: dict) -> dict:
         request = dict(body)
-        if "use_refined_object_poses" in request:
-            raise HTTPException(
-                status_code=422,
-                detail="use_refined_object_poses is only supported for H2R retargeting",
-            )
         if "hand_retarget_mode" in request:
             raise HTTPException(
                 status_code=422,
@@ -585,7 +629,19 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             frax_profile = _normalize_frax_profile(request.get("frax_profile"))
         except ValueError as err:
             raise HTTPException(status_code=422, detail=str(err)) from err
-        if "window_repair" in request:
+        if "use_refined_object_poses" in request:
+            from hhtools.contracts.execution import parse_strict_bool
+
+            try:
+                use_refined = parse_strict_bool(
+                    request["use_refined_object_poses"], name="use_refined_object_poses"
+                )
+            except ValueError as err:
+                raise HTTPException(status_code=422, detail=str(err)) from err
+        else:
+            use_refined = False
+        window_repair_present = "window_repair" in request and request["window_repair"] is not None
+        if window_repair_present:
             from hhtools.contracts.execution import parse_strict_bool
 
             try:
@@ -604,7 +660,12 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                     status_code=422,
                     detail="frax_profile requires backend='frax'",
                 )
-            if window_repair:
+            if use_refined:
+                raise HTTPException(
+                    status_code=422,
+                    detail="use_refined_object_poses requires backend='frax'",
+                )
+            if window_repair_present:
                 raise HTTPException(
                     status_code=422,
                     detail="window_repair requires backend='frax'",
@@ -613,6 +674,10 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             request["frax_profile"] = frax_profile
         else:
             request.pop("frax_profile", None)
+        if use_refined:
+            request["use_refined_object_poses"] = True
+        else:
+            request.pop("use_refined_object_poses", None)
         if window_repair:
             request["window_repair"] = True
         else:

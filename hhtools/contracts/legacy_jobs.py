@@ -92,8 +92,6 @@ def normalize_job_spec(payload: Any) -> dict[str, Any]:
         else:
             norm_request.pop("frax_profile", None)
     if "use_refined_object_poses" in norm_request:
-        if kind in ("r2r", "r2r_retarget", "r2r_batch"):
-            raise JobSpecError("use_refined_object_poses 仅适用于 H2R 重定向。")
         from .execution import parse_strict_bool
 
         try:
@@ -137,7 +135,7 @@ def normalize_job_spec(payload: Any) -> dict[str, Any]:
                 raise JobSpecError("use_refined_object_poses 仅适用于 FRAX 后端。")
             if norm_request.get("hand_retarget_mode") is not None:
                 raise JobSpecError("hand_retarget_mode 仅适用于 FRAX 后端。")
-            if norm_request.get("window_repair") is True:
+            if "window_repair" in norm_request and norm_request["window_repair"] is not None:
                 raise JobSpecError("window_repair 仅适用于 FRAX 后端。")
     return build_job_spec(kind, norm_request)
 

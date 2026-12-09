@@ -223,7 +223,9 @@ export function RobotToRobotView({
   );
   const [backendTouched, setBackendTouched] = useState(false);
   const [fraxProfile, setFraxProfile] = useState<"" | R2rFraxProfile>("emr");
+  const [useRefinedObjectPoses, setUseRefinedObjectPoses] = useState(true);
   const [windowRepair, setWindowRepair] = useState(true);
+  const hasObjects = Boolean(sourceResult?.scaled_scene?.objects?.length);
   const fraxAvailable = useFraxAvailable();
   useDefaultIkBackend(backend, setBackend, fraxAvailable, backendTouched);
   const [calibrated, setCalibrated] = useState(false);
@@ -794,6 +796,12 @@ export function RobotToRobotView({
           backend,
           retargetFps: positiveNumber(retargetFps),
           ...(backend === "frax" && fraxProfile ? { fraxProfile } : {}),
+          ...(backend === "frax" &&
+          fraxProfile !== "legacy" &&
+          hasObjects &&
+          useRefinedObjectPoses
+            ? { useRefinedObjectPoses: true }
+            : {}),
           ...(backend === "frax" && !sourceResult.has_scene && windowRepair
             ? { windowRepair: true }
             : {}),
@@ -1161,6 +1169,24 @@ export function RobotToRobotView({
                     )}
                   </label>
                 )}
+                {fraxProfile !== "legacy" && hasObjects && (
+                  <label className="flex min-h-7 items-center gap-2 text-xs text-foreground">
+                    <input
+                      className="size-3.5 accent-primary"
+                      type="checkbox"
+                      checked={useRefinedObjectPoses}
+                      disabled={busy !== null || calibration !== null}
+                      onChange={(event) => {
+                        setUseRefinedObjectPoses(event.currentTarget.checked);
+                        clearRetargetResult();
+                      }}
+                    />
+                    {text(
+                      "Use refined object poses (EMR)",
+                      "使用精修物体位姿（EMR）",
+                    )}
+                  </label>
+                )}
               </div>
             )}
             <Button variant="primary" size="sm" disabled={Boolean(blockedReason) || busy !== null} onClick={() => void retarget()}>
@@ -1193,6 +1219,10 @@ export function RobotToRobotView({
                   token={retargetResult.export_token}
                   resultFps={retargetResult.source_fps}
                   hasScene={retargetResult.has_scene}
+                  hasRefinedObjectPoses={retargetResult.has_refined_object_poses}
+                  defaultUseRefinedObjectPoses={
+                    retargetResult.use_refined_object_poses
+                  }
                   buildUrl={r2rExportUrl}
                 />
               </>

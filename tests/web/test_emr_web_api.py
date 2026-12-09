@@ -286,7 +286,7 @@ def test_r2r_routes_accept_and_reject_frax_profile(tmp_path: Path, monkeypatch) 
         assert jobs.calls[-1][1]["backend"] == "frax"
         assert jobs.calls[-1][1]["frax_profile"] == "emr"
 
-        bad_batch_refined = client.post(
+        ok_batch_refined = client.post(
             "/api/r2r/batch/retarget",
             json={
                 "source": "source",
@@ -295,7 +295,19 @@ def test_r2r_routes_accept_and_reject_frax_profile(tmp_path: Path, monkeypatch) 
                 "use_refined_object_poses": True,
             },
         )
-        assert bad_batch_refined.status_code == 422
+        assert ok_batch_refined.status_code == 200
+        assert jobs.calls[-1][1]["use_refined_object_poses"] is True
+
+        bad_batch_refined_newton = client.post(
+            "/api/r2r/batch/retarget",
+            json={
+                "source": "source",
+                "target": "target",
+                "backend": "newton",
+                "use_refined_object_poses": True,
+            },
+        )
+        assert bad_batch_refined_newton.status_code == 422
 
         bad_batch = client.post(
             "/api/r2r/batch/retarget",
@@ -1259,25 +1271,37 @@ def test_legacy_job_spec_validation_rejects_string_bool_and_r2r_refined() -> Non
             }
         )
 
-    with pytest.raises(JobSpecError, match="use_refined_object_poses"):
-        normalize_job_spec(
-            {
-                "schema_version": 1,
-                "kind": "r2r_batch",
-                "request": {
-                    "backend": "frax",
-                    "use_refined_object_poses": True,
-                },
-            }
-        )
+    ok_r2r_batch = normalize_job_spec(
+        {
+            "schema_version": 1,
+            "kind": "r2r_batch",
+            "request": {
+                "backend": "frax",
+                "use_refined_object_poses": True,
+            },
+        }
+    )
+    assert ok_r2r_batch["request"]["use_refined_object_poses"] is True
+
+    ok_r2r = normalize_job_spec(
+        {
+            "schema_version": 1,
+            "kind": " r2r_retarget ",
+            "request": {
+                "backend": "frax",
+                "use_refined_object_poses": True,
+            },
+        }
+    )
+    assert ok_r2r["request"]["use_refined_object_poses"] is True
 
     with pytest.raises(JobSpecError, match="use_refined_object_poses"):
         normalize_job_spec(
             {
                 "schema_version": 1,
-                "kind": " r2r_retarget ",
+                "kind": "r2r_retarget",
                 "request": {
-                    "backend": "frax",
+                    "backend": "newton",
                     "use_refined_object_poses": True,
                 },
             }

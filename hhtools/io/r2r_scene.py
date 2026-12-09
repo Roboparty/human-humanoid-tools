@@ -558,11 +558,15 @@ def compute_r2r_target_scaled_scene(
     num_frames: int,
     framerate: float,
     retargeted_meta: Mapping[str, Any] | None = None,
+    use_refined_object_poses: bool = False,
 ) -> dict[str, Any] | None:
     """Scale source-robot terrain/objects for target-robot web preview.
 
     Uses the same uniform ``ratio`` and floor normalization as the R2R scene
     solvers and :func:`~hhtools.io.r2r_export_bundle.write_r2r_export_bundle`.
+    When ``use_refined_object_poses`` is True and ``retargeted_meta`` carries
+    ``object_feedback.refined_object_poses``, substitutes those solver-refined
+    target-frame tracks.
     """
 
     from hhtools.core.grounding import resolve_r2r_scene_scale, resolve_r2r_scene_z_offsets
@@ -581,6 +585,30 @@ def compute_r2r_target_scaled_scene(
     ratio = resolve_r2r_scene_scale(scale_ratio, retargeted_meta)
     z_min, z_terrain = resolve_r2r_scene_z_offsets(scene_motion, retargeted_meta)
     idx = _downsample_scene_frames(int(num_frames))
+    fb = (
+        retargeted_meta.get("object_feedback")
+        if isinstance(retargeted_meta, Mapping)
+        else None
+    )
+    refined_track = (
+        fb.get("refined_object_poses")
+        if (use_refined_object_poses and isinstance(fb, Mapping))
+        else None
+    )
+    ref_pos_all: np.ndarray | None = None
+    ref_quat_all: np.ndarray | None = None
+    if (
+        isinstance(refined_track, Mapping)
+        and "positions" in refined_track
+        and "quaternions_xyzw" in refined_track
+    ):
+        cand_p = np.asarray(refined_track["positions"], dtype=np.float32)
+        cand_q = np.asarray(refined_track["quaternions_xyzw"], dtype=np.float32)
+        if cand_p.ndim == 3 and cand_q.ndim == 3 and cand_p.shape[:2] == cand_q.shape[:2]:
+            ref_pos_all = cand_p
+            ref_quat_all = cand_q
+
+    used_refined = False
     payload: dict[str, Any] = {
         "scale_ratio": round(ratio, 5),
         "objects": [],
@@ -590,15 +618,23 @@ def compute_r2r_target_scaled_scene(
     }
 
     for i, ob in enumerate(scene_motion.objects):
-        ob_pos = np.asarray(ob.positions, dtype=np.float32).copy()
-        if z_min != 0.0:
-            ob_pos[:, 2] -= np.float32(z_min)
-        ob_pos *= np.float32(ratio)
-        pos, quat = _align_track_frames(
-            ob_pos,
-            np.asarray(ob.quaternions, dtype=np.float32),
-            int(num_frames),
-        )
+        if ref_pos_all is not None and ref_quat_all is not None and i < ref_pos_all.shape[1]:
+            pos, quat = _align_track_frames(
+                ref_pos_all[:, i].copy(),
+                ref_quat_all[:, i].copy(),
+                int(num_frames),
+            )
+            used_refined = True
+        else:
+            ob_pos = np.asarray(ob.positions, dtype=np.float32).copy()
+            if z_min != 0.0:
+                ob_pos[:, 2] -= np.float32(z_min)
+            ob_pos *= np.float32(ratio)
+            pos, quat = _align_track_frames(
+                ob_pos,
+                np.asarray(ob.quaternions, dtype=np.float32),
+                int(num_frames),
+            )
         scaled = {
             "name": ob.name,
             "positions": pos,
@@ -610,6 +646,8 @@ def compute_r2r_target_scaled_scene(
         payload["objects"].append(
             _serialize_object_for_web(scaled, idx, source_index=i),
         )
+    if scene_motion.objects:
+        payload["object_poses_source"] = "refined" if used_refined else "raw"
 
     if scene_motion.terrain is not None:
         payload["terrain"] = _serialize_terrain(

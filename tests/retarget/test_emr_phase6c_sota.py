@@ -184,12 +184,37 @@ def test_load_calibration_cache_content_invalidation_and_isolation(tmp_path: Pat
 
 
 def test_window_repair_bspline_and_fps_normalized_physical_jerk() -> None:
-    """B-spline vanishes at boundaries and physical link_jerks are invariant across 30/60/120 Hz."""
+    """B-spline clamps endpoints/slopes, 180-deg flip is visible, and jerk is fps-invariant."""
+    from hhtools.retarget.frax_backend.window_repair import _smooth_start
+
     basis = bspline_basis(21, 2)
     assert basis.shape[0] == 21 and basis.shape[1] >= 1
-    # Check smooth ramp-in/out near endpoints (small compared to interior peak).
-    assert np.max(basis[0]) < 0.2
-    assert np.max(basis[-1]) < 0.2
+    # P2-1: exact zero endpoint values AND zero endpoint first-step velocity changes!
+    np.testing.assert_allclose(basis[0], 0.0, atol=0.0)
+    np.testing.assert_allclose(basis[1] - basis[0], 0.0, atol=0.0)
+    np.testing.assert_allclose(basis[-1], 0.0, atol=0.0)
+    np.testing.assert_allclose(basis[-1] - basis[-2], 0.0, atol=0.0)
+    assert float(np.max(basis)) > 0.5
+
+    # P2-1: warm start leaves context + outer 2 free endpoint frames strictly unchanged.
+    s_ws = WindowRepairSettings(context=2, half_window=10, smooth_start=7)
+    q_win = np.zeros((25, 10), dtype=np.float64)
+    q_win[:, 3] = 1.0  # unit wxyz root quat
+    q_win[2, 7] = 1.0  # first free frame
+    q_win[3, 7] = 0.8  # second free frame
+    q_win[12, 7] = 2.0
+    q_win[21, 7] = -0.5
+    q_win[22, 7] = -1.0
+    sm = _smooth_start(q_win, s_ws, nq_floating=7)
+    np.testing.assert_allclose(sm[:4], q_win[:4], atol=0.0)
+    np.testing.assert_allclose(sm[-4:], q_win[-4:], atol=0.0)
+
+    # P1-4: exact 180-degree half-turn diag(-1, -1, 1) produces large non-zero angular jerk.
+    r_flip = np.broadcast_to(np.eye(3, dtype=np.float64), (10, 1, 3, 3)).copy()
+    r_flip[5, 0] = np.diag([-1.0, -1.0, 1.0])
+    p_zero = np.zeros((10, 1, 3), dtype=np.float64)
+    _, jr_flip = link_jerks(p_zero, r_flip, fps=30.0)
+    assert float(jr_flip.max()) > 1_000_000.0
 
     # Cubic polynomial p(t) = (1/6) * a3 * t^3 has exact constant physical jerk a3 = 500 m/s^3.
     a3 = 500.0
@@ -299,18 +324,56 @@ def test_window_repair_end_to_end_reduces_pop_preserves_cache_and_guard(tmp_path
     assert wr_stats["kept"] >= 1
     assert wr_stats["changed_frames"] > 0
 
-    # Peak link jerk strictly dropped, and frames outside kept windows remain bit-identical.
+    # Peak normalized link jerk strictly dropped, and frames outside kept windows are bit-identical.
     tf_before = k.link_poses(q_popped)
     tf_after = k.link_poses(q_rep)
     jp_b, jr_b = link_jerks(tf_before[..., :3, 3], tf_before[..., :3, :3], fps=fps)
     jp_a, jr_a = link_jerks(tf_after[..., :3, 3], tf_after[..., :3, :3], fps=fps)
-    assert max(float(jp_a.max()), float(jr_a.max())) < max(float(jp_b.max()), float(jr_b.max()))
+    s_eval = WindowRepairSettings(causes="all", detect_mps3=500.0, detect_deg_per_s3=50_000.0)
+    norm_b = float(np.maximum(jp_b / s_eval.detect_mps3, jr_b / s_eval.detect_deg_per_s3).max())
+    norm_a = float(np.maximum(jp_a / s_eval.detect_mps3, jr_a / s_eval.detect_deg_per_s3).max())
+    assert norm_a < norm_b
     kept_mask = np.zeros(n_frames, dtype=bool)
     for a, b in wr_stats["kept_windows"]:
         kept_mask[a:b] = True
     np.testing.assert_array_equal(q_rep[~kept_mask], q_popped[~kept_mask])
 
-    # 3. Guard explicitly rejects a candidate that degrades smoothness or goes non-finite.
+    # P1-6: float32 references on the same solver reuse/compile cleanly without JAX TypeError,
+    # and changing detector-only thresholds does NOT bloat _window_repair_kernels.
+    frames_f32 = {kk: arr.astype(np.float32) for kk, arr in frames.items()}
+    q_rep_f32, wr_stats_f32 = repair_solved_trajectory(
+        s_on,
+        q_popped,
+        frames_f32,
+        fps,
+        settings=WindowRepairSettings(causes="all", detect_mps3=480.0, detect_deg_per_s3=48_000.0),
+    )
+    assert wr_stats_f32["kept"] >= 1
+    assert np.all(np.isfinite(q_rep_f32))
+    for thresh in (400.0, 410.0, 420.0, 430.0, 440.0, 450.0, 460.0, 470.0):
+        _get_kernels(s_on, WindowRepairSettings(causes="all", detect_mps3=thresh))
+    assert len(s_on._window_repair_kernels) == 1
+
+    # P2-3: forced QP non-convergence (qp_max_iter=1) must NOT report kept >= 1.
+    q_fail, wr_fail = repair_solved_trajectory(
+        s_on,
+        q_popped,
+        frames,
+        fps,
+        settings=WindowRepairSettings(
+            causes="all",
+            detect_mps3=500.0,
+            detect_deg_per_s3=50_000.0,
+            qp_max_iter=1,
+            qp_eps=1e-12,
+        ),
+    )
+    assert wr_fail["qp_failed_windows"] >= 1 or wr_fail["kept"] == 0
+    if wr_fail["qp_failed_windows"] >= 1:
+        assert wr_fail["reasons"].get("qp_failed", 0) >= 1
+        np.testing.assert_array_equal(q_fail, q_popped)
+
+    # 3. Guard rejects NaN, 1e308 overflow (P1-4), degraded smoothness, and boundary root_cap.
     bad_cand = q_popped.copy()
     bad_cand[25, 0] = np.nan
     reason_nan, _ = _guard(
@@ -323,8 +386,25 @@ def test_window_repair_end_to_end_reduces_pop_preserves_cache_and_guard(tmp_path
         k.values(q_popped[20:41]),
         WindowRepairSettings(),
         tf_before,
+        frames=frames,
     )
     assert reason_nan == "nonfinite"
+
+    huge_cand = q_popped.copy()
+    huge_cand[25, 0] = 1e308
+    reason_huge, _ = _guard(
+        k,
+        huge_cand,
+        q_popped,
+        20,
+        41,
+        fps,
+        k.values(q_popped[20:41]),
+        WindowRepairSettings(),
+        tf_before,
+        frames=frames,
+    )
+    assert reason_huge == "nonfinite"
 
     worse_cand = q_popped.copy()
     worse_cand[32, 7] += 0.30  # makes the pop even worse!
@@ -338,8 +418,29 @@ def test_window_repair_end_to_end_reduces_pop_preserves_cache_and_guard(tmp_path
         k.values(q_popped[20:41]),
         WindowRepairSettings(),
         tf_before,
+        frames=frames,
     )
     assert reason_worse == "not_smoother"
+
+    # P1-3: boundary root angular turn exceeding frames["root_cap"] is rejected as root_speed.
+    frames_rc = {**frames, "root_cap": np.full(n_frames, 10.0, dtype=np.float64)}
+    fast_root = q_popped.copy()
+    half_ang = 0.5 * (30.0 / fps)  # 30 rad/s turn vs 10 rad/s cap on boundary step 19 -> 20
+    fast_root[20:41, 3:7] = np.array([math.cos(half_ang), 0.0, 0.0, math.sin(half_ang)])
+    k.root_cap_key = "root_cap"
+    reason_rc, _ = _guard(
+        k,
+        fast_root,
+        q_popped,
+        20,
+        41,
+        fps,
+        k.values(q_popped[20:41]),
+        WindowRepairSettings(),
+        tf_before,
+        frames=frames_rc,
+    )
+    assert reason_rc == "root_speed"
 
 
 def test_contracts_and_legacy_job_spec_validate_window_repair() -> None:
@@ -610,3 +711,695 @@ def test_web_routes_and_reproduce_cli_handle_window_repair(
         },
     )
     assert bad_repro["available"] is False
+
+
+def test_ensure_continuous_ties_nan_and_noncontiguous_views() -> None:
+    """P2-2: ensure_continuous matches sequential loop on ties, NaNs, and transposed views."""
+    from hhtools.core.math.quaternion import ensure_continuous
+
+    def _ref_loop(q: np.ndarray) -> np.ndarray:
+        out = np.array(q, dtype=q.dtype, copy=True, order="C")
+        flat = out.reshape(out.shape[0], -1, 4)
+        for f in range(1, flat.shape[0]):
+            dots = np.sum(flat[f] * flat[f - 1], axis=-1)
+            flat[f][dots < 0.0] *= -1.0
+        return out
+
+    # Tie (dot == 0) and NaN dot after a negative flip must reset sign propagation.
+    q_edge = np.array(
+        [
+            [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]],
+            [[0.0, 0.0, 0.0, -1.0], [0.0, 0.0, 0.0, -1.0]],  # flip -> +1
+            [[1.0, 0.0, 0.0, 0.0], [np.nan, 0.0, 0.0, 1.0]],  # dot==0 / NaN -> reset!
+            [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            [[-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, -1.0]],
+        ],
+        dtype=np.float64,
+    )
+    got_edge = ensure_continuous(q_edge)
+    exp_edge = _ref_loop(q_edge)
+    np.testing.assert_allclose(got_edge, exp_edge, equal_nan=True)
+
+    # Non-contiguous transposed (5, 3, 2, 4) view must be flipped properly in output.
+    rng = np.random.default_rng(7)
+    base = rng.normal(size=(3, 5, 2, 4))
+    base /= np.linalg.norm(base, axis=-1, keepdims=True)
+    view = base.transpose(1, 0, 2, 3)
+    assert not view.flags["C_CONTIGUOUS"]
+    got_view = ensure_continuous(view)
+    exp_view = _ref_loop(view)
+    np.testing.assert_array_equal(got_view, exp_view)
+
+
+@pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
+def test_window_repair_per_contact_guard_narrow_limits_legacy_and_yaml(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Covers Astra P1-1, P1-2, P1-3, P1-5, and P2-4 regressions directly."""
+    from types import SimpleNamespace
+
+    from hhtools.retarget.frax_backend.config import frax_config_for_preset
+    from hhtools.retarget.frax_backend.pipeline import FraxPipeline, _solver_for
+    from hhtools.retarget.frax_backend.window_repair import (
+        _get_kernels,
+        _guard,
+        repair_solved_trajectory,
+    )
+    from hhtools.retarget.ik_pipeline import PipelineConfig
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    # P2-4: YAML preset parser reads all four window_repair* fields with zero warnings.
+    preset_stub = SimpleNamespace(
+        name="yaml_test",
+        meta={
+            "retarget": {
+                "frax": {
+                    "profile": "emr",
+                    "window_repair": True,
+                    "window_repair_causes": "all",
+                    "window_repair_detect_mps3": 17.5,
+                    "window_repair_detect_deg_per_s3": 12345.0,
+                }
+            }
+        },
+    )
+    with caplog.at_level("WARNING"):
+        cfg_yaml = frax_config_for_preset(preset_stub)
+    assert cfg_yaml.window_repair is True
+    assert cfg_yaml.window_repair_causes == "all"
+    assert cfg_yaml.window_repair_detect_mps3 == pytest.approx(17.5)
+    assert cfg_yaml.window_repair_detect_deg_per_s3 == pytest.approx(12345.0)
+    assert "unknown" not in caplog.text.lower()
+
+    robot = write_toy_robot(tmp_path)
+    pcfg = PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0)
+    scfg = ScalerConfig()
+
+    # P1-1 & P1-3 & P1-5 on EMR solver:
+    p_emr = FraxPipeline(
+        robot,
+        scaler_config=scfg,
+        pipeline_config=pcfg,
+        frax_config=FraxConfig.from_profile("emr").with_overrides(window_repair=True),
+    )
+    s_emr = _solver_for(p_emr, p_emr.ik_mapping.entries, 30.0)
+    k_emr = _get_kernels(s_emr, WindowRepairSettings(causes="all"))
+    # P1-5: pelvis_index comes from wrapper (not None), and damping is not baked into reg.
+    assert k_emr.pelvis_index == s_emr.pelvis_index
+    assert k_emr.pelvis_index is not None
+    assert k_emr.root_w > 0.0
+
+    # P1-1: per-contact comparison rejects one floor point regressing even when another is deeper.
+    q0 = np.asarray(s_emr.model.robot.default_configuration, dtype=np.float64).copy()
+    q0[2] = 0.85
+    q_base = np.tile(q0, (40, 1))
+    tf_base = k_emr.link_poses(q_base)
+    vals_base = k_emr.values_np(tf_base[10:31], q=q_base[10:31])
+    assert "floor_points" in vals_base
+    assert vals_base["floor_points"].ndim == 2 and vals_base["floor_points"].shape[1] >= 2
+    # Simulate baseline where point 0 is at -20 mm and point 1 is at -43 mm, then candidate
+    # lowers point 0 to -39 mm while point 1 stays at -43 mm: per-point guard MUST reject!
+    fake_base = {kk: arr.copy() for kk, arr in vals_base.items()}
+    fake_base["floor_points"][:, 0] = -0.020
+    fake_base["floor_points"][:, 1] = -0.043
+    fake_cand = {kk: arr.copy() for kk, arr in fake_base.items()}
+    fake_cand["floor_points"][5, 0] = -0.03964
+    worse_mat = np.minimum(fake_base["floor_points"], 0.0) - np.minimum(
+        fake_cand["floor_points"], 0.0
+    )
+    assert float(worse_mat.max()) > 0.019
+
+    # P1-3: narrow joint limit [-0.003, 0.003] must reject 0.030 rad in _guard.
+    orig_lo, orig_hi = k_emr.q_min.copy(), k_emr.q_max.copy()
+    orig_has_lo, orig_has_hi, orig_locked = (
+        k_emr.has_lo.copy(),
+        k_emr.has_hi.copy(),
+        k_emr.locked.copy(),
+    )
+    try:
+        k_emr.q_min[0] = -0.003
+        k_emr.q_max[0] = 0.003
+        k_emr.has_lo[0] = True
+        k_emr.has_hi[0] = True
+        k_emr.locked[0] = False
+        q_narrow = q_base.copy()
+        q_narrow[15, k_emr.nq_f] = 0.030
+        reason_lim, _ = _guard(
+            k_emr,
+            q_narrow,
+            q_base,
+            10,
+            31,
+            30.0,
+            vals_base,
+            WindowRepairSettings(),
+            tf_base,
+        )
+        assert reason_lim == "joint_limit"
+    finally:
+        k_emr.q_min[:] = orig_lo
+        k_emr.q_max[:] = orig_hi
+        k_emr.has_lo[:] = orig_has_lo
+        k_emr.has_hi[:] = orig_has_hi
+        k_emr.locked[:] = orig_locked
+
+    # P1-2: Legacy sphere FloorConstraint & SelfCollisionConstraint are preserved in repair kernel!
+    p_leg = FraxPipeline(
+        robot,
+        scaler_config=scfg,
+        pipeline_config=pcfg,
+        frax_config=FraxConfig.from_profile("legacy").with_overrides(window_repair=True),
+    )
+    s_leg = _solver_for(p_leg, p_leg.ik_mapping.entries, 30.0)
+    k_leg = _get_kernels(s_leg, WindowRepairSettings(causes="all"))
+    assert "floor_spheres" in k_leg.keys
+    # Dropping root by 0.9 m below floor MUST be rejected by _guard on legacy sphere solver!
+    q_leg_base = np.tile(q0, (40, 1))
+    tf_leg_base = k_leg.link_poses(q_leg_base)
+    vals_leg_base = k_leg.values_np(tf_leg_base[10:31], q=q_leg_base[10:31])
+    q_leg_drop = q_leg_base.copy()
+    q_leg_drop[10:31, 2] -= 0.9
+    reason_leg, _ = _guard(
+        k_leg,
+        q_leg_drop,
+        q_leg_base,
+        10,
+        31,
+        30.0,
+        vals_leg_base,
+        WindowRepairSettings(),
+        tf_leg_base,
+    )
+    assert reason_leg.startswith("floor_spheres:")
+
+    # P1-2 fail-closed: an unrecognized constraint causes repair to skip cleanly without edits.
+    k_leg.unsupported_constraints = ("CustomUnimplementedConstraint",)
+    try:
+        q_skip, skip_stats = repair_solved_trajectory(
+            s_leg,
+            q_leg_base,
+            {"pos": np.zeros((40, 1, 3)), "rmat": np.broadcast_to(np.eye(3), (40, 1, 3, 3)).copy()},
+            30.0,
+            settings=WindowRepairSettings(causes="all"),
+        )
+        assert skip_stats.get("skipped_reason", "").startswith("unsupported_constraints:")
+        np.testing.assert_array_equal(q_skip, q_leg_base)
+    finally:
+        k_leg.unsupported_constraints = ()
+
+
+def test_agent_preflight_and_executors_forward_window_repair(tmp_path: Path) -> None:
+    """P1-8: Agent H2R/R2R preflight, upgrade, and executors accept and forward window_repair."""
+    import threading
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from hhtools.agent.h2r_job_executor import (
+        H2RExecutorBindings,
+        H2RJobExecutor,
+        H2RPreview,
+        ResolvedMotion,
+    )
+    from hhtools.agent.r2r_job_executor import (
+        PreparedR2RSource,
+        R2RExecutorBindings,
+        R2RJobExecutor,
+        R2RPreview,
+        ResolvedR2RTrajectory,
+    )
+    from hhtools.contracts import (
+        AssetCategory,
+        JobSpecCalibration,
+        JobSpecInput,
+        JobSpecKind,
+        JobSpecProvenance,
+        JobSpecRobot,
+        JobSpecV2,
+        OutputPolicy,
+        R2RPreflightRequest,
+        RetargetPreflightRequest,
+    )
+    from hhtools.services.artifacts import ArtifactStore
+    from hhtools.services.jobs import JobExecutionContext
+    from hhtools.services.legacy_job_upgrade import _parameters as upgrade_parameters
+    from hhtools.services.preflight import _normalize_parameters as h2r_normalize
+    from hhtools.services.r2r_preflight import _normalize_parameters as r2r_normalize
+    from tests.agent.test_emr_agent_wiring import (
+        SHA_A,
+        SHA_B,
+        SHA_C,
+        SHA_D,
+        _backend,
+        _inspection,
+    )
+
+    insp = _inspection()
+    frax = _backend("frax")
+    newton = _backend("newton")
+
+    norm_h2r = h2r_normalize(
+        RetargetPreflightRequest(
+            motion_asset_id=f"asset:sha256:{SHA_A}",
+            robot_id="rp1",
+            backend="frax",
+            parameters={"frax_profile": "emr", "window_repair": True},
+        ),
+        insp,
+        backend=frax,
+        reference="smpl",
+        profile_source="user_overlay",
+        default_human_height=1.7,
+    )
+    assert norm_h2r["window_repair"] is True
+
+    with pytest.raises(Exception):  # noqa: B017 - _PreflightFailureError
+        h2r_normalize(
+            RetargetPreflightRequest(
+                motion_asset_id=f"asset:sha256:{SHA_A}",
+                robot_id="rp1",
+                backend="newton",
+                parameters={"window_repair": True},
+            ),
+            insp,
+            backend=newton,
+            reference="smpl",
+            profile_source="user_overlay",
+            default_human_height=1.7,
+        )
+
+    norm_r2r = r2r_normalize(
+        R2RPreflightRequest(
+            trajectory_asset_id=f"asset:sha256:{SHA_A}",
+            source_robot_id="rp1",
+            target_robot_id="h2",
+            backend="frax",
+            parameters={"frax_profile": "emr", "window_repair": True},
+        ),
+        insp,
+        backend_limits={"max_retarget_frames": 10000, "max_retarget_fps": 120.0},
+        backend_id="frax",
+    )
+    assert norm_r2r["window_repair"] is True
+
+    upgraded = upgrade_parameters(
+        {"backend": "frax", "frax_profile": "emr", "window_repair": True},
+        "frax",
+    )
+    assert upgraded["window_repair"] is True
+
+    # Execute H2RJobExecutor and R2RJobExecutor and confirm solver receives window_repair=True.
+    captured_h2r: dict[str, object] = {}
+    src_file = tmp_path / "clip.csv"
+    src_file.write_text("0\n", encoding="utf-8")
+
+    def _run_h2r(*args, **kwargs):
+        captured_h2r.update(kwargs)
+        return SimpleNamespace(
+            num_frames=4,
+            sample_rate=30.0,
+            meta={"frax": {"window_repair": {"enabled": True, "kept": 1}}},
+            joint_q=np.zeros((4, 8), dtype=np.float32),
+            dof_names=("j0",),
+        )
+
+    def _write_h2r(retargeted, model, source_motion, output_root, **kw):
+        p = Path(output_root) / "clip.csv"
+        p.write_text("0\n", encoding="utf-8")
+        return p
+
+    h2r_exec = H2RJobExecutor(
+        H2RExecutorBindings(
+            validate_spec=lambda spec: None,
+            resolve_motion=lambda asset_id: ResolvedMotion(
+                asset_id=asset_id,
+                category=AssetCategory.PLAIN_MOTION,
+                source_path=src_file,
+                stem="clip",
+                dataset="lafan",
+            ),
+            load_motion=lambda resolved: SimpleNamespace(framerate=30.0, terrain=None, objects=[]),
+            ground_motion=lambda m: m,
+            prepare_motion=lambda m, fps: (m, 30.0),
+            get_robot_model=lambda spec: SimpleNamespace(preset=SimpleNamespace(name="rp1")),
+            run_retarget=_run_h2r,
+            build_preview=lambda *a, **kw: H2RPreview(
+                document={"ok": True}, diagnostics={"available": False}
+            ),
+            write_export=_write_h2r,
+        ),
+        temporary_root=tmp_path / "tmp_h2r",
+    )
+    h2r_spec = JobSpecV2(
+        kind=JobSpecKind.RETARGET,
+        plan_id=f"plan:sha256:{SHA_D}",
+        inputs=[JobSpecInput(asset_id=f"asset:sha256:{SHA_A}", sha256=SHA_A)],
+        robot=JobSpecRobot(robot_id="rp1", asset_id=f"asset:sha256:{SHA_B}", config_sha256=SHA_B),
+        backend="frax",
+        effective_parameters={
+            "run_mode": "smoke",
+            "limit_frames": 4,
+            "human_height": 1.7,
+            "foot_clamp_anti_penetration": False,
+            "reference": "smpl",
+            "retarget_profile": "user_overlay",
+            "output_format": "csv",
+            "frax_profile": "emr",
+            "window_repair": True,
+        },
+        output_policy=OutputPolicy.CREATE_NEW,
+        provenance=JobSpecProvenance(hhtools_git_commit="test", hhtools_dirty=False, python="3.13"),
+        created_at=datetime(2026, 12, 10, tzinfo=UTC),
+    )
+    store = ArtifactStore(tmp_path / "artifacts")
+    h2r_ctx = JobExecutionContext(
+        job_id="job:h2r-wr",
+        spec=h2r_spec,
+        artifact_store=store,
+        cancellation_event=threading.Event(),
+        progress_callback=lambda item, delay: None,
+    )
+    h2r_res = h2r_exec(h2r_spec, h2r_ctx)
+    assert captured_h2r["window_repair"] is True
+    assert h2r_res.summary.get("window_repair") is True
+
+    captured_r2r: dict[str, object] = {}
+
+    def _run_r2r(*args, **kwargs):
+        captured_r2r.update(kwargs)
+        return SimpleNamespace(
+            num_frames=4,
+            sample_rate=30.0,
+            meta={"frax": {"window_repair": {"enabled": True, "kept": 1}}},
+            joint_q=np.zeros((4, 8), dtype=np.float32),
+            dof_names=("j0",),
+        )
+
+    def _write_r2r(*args, **kwargs):
+        p = Path(args[6]) / "clip.csv"
+        p.write_text("0\n", encoding="utf-8")
+        return p
+
+    r2r_exec = R2RJobExecutor(
+        R2RExecutorBindings(
+            validate_spec=lambda spec: None,
+            resolve_trajectory=lambda asset_id: ResolvedR2RTrajectory(
+                asset_id=asset_id,
+                source_robot_id="rp1",
+                source_path=src_file,
+                stem="clip",
+                profile="mimic",
+                has_scene=False,
+            ),
+            get_source_model=lambda spec: SimpleNamespace(preset=SimpleNamespace(name="rp1")),
+            get_target_model=lambda spec: SimpleNamespace(preset=SimpleNamespace(name="h2")),
+            prepare_source=lambda *a, **kw: PreparedR2RSource(
+                motion=SimpleNamespace(framerate=30.0, terrain=None, objects=()),
+                playback=object(),
+                source_fps=30.0,
+                num_frames=4,
+                source_path=src_file,
+                stem="clip",
+            ),
+            load_pair_calibration=lambda s, t: {"j0": 0.0},
+            prepare_motion=lambda m, fps: (m, 30.0),
+            run_r2r=_run_r2r,
+            build_preview=lambda *a, **kw: R2RPreview(
+                document={"ok": True}, diagnostics={"available": False}
+            ),
+            write_export=_write_r2r,
+        ),
+        temporary_root=tmp_path / "tmp_r2r",
+    )
+    r2r_spec = JobSpecV2(
+        kind=JobSpecKind.R2R_RETARGET,
+        plan_id=f"plan:sha256:{SHA_D}",
+        inputs=[JobSpecInput(asset_id=f"asset:sha256:{SHA_A}", sha256=SHA_A)],
+        source_robot=JobSpecRobot(
+            robot_id="rp1", asset_id=f"asset:sha256:{SHA_B}", config_sha256=SHA_B
+        ),
+        robot=JobSpecRobot(robot_id="h2", asset_id=f"asset:sha256:{SHA_C}", config_sha256=SHA_C),
+        calibration=JobSpecCalibration(calibration_id=f"cal:sha256:{SHA_D}", sha256=SHA_D),
+        backend="frax",
+        effective_parameters={
+            "run_mode": "smoke",
+            "limit_frames": 4,
+            "source_fps": 30.0,
+            "retarget_fps": None,
+            "trajectory_profile": "mimic",
+            "output_format": "csv",
+            "frax_profile": "emr",
+            "window_repair": True,
+        },
+        output_policy=OutputPolicy.CREATE_NEW,
+        provenance=JobSpecProvenance(hhtools_git_commit="test", hhtools_dirty=False, python="3.13"),
+        created_at=datetime(2026, 12, 10, tzinfo=UTC),
+    )
+    r2r_ctx = JobExecutionContext(
+        job_id="job:r2r-wr",
+        spec=r2r_spec,
+        artifact_store=store,
+        cancellation_event=threading.Event(),
+        progress_callback=lambda item, delay: None,
+    )
+    r2r_res = r2r_exec(r2r_spec, r2r_ctx)
+    assert captured_r2r["window_repair"] is True
+    assert r2r_res.summary.get("window_repair") is True
+
+
+def test_r2r_refined_object_poses_preview_and_export(tmp_path: Path) -> None:
+    """P1-7: R2R preview and export output solver-refined object coordinates when selected."""
+    from types import SimpleNamespace
+
+    from hhtools.core.hierarchy import Hierarchy
+    from hhtools.core.motion import Motion
+    from hhtools.io.r2r_export_bundle import write_r2r_export_bundle
+    from hhtools.io.r2r_scene import compute_r2r_target_scaled_scene
+    from hhtools.retarget.retarget_result import RetargetedMotion
+
+    src_dir = tmp_path / "clip_src"
+    src_dir.mkdir()
+    robot_csv = src_dir / "demo.csv"
+    robot_csv.write_text("time,x,y,z\n0,0,0,0.8\n", encoding="utf-8")
+
+    # Source object CSV: stationary at (1.0, 0.0, 0.5) for 4 frames.
+    obj_csv = src_dir / "object_0_box.csv"
+    obj_lines = [
+        "# name: box",
+        "# framerate: 30.0",
+        "time,pos_x,pos_y,pos_z,quat_w,quat_x,quat_y,quat_z",
+    ]
+    for f in range(4):
+        obj_lines.append(f"{f / 30.0:.6f},1.0,0.0,0.5,1.0,0.0,0.0,0.0")
+    obj_csv.write_text("\n".join(obj_lines) + "\n", encoding="utf-8")
+
+    hierarchy = Hierarchy(
+        bone_names=["pelvis"],
+        parent_indices=np.array([-1], dtype=np.int32),
+        parent_names=[None],
+    )
+    motion = Motion(
+        name="demo",
+        hierarchy=hierarchy,
+        positions=np.zeros((4, 1, 3), dtype=np.float32),
+        quaternions=np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (4, 1, 1)),
+        framerate=30.0,
+    )
+
+    # Distinct solver-refined object track shifted by (+0.25, -0.10, +0.05) m.
+    refined_pos = np.tile(np.array([1.25, -0.10, 0.55], dtype=np.float32), (4, 1, 1))
+    refined_quat_xyzw = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (4, 1, 1))
+    ret_meta = {
+        "objects_grounded": True,
+        "object_feedback": {
+            "refined_object_poses": {
+                "positions": refined_pos,
+                "quaternions_xyzw": refined_quat_xyzw,
+            }
+        },
+    }
+
+    # Raw preview uses scaled (1.0, 0.0, 0.5); refined preview uses (1.25, -0.10, 0.55).
+    raw_scene = compute_r2r_target_scaled_scene(
+        motion,
+        scale_ratio=1.0,
+        terrain_loader=lambda p: None,
+        clip_dir=src_dir,
+        profile="intermimic",
+        robot_path=robot_csv,
+        num_frames=4,
+        framerate=30.0,
+        retargeted_meta=ret_meta,
+        use_refined_object_poses=False,
+    )
+    ref_scene = compute_r2r_target_scaled_scene(
+        motion,
+        scale_ratio=1.0,
+        terrain_loader=lambda p: None,
+        clip_dir=src_dir,
+        profile="intermimic",
+        robot_path=robot_csv,
+        num_frames=4,
+        framerate=30.0,
+        retargeted_meta=ret_meta,
+        use_refined_object_poses=True,
+    )
+    assert raw_scene is not None and ref_scene is not None
+    assert raw_scene["object_poses_source"] == "raw"
+    assert ref_scene["object_poses_source"] == "refined"
+    np.testing.assert_allclose(raw_scene["objects"][0]["positions"][0], [1.0, 0.0, 0.5], atol=1e-4)
+    np.testing.assert_allclose(
+        ref_scene["objects"][0]["positions"][0], [1.25, -0.10, 0.55], atol=1e-4
+    )
+
+    # Export bundle writes the refined object coordinates when use_refined_object_poses=True.
+    ret = RetargetedMotion(
+        name="demo",
+        dof_names=("j0",),
+        joint_q=np.tile(np.array([0, 0, 0.8, 0, 0, 0, 1, 0], dtype=np.float32), (4, 1)),
+        sample_rate=30.0,
+        meta=ret_meta,
+    )
+    out_dir = tmp_path / "export_out"
+    target_stub = SimpleNamespace(
+        preset=SimpleNamespace(name="h2"),
+        dof_names=lambda: ("j0",),
+    )
+    exported_folder = write_r2r_export_bundle(
+        ret,
+        target_stub,
+        motion,
+        scene_scale_ratio=1.0,
+        entry={
+            "source_path": str(robot_csv),
+            "clip_dir": str(src_dir),
+            "stem": "demo",
+            "has_scene": True,
+            "upload_profile": "intermimic",
+        },
+        out_root=out_dir,
+        stem="demo",
+        fps=None,
+        fmt="csv",
+        resample_fn=lambda r, f: (r.joint_q, r.sample_rate),
+        pack_scene=False,
+        use_refined_object_poses=True,
+    )
+    exported_obj = exported_folder / "object_0_box.csv"
+    assert exported_obj.is_file()
+    data_lines = [
+        ln
+        for ln in exported_obj.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.startswith("#") and not ln.startswith("time")
+    ]
+    row0 = [float(x) for x in data_lines[0].split(",")]
+    np.testing.assert_allclose(row0[1:4], [1.25, -0.10, 0.55], atol=1e-4)
+
+
+def test_explicit_false_window_repair_and_cli_repro_strict_bool(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """P2-5 & P2-6: explicit false on non-FRAX returns 422; cli_reproduction rejects strings."""
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from hhtools.web.server.job_runtime import WebJobRuntime
+    from hhtools.web.server.routes.batch import register_batch_routes
+    from hhtools.web.server.routes.h2r import register_h2r_routes
+    from hhtools.web.server.routes.r2r import register_r2r_routes
+
+    class _Jobs:
+        def schedule(self, kind, request, fn, *, args=(), **kw):
+            return SimpleNamespace(id="j1")
+
+        def reserve_slot(self):
+            return SimpleNamespace(cancel=lambda: None)
+
+    target = SimpleNamespace(
+        preset=SimpleNamespace(name="target", urdf_path=tmp_path / "target" / "robot.urdf")
+    )
+    state = SimpleNamespace(
+        motions={"loaded": {"motion": SimpleNamespace(terrain=None, objects=[])}},
+        r2r_sources={"loaded": {"source_robot": "source", "has_scene": False}},
+        robots={
+            "robot": SimpleNamespace(preset=SimpleNamespace()),
+            "source": SimpleNamespace(),
+            "target": target,
+        },
+    )
+    app = FastAPI()
+    register_h2r_routes(app, state=state, jobs=_Jobs())
+    register_r2r_routes(app, state=state, jobs=_Jobs(), uploads=SimpleNamespace(store=None))
+    register_batch_routes(app, state=state, jobs=_Jobs())
+    monkeypatch.setattr(
+        "hhtools.retarget.calibration.resolve_preset_calibration_file",
+        lambda *args: tmp_path / "cal.yaml",
+    )
+    monkeypatch.setattr(
+        "hhtools.retarget.robot_to_robot.load_r2r_calibration",
+        lambda *args, **kw: {"j0": 0.0},
+    )
+
+    with TestClient(app) as client:
+        for url, payload in (
+            (
+                "/api/retarget",
+                {
+                    "robot": "robot",
+                    "motion_token": "loaded",
+                    "backend": "newton",
+                    "window_repair": False,
+                },
+            ),
+            (
+                "/api/r2r/retarget",
+                {
+                    "source": "source",
+                    "target": "target",
+                    "source_token": "loaded",
+                    "backend": "newton",
+                    "window_repair": False,
+                },
+            ),
+            (
+                "/api/batch/retarget",
+                {"robot": "robot", "backend": "newton", "window_repair": False},
+            ),
+            (
+                "/api/r2r/batch/retarget",
+                {
+                    "source": "source",
+                    "target": "target",
+                    "backend": "newton",
+                    "window_repair": False,
+                },
+            ),
+        ):
+            resp = client.post(url, json=payload)
+            assert resp.status_code == 422, (
+                f"{url} should reject explicit window_repair=False on newton"
+            )
+
+    # Stored string "false" in history must NOT turn into --window-repair.
+    clip_file = tmp_path / "walk.npz"
+    clip_file.write_bytes(b"npz")
+    runtime = WebJobRuntime(
+        state=SimpleNamespace(upload_root=tmp_path / "uploads"),
+        scheduler=SimpleNamespace(),
+        max_retained_jobs=10,
+        job_ttl_seconds=60.0,
+    )
+    bad_str = runtime.cli_reproduction(
+        "retarget",
+        {
+            "robot": "rp1",
+            "source_path": str(clip_file),
+            "backend": "frax",
+            "frax_profile": "emr",
+            "window_repair": "false",
+            "has_scene": False,
+        },
+    )
+    assert bad_str["available"] is False

@@ -129,7 +129,8 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                 )
             else:
                 use_refined_object_poses = False
-            if "window_repair" in body:
+            window_repair_present = "window_repair" in body and body["window_repair"] is not None
+            if window_repair_present:
                 from hhtools.contracts.execution import parse_strict_bool
 
                 window_repair = parse_strict_bool(body["window_repair"], name="window_repair")
@@ -149,7 +150,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                         f"hand_retarget_mode={hand_retarget_mode!r} requires backend='frax', "
                         f"got {backend!r}"
                     )
-                if window_repair:
+                if window_repair_present:
                     raise ValueError(f"window_repair requires backend='frax', got {backend!r}")
             requested_batch = max(1, min(256, int(body.get("batch_size", 16))))
             batch_size = requested_batch
@@ -586,7 +587,8 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                 raise HTTPException(status_code=422, detail=str(err)) from err
         else:
             use_refined = False
-        if "window_repair" in request:
+        window_repair_present = "window_repair" in request and request["window_repair"] is not None
+        if window_repair_present:
             from hhtools.contracts.execution import parse_strict_bool
 
             try:
@@ -610,7 +612,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                 raise HTTPException(
                     status_code=422, detail="hand_retarget_mode requires backend='frax'"
                 )
-            if window_repair:
+            if window_repair_present:
                 raise HTTPException(status_code=422, detail="window_repair requires backend='frax'")
         if frax_profile is not None:
             request["frax_profile"] = frax_profile
@@ -660,10 +662,10 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                 else ("text/csv" if suffix == ".csv" else "application/octet-stream")
             )
             return FileResponse(path, filename=path.name, media_type=media)
-        if use_refined_object_poses and (rec.get("r2r") or rec.get("backend") != "frax"):
+        if use_refined_object_poses and rec.get("backend") != "frax":
             raise HTTPException(
                 status_code=422,
-                detail="use_refined_object_poses requires H2R backend='frax'",
+                detail="use_refined_object_poses requires backend='frax'",
             )
 
         ret = rec["retargeted"]
@@ -714,6 +716,11 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     )
                 if src_model is None or not calib:
                     raise RuntimeError("R2R export needs source robot loaded and calibration saved")
+                eff_refined = (
+                    bool(rec.get("use_refined_object_poses", False))
+                    if use_refined_object_poses is None
+                    else bool(use_refined_object_poses)
+                )
                 path = _write_r2r_export(
                     ret,
                     model,
@@ -734,6 +741,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                     yellow_foot_z=rec.get("yellow_foot_z"),
                     t_start=t0,
                     t_end=t1,
+                    use_refined_object_poses=eff_refined,
                 )
             else:
                 eff_refined = (

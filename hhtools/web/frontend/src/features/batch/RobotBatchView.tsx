@@ -38,7 +38,7 @@ type CalibrationPhase = "idle" | "checking" | "ready" | "missing" | "error";
 const initialSettings: CommonBatchSettingsValue = {
   backend: "newton",
   fraxProfile: "emr",
-  useRefinedObjectPoses: false,
+  useRefinedObjectPoses: true,
   windowRepair: true,
   format: "pkl",
   csvHeader: true,
@@ -264,6 +264,9 @@ export function RobotBatchView({
           ...(settings.backend === "frax"
             ? {
                 ...(settings.fraxProfile ? { frax_profile: settings.fraxProfile } : {}),
+                ...(settings.fraxProfile !== "legacy" && settings.useRefinedObjectPoses
+                  ? { use_refined_object_poses: true }
+                  : {}),
                 ...(settings.windowRepair ? { window_repair: true } : {}),
               }
             : {}),
@@ -377,6 +380,7 @@ export function RobotBatchView({
         <CommonBatchSettings
           value={settings}
           sourceFps={sourceFps}
+          allowRefinedObjectPoses
           disabled={busy}
           onChange={(patch) => {
             if (patch.backend !== undefined) setBackendTouched(true);

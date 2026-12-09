@@ -220,6 +220,7 @@ export interface R2rBatchRequest {
   readonly t_start?: number;
   readonly t_end?: number;
   readonly frax_profile?: BatchFraxProfile;
+  readonly use_refined_object_poses?: boolean;
   readonly window_repair?: boolean;
 }
 
@@ -227,11 +228,15 @@ export async function runR2rBatch(
   request: R2rBatchRequest,
   options: JobOptions<BatchResult> = {},
 ): Promise<CompletedBatch> {
-  const { frax_profile, window_repair, ...rest } = request;
+  const { frax_profile, use_refined_object_poses, window_repair, ...rest } =
+    request;
   const payload: R2rBatchRequest = {
     ...rest,
     ...(request.backend === "frax" && frax_profile !== undefined
       ? { frax_profile }
+      : {}),
+    ...(request.backend === "frax" && use_refined_object_poses
+      ? { use_refined_object_poses: true }
       : {}),
     ...(request.backend === "frax" && window_repair
       ? { window_repair: true }

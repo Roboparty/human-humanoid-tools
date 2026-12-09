@@ -459,7 +459,16 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
         from hhtools.application.retarget import _normalize_frax_profile
 
         frax_profile = _normalize_frax_profile(body.get("frax_profile"))
-        if "window_repair" in body:
+        if "use_refined_object_poses" in body:
+            from hhtools.contracts.execution import parse_strict_bool
+
+            use_refined_object_poses = parse_strict_bool(
+                body["use_refined_object_poses"], name="use_refined_object_poses"
+            )
+        else:
+            use_refined_object_poses = False
+        window_repair_present = "window_repair" in body and body["window_repair"] is not None
+        if window_repair_present:
             from hhtools.contracts.execution import parse_strict_bool
 
             window_repair = parse_strict_bool(body["window_repair"], name="window_repair")
@@ -477,7 +486,9 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
             raise ValueError(
                 f"frax_profile={frax_profile!r} requires backend='frax', got {backend!r}"
             )
-        if window_repair and backend != "frax":
+        if use_refined_object_poses and backend != "frax":
+            raise ValueError(f"use_refined_object_poses requires backend='frax', got {backend!r}")
+        if window_repair_present and backend != "frax":
             raise ValueError(f"window_repair requires backend='frax', got {backend!r}")
 
         r2r_batch_req = {
@@ -496,6 +507,8 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
         }
         if frax_profile is not None:
             r2r_batch_req["frax_profile"] = frax_profile
+        if use_refined_object_poses:
+            r2r_batch_req["use_refined_object_poses"] = True
         if window_repair:
             r2r_batch_req["window_repair"] = True
         job.request = _snapshot_job_request(r2r_batch_req)
@@ -604,6 +617,7 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
                     csv_header=csv_header,
                     t_start=export_t_start,
                     t_end=export_t_end,
+                    use_refined_object_poses=(use_refined_object_poses and backend == "frax"),
                 )
                 written.append(str(out_path.relative_to(out_dir)))
             except Exception as err:  # noqa: BLE001

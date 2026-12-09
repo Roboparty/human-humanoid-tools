@@ -334,15 +334,37 @@ class WebJobRuntime:
             hand_retarget_mode = hand_retarget_mode.strip().lower() or None
         else:
             hand_retarget_mode = None
-        use_refined_object_poses = bool(request.get("use_refined_object_poses"))
-        window_repair = bool(request.get("window_repair"))
+        raw_use_refined = request.get("use_refined_object_poses")
+        if raw_use_refined is None:
+            use_refined_object_poses = False
+        elif isinstance(raw_use_refined, bool):
+            use_refined_object_poses = raw_use_refined
+        else:
+            return {
+                "available": False,
+                "command": None,
+                "reason": "任务的 use_refined_object_poses 字段格式无效，无法生成 CLI 命令。",
+            }
+        raw_window_repair = request.get("window_repair")
+        if raw_window_repair is None:
+            window_repair_present = False
+            window_repair = False
+        elif isinstance(raw_window_repair, bool):
+            window_repair_present = True
+            window_repair = raw_window_repair
+        else:
+            return {
+                "available": False,
+                "command": None,
+                "reason": "任务的 window_repair 字段格式无效，无法生成 CLI 命令。",
+            }
 
         if backend == "interaction_mesh" or frax_scene:
             if not frax_scene and (
                 frax_profile is not None
                 or use_refined_object_poses
                 or hand_retarget_mode is not None
-                or window_repair
+                or window_repair_present
             ):
                 return {
                     "available": False,
@@ -381,7 +403,7 @@ class WebJobRuntime:
                 frax_profile is not None
                 or use_refined_object_poses
                 or hand_retarget_mode is not None
-                or window_repair
+                or window_repair_present
             ):
                 return {
                     "available": False,

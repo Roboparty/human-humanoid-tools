@@ -14,7 +14,7 @@ registerHooks({
 const { retarget: runH2rRetarget, retargetExportUrl } = await import(
   "../src/features/h2r/api.ts"
 );
-const { runR2rRetarget } = await import("../src/features/r2r/api.ts");
+const { runR2rRetarget, r2rExportUrl } = await import("../src/features/r2r/api.ts");
 const { runHumanBatch, runR2rBatch } = await import("../src/features/batch/api.ts");
 const { validateExportOptions } = await import("../src/features/result/model.ts");
 
@@ -102,11 +102,13 @@ test("R2R retarget forwards frax_profile only when backend is FRAX", async () =>
       sourceToken: "s1",
       backend: "frax",
       fraxProfile: "emr",
+      useRefinedObjectPoses: true,
       windowRepair: true,
     },
     { fetcher, pollIntervalMs: 0 },
   );
   assert.equal(bodies[0]?.frax_profile, "emr");
+  assert.equal(bodies[0]?.use_refined_object_poses, true);
   assert.equal(bodies[0]?.window_repair, true);
 
   await runR2rRetarget(
@@ -116,11 +118,13 @@ test("R2R retarget forwards frax_profile only when backend is FRAX", async () =>
       sourceToken: "s1",
       backend: "newton",
       fraxProfile: "emr",
+      useRefinedObjectPoses: true,
       windowRepair: true,
     },
     { fetcher, pollIntervalMs: 0 },
   );
   assert.equal("frax_profile" in (bodies[1] ?? {}), false);
+  assert.equal("use_refined_object_poses" in (bodies[1] ?? {}), false);
   assert.equal("window_repair" in (bodies[1] ?? {}), false);
 });
 
@@ -176,11 +180,13 @@ test("Batch APIs serialize frax_profile and use_refined_object_poses", async () 
       format: "csv",
       csv_header: true,
       frax_profile: "emr",
+      use_refined_object_poses: true,
       window_repair: true,
     },
     { fetcher: makeFetcher("r2r_batch"), pollIntervalMs: 0 },
   );
   assert.equal(bodies[1]?.frax_profile, "emr");
+  assert.equal(bodies[1]?.use_refined_object_poses, true);
   assert.equal(bodies[1]?.window_repair, true);
 
   // Non-FRAX batch calls must strip FRAX-only options at the API boundary.
@@ -196,11 +202,13 @@ test("Batch APIs serialize frax_profile and use_refined_object_poses", async () 
       foot_clamp_anti_penetration: false,
       frax_profile: "emr",
       use_refined_object_poses: true,
+      window_repair: true,
     },
     { fetcher: makeFetcher("batch"), pollIntervalMs: 0 },
   );
   assert.equal("frax_profile" in (bodies[2] ?? {}), false);
   assert.equal("use_refined_object_poses" in (bodies[2] ?? {}), false);
+  assert.equal("window_repair" in (bodies[2] ?? {}), false);
 
   await runR2rBatch(
     {
@@ -212,10 +220,14 @@ test("Batch APIs serialize frax_profile and use_refined_object_poses", async () 
       format: "csv",
       csv_header: true,
       frax_profile: "emr",
+      use_refined_object_poses: true,
+      window_repair: true,
     },
     { fetcher: makeFetcher("r2r_batch"), pollIntervalMs: 0 },
   );
   assert.equal("frax_profile" in (bodies[3] ?? {}), false);
+  assert.equal("use_refined_object_poses" in (bodies[3] ?? {}), false);
+  assert.equal("window_repair" in (bodies[3] ?? {}), false);
 
   // Omitted frax_profile stays omitted (preserves robot YAML preset default).
   await runHumanBatch(
@@ -263,6 +275,14 @@ test("Export validation and URL builder carry optional useRefinedObjectPoses", (
   assert.equal(
     retargetExportUrl("tok1", { format: "csv" }),
     "/api/export/tok1?fmt=csv",
+  );
+  assert.equal(
+    r2rExportUrl("tok2", { format: "csv", useRefinedObjectPoses: true }),
+    "/api/export/tok2?fmt=csv&csv_header=true&use_refined_object_poses=1",
+  );
+  assert.equal(
+    r2rExportUrl("tok2", { format: "csv", useRefinedObjectPoses: false }),
+    "/api/export/tok2?fmt=csv&csv_header=true&use_refined_object_poses=0",
   );
 });
 

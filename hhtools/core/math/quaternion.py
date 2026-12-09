@@ -238,12 +238,21 @@ def ensure_continuous(q: NDArray) -> NDArray:
     out = np.array(q, dtype=q.dtype, copy=True)
     if out.shape[0] <= 1:
         return out
-    flat = out.reshape(out.shape[0], -1, 4)
-    dots = np.sum(flat[1:] * flat[:-1], axis=-1)
+    dots = np.sum(out[1:] * out[:-1], axis=-1)
     neg = dots < 0.0
-    if np.any(neg):
+    if not np.any(neg):
+        return out
+    reset = ~((dots > 0.0) | neg)
+    if not np.any(reset):
         parity = (np.cumsum(neg, axis=0) & 1).astype(bool)
-        flat[1:][parity] *= -1.0
+    else:
+        c = np.cumsum(neg, axis=0, dtype=np.int64)
+        c_pad = np.concatenate([np.zeros((1, *c.shape[1:]), dtype=np.int64), c], axis=0)
+        steps = np.arange(1, len(dots) + 1, dtype=np.int64).reshape((-1,) + (1,) * (dots.ndim - 1))
+        last_reset = np.maximum.accumulate(np.where(reset, steps, 0), axis=0)
+        c_seg = c - np.take_along_axis(c_pad, last_reset, axis=0)
+        parity = (c_seg & 1).astype(bool)
+    out[1:][parity] *= -1.0
     return out
 
 

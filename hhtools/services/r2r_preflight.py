@@ -60,6 +60,7 @@ _PARAMETERS = frozenset(
         "source_fps",
         "retarget_fps",
         "frax_profile",
+        "window_repair",
     }
 )
 _DEFAULT_MAX_IK_ITERATIONS = 200
@@ -284,6 +285,23 @@ def _normalize_parameters(
             )
         frax_profile = norm_profile
 
+    window_repair_present = (
+        "window_repair" in parameters and parameters["window_repair"] is not None
+    )
+    window_repair = parameters.get("window_repair", False) if window_repair_present else False
+    if not isinstance(window_repair, bool):
+        _fail(
+            "INVALID_PARAMETER",
+            "window_repair must be a boolean.",
+            details={"parameter": "window_repair"},
+        )
+    if window_repair_present and backend_id != "frax":
+        _fail(
+            "INVALID_PARAMETER",
+            "window_repair is only supported by the FRAX backend.",
+            details={"parameter": "window_repair", "backend": backend_id},
+        )
+
     normalized = {
         "run_mode": run_mode,
         "limit_frames": limit_frames,
@@ -296,6 +314,8 @@ def _normalize_parameters(
         del normalized["ik_iterations"]
     if frax_profile is not None:
         normalized["frax_profile"] = frax_profile
+    if window_repair:
+        normalized["window_repair"] = True
     return normalized
 
 
