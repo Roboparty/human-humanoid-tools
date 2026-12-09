@@ -878,9 +878,8 @@ def _get_no_slip_task_cls() -> Any:
             self.use_plant = self.plant_weight > 0.0
             self.num_rows = self.n_feet * (3 if self.use_plant else 2)
 
-        def linearize(self, q: Any, ref: Any):
-            joint_tfs = self.robot.joint_to_world_transforms(q)
-            jv, jw = self.robot._joint_jacobians(joint_tfs)
+        def linearize_with_fk(self, joint_tfs: Any, jv: Any, jw: Any, ref: Any):
+            dtype = joint_tfs.dtype
             tfs = joint_tfs[self.joint_idx]
             r = jnp.einsum("kab,kb->ka", tfs[:, :3, :3], self.points)
             world_pts = tfs[:, :3, 3] + r
@@ -895,10 +894,10 @@ def _get_no_slip_task_cls() -> Any:
             )
             if use_terrain:
                 terr = ref[self.terrain_key]
-                heights = jnp.asarray(terr["heights"], dtype=q.dtype)
-                origin = jnp.asarray(terr["origin"], dtype=q.dtype)
-                inv_dx = jnp.asarray(terr["inv_dx"], dtype=q.dtype)
-                base_floor = jnp.asarray(terr["floor_z"], dtype=q.dtype)
+                heights = jnp.asarray(terr["heights"], dtype=dtype)
+                origin = jnp.asarray(terr["origin"], dtype=dtype)
+                inv_dx = jnp.asarray(terr["inv_dx"], dtype=dtype)
+                base_floor = jnp.asarray(terr["floor_z"], dtype=dtype)
                 f_xy = (world_pts[:, :2] - origin[None, :]) * inv_dx
                 shape = jnp.asarray(heights.shape)
                 on_grid = jnp.all((f_xy >= -0.5) & (f_xy <= shape - 0.5), axis=-1)
@@ -915,19 +914,19 @@ def _get_no_slip_task_cls() -> Any:
                 and self.floor_z_key in ref
             )
             floor_z_arr = (
-                jnp.asarray(ref[self.floor_z_key], dtype=q.dtype) if use_per_foot_floor else None
+                jnp.asarray(ref[self.floor_z_key], dtype=dtype) if use_per_foot_floor else None
             )
 
-            c_xy = jnp.asarray(ref[self.contact_key], dtype=q.dtype)
+            c_xy = jnp.asarray(ref[self.contact_key], dtype=dtype)
             if self.plant_key is not None and isinstance(ref, Mapping) and self.plant_key in ref:
-                c_z = jnp.asarray(ref[self.plant_key], dtype=q.dtype)
+                c_z = jnp.asarray(ref[self.plant_key], dtype=dtype)
             else:
                 c_z = c_xy
 
             j_rows = []
             v_rows = []
             w_rows = []
-            zero2 = jnp.zeros((2,), dtype=q.dtype)
+            zero2 = jnp.zeros((2,), dtype=dtype)
             for f, (s0, s1) in enumerate(self.slices):
                 col = self.side_indices[f]
                 z_f = z_rel[s0:s1]
@@ -947,11 +946,11 @@ def _get_no_slip_task_cls() -> Any:
                     sigma_plant = min(self.sigma, 0.003)
                     p_plant = jax.nn.softmax(-(z_f - z_min_f) / sigma_plant)
                     j_z = jnp.einsum("k,kv->v", p_plant, jac_f[:, 2, :])[None, :]
-                    v_z = jnp.array([-self.gain * clearance], dtype=q.dtype)
+                    v_z = jnp.array([-self.gain * clearance], dtype=dtype)
                     plant_gate = jnp.clip(clearance / 0.002, 0.0, 1.0)
                     w_z = jnp.array(
                         [self.plant_weight * plant_gate * jnp.sqrt(jnp.maximum(c_z[col], 0.0))],
-                        dtype=q.dtype,
+                        dtype=dtype,
                     )
                     j_rows.append(j_z)
                     v_rows.append(v_z)
@@ -962,6 +961,11 @@ def _get_no_slip_task_cls() -> Any:
                 jnp.concatenate(v_rows, axis=0),
                 jnp.concatenate(w_rows, axis=0),
             )
+
+        def linearize(self, q: Any, ref: Any):
+            joint_tfs = self.robot.joint_to_world_transforms(q)
+            jv, jw = self.robot._joint_jacobians(joint_tfs)
+            return self.linearize_with_fk(joint_tfs, jv, jw, ref)
 
     _NO_SLIP_TASK_CLS = NoSlipTask
     return _NO_SLIP_TASK_CLS

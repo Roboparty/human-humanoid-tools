@@ -59,6 +59,8 @@ PROFILE_EXPANSIONS: dict[str, dict[str, Any]] = {
         "accel_weight": 0.0,
         "sca_decay": 0.85,
         "scale_normalize_weights": False,
+        "fast_qp": False,
+        "packed_tape": False,
     },
     "emr": {
         "floor_mode": "points",
@@ -83,6 +85,8 @@ PROFILE_EXPANSIONS: dict[str, dict[str, Any]] = {
         "accel_weight": 0.12,
         "sca_decay": 0.85,
         "scale_normalize_weights": True,
+        "fast_qp": True,
+        "packed_tape": True,
     },
 }
 

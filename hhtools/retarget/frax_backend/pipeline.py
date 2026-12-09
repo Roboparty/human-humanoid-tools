@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -52,6 +54,7 @@ from frax.ik import (  # noqa: E402
     Task,
 )
 from frax.utils.rotation_utils import rmat_to_quat_wxyz  # noqa: E402
+from frax.utils.spatial_utils import offset_transforms_and_jacobians  # noqa: E402
 
 from hhtools.core.motion import Motion  # noqa: E402
 from hhtools.retarget.frax_backend.arms import apply_bone_arm_rotations  # noqa: E402
@@ -175,9 +178,19 @@ class _WeightedFrameTask(FrameTask):
         assert (pos_key is None) != (rot_key is None)
         self.w_key = w_key
 
-    def linearize(self, q, ref):
-        J, v_des, _ = super().linearize(q, ref)
+    def linearize_with_fk(self, tfs, jv, jw, ref):
+        tfs_j = tfs[self.joints]
+        jv_j = jv[self.joints]
+        jw_j = jw[self.joints]
+        if self.offsets is not None:
+            tfs_j, jv_j, jw_j = offset_transforms_and_jacobians(tfs_j, jv_j, jw_j, self.offsets)
+        J, v_des, _ = self._pose_rows(tfs_j, jnp.concatenate([jv_j, jw_j], axis=1), ref)
         return J, v_des, jnp.repeat(ref[self.w_key], 3)
+
+    def linearize(self, q, ref):
+        tfs = self.robot.joint_to_world_transforms(q)
+        jv, jw = self.robot._joint_jacobians(tfs)
+        return self.linearize_with_fk(tfs, jv, jw, ref)
 
 
 @jax.tree_util.register_static
@@ -482,6 +495,8 @@ class _Solver:
     resolved_qp_weights: ResolvedQPWeights | None = None
     has_no_slip_task: bool = False
     has_rich_diagnostics: bool = False
+    use_packed_tape: bool = False
+    steps_per_frame: int = 1
     compiled: ProgramCache = field(
         default_factory=lambda: ProgramCache(max_droppable=_MAX_COMPILED_PER_SOLVER)
     )
@@ -492,6 +507,14 @@ class _Solver:
     )
     offline_diag_fn: Callable[..., Any] | None = None
     offline_diag_devices: tuple[Any, ...] = ()
+    tape_init_compiled: ProgramCache = field(
+        default_factory=lambda: ProgramCache(max_droppable=_MAX_COMPILED_PER_SOLVER)
+    )
+    tape_block_compiled: ProgramCache = field(
+        default_factory=lambda: ProgramCache(max_droppable=_MAX_COMPILED_PER_SOLVER)
+    )
+    tape_state_avals: dict[Any, Any] = field(default_factory=dict)
+    tape_compile_count: int = 0
     overflow_prog: RowProgram | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     offline_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -565,12 +588,302 @@ class _Solver:
         qs, _diags, compile_s, elapsed = self.run_offline_with_diagnostics(frames_list, bucket)
         return qs, compile_s, elapsed
 
+    def _ensure_tape_executables(
+        self, sample_frames: dict[str, NDArray], tape_block: int
+    ) -> tuple[Any, Any, Any, float]:
+        """Compile (or reuse) the single-device tape init & block scan executables."""
+        frame0 = {
+            k: (np.ascontiguousarray(v[0]) if v.ndim > 1 else np.asarray(v[0]))
+            for k, v in sample_frames.items()
+        }
+        leaves, tree = jax.tree.flatten(frame0)
+        frame_sig = tuple((x.shape, str(x.dtype)) for x in leaves)
+        init_key = (tree, frame_sig)
+        block_key = (tree, frame_sig, int(tape_block))
+        with self.lock:
+            init_exec = self.tape_init_compiled.get(init_key)
+            block_exec = self.tape_block_compiled.get(block_key)
+            state_aval = self.tape_state_avals.get(init_key)
+            if init_exec is not None and block_exec is not None and state_aval is not None:
+                return init_exec, block_exec, state_aval, 0.0
+
+            ret = self.retargeter
+            dt = self.dt
+            compile_s = 0.0
+            if init_exec is None or state_aval is None:
+                self.tape_init_compiled.make_room(reserve=1)
+                c_start = time.perf_counter()
+                state_aval, _, _, _ = jax.eval_shape(ret.init_frame_for_tape, frame0)
+                init_exec = jax.jit(ret.init_frame_for_tape).lower(frame0).compile()
+                compile_s += time.perf_counter() - c_start
+                self.tape_init_compiled[init_key] = init_exec
+                self.tape_state_avals[init_key] = state_aval
+                self.tape_init_compiled.make_room(protect=(init_key,))
+            if block_exec is None:
+                self.tape_block_compiled.make_room(reserve=1)
+                carry_spec = jax.tree.map(
+                    lambda s: jax.ShapeDtypeStruct(s.shape, s.dtype), state_aval
+                )
+                block_init_spec = jax.tree.map(
+                    lambda s: jax.ShapeDtypeStruct((tape_block, *s.shape), s.dtype),
+                    state_aval,
+                )
+                block_frames_spec = jax.tree.map(
+                    lambda a: jax.ShapeDtypeStruct((tape_block, *a.shape), a.dtype),
+                    frame0,
+                )
+                is_start_spec = jax.ShapeDtypeStruct((tape_block,), jnp.bool_)
+                is_valid_spec = jax.ShapeDtypeStruct((tape_block,), jnp.bool_)
+                c_start = time.perf_counter()
+                block_exec = (
+                    jax.jit(
+                        lambda c, bf, st, vl, bi: ret.run_tape_block(c, bf, st, vl, bi, dt)
+                    )
+                    .lower(
+                        carry_spec,
+                        block_frames_spec,
+                        is_start_spec,
+                        is_valid_spec,
+                        block_init_spec,
+                    )
+                    .compile()
+                )
+                compile_s += time.perf_counter() - c_start
+                self.tape_block_compiled[block_key] = block_exec
+                self.tape_block_compiled.make_room(protect=(block_key,))
+                self.tape_compile_count += 1
+            self.compile_seconds += compile_s
+            return init_exec, block_exec, state_aval, compile_s
+
+    def run_packed_tape(
+        self, frames_list: list[dict[str, NDArray]], bucket: int
+    ) -> tuple[list[NDArray], list[dict[str, object]], float, float]:
+        """Solve 1 or more clips using one compiled fixed-block tape scan across lanes.
+
+        Returns ``(qs, diags, compile_s, exec_s)`` where ``exec_s`` excludes compile time.
+        """
+        if not frames_list:
+            return [], [], 0.0, 0.0
+        lengths = [int(next(iter(c.values())).shape[0]) for c in frames_list]
+        nonempty = [idx for idx, length in enumerate(lengths) if length > 0]
+        if not nonempty:
+            empty_q = [np.zeros((0, self.model.nq), dtype=np.float64) for _ in frames_list]
+            empty_d: list[dict[str, object]] = [
+                {
+                    "padded_frames": 0,
+                    "init_iterations": 0,
+                    "init_fallback": 0,
+                    "qp_converged_ratio": 1.0,
+                    "qp_max_iterations": 0,
+                    "qp_ruiz_fallbacks": 0,
+                    "qp_ruiz_fallback_rate": 0.0,
+                    "solver_fallback_frames": 0,
+                    "solve_overflow_count": 0,
+                    "max_slack": 0.0,
+                    "mean_active_rows": 0.0,
+                    "packed_tape": True,
+                    "tape_block": 0,
+                }
+                for _ in frames_list
+            ]
+            return empty_q, empty_d, 0.0, 0.0
+
+        tape_block = min(64, max(1, int(bucket)))
+        init_exec, block_exec, state_aval, compile_s = self._ensure_tape_executables(
+            frames_list[nonempty[0]], tape_block
+        )
+
+        # LPT bin-packing into balanced lanes; single clip runs inline on calling thread.
+        n_workers = max(1, min(os.cpu_count() or 1, 8))
+        n_lanes = 1 if len(nonempty) == 1 else min(len(nonempty), n_workers)
+        lanes: list[list[int]] = [[] for _ in range(n_lanes)]
+        lane_loads = [0] * n_lanes
+        for clip_idx in sorted(nonempty, key=lambda idx: -lengths[idx]):
+            tgt = min(range(n_lanes), key=lambda lane_i: lane_loads[lane_i])
+            lanes[tgt].append(clip_idx)
+            lane_loads[tgt] += lengths[clip_idx]
+
+        k_steps = max(1, int(self.steps_per_frame))
+
+        def _execute_lane(
+            lane_clips: list[int],
+        ) -> list[tuple[int, NDArray[np.float64], dict[str, object]]]:
+            if not lane_clips:
+                return []
+            # 1. Initialize frame 0 of every clip assigned to this lane.
+            init_results: list[tuple[Any, list[NDArray], int, int, int]] = []
+            for clip_idx in lane_clips:
+                f0 = {
+                    k: (np.ascontiguousarray(v[0]) if v.ndim > 1 else np.asarray(v[0]))
+                    for k, v in frames_list[clip_idx].items()
+                }
+                st0, it0, fb0, ov0 = init_exec(f0)
+                st0_leaves = [np.asarray(leaf) for leaf in jax.tree.leaves(st0)]
+                init_results.append((st0, st0_leaves, int(it0), int(fb0), int(ov0)))
+
+            # 2. Pack all clips in this lane into a single contiguous tape padded to tape_block.
+            total_frames = sum(lengths[idx] for idx in lane_clips)
+            n_blocks = (total_frames + tape_block - 1) // tape_block
+            pad_total = n_blocks * tape_block
+            pad_tail = pad_total - total_frames
+            keys = list(frames_list[lane_clips[0]].keys())
+            lane_frames: dict[str, NDArray] = {}
+            for k in keys:
+                parts = [np.asarray(frames_list[idx][k]) for idx in lane_clips]
+                if pad_tail > 0:
+                    parts.append(np.repeat(parts[-1][-1:], pad_tail, axis=0))
+                lane_frames[k] = np.concatenate(parts, axis=0)
+
+            lane_start = np.zeros((pad_total,), dtype=np.bool_)
+            lane_valid = np.zeros((pad_total,), dtype=np.bool_)
+            lane_valid[:total_frames] = True
+            clip_spans: list[tuple[int, int, int, int]] = []
+            start_map: dict[int, list[NDArray]] = {}
+            off = 0
+            for pos_in_lane, clip_idx in enumerate(lane_clips):
+                t_len = lengths[clip_idx]
+                lane_start[off] = True
+                start_map[off] = init_results[pos_in_lane][1]
+                clip_spans.append((clip_idx, off, t_len, pos_in_lane))
+                off += t_len
+
+            # 3. Execute fixed-size blocks sequentially on this lane.
+            state_treedef = jax.tree.structure(state_aval)
+            state_leaf_specs = jax.tree.leaves(state_aval)
+            blk_init_bufs = [
+                np.zeros((tape_block, *spec.shape), dtype=np.dtype(spec.dtype))
+                for spec in state_leaf_specs
+            ]
+            carry = init_results[0][0]
+            q_blocks: list[NDArray[np.float64]] = []
+            conv_blocks: list[NDArray] = []
+            iters_blocks: list[NDArray] = []
+            fb_blocks: list[NDArray] = []
+            ov_blocks: list[NDArray] = []
+            slack_blocks: list[NDArray] = []
+            active_blocks: list[NDArray] = []
+            ruiz_blocks: list[NDArray] = []
+
+            for b in range(n_blocks):
+                s0 = b * tape_block
+                s1 = s0 + tape_block
+                for slot_global, leaves_np in start_map.items():
+                    if s0 <= slot_global < s1:
+                        local_i = slot_global - s0
+                        for buf, leaf_val in zip(blk_init_bufs, leaves_np, strict=True):
+                            buf[local_i] = leaf_val
+                blk_frames = {k: v[s0:s1] for k, v in lane_frames.items()}
+                blk_init_tree = jax.tree.unflatten(state_treedef, blk_init_bufs)
+                carry, q_blk, info_blk = block_exec(
+                    carry,
+                    blk_frames,
+                    lane_start[s0:s1],
+                    lane_valid[s0:s1],
+                    blk_init_tree,
+                )
+                q_blocks.append(np.asarray(q_blk, dtype=np.float64))
+                conv_blocks.append(np.asarray(info_blk.qp_converged))
+                iters_blocks.append(np.asarray(info_blk.qp_iters))
+                fb_blocks.append(np.asarray(info_blk.nonfinite_fallback))
+                ov_blocks.append(np.asarray(info_blk.overflow_count))
+                slack_blocks.append(np.asarray(info_blk.max_slack))
+                active_blocks.append(np.asarray(info_blk.active_rows))
+                ruiz_blocks.append(np.asarray(info_blk.qp_ruiz_fallback))
+
+            lane_q = np.concatenate(q_blocks, axis=0)
+            lane_conv = np.concatenate(conv_blocks, axis=0)
+            lane_iters = np.concatenate(iters_blocks, axis=0)
+            lane_fb = np.concatenate(fb_blocks, axis=0)
+            lane_ov = np.concatenate(ov_blocks, axis=0)
+            lane_slack = np.concatenate(slack_blocks, axis=0)
+            lane_active = np.concatenate(active_blocks, axis=0)
+            lane_ruiz = np.concatenate(ruiz_blocks, axis=0)
+
+            out_lane: list[tuple[int, NDArray[np.float64], dict[str, object]]] = []
+            for clip_idx, span_off, t_len, pos_in_lane in clip_spans:
+                _, _, init_it, init_fb, init_ov = init_results[pos_in_lane]
+                q_clip = lane_q[span_off : span_off + t_len].copy()
+                real_steps = max(t_len - 1, 0)
+                st_a = span_off + 1
+                st_b = span_off + t_len
+                conv_sl = lane_conv[st_a:st_b]
+                ruiz_cnt = int(np.sum(lane_ruiz[st_a:st_b])) if real_steps > 0 else 0
+                ruiz_rate = float(ruiz_cnt) / float(real_steps * k_steps) if real_steps > 0 else 0.0
+                diag_clip: dict[str, object] = {
+                    "padded_frames": int(
+                        max(tape_block, ((t_len + tape_block - 1) // tape_block) * tape_block)
+                    ),
+                    "init_iterations": int(init_it),
+                    "init_fallback": int(init_fb),
+                    "qp_converged_ratio": float(conv_sl.mean()) if conv_sl.size else 1.0,
+                    "qp_max_iterations": (
+                        int(lane_iters[st_a:st_b].max(initial=0)) if real_steps > 0 else 0
+                    ),
+                    "qp_ruiz_fallbacks": ruiz_cnt,
+                    "qp_ruiz_fallback_rate": ruiz_rate,
+                    "solver_fallback_frames": int(init_fb)
+                    + (int(np.sum(lane_fb[st_a:st_b])) if real_steps > 0 else 0),
+                    "solve_overflow_count": int(init_ov)
+                    + (int(np.sum(lane_ov[st_a:st_b])) if real_steps > 0 else 0),
+                    "max_slack": (
+                        float(np.max(lane_slack[st_a:st_b])) if real_steps > 0 else 0.0
+                    ),
+                    "mean_active_rows": (
+                        float(np.mean(lane_active[st_a:st_b])) if real_steps > 0 else 0.0
+                    ),
+                    "packed_tape": True,
+                    "tape_block": int(tape_block),
+                }
+                out_lane.append((clip_idx, q_clip, diag_clip))
+            return out_lane
+
+        exec_start = time.perf_counter()
+        qs_out: list[NDArray | None] = [None] * len(frames_list)
+        diags_out: list[dict[str, object] | None] = [None] * len(frames_list)
+        if n_lanes == 1:
+            lane_outputs = [_execute_lane(lanes[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=n_lanes) as pool:
+                lane_outputs = list(pool.map(_execute_lane, lanes))
+        for lane_res in lane_outputs:
+            for clip_idx, q_clip, diag_clip in lane_res:
+                qs_out[clip_idx] = q_clip
+                diags_out[clip_idx] = diag_clip
+        for idx, length in enumerate(lengths):
+            if length == 0:
+                qs_out[idx] = np.zeros((0, self.model.nq), dtype=np.float64)
+                diags_out[idx] = {
+                    "padded_frames": 0,
+                    "init_iterations": 0,
+                    "init_fallback": 0,
+                    "qp_converged_ratio": 1.0,
+                    "qp_max_iterations": 0,
+                    "qp_ruiz_fallbacks": 0,
+                    "qp_ruiz_fallback_rate": 0.0,
+                    "solver_fallback_frames": 0,
+                    "solve_overflow_count": 0,
+                    "max_slack": 0.0,
+                    "mean_active_rows": 0.0,
+                    "packed_tape": True,
+                    "tape_block": int(tape_block),
+                }
+        exec_s = time.perf_counter() - exec_start
+        return (
+            [q for q in qs_out if q is not None],
+            [d for d in diags_out if d is not None],
+            compile_s,
+            exec_s,
+        )
+
     def run_offline_with_diagnostics(
         self, frames_list: list[dict[str, NDArray]], bucket: int
     ) -> tuple[list[NDArray], list[dict[str, object] | None], float, float]:
         """Run batched retargeting across CPU devices with full per-clip diagnostics."""
         if not frames_list:
             return [], [], 0.0, 0.0
+        if self.use_packed_tape and self.has_rich_diagnostics:
+            qs_tape, diags_tape, compile_s, exec_s = self.run_packed_tape(frames_list, bucket)
+            return qs_tape, list(diags_tape), compile_s, compile_s + exec_s
         if self.has_rich_diagnostics:
             with self.offline_lock:
                 fn, devices = self._ensure_offline_diag()
@@ -616,11 +929,20 @@ class _Solver:
                     max_slack_np = np.asarray(infos_b.max_slack)
                     active_rows_np = np.asarray(infos_b.active_rows)
                     step_ov_np = np.asarray(infos_b.overflow_count)
+                    step_ruiz_np = (
+                        np.asarray(infos_b.qp_ruiz_fallback)
+                        if hasattr(infos_b, "qp_ruiz_fallback")
+                        else np.zeros_like(step_fb_np)
+                    )
+                    k_steps_b = max(1, int(self.steps_per_frame))
                     for slot, clip_idx in enumerate(group):
                         t_len = lengths[clip_idx]
                         real_steps = max(t_len - 1, 0)
                         qs[clip_idx] = q_np[slot, :t_len].copy()
                         conv_slice = qp_conv_np[slot, :real_steps]
+                        ruiz_cnt = (
+                            int(np.sum(step_ruiz_np[slot, :real_steps])) if real_steps > 0 else 0
+                        )
                         diags[clip_idx] = {
                             "padded_frames": int(padded_len),
                             "init_iterations": int(iters_np[slot]),
@@ -629,6 +951,12 @@ class _Solver:
                                 float(conv_slice.mean()) if conv_slice.size else 1.0
                             ),
                             "qp_max_iterations": int(qp_iters_np[slot, :real_steps].max(initial=0)),
+                            "qp_ruiz_fallbacks": ruiz_cnt,
+                            "qp_ruiz_fallback_rate": (
+                                float(ruiz_cnt) / float(real_steps * k_steps_b)
+                                if real_steps > 0
+                                else 0.0
+                            ),
                             "solver_fallback_frames": int(init_fb_np[slot])
                             + int(np.sum(step_fb_np[slot, :real_steps])),
                             "solve_overflow_count": int(init_ov_np[slot])
@@ -1260,6 +1588,8 @@ def _build_solver(
         or eff_accel > 0.0
         or has_no_slip_task
         or sc_corr_steps > 0
+        or bool(config.fast_qp)
+        or bool(config.packed_tape)
     )
     if use_accel_solver:
         solver = make_accel_smooth_solver(
@@ -1272,6 +1602,7 @@ def _build_solver(
             root_smooth_weight=eff_root_smooth,
             sca_smooth_weight=eff_sca_smooth,
             accel_weight=eff_accel,
+            fast_qp=bool(config.fast_qp),
         )
     else:
         solver = DiffIKSolver(
@@ -1355,6 +1686,8 @@ def _build_solver(
         resolved_qp_weights=resolved_weights,
         has_no_slip_task=has_no_slip_task,
         has_rich_diagnostics=has_rich_diag,
+        use_packed_tape=bool(config.packed_tape and has_rich_diag),
+        steps_per_frame=k_steps,
     )
 
 
@@ -1845,6 +2178,8 @@ class FraxPipeline(IKPipelineBase):
             "accel_weight": cfg.accel_weight,
             "sca_decay": cfg.sca_decay,
             "scale_normalize_weights": cfg.scale_normalize_weights,
+            "fast_qp": cfg.fast_qp,
+            "packed_tape": cfg.packed_tape,
             "hand_retarget_mode": cfg.hand_retarget_mode,
             "constraints": list(self._last_stats.get("constraints", ())),
             "collision_source": model.collision_source,
@@ -2156,6 +2491,48 @@ class FraxPipeline(IKPipelineBase):
         n = frames["pos"].shape[0]
         _notify(progress_callback, 0, n)
         solver = _solver_for(self, job.ik_mapping.entries, job.motion.framerate)
+        if solver.use_packed_tape and solver.has_rich_diagnostics:
+            qs_t, diags_t, compile_s, solve_s = solver.run_packed_tape(
+                [frames], int(self.frax_config.frame_bucket)
+            )
+            q = np.asarray(qs_t[0], dtype=np.float64).copy()
+            diag = diags_t[0]
+            nonfinite_frames = _sanitize_nonfinite_frames(
+                q, self.frax_model.robot.default_configuration
+            )
+            post_overflow = 0 if nonfinite_frames == 0 else solver.count_constraint_overflows(q)
+            overflow_count = max(int(diag["solve_overflow_count"]), post_overflow)
+            total_nonfinite_fb = max(nonfinite_frames, int(diag["solver_fallback_frames"]))
+            init_iters = int(diag["init_iterations"])
+            init_fb_int = int(diag["init_fallback"])
+            stats: dict[str, object] = {
+                "constraints": solver.constraints,
+                "compile_s": round(compile_s, 3),
+                "solve_s": round(solve_s, 4),
+                "solver_frames": n,
+                "padded_frames": int(diag["padded_frames"]),
+                "tape_block": int(diag["tape_block"]),
+                "init_iterations": init_iters,
+                "init_converged": (init_fb_int == 0)
+                and (init_iters < int(self.frax_config.converge_max_iters)),
+                "init_fallback": init_fb_int,
+                "qp_converged_ratio": float(diag["qp_converged_ratio"]),
+                "qp_max_iterations": int(diag["qp_max_iterations"]),
+                "qp_ruiz_fallbacks": int(diag["qp_ruiz_fallbacks"]),
+                "qp_ruiz_fallback_rate": float(diag["qp_ruiz_fallback_rate"]),
+                "constraint_overflow_count": overflow_count,
+                "nonfinite_fallback_frames": total_nonfinite_fb,
+                "pre_solve_datum_shift_m": round(float(job.pre_solve_datum_shift_m), 6),
+                "has_credible_foot_stance": job.has_credible_foot_stance,
+                "max_slack": float(diag["max_slack"]),
+                "mean_active_rows": float(diag["mean_active_rows"]),
+            }
+            if solver.resolved_qp_weights is not None:
+                stats["resolved_qp_weights"] = solver.resolved_qp_weights.to_dict()
+            self._last_stats = stats
+            _notify(progress_callback, n, n)
+            return self.frax_model.joint_q_from_frax_q(q)
+
         padded = _pad_frames(frames, self._padded_length(n))
         fn, compile_s = solver.compiled_for(padded)
         start = time.perf_counter()
@@ -2172,7 +2549,11 @@ class FraxPipeline(IKPipelineBase):
         nonfinite_frames = _sanitize_nonfinite_frames(
             q, self.frax_model.robot.default_configuration
         )
-        post_overflow = solver.count_constraint_overflows(q)
+        post_overflow = (
+            0
+            if (solver.has_rich_diagnostics and nonfinite_frames == 0)
+            else solver.count_constraint_overflows(q)
+        )
         real_steps = max(n - 1, 0)
         converged = np.asarray(infos.qp_converged)[:real_steps]
         init_iters = int(init_iters)
@@ -2186,9 +2567,14 @@ class FraxPipeline(IKPipelineBase):
             if hasattr(infos, "overflow_count") and real_steps > 0
             else 0
         )
+        ruiz_fb_cnt = (
+            int(np.sum(np.asarray(infos.qp_ruiz_fallback)[:real_steps]))
+            if hasattr(infos, "qp_ruiz_fallback") and real_steps > 0
+            else 0
+        )
         overflow_count = max(init_ov_int + solve_step_ov, post_overflow)
         total_nonfinite_fb = max(nonfinite_frames, init_fb_int + solver_step_fb)
-        stats: dict[str, object] = {
+        stats = {
             "constraints": solver.constraints,
             "compile_s": round(compile_s, 3),
             "solve_s": round(solve_s, 4),
@@ -2200,6 +2586,12 @@ class FraxPipeline(IKPipelineBase):
             "init_fallback": init_fb_int,
             "qp_converged_ratio": float(converged.mean()) if converged.size else 1.0,
             "qp_max_iterations": int(np.asarray(infos.qp_iters)[:real_steps].max(initial=0)),
+            "qp_ruiz_fallbacks": ruiz_fb_cnt,
+            "qp_ruiz_fallback_rate": (
+                float(ruiz_fb_cnt) / float(real_steps * max(1, solver.steps_per_frame))
+                if real_steps > 0
+                else 0.0
+            ),
             "constraint_overflow_count": overflow_count,
             "nonfinite_fallback_frames": total_nonfinite_fb,
             "pre_solve_datum_shift_m": round(float(job.pre_solve_datum_shift_m), 6),
@@ -2384,7 +2776,11 @@ class FraxPipeline(IKPipelineBase):
                     nonfinite_frames = _sanitize_nonfinite_frames(
                         q_arr, self.frax_model.robot.default_configuration
                     )
-                    post_overflow = solver.count_constraint_overflows(q_arr)
+                    post_overflow = (
+                        0
+                        if (diag is not None and nonfinite_frames == 0)
+                        else solver.count_constraint_overflows(q_arr)
+                    )
                     if diag is not None:
                         overflow_count = max(int(diag["solve_overflow_count"]), post_overflow)
                         total_fb = max(nonfinite_frames, int(diag["solver_fallback_frames"]))
@@ -2411,6 +2807,12 @@ class FraxPipeline(IKPipelineBase):
                         batch_stats["init_fallback"] = diag["init_fallback"]
                         batch_stats["qp_converged_ratio"] = diag["qp_converged_ratio"]
                         batch_stats["qp_max_iterations"] = diag["qp_max_iterations"]
+                        if "qp_ruiz_fallbacks" in diag:
+                            batch_stats["qp_ruiz_fallbacks"] = diag["qp_ruiz_fallbacks"]
+                        if "qp_ruiz_fallback_rate" in diag:
+                            batch_stats["qp_ruiz_fallback_rate"] = diag["qp_ruiz_fallback_rate"]
+                        if "tape_block" in diag:
+                            batch_stats["tape_block"] = diag["tape_block"]
                         batch_stats["max_slack"] = diag["max_slack"]
                         batch_stats["mean_active_rows"] = diag["mean_active_rows"]
                     if solver.resolved_qp_weights is not None:
