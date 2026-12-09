@@ -231,3 +231,15 @@ def test_conditioner_rotational_jump_gate_and_bounded_slot_pruning() -> None:
     for i in range(150):
         cond.update({f"rot_tracker_{i}": ([0.0, 0.0, 1.0], id_q)}, dt)
         assert len(cond._slots) <= 32
+
+    # Previously evicted slot returning later ramps weight smoothly instead of jumping to 1.0.
+    assert "rot_tracker_0" not in cond._slots
+    st_return = cond.update({"rot_tracker_0": ([0.0, 0.0, 1.0], id_q)}, dt)["rot_tracker_0"]
+    assert 0.0 < st_return.weight_scale < 1.0
+
+    # SE3Filter with invalid first quaternion must NOT lock identity; first valid quat initializes.
+    se3 = SE3Filter()
+    _, q0 = se3.update([0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0], dt)
+    assert np.allclose(q0, id_q)
+    _, q1 = se3.update([0.0, 0.0, 1.0], q_90, dt)
+    assert quat_geodesic_angle(q1, q_90) < 1e-12

@@ -23,10 +23,12 @@ from hhtools.retarget.dexterous.human_hand import (
 )
 from hhtools.retarget.ik_pipeline import RetargetedMotion
 from hhtools.retarget.teleop.filters import (
+    ConditionedTrackerState,
     JumpGateConfig,
     OneEuroConfig,
     PoseStreamConditioner,
     SE3FilterConfig,
+    normalize_quat_xyzw,
 )
 from hhtools.retarget.teleop.hands import (
     HandTeleopConfig,
@@ -56,6 +58,73 @@ _MAX_WIRE_TRACKERS = 64
 _DEFAULT_QUAT_XYZW = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
 _MIN_VALID_HAND_SPAN_M = 0.015
 _DISTAL_TIP_RATIO = 0.65
+
+
+def _parse_wire_bool(raw: Any, field_name: str, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, (bool, np.bool_)):
+        return bool(raw)
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    raise ValueError(f"{field_name!r} must be a boolean, got {raw!r}")
+
+
+def _parse_wire_float(
+    raw: Any,
+    field_name: str,
+    *,
+    allow_nonfinite: bool = False,
+) -> float:
+    if isinstance(raw, (bool, np.bool_)):
+        raise ValueError(f"{field_name!r} must be a number, got bool {raw!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field_name!r} must be a valid number, got {raw!r}") from exc
+    if not allow_nonfinite and not math.isfinite(val):
+        raise ValueError(f"{field_name!r} must be finite, got {raw!r}")
+    return val
+
+
+def _parse_wire_int(raw: Any, field_name: str) -> int:
+    if isinstance(raw, (bool, np.bool_)):
+        raise ValueError(f"{field_name!r} must be an integer, got bool {raw!r}")
+    if isinstance(raw, (int, np.integer)):
+        return int(raw)
+    if isinstance(raw, (float, np.floating)):
+        fval = float(raw)
+        if not math.isfinite(fval) or not fval.is_integer():
+            raise ValueError(f"{field_name!r} must be a finite integer, got {raw!r}")
+        return int(fval)
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip())
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{field_name!r} must be an integer, got {raw!r}") from exc
+    raise ValueError(f"{field_name!r} must be an integer, got {raw!r}")
+
+
+def _parse_wire_float_array(
+    raw: Any,
+    expected_shape: tuple[int, ...],
+    field_name: str,
+) -> NDArray[np.float64]:
+    if isinstance(raw, (str, bytes, Mapping, bool, np.bool_)):
+        raise ValueError(f"{field_name!r} must be a numeric array of shape {expected_shape}")
+    try:
+        arr = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field_name!r} must contain numeric values") from exc
+    if arr.shape != expected_shape:
+        raise ValueError(
+            f"{field_name!r} must have shape {expected_shape}, got {arr.shape}"
+        )
+    return arr
 
 
 @dataclass(frozen=True)
@@ -234,7 +303,16 @@ class TeleopConfig:
 
     @classmethod
     def from_wire_dict(cls, raw: Mapping[str, Any]) -> TeleopConfig:
-        """Strictly parse a wire/CLI config dictionary."""
+        """Strictly parse a wire/CLI config dictionary.
+
+        Quaternion convention: by default ``align_rotations_to_rest=True`` aligns incoming
+        world-space ``xyzw`` tracker/bone orientations to the target robot's rest link frames
+        on first observation (or explicit ``calibrate``). Set ``align_rotations_to_rest=False``
+        only when tracker quaternions are already expressed in URDF link frames.
+
+        ``freeze_gc`` is ignored in wire payloads so remote/browser clients cannot mutate
+        process-global GC state on a shared web server.
+        """
         mode_raw = str(raw.get("mode", "four_point")).strip().lower()
         if mode_raw not in VALID_TRACKING_MODES:
             raise ValueError(
@@ -244,44 +322,61 @@ class TeleopConfig:
         if hands_raw not in ("auto", "on", "off"):
             raise ValueError(f"invalid hands mode {hands_raw!r}; expected 'auto', 'on', or 'off'")
 
-        fps = float(raw.get("nominal_fps", 60.0))
-        if not math.isfinite(fps) or fps < 10.0 or fps > 240.0:
+        fps = _parse_wire_float(raw.get("nominal_fps", 60.0), "nominal_fps")
+        if fps < 10.0 or fps > 240.0:
             raise ValueError(f"nominal_fps must be in [10, 240], got {fps!r}")
 
         human_h_raw = raw.get("human_height_m")
         human_h: float | None = None
         if human_h_raw is not None:
-            human_h = float(human_h_raw)
-            if not math.isfinite(human_h) or not (0.5 <= human_h <= 2.5):
+            human_h = _parse_wire_float(human_h_raw, "human_height_m")
+            if not (0.5 <= human_h <= 2.5):
                 raise ValueError(f"human_height_m must be in [0.5, 2.5], got {human_h_raw!r}")
 
+        steps_pf = _parse_wire_int(raw.get("steps_per_frame", 1), "steps_per_frame")
         loco = TeleopLocomotionConfig(
             mode=mode_raw,  # type: ignore[arg-type]
             nominal_fps=fps,
-            steps_per_frame=max(1, min(int(raw.get("steps_per_frame", 1)), 4)),
-            enable_floor=bool(raw.get("enable_floor", True)),
-            enable_self_collision=bool(raw.get("enable_self_collision", True)),
-            enable_spine_arc=bool(raw.get("enable_spine_arc", True)),
-            enable_reach_sphere=bool(raw.get("enable_reach_sphere", True)),
-            scale_to_robot=bool(raw.get("scale_to_robot", True)),
-            align_rotations_to_rest=bool(raw.get("align_rotations_to_rest", False)),
+            steps_per_frame=max(1, min(steps_pf, 4)),
+            enable_floor=_parse_wire_bool(raw.get("enable_floor"), "enable_floor", default=True),
+            enable_self_collision=_parse_wire_bool(
+                raw.get("enable_self_collision"), "enable_self_collision", default=True
+            ),
+            enable_spine_arc=_parse_wire_bool(
+                raw.get("enable_spine_arc"), "enable_spine_arc", default=True
+            ),
+            enable_reach_sphere=_parse_wire_bool(
+                raw.get("enable_reach_sphere"), "enable_reach_sphere", default=True
+            ),
+            scale_to_robot=_parse_wire_bool(
+                raw.get("scale_to_robot"), "scale_to_robot", default=True
+            ),
+            align_rotations_to_rest=_parse_wire_bool(
+                raw.get("align_rotations_to_rest"),
+                "align_rotations_to_rest",
+                default=True,
+            ),
             human_height_m=human_h,
         )
         hands_cfg = HandTeleopConfig(
             mode=hands_raw,  # type: ignore[arg-type]
             nominal_fps=fps,
         )
-        min_cut = float(raw.get("filter_min_cutoff", 2.5))
-        beta = float(raw.get("filter_beta", 0.08))
+        min_cut = _parse_wire_float(raw.get("filter_min_cutoff", 2.5), "filter_min_cutoff")
+        beta = _parse_wire_float(raw.get("filter_beta", 0.08), "filter_beta")
         filt_cfg = SE3FilterConfig(
             pos=OneEuroConfig(min_cutoff=min_cut, beta=beta),
             rot_min_cutoff=min_cut,
             rot_beta=beta,
         )
         gate_cfg = JumpGateConfig(
-            enabled=bool(raw.get("jump_gate_enabled", True)),
-            max_pos_jump_m=float(raw.get("max_pos_jump_m", 0.25)),
-            max_rot_jump_rad=float(raw.get("max_rot_jump_rad", 0.85)),
+            enabled=_parse_wire_bool(
+                raw.get("jump_gate_enabled"), "jump_gate_enabled", default=True
+            ),
+            max_pos_jump_m=_parse_wire_float(raw.get("max_pos_jump_m", 0.25), "max_pos_jump_m"),
+            max_rot_jump_rad=_parse_wire_float(
+                raw.get("max_rot_jump_rad", 0.85), "max_rot_jump_rad"
+            ),
         )
         return cls(
             mode=mode_raw,  # type: ignore[arg-type]
@@ -291,13 +386,19 @@ class TeleopConfig:
             hands=hands_cfg,
             filter=filt_cfg,
             gate=gate_cfg,
-            freeze_gc=bool(raw.get("freeze_gc", False)),
+            freeze_gc=False,
         )
 
 
 @dataclass(frozen=True)
 class TeleopFrame:
-    """Single causal input frame for :meth:`TeleopEngine.step`."""
+    """Single causal input frame for :meth:`TeleopEngine.step`.
+
+    Poses use right-handed Z-up world coordinates (meters) and ``xyzw`` quaternions.
+    When ``align_rotations_to_rest=True`` (default), world-space bone/tracker orientations
+    are automatically aligned to the robot's rest link frames on frame 0 or via
+    :meth:`TeleopEngine.calibrate`.
+    """
 
     poses: Mapping[str, tuple[ArrayLike, ArrayLike] | None] = field(default_factory=dict)
     dt: float | None = None
@@ -311,16 +412,24 @@ class TeleopFrame:
 
     @classmethod
     def from_wire_dict(cls, msg: Mapping[str, Any]) -> TeleopFrame:
-        """Parse and validate a JSON WebSocket ``frame`` message."""
-        raw_poses = msg.get("poses") or {}
+        """Parse and validate a JSON WebSocket ``frame`` or ``calibrate`` message."""
+        raw_poses = msg.get("poses")
+        if raw_poses is None:
+            raw_poses = {}
         if not isinstance(raw_poses, Mapping):
             raise ValueError("'poses' must be an object mapping tracker names to poses")
         if len(raw_poses) > _MAX_WIRE_TRACKERS:
-            raise ValueError(f"too many trackers in frame ({len(raw_poses)} > {_MAX_WIRE_TRACKERS})")
+            raise ValueError(
+                f"too many trackers in frame ({len(raw_poses)} > {_MAX_WIRE_TRACKERS})"
+            )
 
         poses: dict[str, tuple[NDArray[np.float64], NDArray[np.float64]] | None] = {}
         for raw_name, val in raw_poses.items():
             cname = canonicalize_tracker_name(str(raw_name))
+            if cname in poses:
+                raise ValueError(
+                    f"duplicate canonical tracker slot {cname!r} from key {raw_name!r}"
+                )
             if val is None:
                 poses[cname] = None
                 continue
@@ -329,37 +438,39 @@ class TeleopFrame:
                 q_raw = val.get("quat", val.get("quat_xyzw", val.get("orientation")))
                 if p_raw is None:
                     raise ValueError(f"tracker {raw_name!r} missing 'pos'")
-                p_arr = np.asarray(p_raw, dtype=np.float64)
-                if p_arr.shape != (3,):
-                    raise ValueError(f"tracker {raw_name!r} 'pos' must have length 3")
+                p_arr = _parse_wire_float_array(p_raw, (3,), f"poses.{raw_name}.pos")
                 if q_raw is None:
                     q_arr = _DEFAULT_QUAT_XYZW.copy()
                 else:
-                    q_arr = np.asarray(q_raw, dtype=np.float64)
-                    if q_arr.shape != (4,):
-                        raise ValueError(f"tracker {raw_name!r} 'quat' must have length 4 (xyzw)")
+                    q_arr = _parse_wire_float_array(q_raw, (4,), f"poses.{raw_name}.quat")
                 poses[cname] = (p_arr, q_arr)
             elif isinstance(val, Sequence) and not isinstance(val, (str, bytes)) and len(val) == 2:
-                p_arr = np.asarray(val[0], dtype=np.float64)
-                q_arr = np.asarray(val[1], dtype=np.float64)
-                if p_arr.shape != (3,) or q_arr.shape != (4,):
-                    raise ValueError(f"tracker {raw_name!r} tuple must be (pos[3], quat[4])")
+                p_arr = _parse_wire_float_array(val[0], (3,), f"poses.{raw_name}[0]")
+                q_arr = _parse_wire_float_array(val[1], (4,), f"poses.{raw_name}[1]")
                 poses[cname] = (p_arr, q_arr)
             else:
                 raise ValueError(f"invalid pose payload for tracker {raw_name!r}")
 
         dt_val = None
         if msg.get("dt") is not None:
-            dt_val = float(msg["dt"])
+            dt_val = _parse_wire_float(msg["dt"], "dt")
+            if dt_val <= 0.0:
+                raise ValueError(f"'dt' must be positive, got {dt_val!r}")
         ts_val = None
         if msg.get("timestamp") is not None:
-            ts_val = float(msg["timestamp"])
-        seq_val = int(msg["seq"]) if msg.get("seq") is not None else None
-        hh_val = float(msg["human_height_m"]) if msg.get("human_height_m") is not None else None
+            ts_val = _parse_wire_float(msg["timestamp"], "timestamp")
+        seq_val = _parse_wire_int(msg["seq"], "seq") if msg.get("seq") is not None else None
+        hh_val = None
+        if msg.get("human_height_m") is not None:
+            hh_val = _parse_wire_float(msg["human_height_m"], "human_height_m")
+            if not (0.5 <= hh_val <= 2.5):
+                raise ValueError(f"human_height_m must be in [0.5, 2.5], got {hh_val!r}")
 
         mode_val: TrackingMode | None = None
         if msg.get("mode") is not None:
-            m_str = str(msg["mode"]).strip().lower()
+            if not isinstance(msg["mode"], str):
+                raise ValueError(f"invalid frame mode {msg['mode']!r}")
+            m_str = msg["mode"].strip().lower()
             if m_str not in VALID_TRACKING_MODES:
                 raise ValueError(f"invalid frame mode {m_str!r}")
             mode_val = m_str  # type: ignore[assignment]
@@ -374,11 +485,9 @@ class TeleopFrame:
                 hk = raw_hands.get(side_k)
                 if hk is None:
                     continue
-                h_arr = np.asarray(hk, dtype=np.float64)
-                if h_arr.shape != (N_HAND_KEYPOINTS, 3):
-                    raise ValueError(
-                        f"hands.{side_k} must have shape ({N_HAND_KEYPOINTS}, 3), got {h_arr.shape}"
-                    )
+                h_arr = _parse_wire_float_array(
+                    hk, (N_HAND_KEYPOINTS, 3), f"hands.{side_k}"
+                )
                 if side_k == "left":
                     left_kp = h_arr
                 else:
@@ -390,7 +499,11 @@ class TeleopFrame:
             timestamp=ts_val,
             left_hand_kp=left_kp,
             right_hand_kp=right_kp,
-            hands_in_palm_frame=bool(msg.get("hands_in_palm_frame", False)),
+            hands_in_palm_frame=_parse_wire_bool(
+                msg.get("hands_in_palm_frame"),
+                "hands_in_palm_frame",
+                default=False,
+            ),
             human_height_m=hh_val,
             mode=mode_val,
             seq=seq_val,
@@ -646,11 +759,32 @@ class TeleopEngine:
             "robot": str(self.robot_model.preset.name),
             "locomotion": loco_info,
             "hands": hand_info,
+            "warmed_modes": list(self.locomotion.warmed_modes),
             "total_compile_count": self.total_compile_count,
             "floor_active": self.locomotion.floor_active,
             "self_collision_active": self.locomotion.self_collision_active,
             "degraded_reasons": list(self.locomotion.degraded_reasons),
         }
+
+    def calibrate(self, frame: TeleopFrame) -> dict[str, Any]:
+        """Explicitly calibrate rest-pose rotation offsets, heading, and stature from ``frame``."""
+        obs: dict[str, ConditionedTrackerState] = {}
+        for k, v in frame.poses.items():
+            if v is None:
+                continue
+            cname = canonicalize_tracker_name(k)
+            p_arr = np.asarray(v[0], dtype=np.float64).reshape(3)
+            q_arr, ok_q = normalize_quat_xyzw(v[1])
+            if not (bool(np.all(np.isfinite(p_arr))) and ok_q):
+                continue
+            obs[cname] = ConditionedTrackerState(
+                name=cname,
+                pos=p_arr,
+                quat_xyzw=q_arr,
+                weight_scale=1.0,
+                observed=True,
+            )
+        return self.locomotion.calibrate(obs, human_height_m=frame.human_height_m)
 
     def reset(self) -> None:
         """Reset all streaming filter, solver, hand, and telemetry states (keeps XLA warm)."""
@@ -682,6 +816,8 @@ class TeleopEngine:
         self,
         frame: TeleopFrame,
         dt: float | None = None,
+        *,
+        allow_lazy_compile: bool = True,
     ) -> TeleopStepResult:
         """Process one causal streaming frame and return robot ``joint_q`` + diagnostics."""
         t0 = time.perf_counter()
@@ -702,6 +838,7 @@ class TeleopEngine:
             dt_raw,
             mode=use_mode,
             human_height_m=frame.human_height_m,
+            allow_lazy_compile=allow_lazy_compile,
         )
 
         # Optional bilateral dexterous hand solve + splice into full joint_q.
@@ -811,34 +948,48 @@ class TeleopEngine:
         self.warmup(modes=use_mode, warmup_steps=3)
         self.reset()
 
-        slot_map = build_motion_slot_map(motion)
-        n_total = int(motion.num_frames)
-        n_frames = min(n_total, int(max_frames)) if max_frames is not None and max_frames > 0 else n_total
-        eff_fps = float(fps) if fps is not None and fps > 0 else float(motion.framerate or 30.0)
+        src_fps = float(motion.framerate or 30.0)
+        eff_fps = float(fps) if fps is not None and fps > 0 else src_fps
+        play_motion = motion
+        if fps is not None and fps > 0 and abs(eff_fps - src_fps) > 1e-3:
+            from hhtools.core.resample import resample_motion
+
+            play_motion = resample_motion(motion, eff_fps)
+
+        slot_map = build_motion_slot_map(play_motion)
+        n_total = int(play_motion.num_frames)
+        n_frames = (
+            min(n_total, int(max_frames)) if max_frames is not None and max_frames > 0 else n_total
+        )
         base_dt = 1.0 / max(eff_fps, 1.0)
 
         # Prepare strictly frame-local hand extractors (zero lookahead past frame i).
         hand_sources: dict[Side, _MotionHandSource | None] = {}
         if self.available_hand_sides:
             for side in self.available_hand_sides:
-                hand_sources[side] = _prepare_motion_hand_source(motion, side)
+                hand_sources[side] = _prepare_motion_hand_source(play_motion, side)
 
         jq_list: list[NDArray[np.float32]] = []
+        times_list: list[float] = []
+        t_acc = 0.0
         hand_sides_seen: set[Side] = set()
         for i in range(n_frames):
             dt_i = float(vary_dts[i % len(vary_dts)]) if vary_dts else base_dt
+            if i > 0:
+                t_acc += dt_i
+            times_list.append(t_acc)
             l_kp_i = (
-                _extract_motion_hand_kp_frame(motion, hand_sources.get("left"), i)
+                _extract_motion_hand_kp_frame(play_motion, hand_sources.get("left"), i)
                 if "left" in hand_sources
                 else None
             )
             r_kp_i = (
-                _extract_motion_hand_kp_frame(motion, hand_sources.get("right"), i)
+                _extract_motion_hand_kp_frame(play_motion, hand_sources.get("right"), i)
                 if "right" in hand_sources
                 else None
             )
             frame = extract_motion_teleop_frame(
-                motion,
+                play_motion,
                 i,
                 slot_map,
                 mode=use_mode,
@@ -847,7 +998,7 @@ class TeleopEngine:
                 right_hand_kp=r_kp_i,
                 seq=i,
             )
-            res = self.step(frame, dt=dt_i)
+            res = self.step(frame, dt=dt_i, allow_lazy_compile=False)
             hand_sides_seen.update(res.hand_sides_active)
             jq_list.append(res.joint_q)
 
@@ -857,22 +1008,27 @@ class TeleopEngine:
             if jq_list
             else np.zeros((0, 7 + len(self.dof_names)), dtype=np.float32)
         )
+        ret_meta: dict[str, Any] = {
+            "robot": str(self.robot_model.preset.name),
+            "retarget_backend": "teleop",
+            "teleop_mode": use_mode,
+            "teleop_hands_sides": sorted(hand_sides_seen),
+            "teleop_latency": summary.to_dict(),
+            # Causal floor CBF enforces z >= 0 unilaterally without offline clip-floor snap.
+            "sole_grounded": False,
+            "teleop_floor_active": bool(self.locomotion.floor_active),
+            "teleop_self_collision_active": bool(self.locomotion.self_collision_active),
+            "teleop_degraded_reasons": list(self.locomotion.degraded_reasons),
+            "teleop_variable_dt": bool(vary_dts),
+        }
+        if vary_dts:
+            ret_meta["teleop_timestamps"] = times_list
         ret = RetargetedMotion(
-            name=str(motion.name or "teleop_replay"),
+            name=str(play_motion.name or "teleop_replay"),
             joint_q=joint_q,
             sample_rate=eff_fps,
             dof_names=self.dof_names,
             root_coord_count=7,
-            meta={
-                "robot": str(self.robot_model.preset.name),
-                "retarget_backend": "teleop",
-                "teleop_mode": use_mode,
-                "teleop_hands_sides": sorted(hand_sides_seen),
-                "teleop_latency": summary.to_dict(),
-                "sole_grounded": bool(self.locomotion.floor_active),
-                "teleop_floor_active": bool(self.locomotion.floor_active),
-                "teleop_self_collision_active": bool(self.locomotion.self_collision_active),
-                "teleop_degraded_reasons": list(self.locomotion.degraded_reasons),
-            },
+            meta=ret_meta,
         )
         return ret, summary

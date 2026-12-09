@@ -288,3 +288,54 @@ def test_proxy_build_failure_reports_degraded_constraints_truthfully(
     assert ret.meta["sole_grounded"] is False
     assert ret.meta["teleop_floor_active"] is False
     assert any("proxy_build_failed" in r for r in ret.meta["teleop_degraded_reasons"])
+
+
+@pytest.mark.skipif(not _frax_available(), reason="JAX/FRAX not installed")
+def test_scale_locks_on_first_pelvis_observation_and_unwarmed_mode_is_rejected(tmp_path) -> None:
+    """Pelvis-first scale locks cleanly without later jump; allow_lazy_compile=False blocks cold modes."""
+    from frax_toy_robot import write_toy_robot
+
+    robot = write_toy_robot(tmp_path)
+    solver = TeleopLocomotionSolver(robot, TeleopLocomotionConfig(mode="four_point"))
+    solver.warmup("four_point", warmup_steps=1)
+
+    id_q = np.array([0.0, 0.0, 0.0, 1.0])
+    s1 = solver._update_scale(
+        {
+            "pelvis": ConditionedTrackerState(
+                name="pelvis",
+                pos=np.array([0.0, 0.0, 0.90]),
+                quat_xyzw=id_q,
+                weight_scale=1.0,
+                observed=True,
+            )
+        },
+        None,
+    )
+    # Later head observation must NOT jump scale once pelvis locked it.
+    s2 = solver._update_scale(
+        {
+            "pelvis": ConditionedTrackerState(
+                name="pelvis",
+                pos=np.array([0.0, 0.0, 0.90]),
+                quat_xyzw=id_q,
+                weight_scale=1.0,
+                observed=True,
+            ),
+            "head": ConditionedTrackerState(
+                name="head",
+                pos=np.array([0.0, 0.0, 2.00]),
+                quat_xyzw=id_q,
+                weight_scale=1.0,
+                observed=True,
+            ),
+        },
+        None,
+    )
+    assert s2 == pytest.approx(s1, abs=1e-12)
+
+    # Attempting an unwarmed mode with allow_lazy_compile=False raises ValueError with 0 compiles.
+    c_before = solver.compile_count
+    with pytest.raises(ValueError, match="not warmed"):
+        solver.step({}, 1.0 / 60.0, mode="full", allow_lazy_compile=False)
+    assert solver.compile_count == c_before

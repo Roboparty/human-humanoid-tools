@@ -93,12 +93,20 @@ def _save_teleop_trajectory(
     if fmt_l == "csv":
         from hhtools.io.robot_csv import save_robot_csv
 
+        csv_meta = dict(retargeted.meta or {})
+        raw_times = csv_meta.pop("teleop_timestamps", None)
+        times_arr = (
+            np.asarray(raw_times, dtype=np.float64)
+            if raw_times is not None and len(raw_times) == int(retargeted.joint_q.shape[0])
+            else None
+        )
         save_robot_csv(
             out_path,
             robot=robot_model,
             joint_q=retargeted.joint_q,
             sample_rate=float(retargeted.sample_rate),
-            meta=dict(retargeted.meta or {}),
+            times=times_arr,
+            meta=csv_meta,
             include_header=True,
         )
         return out_path
@@ -174,10 +182,17 @@ def replay_cmd(
         help="Dexterous hand streaming mode: auto, on, or off.",
     ),
     fps: float | None = typer.Option(
-        None, "--fps", help="Override nominal replay FPS (default: source motion FPS)."
+        None,
+        "--fps",
+        help="Resample source motion to target FPS before replay (default: source motion FPS).",
     ),
     max_frames: int | None = typer.Option(
         None, "--max-frames", help="Optional limit on streamed frames."
+    ),
+    align_rotations: bool = typer.Option(
+        True,
+        "--align-rotations/--no-align-rotations",
+        help="Align human bone orientations to robot rest link frames on frame 0 (default: on).",
     ),
     vary_dt: bool = typer.Option(
         False, "--vary-dt", help="Cycle variable 30/60/90/120 Hz dt during replay."
@@ -250,7 +265,11 @@ def replay_cmd(
         mode=mode_l,  # type: ignore[arg-type]
         nominal_fps=nom_fps,
         hands_mode=hands_l,  # type: ignore[arg-type]
-        locomotion=TeleopLocomotionConfig(mode=mode_l, nominal_fps=nom_fps),  # type: ignore[arg-type]
+        locomotion=TeleopLocomotionConfig(
+            mode=mode_l,  # type: ignore[arg-type]
+            nominal_fps=nom_fps,
+            align_rotations_to_rest=align_rotations,
+        ),
         hands=HandTeleopConfig(mode=hands_l, nominal_fps=nom_fps),  # type: ignore[arg-type]
         freeze_gc=freeze_gc,
     )
@@ -275,6 +294,8 @@ def replay_cmd(
         "mode": mode_l,
         "frames": int(ret.joint_q.shape[0]),
         "sample_rate": float(ret.sample_rate),
+        "variable_dt": bool(vary_dt),
+        "align_rotations": bool(align_rotations),
         "hand_sides": list(engine.available_hand_sides),
         "floor_active": bool(engine.locomotion.floor_active),
         "self_collision_active": bool(engine.locomotion.self_collision_active),

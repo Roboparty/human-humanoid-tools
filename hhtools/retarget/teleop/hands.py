@@ -453,6 +453,9 @@ class StreamingHandRetargeter:
         else:
             dt_eff = min(max(dt_val, self.config.dt_min), self.config.dt_max)
 
+        from hhtools.retarget.frax_backend._jax_env import import_frax
+
+        import_frax()
         import jax.numpy as jnp
 
         outputs: dict[Side, HandStepOutput] = {}

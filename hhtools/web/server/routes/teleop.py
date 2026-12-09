@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import json
 import logging
+import math
 import threading
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
@@ -28,6 +30,29 @@ _log = logging.getLogger(__name__)
 _MAX_WS_MESSAGE_BYTES = 256 * 1024
 _MAX_CONCURRENT_SESSIONS = 4
 _MAX_CACHED_WARM_ENGINES = 4
+_MESH_HASH_CACHE_THRESHOLD_BYTES = 64 * 1024
+_MAX_MESH_HASH_CACHE_ENTRIES = 1024
+_MESH_HASH_LOCK = threading.Lock()
+_MESH_HASH_CACHE: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+
+
+def _hash_mesh_file_bytes(canon: Path) -> bytes:
+    st = canon.stat()
+    if st.st_size < _MESH_HASH_CACHE_THRESHOLD_BYTES:
+        return hashlib.sha256(canon.read_bytes()).digest()
+    key = (str(canon), int(st.st_mtime_ns), int(st.st_size))
+    with _MESH_HASH_LOCK:
+        cached = _MESH_HASH_CACHE.get(key)
+        if cached is not None:
+            _MESH_HASH_CACHE.move_to_end(key)
+            return cached
+    digest = hashlib.sha256(canon.read_bytes()).digest()
+    with _MESH_HASH_LOCK:
+        _MESH_HASH_CACHE[key] = digest
+        _MESH_HASH_CACHE.move_to_end(key)
+        while len(_MESH_HASH_CACHE) > _MAX_MESH_HASH_CACHE_ENTRIES:
+            _MESH_HASH_CACHE.popitem(last=False)
+    return digest
 
 
 def _resolve_urdf_mesh_path(raw_filename: str, search_dirs: list[Path]) -> Path | None:
@@ -128,7 +153,7 @@ def _compute_robot_cache_fingerprint(robot_model: Any) -> str:
             continue
         hashed_files.add(canon)
         try:
-            hasher.update(canon.read_bytes())
+            hasher.update(_hash_mesh_file_bytes(canon))
         except OSError:
             hasher.update(str(canon).encode("utf-8"))
 
@@ -140,11 +165,27 @@ def _normalize_warmup_modes(raw_modes: Any, default_mode: str) -> tuple[str, ...
 
     if raw_modes is None:
         return (default_mode,)
-    if raw_modes == "all":
-        return tuple(VALID_TRACKING_MODES)
     if isinstance(raw_modes, str):
-        return (raw_modes,)
-    return tuple(str(m) for m in raw_modes)
+        low = raw_modes.strip().lower()
+        if low == "all":
+            return tuple(VALID_TRACKING_MODES)
+        if low not in VALID_TRACKING_MODES:
+            raise ValueError(f"unsupported warmup mode {raw_modes!r}")
+        return (low,)
+    if isinstance(raw_modes, (list, tuple)):
+        out: list[str] = []
+        for item in raw_modes:
+            if not isinstance(item, str):
+                raise ValueError(f"warmup_modes entries must be strings, got {item!r}")
+            low = item.strip().lower()
+            if low not in VALID_TRACKING_MODES:
+                raise ValueError(f"unsupported warmup mode {item!r}")
+            if low not in out:
+                out.append(low)
+        if not out:
+            raise ValueError("warmup_modes cannot be empty")
+        return tuple(out)
+    raise ValueError(f"invalid warmup_modes {raw_modes!r}")
 
 
 def _hydrate_engine_from_cache(engine: Any, cached: dict[str, Any]) -> None:
@@ -236,7 +277,10 @@ def _check_desktop_ws_boundary(
     if desktop_allowed_host is not None and host.lower() != desktop_allowed_host.lower():
         return "Invalid desktop host"
     supplied = websocket.headers.get("x-hhtools-session", "")
-    if not hmac.compare_digest(supplied, desktop_session_secret):
+    if not hmac.compare_digest(
+        supplied.encode("utf-8"),
+        desktop_session_secret.encode("utf-8"),
+    ):
         return "Invalid desktop session"
     origin = websocket.headers.get("origin")
     if (
@@ -353,17 +397,18 @@ def register_teleop_routes(
                 needs_compile = any(m not in engine.locomotion._bundles for m in req_modes) or any(
                     s not in engine.hands._sides for s in req_hands
                 )
+                # Never allow remote clients to trigger process-global gc.collect()/gc.freeze().
                 if needs_compile:
                     with compile_semaphore:
                         warm = engine.warmup(
-                            modes=warmup_modes,
-                            freeze_gc=cfg.freeze_gc,
+                            modes=req_modes,
+                            freeze_gc=False,
                             warmup_steps=2,
                         )
                 else:
                     warm = engine.warmup(
-                        modes=warmup_modes,
-                        freeze_gc=cfg.freeze_gc,
+                        modes=req_modes,
+                        freeze_gc=False,
                         warmup_steps=2,
                     )
 
@@ -427,6 +472,7 @@ def register_teleop_routes(
             "robot": str(engine.robot_model.preset.name),
             "dof_names": list(engine.dof_names),
             "hand_sides": list(engine.available_hand_sides),
+            "warmed_modes": list(engine.locomotion.warmed_modes),
             "floor_active": bool(engine.locomotion.floor_active),
             "self_collision_active": bool(engine.locomotion.self_collision_active),
             "degraded_reasons": list(engine.locomotion.degraded_reasons),
@@ -447,23 +493,36 @@ def register_teleop_routes(
             await websocket.close(code=1008, reason=boundary_err)
             return
 
+        admitted = False
         with lock:
-            if active_sessions >= int(max_sessions):
-                await websocket.close(code=1013, reason="Too many active teleop sessions")
-                return
-            active_sessions += 1
+            if active_sessions < int(max_sessions):
+                active_sessions += 1
+                admitted = True
+        if not admitted:
+            await websocket.close(code=1013, reason="Too many active teleop sessions")
+            return
 
-        await websocket.accept()
         engine: Any | None = None
         step_lock = anyio.Lock()
 
+        def _safe_seq(raw_seq: Any) -> Any:
+            if isinstance(raw_seq, bool):
+                return None
+            if isinstance(raw_seq, (int, str)):
+                return raw_seq
+            if isinstance(raw_seq, float) and math.isfinite(raw_seq):
+                return raw_seq
+            return None
+
         async def _send_error(code: str, detail: str, seq: Any = None) -> None:
             payload: dict[str, Any] = {"type": "error", "code": code, "detail": detail}
-            if seq is not None:
-                payload["seq"] = seq
+            clean_seq = _safe_seq(seq)
+            if clean_seq is not None:
+                payload["seq"] = clean_seq
             await websocket.send_json(payload)
 
         try:
+            await websocket.accept()
             while True:
                 event = await websocket.receive()
                 if event.get("type") == "websocket.disconnect":
@@ -482,7 +541,7 @@ def register_teleop_routes(
                     continue
                 try:
                     msg = json.loads(raw_text)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     await _send_error("INVALID_JSON", "message must be valid JSON")
                     continue
                 if not isinstance(msg, dict):
@@ -514,10 +573,11 @@ def register_teleop_routes(
                     await websocket.send_json(
                         {
                             "type": "configured",
-                            "seq": seq,
+                            "seq": _safe_seq(seq),
                             "ready": True,
                             "robot": str(engine.robot_model.preset.name),
                             "mode": engine.locomotion.mode,
+                            "warmed_modes": list(engine.locomotion.warmed_modes),
                             "dof_names": list(engine.dof_names),
                             "hand_sides": list(engine.available_hand_sides),
                             "floor_active": bool(engine.locomotion.floor_active),
@@ -528,13 +588,39 @@ def register_teleop_routes(
                     )
                     continue
 
+                if mtype == "calibrate":
+                    if engine is None:
+                        await _send_error("NOT_CONFIGURED", "send 'configure' first", seq=seq)
+                        continue
+                    from hhtools.retarget.teleop import TeleopFrame
+
+                    try:
+                        frame = TeleopFrame.from_wire_dict(msg)
+                    except (ValueError, TypeError, OverflowError, RecursionError) as err:
+                        await _send_error("INVALID_FRAME", str(err), seq=seq)
+                        continue
+                    try:
+                        async with step_lock:
+                            cal = await anyio.to_thread.run_sync(engine.calibrate, frame)
+                    except Exception as err:  # noqa: BLE001
+                        await _send_error("CALIBRATE_FAILED", str(err), seq=seq)
+                        continue
+                    await websocket.send_json(
+                        {
+                            "type": "calibrated",
+                            "seq": _safe_seq(seq),
+                            **cal,
+                        }
+                    )
+                    continue
+
                 if mtype == "reset":
                     if engine is None:
                         await _send_error("NOT_CONFIGURED", "send 'configure' first", seq=seq)
                         continue
                     async with step_lock:
                         await anyio.to_thread.run_sync(engine.reset)
-                    await websocket.send_json({"type": "reset_ok", "seq": seq})
+                    await websocket.send_json({"type": "reset_ok", "seq": _safe_seq(seq)})
                     continue
 
                 if mtype == "stats":
@@ -546,7 +632,7 @@ def register_teleop_routes(
                     await websocket.send_json(
                         {
                             "type": "stats",
-                            "seq": seq,
+                            "seq": _safe_seq(seq),
                             "latency": summ.to_dict(),
                         }
                     )
@@ -560,12 +646,23 @@ def register_teleop_routes(
 
                     try:
                         frame = TeleopFrame.from_wire_dict(msg)
-                    except ValueError as err:
+                    except (ValueError, TypeError, OverflowError, RecursionError) as err:
                         await _send_error("INVALID_FRAME", str(err), seq=seq)
+                        continue
+                    if frame.mode is not None and frame.mode not in engine.locomotion.warmed_modes:
+                        await _send_error(
+                            "MODE_NOT_WARMED",
+                            f"mode {frame.mode!r} is not warmed for this session "
+                            f"(warmed: {list(engine.locomotion.warmed_modes)}); "
+                            "reconfigure with warmup_modes including this mode",
+                            seq=seq,
+                        )
                         continue
                     try:
                         async with step_lock:
-                            res = await anyio.to_thread.run_sync(engine.step, frame)
+                            res = await anyio.to_thread.run_sync(
+                                functools.partial(engine.step, frame, allow_lazy_compile=False)
+                            )
                     except Exception as err:  # noqa: BLE001
                         _log.exception("teleop step failed")
                         await _send_error("STEP_FAILED", str(err), seq=seq)

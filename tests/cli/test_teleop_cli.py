@@ -138,6 +138,7 @@ def test_teleop_cli_replay_bench_and_overwrite_guard(tmp_path: Path) -> None:
             "four_point",
             "--max-frames",
             "6",
+            "--vary-dt",
             "--format",
             "csv",
             "--output",
@@ -150,6 +151,34 @@ def test_teleop_cli_replay_bench_and_overwrite_guard(tmp_path: Path) -> None:
     assert loaded_csv.joint_q.shape[0] == 6
     assert loaded_csv.joint_q.shape[1] == 7 + len(robot.dof_names())
     assert np.all(np.isfinite(loaded_csv.joint_q))
+    # --vary-dt writes actual non-uniform timestamps rather than falsely uniform ones.
+    dts_csv = np.diff(loaded_csv.times)
+    assert float(np.max(dts_csv) - np.min(dts_csv)) > 0.01
+
+    # --fps resamples source motion instead of time-stretching the frame count.
+    out_60 = tmp_path / "out" / "replayed_60.npz"
+    rep_60 = tmp_path / "out" / "replayed_60.json"
+    res_60 = runner.invoke(
+        app,
+        [
+            "replay",
+            str(motion_npz),
+            "--robot",
+            str(robot_dir),
+            "--mode",
+            "four_point",
+            "--fps",
+            "60",
+            "--output",
+            str(out_60),
+            "--report-json",
+            str(rep_60),
+        ],
+    )
+    assert res_60.exit_code == 0, res_60.output
+    rep_60_data = json.loads(rep_60.read_text(encoding="utf-8"))
+    assert rep_60_data["frames"] > 12  # resampled from 30 Hz (12 frames) to 60 Hz (~23 frames)
+    assert rep_60_data["align_rotations"] is True
 
     import pickle
 

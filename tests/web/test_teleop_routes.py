@@ -107,6 +107,26 @@ def test_teleop_capabilities_and_ws_security_boundaries() -> None:
             pass
     assert exc_query_tok.value.code == 1008
 
+    # Non-ASCII session header rejects cleanly without TypeError in hmac.compare_digest.
+    from hhtools.web.server.routes.teleop import _check_desktop_ws_boundary
+
+    fake_ws = SimpleNamespace(
+        headers={
+            "host": "127.0.0.1",
+            "origin": "http://127.0.0.1",
+            "x-hhtools-session": "token-\u00e9",
+        }
+    )
+    assert (
+        _check_desktop_ws_boundary(
+            fake_ws,
+            desktop_session_secret="top-secret-token",
+            desktop_allowed_host="127.0.0.1",
+            desktop_allowed_origin="http://127.0.0.1",
+        )
+        == "Invalid desktop session"
+    )
+
     # Header-based desktop session authentication succeeds.
     with desk_client.websocket_connect(
         "/ws/teleop",
@@ -218,6 +238,55 @@ def test_teleop_ws_end_to_end_stream_hands_errors_and_reconnect_cache(tmp_path) 
         assert st_msg["type"] == "stats"
         assert st_msg["latency"]["count"] == 9
         assert st_msg["latency"]["recompiles_after_warmup"] == 0
+
+        # Malformed frame types (TypeError / OverflowError / RecursionError) must NOT drop WS!
+        ws.send_json({"type": "frame", "seq": [1], "poses": {}})
+        err_seq = ws.receive_json()
+        assert err_seq["type"] == "error" and err_seq["code"] == "INVALID_FRAME"
+
+        ws.send_json({"type": "frame", "seq": 202, "dt": {}, "poses": {}})
+        err_dt = ws.receive_json()
+        assert err_dt["type"] == "error" and err_dt["code"] == "INVALID_FRAME"
+
+        ws.send_text('{"type":"frame","seq":1e400,"poses":{}}')
+        err_ovf = ws.receive_json()
+        assert err_ovf["type"] == "error" and err_ovf["code"] == "INVALID_FRAME"
+
+        ws.send_text("[" * 5000 + "]" * 5000)
+        err_rec = ws.receive_json()
+        assert err_rec["type"] == "error" and err_rec["code"] in ("INVALID_JSON", "INVALID_MESSAGE")
+
+        # Unwarmed mid-stream mode switch MUST be rejected (no lazy hot-path XLA compile!).
+        ws.send_json(
+            {
+                "type": "frame",
+                "seq": 205,
+                "mode": "full",
+                "poses": {"HMD": {"pos": [0.0, 0.0, 1.55], "quat": [0, 0, 0, 1]}},
+            }
+        )
+        err_mode = ws.receive_json()
+        assert err_mode["type"] == "error" and err_mode["code"] == "MODE_NOT_WARMED"
+
+        # Explicit calibrate message succeeds cleanly.
+        ws.send_json(
+            {
+                "type": "calibrate",
+                "seq": 206,
+                "poses": {
+                    "HMD": {"pos": [0.0, 0.0, 1.60], "quat": [0, 0, 0, 1]},
+                    "Waist": {"pos": [0.0, 0.0, 0.95], "quat": [0, 0, 0, 1]},
+                },
+            }
+        )
+        cal_msg = ws.receive_json()
+        assert cal_msg["type"] == "calibrated" and cal_msg["seq"] == 206
+        assert "head" in cal_msg["calibrated_slots"]
+
+        # Confirm zero post-warmup compiles even after rejected mode switch, and session still alive!
+        ws.send_json({"type": "stats", "seq": 207})
+        st_after = ws.receive_json()
+        assert st_after["latency"]["recompiles_after_warmup"] == 0
 
         ws.send_json({"type": "reset", "seq": 201})
         assert ws.receive_json() == {"type": "reset_ok", "seq": 201}
@@ -348,3 +417,43 @@ def test_concurrent_rest_warmups_coalesce_single_compile_and_cap_overflow(
 
     assert r3.status_code == 429
     assert r1.status_code == 200 and r2.status_code == 200
+
+
+@pytest.mark.skipif(not _frax_available(), reason="JAX/FRAX not installed")
+def test_server_ignores_client_freeze_gc_flag(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clients must NEVER be able to trigger process-global gc.freeze() over REST or WS."""
+    import gc
+
+    from frax_toy_robot import write_toy_robot
+
+    def _forbid_gc_freeze() -> None:
+        raise AssertionError("gc.freeze() must never be triggered by HTTP/WS clients")
+
+    monkeypatch.setattr(gc, "freeze", _forbid_gc_freeze)
+    robot = write_toy_robot(tmp_path)
+    app = _make_teleop_app(robot)
+    client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+
+    w_res = client.post(
+        "/api/teleop/warmup",
+        json={"robot": robot.preset.name, "modes": ["four_point"], "hands": "off", "freeze_gc": True},
+    )
+    assert w_res.status_code == 200
+    assert w_res.json()["warmup"]["locomotion"]["gc_frozen"] is False
+
+    with client.websocket_connect("/ws/teleop", headers={"Host": "127.0.0.1"}) as ws:
+        ws.send_json(
+            {
+                "type": "configure",
+                "seq": 1,
+                "robot": robot.preset.name,
+                "mode": "four_point",
+                "hands": "off",
+                "freeze_gc": True,
+            }
+        )
+        cfg = ws.receive_json()
+        assert cfg["type"] == "configured"
+        assert cfg["warmup"]["locomotion"]["gc_frozen"] is False

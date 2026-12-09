@@ -63,10 +63,30 @@ def test_wire_config_and_frame_validation() -> None:
     assert "left_wrist" in frame.poses
     assert frame.right_hand_kp is not None and frame.right_hand_kp.shape == (21, 3)
 
-    with pytest.raises(ValueError, match="length 3"):
+    # Strict bool parsing ("false" -> False) and wire freeze_gc always disabled.
+    cfg_strict = TeleopConfig.from_wire_dict(
+        {"enable_floor": "false", "align_rotations_to_rest": "false", "freeze_gc": True}
+    )
+    assert cfg_strict.resolved_locomotion().enable_floor is False
+    assert cfg_strict.resolved_locomotion().align_rotations_to_rest is False
+    assert cfg_strict.freeze_gc is False
+    assert TeleopConfig.from_wire_dict({}).resolved_locomotion().align_rotations_to_rest is True
+
+    # Malformed numeric / container / duplicate-alias payloads raise ValueError (never TypeError).
+    with pytest.raises(ValueError, match="shape"):
         TeleopFrame.from_wire_dict({"poses": {"head": {"pos": [1.0, 2.0]}}})
     with pytest.raises(ValueError, match="shape"):
         TeleopFrame.from_wire_dict({"hands": {"left": [[0.0, 0.0, 0.0]]}})
+    for bad_msg in (
+        {"seq": [1], "poses": {}},
+        {"dt": {}, "poses": {}},
+        {"seq": float("inf"), "poses": {}},
+        {"dt": -0.01, "poses": {}},
+        {"poses": {"head": {"pos": {"x": 1.0}}}},
+        {"poses": {"HMD": {"pos": [0, 0, 1.6]}, "head": {"pos": [0, 0, 1.5]}}},
+    ):
+        with pytest.raises(ValueError):
+            TeleopFrame.from_wire_dict(bad_msg)
 
 
 @pytest.mark.skipif(not _frax_available(), reason="JAX/FRAX not installed")
@@ -271,3 +291,88 @@ def test_replay_motion_hand_extraction_is_strictly_causal(tmp_path) -> None:
     assert "right" in ret_b.meta["teleop_hands_sides"]
     assert np.array_equal(ret_a.joint_q[:11], ret_b.joint_q[:11])
     assert np.all(np.isfinite(ret_b.joint_q))
+
+
+@pytest.mark.skipif(not _frax_available(), reason="JAX/FRAX not installed")
+def test_default_replay_aligns_non_urdf_bone_frames_and_keeps_robot_upright(tmp_path) -> None:
+    """Default replay aligns BVH-like rotated bone axes (and non-zero heading) so root stays upright."""
+    import math
+    from pathlib import Path
+
+    from hhtools.core.hierarchy import Hierarchy
+    from hhtools.core.motion import Motion
+    from hhtools.retarget.teleop.filters import quat_mul_xyzw, quat_rotate_vec_xyzw
+    from frax_toy_robot import write_toy_robot
+
+    robot = write_toy_robot(tmp_path)
+    # Build a synthetic human standing upright facing +Y (yaw = +90 deg) whose local bone axes
+    # are rotated +90 deg around X (matching Y-up BVH bone frames, which would knock the robot
+    # 90 deg onto its side without rest-pose alignment!).
+    bones = ["pelvis", "head", "left_wrist", "right_wrist", "left_ankle", "right_ankle"]
+    parents = [None, "pelvis", "pelvis", "pelvis", "pelvis", "pelvis"]
+    T = 16
+    pos = np.zeros((T, len(bones), 3), dtype=np.float32)
+    # Facing +Y: left is -X, right is +X.
+    pos[:, 0] = [0.0, 0.0, 0.95]
+    pos[:, 1] = [0.0, 0.0, 1.65]
+    pos[:, 2] = [-0.28, 0.10, 1.15]
+    pos[:, 3] = [0.28, 0.10, 1.15]
+    pos[:, 4] = [-0.12, 0.0, 0.08]
+    pos[:, 5] = [0.12, 0.0, 0.08]
+    # Add gentle forward walk along +Y.
+    pos[:, :, 1] += np.linspace(0.0, 0.15, T, dtype=np.float32)[:, None]
+
+    q_yaw90 = np.array([0.0, 0.0, math.sin(math.pi / 4), math.cos(math.pi / 4)], dtype=np.float64)
+    q_bvh_local = np.array([math.sin(math.pi / 4), 0.0, 0.0, math.cos(math.pi / 4)], dtype=np.float64)
+    q_bone = quat_mul_xyzw(q_yaw90, q_bvh_local).astype(np.float32)
+    quats = np.broadcast_to(q_bone, (T, len(bones), 4)).copy()
+
+    motion = Motion(
+        name="bvh_rotated_upright",
+        hierarchy=Hierarchy(
+            bone_names=bones,
+            parent_indices=np.array([-1, 0, 0, 0, 0, 0], dtype=np.int32),
+            parent_names=parents,
+        ),
+        positions=pos,
+        quaternions=quats,
+        framerate=60.0,
+    )
+    engine = TeleopEngine(robot, TeleopConfig(mode="four_point", hands_mode="off", nominal_fps=60.0))
+    ret, _ = engine.replay_motion(motion, mode="four_point")
+    tilts = []
+    for q in ret.joint_q[:, 3:7]:
+        up = quat_rotate_vec_xyzw(q, [0.0, 0.0, 1.0])
+        tilts.append(math.degrees(math.acos(max(-1.0, min(1.0, float(up[2]))))))
+    assert float(np.median(tilts)) < 6.0, f"robot fell over: median tilt {np.median(tilts):.1f} deg"
+    assert float(np.max(tilts)) < 10.0
+
+    # Robot heading should align with the human's +Y facing direction (not twisted to +X).
+    fwd0 = quat_rotate_vec_xyzw(ret.joint_q[0, 3:7], [1.0, 0.0, 0.0])
+    assert float(fwd0[1]) > 0.85, f"expected robot facing +Y, got fwd={fwd0}"
+
+    # Real Xsens stand.bvh check when repo assets + rp1 preset are available.
+    stand_bvh = Path(__file__).resolve().parents[2] / "assets/motions/mimic/Xsens_mocap/stand.bvh"
+    if stand_bvh.is_file():
+        from hhtools.cli.retarget import _load_motion_any
+        from hhtools.robot.loader import load_robot
+        from hhtools.robot.registry import get as get_preset
+
+        try:
+            rp1 = load_robot(get_preset("rp1"), compile_mjcf=False)
+        except Exception:
+            rp1 = None
+        if rp1 is not None:
+            m_stand = _load_motion_any(stand_bvh)
+            eng_rp1 = TeleopEngine(rp1, TeleopConfig(mode="four_point", hands_mode="off"))
+            ret_s, _ = eng_rp1.replay_motion(m_stand, mode="four_point", max_frames=30)
+            s_tilts = [
+                math.degrees(
+                    math.acos(
+                        max(-1.0, min(1.0, float(quat_rotate_vec_xyzw(q, [0.0, 0.0, 1.0])[2])))
+                    )
+                )
+                for q in ret_s.joint_q[:, 3:7]
+            ]
+            assert float(np.median(s_tilts)) < 6.0
+            assert float(np.max(s_tilts)) < 10.0

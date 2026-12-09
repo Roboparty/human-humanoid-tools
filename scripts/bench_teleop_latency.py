@@ -124,7 +124,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Comma-separated robot preset names, or 'auto' for all installed presets.",
     )
     parser.add_argument("--frames", type=int, default=200, help="Steady-state frames per mode.")
-    parser.add_argument("--freeze-gc", action="store_true", default=True)
+    parser.add_argument(
+        "--freeze-gc",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Freeze Python GC generation after AOT warmup (default: enabled).",
+    )
+    parser.add_argument(
+        "--vary-dt",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Cycle variable 30–120 Hz dt intervals instead of fixed 60 Hz (default: enabled).",
+    )
     parser.add_argument(
         "--include-synthetic-hands",
         action="store_true",
@@ -144,7 +155,9 @@ def main(argv: list[str] | None = None) -> int:
     for preset in presets:
         rob = load_robot(preset, compile_mjcf=False)
         results.append(
-            _bench_one_robot(rob, frames=args.frames, vary_dt=True, freeze_gc=args.freeze_gc)
+            _bench_one_robot(
+                rob, frames=args.frames, vary_dt=args.vary_dt, freeze_gc=args.freeze_gc
+            )
         )
 
     if args.include_synthetic_hands:
@@ -154,9 +167,13 @@ def main(argv: list[str] | None = None) -> int:
         from tests.retarget.dexterous_fixtures import write_humanoid_with_hands_urdf
 
         with tempfile.TemporaryDirectory() as td:
-            rob_h = write_humanoid_with_hands_urdf(Path(td), name="synthetic_dex_humanoid", coupled=True)
+            rob_h = write_humanoid_with_hands_urdf(
+                Path(td), name="synthetic_dex_humanoid", coupled=True
+            )
             results.append(
-                _bench_one_robot(rob_h, frames=args.frames, vary_dt=True, freeze_gc=args.freeze_gc)
+                _bench_one_robot(
+                    rob_h, frames=args.frames, vary_dt=args.vary_dt, freeze_gc=args.freeze_gc
+                )
             )
 
     md = _render_markdown(results)

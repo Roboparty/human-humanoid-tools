@@ -215,12 +215,6 @@ _MODE_SLOT_WEIGHTS: dict[TrackingMode, dict[str, tuple[float, float]]] = {
     },
 }
 
-_MODE_REQUIRED_OBSERVED: dict[TrackingMode, tuple[str, ...]] = {
-    "full": ("pelvis", "head", "left_wrist", "right_wrist", "left_ankle", "right_ankle"),
-    "five_point": ("head", "left_wrist", "right_wrist", "left_ankle", "right_ankle"),
-    "four_point": ("head", "pelvis", "left_wrist", "right_wrist"),
-}
-
 
 def canonicalize_tracker_name(name: str) -> str:
     """Normalize VR / mocap / URDF tracker names into canonical ``hhtools`` slot ids."""
@@ -617,7 +611,11 @@ class TeleopLocomotionConfig:
     dt_max: float = 1.0 / 10.0
     human_height_m: float | None = None
     scale_to_robot: bool = True
-    align_rotations_to_rest: bool = False
+    #: Align incoming world-space bone/tracker orientations to robot rest link frames on first
+    #: observation (or explicit ``calibrate()``). Keep ``True`` for BVH / SMPL / VR tracker
+    #: streams whose local bone axes differ from URDF link frames; set ``False`` only when
+    #: input quaternions are already expressed directly in URDF link frames.
+    align_rotations_to_rest: bool = True
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_TRACKING_MODES:
@@ -790,11 +788,12 @@ def _build_mode_bundle(
 
     @jax.tree_util.register_static
     class NullspacePostureTask(Task):
-        """Exact damped-pseudoinverse nullspace posture regularization task.
+        """Nullspace-projected posture regularization task.
 
-        Projects desired neutral posture velocity ``v_post = -g * (q_act - q_nom)`` into the
-        nullspace of the weighted active primary task Jacobian ``J_p`` via a compact
-        ``(m, m)`` linear solve so posture regulation never fights tracked VR / mocap targets.
+        Projects the desired neutral-posture velocity ``v_post = -g * (q_act - q_nom)`` into the
+        damped right nullspace of the weighted active primary task Jacobian ``J_p`` via a compact
+        ``(m, m)`` linear solve before submitting it as a low-weight task in the shared QP, so
+        posture targets do not directly oppose tracked VR / mocap task velocities.
         """
 
         def __init__(
@@ -1203,7 +1202,7 @@ def _build_mode_bundle(
     k_steps = int(cfg.steps_per_frame)
 
     def _init_fn(ref):
-        # Run 20 quick damped convergence steps from default pose (no acceleration cap) to snap
+        # Run 24 quick damped convergence steps from default pose (no acceleration cap) to snap
         # cleanly to the first streaming frame without a slow ramp-in artifact.
         q0 = jnp.where(jnp.all(jnp.isfinite(ref["q_init"])), ref["q_init"], q_default)
         ref_init = dict(ref)
@@ -1325,6 +1324,7 @@ class TeleopLocomotionSolver:
         self._scale_ratio: float = 1.0
         self._human_height_est: float | None = self.config.human_height_m
         self._rest_rot_offsets: dict[str, NDArray[np.float64]] = {}
+        self._init_heading_yaw: float | None = None
         self._stance_anchor_xy: dict[str, NDArray[np.float64]] = {}
         self._gc_frozen: bool = False
         self._proxy_error: str | None = None
@@ -1359,6 +1359,11 @@ class TeleopLocomotionSolver:
     @property
     def mode(self) -> TrackingMode:
         return self._active_mode
+
+    @property
+    def warmed_modes(self) -> tuple[TrackingMode, ...]:
+        """Tracking modes already AOT-compiled in this solver instance."""
+        return tuple(self._bundles.keys())
 
     @property
     def floor_active(self) -> bool:
@@ -1402,7 +1407,23 @@ class TeleopLocomotionSolver:
                 proxies=proxies,
             )
         if self._geometry is None:
-            self._geometry = extract_teleop_robot_geometry(self.robot_model)
+            sole_z_exact: float | None = None
+            proxies_obj = getattr(self._frax_model, "proxies", None)
+            if proxies_obj is not None and getattr(proxies_obj, "foot_floor_points", None):
+                tfs = zero_pose_link_transforms(self.robot_model.preset.urdf_path)
+                min_z = math.inf
+                for lname, pts in proxies_obj.foot_floor_points.items():
+                    mat = tfs.get(lname)
+                    if mat is not None and len(pts) > 0:
+                        pts_arr = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+                        world_z = pts_arr @ mat[2, :3] + mat[2, 3]
+                        min_z = min(min_z, float(np.min(world_z)))
+                if math.isfinite(min_z):
+                    sole_z_exact = min_z
+            self._geometry = extract_teleop_robot_geometry(
+                self.robot_model,
+                sole_z_override=sole_z_exact,
+            )
         if self._locked_hand_joint_names and not self._locked_frax_joints:
             name_to_idx = {
                 str(n): int(idx)
@@ -1420,10 +1441,21 @@ class TeleopLocomotionSolver:
                 )
             )
 
-    def _get_bundle(self, mode: TrackingMode) -> _CompiledModeBundle:
+    def _get_bundle(
+        self,
+        mode: TrackingMode,
+        *,
+        allow_lazy_compile: bool = True,
+    ) -> _CompiledModeBundle:
         self._ensure_model()
         bundle = self._bundles.get(mode)
         if bundle is None:
+            if not allow_lazy_compile:
+                warmed = list(self._bundles.keys())
+                raise ValueError(
+                    f"mode {mode!r} is not warmed for this session (warmed modes: {warmed}); "
+                    "reconfigure with warmup_modes including this mode"
+                )
             bundle = _build_mode_bundle(
                 self._frax_model,
                 self.geometry,
@@ -1511,9 +1543,87 @@ class TeleopLocomotionSolver:
         self._state_mode = None
         self._step_count = 0
         self._rest_rot_offsets.clear()
+        self._init_heading_yaw = None
         self._stance_anchor_xy.clear()
         self._human_height_est = self.config.human_height_m
         self._scale_ratio = 1.0
+
+    def _estimate_horizontal_yaw(
+        self,
+        poses: Mapping[str, ConditionedTrackerState],
+    ) -> float | None:
+        """Infer initial facing azimuth (yaw around +Z) from observed left/right tracker pairs."""
+        for l_slot, r_slot in (
+            ("left_shoulder", "right_shoulder"),
+            ("left_hip", "right_hip"),
+            ("left_wrist", "right_wrist"),
+            ("left_ankle", "right_ankle"),
+        ):
+            ls = poses.get(l_slot)
+            rs = poses.get(r_slot)
+            if (
+                ls is not None
+                and rs is not None
+                and ls.observed
+                and rs.observed
+                and ls.weight_scale > 0.5
+                and rs.weight_scale > 0.5
+            ):
+                lr = np.asarray(ls.pos, dtype=np.float64).reshape(3) - np.asarray(
+                    rs.pos, dtype=np.float64
+                ).reshape(3)
+                # Right-handed Z-up (+X forward, +Y left): (left - right) x z_hat points forward.
+                fwd_x = float(lr[1])
+                fwd_y = float(-lr[0])
+                if math.hypot(fwd_x, fwd_y) >= 0.10:
+                    return math.atan2(fwd_y, fwd_x)
+        return None
+
+    def _heading_rest_quat(self, slot: str) -> NDArray[np.float64]:
+        geom = self.geometry
+        q_rest = geom.slot_rest_rot_xyzw[slot]
+        yaw = self._init_heading_yaw or 0.0
+        if abs(yaw) <= 1e-9:
+            return q_rest
+        q_yaw = np.array(
+            [0.0, 0.0, math.sin(0.5 * yaw), math.cos(0.5 * yaw)],
+            dtype=np.float64,
+        )
+        q_out, _ = normalize_quat_xyzw(quat_mul_xyzw(q_yaw, q_rest))
+        return q_out
+
+    def calibrate(
+        self,
+        conditioned_poses: Mapping[str, ConditionedTrackerState],
+        *,
+        human_height_m: float | None = None,
+    ) -> dict[str, Any]:
+        """Lock rest-pose rotation offsets, heading yaw, and stature scale from a T-pose/standing frame."""
+        geom = self.geometry
+        self._rest_rot_offsets.clear()
+        self._stance_anchor_xy.clear()
+        self._human_height_est = self.config.human_height_m
+        self._scale_ratio = 1.0
+        self._init_heading_yaw = self._estimate_horizontal_yaw(conditioned_poses)
+        scale = self._update_scale(conditioned_poses, human_height_m)
+
+        for slot, st in conditioned_poses.items():
+            if not st.observed or st.weight_scale <= 1e-6 or slot not in geom.slot_rest_rot_xyzw:
+                continue
+            q_in, ok = normalize_quat_xyzw(st.quat_xyzw)
+            if not ok:
+                continue
+            q_rest_h = self._heading_rest_quat(slot)
+            self._rest_rot_offsets[slot] = quat_mul_xyzw(quat_inv_xyzw(q_in), q_rest_h)
+
+        return {
+            "calibrated_slots": sorted(self._rest_rot_offsets.keys()),
+            "scale_ratio": round(float(scale), 4),
+            "human_height_m": (
+                None if self._human_height_est is None else round(float(self._human_height_est), 4)
+            ),
+            "heading_yaw_rad": round(float(self._init_heading_yaw or 0.0), 4),
+        }
 
     def _update_scale(
         self,
@@ -1534,7 +1644,7 @@ class TeleopLocomotionSolver:
                 min(max(geom.standing_height_m / max(self._human_height_est, 0.5), 0.45), 2.2)
             )
             return self._scale_ratio
-        # Infer human standing height causally from first observed head/ankle or pelvis pose.
+        # Infer human standing height causally once from first observed head/ankle or pelvis pose.
         head_st = poses.get("head")
         if head_st is not None and head_st.observed and head_st.weight_scale > 0.5:
             foot_zs = [
@@ -1552,6 +1662,10 @@ class TeleopLocomotionSolver:
         if pelvis_st is not None and pelvis_st.observed and pelvis_st.weight_scale > 0.5:
             pz = float(pelvis_st.pos[2])
             if 0.45 <= pz <= 1.35:
+                # Lock an equivalent standing height so late-arriving trackers never jump scale.
+                self._human_height_est = pz * (
+                    geom.standing_height_m / max(geom.pelvis_height_m, 0.35)
+                )
                 self._scale_ratio = float(min(max(geom.pelvis_height_m / pz, 0.45), 2.2))
                 return self._scale_ratio
         return self._scale_ratio
@@ -1582,6 +1696,13 @@ class TeleopLocomotionSolver:
         scaled_quat: dict[str, NDArray[np.float64]] = {}
         slot_wscale: dict[str, float] = {}
 
+        # Lock initial horizontal heading once on the first frame so rest-rotation alignment
+        # matches the subject's world facing direction without twisting the torso.
+        if cfg.align_rotations_to_rest and self._init_heading_yaw is None:
+            yaw_est = self._estimate_horizontal_yaw(conditioned)
+            if yaw_est is not None:
+                self._init_heading_yaw = yaw_est
+
         for slot, st in conditioned.items():
             if st.weight_scale <= 1e-6:
                 continue
@@ -1589,9 +1710,8 @@ class TeleopLocomotionSolver:
             q_in, _ = normalize_quat_xyzw(st.quat_xyzw)
             if cfg.align_rotations_to_rest and slot in geom.slot_rest_rot_xyzw:
                 if slot not in self._rest_rot_offsets:
-                    self._rest_rot_offsets[slot] = quat_mul_xyzw(
-                        quat_inv_xyzw(q_in), geom.slot_rest_rot_xyzw[slot]
-                    )
+                    q_rest_h = self._heading_rest_quat(slot)
+                    self._rest_rot_offsets[slot] = quat_mul_xyzw(quat_inv_xyzw(q_in), q_rest_h)
                 q_in, _ = normalize_quat_xyzw(quat_mul_xyzw(q_in, self._rest_rot_offsets[slot]))
             scaled_pos[slot] = p_sc
             scaled_quat[slot] = q_in
@@ -1741,18 +1861,19 @@ class TeleopLocomotionSolver:
         *,
         mode: TrackingMode | None = None,
         human_height_m: float | None = None,
+        allow_lazy_compile: bool = True,
     ) -> LocomotionStepOutput:
         """Execute one strict-causal differential-IK step for ``dt`` seconds."""
         use_mode = self._active_mode if mode is None else mode
-        if use_mode != self._active_mode:
-            self._active_mode = use_mode
         dt_val = float(dt)
         if not math.isfinite(dt_val) or dt_val <= 0.0:
             dt_eff = 1.0 / max(float(self.config.nominal_fps), 30.0)
         else:
             dt_eff = min(max(dt_val, self.config.dt_min), self.config.dt_max)
 
-        bundle = self._get_bundle(use_mode)
+        bundle = self._get_bundle(use_mode, allow_lazy_compile=allow_lazy_compile)
+        if use_mode != self._active_mode:
+            self._active_mode = use_mode
         t0 = time.perf_counter()
         ref, active_slots, clamped_sides = self._prepare_ref(
             bundle, conditioned_poses, dt_eff, human_height_m

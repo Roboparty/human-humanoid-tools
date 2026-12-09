@@ -10,6 +10,7 @@ Pure NumPy — zero heavy top-level imports.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -38,7 +39,7 @@ _IDENTITY_QUAT_XYZW = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
 
 
 def _smoothing_alpha(dt: float, cutoff_hz: float) -> float:
-    """Exact discrete 1st-order low-pass factor in ``(0, 1]`` for variable ``dt``."""
+    """Backward-Euler discrete 1st-order low-pass factor ``dt / (dt + tau)`` in ``(0, 1]``."""
     tau = 1.0 / (2.0 * math.pi * cutoff_hz)
     return float(dt / (dt + tau))
 
@@ -355,6 +356,8 @@ class SE3Filter:
 
         q_in, q_ok = normalize_quat_xyzw(quat_xyzw, fallback=self._q_prev)
         if self._q_prev is None:
+            if not q_ok:
+                return p_out, _IDENTITY_QUAT_XYZW.copy()
             self._q_prev = q_in.copy()
             self._omega_hat = 0.0
             return p_out, self._q_prev.copy()
@@ -472,12 +475,22 @@ class PoseStreamConditioner:
         self._slots: dict[str, _TrackerSlot] = {}
         self._step_counter: int = 0
         self._slot_last_seen_step: dict[str, int] = {}
+        # Bounded history of evicted/expired tracker names so returning trackers ramp in smoothly.
+        self._expired_slots: OrderedDict[str, bool] = OrderedDict()
 
     def reset(self) -> None:
         """Clear all tracker filter and gate histories."""
         self._slots.clear()
         self._slot_last_seen_step.clear()
+        self._expired_slots.clear()
         self._step_counter = 0
+
+    def _record_expired_slot(self, name: str) -> None:
+        self._expired_slots[name] = True
+        self._expired_slots.move_to_end(name)
+        max_hist = max(256, 4 * self.max_slots)
+        while len(self._expired_slots) > max_hist:
+            self._expired_slots.popitem(last=False)
 
     def _prune_stale_slots(self, protected: set[str]) -> None:
         """Evict decayed unobserved tracker slots so memory & per-frame work stay bounded."""
@@ -489,6 +502,7 @@ class PoseStreamConditioner:
             if slot.weight_scale <= 1e-9 and slot.dropout_age_s >= expire_age:
                 self._slots.pop(name, None)
                 self._slot_last_seen_step.pop(name, None)
+                self._record_expired_slot(name)
 
         if len(self._slots) > self.max_slots:
             candidates = sorted(
@@ -502,6 +516,7 @@ class PoseStreamConditioner:
             for name in candidates[:excess]:
                 self._slots.pop(name, None)
                 self._slot_last_seen_step.pop(name, None)
+                self._record_expired_slot(name)
 
     def _slot(self, name: str) -> _TrackerSlot:
         slot = self._slots.get(name)
@@ -593,19 +608,23 @@ class PoseStreamConditioner:
                 )
                 continue
 
-            # First valid observation for this tracker: initialize cleanly.
+            # First valid observation for this tracker (or re-entry after slot eviction).
             if slot.last_valid_pos is None or slot.last_valid_quat is None:
+                was_evicted = self._expired_slots.pop(name, None) is not None
                 slot.filt.reset(p_raw, q_raw)
                 slot.last_valid_pos = p_raw.copy()
                 slot.last_valid_quat = q_raw.copy()
                 slot.time_since_accepted_s = 0.0
                 slot.dropout_age_s = 0.0
-                slot.weight_scale = 1.0
+                if was_evicted and gate.reentry_ramp_s > 1e-9:
+                    slot.weight_scale = min(1.0, dt_eff / gate.reentry_ramp_s)
+                else:
+                    slot.weight_scale = 1.0
                 out[name] = ConditionedTrackerState(
                     name=name,
                     pos=p_raw.copy(),
                     quat_xyzw=q_raw.copy(),
-                    weight_scale=1.0,
+                    weight_scale=slot.weight_scale,
                     observed=True,
                 )
                 continue
