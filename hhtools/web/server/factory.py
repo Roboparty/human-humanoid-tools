@@ -137,6 +137,7 @@ def _mount_web_app(
     from hhtools.web.server.routes.robot import register_robot_routes
     from hhtools.web.server.routes.shell import register_shell_routes
     from hhtools.web.server.routes.system import register_system_routes
+    from hhtools.web.server.routes.teleop import register_teleop_routes
 
     register_shell_routes(
         app,
@@ -186,6 +187,13 @@ def _mount_web_app(
         batch_operations=batch_operations,
     )
     register_r2r_routes(app, state=state, jobs=jobs, uploads=uploads)
+    register_teleop_routes(
+        app,
+        state=state,
+        desktop_session_secret=desktop_session_secret,
+        desktop_allowed_host=desktop_allowed_host,
+        desktop_allowed_origin=desktop_allowed_origin,
+    )
 
     # ----------------------------------------------------------------- static
 

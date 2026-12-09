@@ -41,6 +41,11 @@ _SUBCOMMANDS: list[tuple[str, str, str]] = [
     ("doctor", "hhtools.cli.doctor", "Check local runtime readiness without running jobs."),
     ("robot", "hhtools.cli.robot", "List or add humanoid robot presets."),
     ("retarget", "hhtools.cli.retarget", "Retarget an NPZ motion to a humanoid robot."),
+    (
+        "teleop",
+        "hhtools.cli.teleop",
+        "Strict-causal streaming teleoperation replay and latency benchmark.",
+    ),
     ("web", "hhtools.cli.web", "Launch the HTML / three.js web UI (recommended)."),
 ]
 
