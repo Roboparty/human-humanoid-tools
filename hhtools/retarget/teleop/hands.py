@@ -143,8 +143,8 @@ class HandTeleopConfig:
     max_joint_accel: float = 120.0
     kp_filter_min_cutoff: float = 4.0
     kp_filter_beta: float = 0.2
-    #: Weight for per-capsule-pair cross-finger self-collision hinge barrier (0 disables).
-    self_collision_weight: float = 200.0
+    #: Opt-in weight for per-capsule-pair cross-finger self-collision hinge barrier (0 disables).
+    self_collision_weight: float = 0.0
     #: Desired minimum clearance (m) between non-adjacent cross-finger capsules.
     self_margin_m: float = 0.002
     dt_min: float = 1.0 / 240.0

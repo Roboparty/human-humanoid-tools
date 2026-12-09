@@ -13,29 +13,55 @@ import yaml
 
 from hhtools.retarget.frax_backend import frax_available
 from hhtools.retarget.frax_backend.config import FraxConfig, frax_config_for_preset
-from hhtools.retarget.frax_backend.hoi_two_stage import contact_blend, refit_fingers
-from hhtools.retarget.frax_backend.stance import contact_weights, pushoff_speed_gate
+from hhtools.retarget.frax_backend.hoi_two_stage import (
+    TwoStageHOIConfig,
+    contact_blend,
+    refit_fingers,
+)
+from hhtools.retarget.frax_backend.stance import (
+    contact_weights,
+    lock_stance_targets,
+    pushoff_speed_gate,
+)
 from hhtools.retarget.teleop.engine import TeleopConfig, _resolve_foot_rot_cutoff
 from hhtools.retarget.teleop.filters import PoseStreamConditioner, SE3FilterConfig
+from hhtools.retarget.teleop.hands import HandTeleopConfig
 from hhtools.robot.base import RobotPreset
 
 
 def test_phase6a_config_profile_expansion_and_validation(tmp_path: Path) -> None:
     leg = FraxConfig()
     assert leg.contact_speed_fade_mps == 0.0
+    assert leg.contact_speed_thresh_mps == pytest.approx(0.25)
     assert leg.self_collision_correction_steps == 0
     assert leg.self_collision_correction_tol == pytest.approx(0.0005)
 
     emr = FraxConfig.from_profile("emr")
-    assert emr.contact_speed_fade_mps == pytest.approx(0.3)
+    # Push-off gating defaults OFF in emr until re-tuned; correction step defaults ON (1).
+    assert emr.contact_speed_fade_mps == 0.0
+    assert emr.contact_speed_thresh_mps == pytest.approx(0.25)
     assert emr.self_collision_correction_steps == 1
     assert emr.self_collision_correction_tol == pytest.approx(0.0005)
 
     assert emr.with_overrides(profile="legacy") == leg
 
+    # Non-profile defaults outside emr stay strictly backward-compatible (opt-in).
+    from hhtools.retarget.dexterous import ContactSolverSettings, InteractionMeshSettings
+
+    hoi_def = TwoStageHOIConfig()
+    assert hoi_def.rest_ramp_mode == "linear"
+    assert hoi_def.projection_median == 1
+    assert hoi_def.smooth_w_limit_deg == 0.0
+    assert ContactSolverSettings().all_self_capsule_rows is False
+    assert InteractionMeshSettings().reuse_collision_candidates is False
+    assert HandTeleopConfig().self_collision_weight == 0.0
+    assert TeleopConfig().foot_rot_min_cutoff_hz is None
+
     for bad_kwargs in (
         {"contact_speed_fade_mps": -0.1},
         {"contact_speed_fade_mps": float("nan")},
+        {"contact_speed_thresh_mps": 0.0},
+        {"contact_speed_thresh_mps": -0.1},
         {"self_collision_correction_steps": -1},
         {"self_collision_correction_steps": True},
         {"self_collision_correction_steps": 1.5},
@@ -51,7 +77,8 @@ def test_phase6a_config_profile_expansion_and_validation(tmp_path: Path) -> None
                 "retarget": {
                     "frax": {
                         "profile": "emr",
-                        "contact_speed_fade_mps": 0.25,
+                        "contact_speed_fade_mps": 0.15,
+                        "contact_speed_thresh_mps": 0.28,
                         "self_collision_correction_steps": 2,
                         "self_collision_correction_tol": 0.001,
                     }
@@ -68,7 +95,8 @@ def test_phase6a_config_profile_expansion_and_validation(tmp_path: Path) -> None
         meta={"yaml_path": str(yaml_path)},
     )
     cfg = frax_config_for_preset(preset)
-    assert cfg.contact_speed_fade_mps == pytest.approx(0.25)
+    assert cfg.contact_speed_fade_mps == pytest.approx(0.15)
+    assert cfg.contact_speed_thresh_mps == pytest.approx(0.28)
     assert cfg.self_collision_correction_steps == 2
     assert cfg.self_collision_correction_tol == pytest.approx(0.001)
 
@@ -130,6 +158,36 @@ def test_pushoff_speed_gate_monotonic_fade_disable_and_nan_safety() -> None:
     bad_gate[10, 0] = np.nan
     assert np.all(np.isfinite(contact_weights(contacts, fps=fps, gate=bad_gate)))
 
+    # Pooled floor percentile: single-leg hop keeps permanently raised right foot at gate == 0.
+    hop = np.zeros((20, 2, 3), dtype=np.float64)
+    hop[:, 0, 2] = 0.06  # grounded left foot
+    hop[:, 1, 2] = 0.40  # permanently lifted right foot
+    gate_hop = pushoff_speed_gate(hop, fps=fps, speed_thresh=0.25, speed_fade=0.15)
+    assert np.all(gate_hop[:, 0] == pytest.approx(1.0))
+    assert np.all(gate_hop[:, 1] == pytest.approx(0.0))
+
+    # lock_stance_targets(..., gate=gate) releases XY lock in lockstep with push-off gate!
+    targets = np.zeros((n, 3, 7), dtype=np.float64)
+    targets[:, :, 6] = 1.0
+    targets[:, 0, 2] = 0.85
+    targets[:, 1, :3] = ankle[:, 0, :]
+    targets[:, 2, :3] = ankle[:, 1, :]
+    locked_ungated = lock_stance_targets(
+        targets, foot_indices=(1, 2), pelvis_index=0, contacts=contacts, fps=fps, blend_s=0.05
+    )
+    locked_gated = lock_stance_targets(
+        targets,
+        foot_indices=(1, 2),
+        pelvis_index=0,
+        contacts=contacts,
+        fps=fps,
+        blend_s=0.05,
+        gate=gate,
+    )
+    # At frame 23 (push-off where gate == 0), gated lock releases straight back to raw target!
+    assert abs(locked_gated[23, 1, 0] - targets[23, 1, 0]) < 1e-9
+    assert abs(locked_ungated[23, 1, 0] - targets[23, 1, 0]) > 1e-3
+
 
 def test_hoi_two_stage_smooth_ramp_median_and_soft_limits() -> None:
     # Smooth mode bridges a 2-frame flicker gap (< ramp=4) and uses half-cosine on edges.
@@ -183,18 +241,55 @@ def test_hoi_two_stage_smooth_ramp_median_and_soft_limits() -> None:
     # Soft easing keeps oversized value strictly below hard limit (tanh < 1).
     assert np.all(out[:, 1] < hi[1])
 
+    # Opus P1-A gate: zero delta at limits causes EXACT 0.0 deg shift and 0.0 episode-boundary pop!
+    lo_d = np.array([0.0, 0.0])
+    hi_d = np.array([math.radians(90.0), math.radians(90.0)])
+    plan_lim = np.zeros((10, 2), dtype=np.float64)
+    plan_lim[:, 0] = lo_d[0]  # resting right on lower limit 0 deg
+    plan_lim[:, 1] = hi_d[1]  # resting right on upper limit 90 deg
+    out_zero_delta = refit_fingers(
+        plan_lim,
+        plan_lim.copy(),
+        np.ones(10, dtype=bool),
+        sigma=0.0,
+        median_window=1,
+        joint_lower=lo_d,
+        joint_upper=hi_d,
+        limit_soft_deg=30.0,
+    )
+    np.testing.assert_allclose(out_zero_delta, plan_lim, atol=1e-12)
+    # Episode boundary continuity: mask active only on frames [3..6] with 0 delta at boundary.
+    ep_mask = np.array([False, False, False, True, True, True, True, False, False, False])
+    refit_ep = plan_lim.copy()
+    refit_ep[4:6, 0] -= 0.1  # push slightly below lower limit inside episode interior
+    out_ep = refit_fingers(
+        plan_lim,
+        refit_ep,
+        ep_mask,
+        sigma=0.0,
+        median_window=1,
+        joint_lower=lo_d,
+        joint_upper=hi_d,
+        limit_soft_deg=30.0,
+    )
+    # Frames outside/at boundary (2, 3, 6, 7) are 100% continuous with plan_lim (0.0 deg jump!).
+    np.testing.assert_allclose(out_ep[[0, 1, 2, 3, 6, 7, 8, 9]], plan_lim[[0, 1, 2, 3, 6, 7, 8, 9]])
+
 
 def test_teleop_per_tracker_rot_cutoff_and_foot_auto_policy() -> None:
-    assert _resolve_foot_rot_cutoff("auto", "rp1") is None
-    assert _resolve_foot_rot_cutoff("auto", "roboparty_rp1") is None
-    g1_map = _resolve_foot_rot_cutoff("auto", "unitree_g1")
-    h2_map = _resolve_foot_rot_cutoff("auto", "issue15_unitree_h2")
-    assert g1_map is not None and g1_map["left_ankle"] == pytest.approx(4.0)
-    assert h2_map is not None and h2_map["right_foot"] == pytest.approx(4.0)
-    custom_map = _resolve_foot_rot_cutoff(3.5, "rp1")
+    assert TeleopConfig().foot_rot_min_cutoff_hz is None
+    assert _resolve_foot_rot_cutoff(None) is None
+    custom_map = _resolve_foot_rot_cutoff(3.5)
     assert custom_map is not None and custom_map["left_ankle"] == pytest.approx(3.5)
-    assert _resolve_foot_rot_cutoff(None, "unitree_g1") is None
-    assert TeleopConfig().foot_rot_min_cutoff_hz == "auto"
+    assert custom_map["right_foot"] == pytest.approx(3.5)
+    with pytest.raises(ValueError, match="foot_rot_min_cutoff_hz"):
+        _resolve_foot_rot_cutoff(0.0)
+    # Wire config preserves default None and parses explicit positive float cleanly.
+    w_def = TeleopConfig.from_wire_dict({"filter_min_cutoff": 1.8})
+    assert w_def.foot_rot_min_cutoff_hz is None
+    assert w_def.filter.rot_min_cutoff == pytest.approx(1.8)
+    w_ov = TeleopConfig.from_wire_dict({"foot_rot_min_cutoff_hz": 3.2})
+    assert w_ov.foot_rot_min_cutoff_hz == pytest.approx(3.2)
 
     # Per-tracker rot_min_cutoff changes filtering ONLY on the specified slot.
     cond_base = PoseStreamConditioner(
@@ -644,3 +739,300 @@ def test_proxy_content_hash_sensitive_to_mesh_faces(tmp_path: Path) -> None:
     h1 = _compute_content_hash(dummy_robot, m1, **kw)
     h2 = _compute_content_hash(dummy_robot, m2, **kw)
     assert h1 != h2
+
+
+@pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
+def test_reference_pose_zero_thrust_invariant_and_clamped_limits(tmp_path: Path) -> None:
+    """Opus P1-D gate: default zero-pose margins guarantee h(q_ref) >= 0 at clamped ref pose."""
+    from hhtools.retarget.frax_backend._jax_env import configure_jax
+
+    configure_jax()
+    import jax.numpy as jnp
+
+    from hhtools.retarget.frax_backend.constraints import (
+        CapsuleSelfCollision,
+        _clamped_reference_configuration,
+        compute_capsule_zero_pose_margins,
+    )
+    from hhtools.retarget.frax_backend.model import build_frax_robot_model
+    from hhtools.robot.loader import load_robot
+
+    # Joint limit [0.5, 1.5] excludes 0.0 -> clamped ref pose sits at q_arm=0.5, NOT 0.0!
+    urdf = tmp_path / "clamped_ref_bot.urdf"
+    urdf.write_text(
+        """<robot name="clamped_ref_bot">
+  <link name="pelvis"><visual><geometry><sphere radius="0.08"/></geometry></visual></link>
+  <link name="arm"><visual><geometry><sphere radius="0.05"/></geometry></visual></link>
+  <joint name="j_arm" type="revolute">
+    <parent link="pelvis"/><child link="arm"/><origin xyz="0 0.12 0"/><axis xyz="1 0 0"/>
+    <limit lower="0.5" upper="1.5" effort="10" velocity="5"/>
+  </joint>
+</robot>""",
+        encoding="utf-8",
+    )
+    preset = RobotPreset(
+        name="clamped_ref_bot",
+        display_name="Clamped Ref Bot",
+        root_dir=tmp_path,
+        urdf_path=urdf,
+        dof_order=["j_arm"],
+        ik_map={"hips": "pelvis"},
+    )
+    fm = build_frax_robot_model(load_robot(preset, compile_mjcf=False))
+    q_ref = _clamped_reference_configuration(fm.robot)
+    assert q_ref[fm.robot.nq_floating] == pytest.approx(0.5, abs=1e-12)
+
+    j_p = fm.link_frame("pelvis")[0]
+    j_a = fm.link_frame("arm")[0]
+    p0 = [[0.0, 0.0, 0.0], [0.0, 0.0, -0.02]]
+    p1 = [[0.0, 0.0, 0.04], [0.0, 0.0, -0.18]]
+    rad = [0.15, 0.06]
+    margins = compute_capsule_zero_pose_margins(
+        fm.robot,
+        joint_idx=[j_p, j_a],
+        p0=p0,
+        p1=p1,
+        radius=rad,
+        pairs=[[0, 1]],
+        margin=0.002,
+    )
+    caps = CapsuleSelfCollision(
+        fm.robot, [j_p, j_a], p0, p1, rad, [[0, 1]], max_rows=None, gain=1.0, margin=margins
+    )
+    tfs_ref = fm.robot.joint_to_world_transforms(jnp.asarray(q_ref))
+    h_ref = np.asarray(caps.distances(tfs_ref)[0], dtype=np.float64)
+    assert float(np.min(h_ref)) >= -1e-9
+
+    # Also verify installed real presets (rp1 / issue15_unitree_h2) when present locally.
+    from hhtools.retarget.frax_backend.proxies import build_robot_geometry_proxies
+    from hhtools.robot.registry import get as get_preset
+    from hhtools.robot.registry import list_presets
+
+    available = {p.name for p in list_presets()}
+    for name in ("rp1", "issue15_unitree_h2"):
+        if name not in available:
+            continue
+        rob = load_robot(get_preset(name))
+        fm_real = build_frax_robot_model(rob)
+        proxies = build_robot_geometry_proxies(rob)
+        cap_links = sorted(proxies.capsules)
+        owner, cp0, cp1, crad = [], [], [], []
+        by_lk: dict[str, list[int]] = {}
+        for lk in cap_links:
+            if lk not in fm_real.link_frames:
+                continue
+            ji, ltf = fm_real.link_frames[lk]
+            for cap in proxies.capsules[lk]:
+                by_lk.setdefault(lk, []).append(len(owner))
+                owner.append(ji)
+                cp0.append(ltf[:3, :3] @ cap.p0 + ltf[:3, 3])
+                cp1.append(ltf[:3, :3] @ cap.p1 + ltf[:3, 3])
+                crad.append(float(cap.radius))
+        excl = {tuple(sorted(p)) for p in proxies.exclude_pairs}
+        link_pairs = [
+            (a, b)
+            for i, a in enumerate(cap_links)
+            for b in cap_links[i + 1 :]
+            if a in by_lk and b in by_lk and (a, b) not in excl
+        ]
+        pair_arr = [(i, j) for a, b in link_pairs for i in by_lk[a] for j in by_lk[b]]
+        if not pair_arr:
+            continue
+        m_real = compute_capsule_zero_pose_margins(
+            fm_real.robot, owner, cp0, cp1, crad, pair_arr, margin=0.002
+        )
+        c_real = CapsuleSelfCollision(
+            fm_real.robot, owner, cp0, cp1, crad, pair_arr, max_rows=None, gain=1.0, margin=m_real
+        )
+        q_r = jnp.asarray(_clamped_reference_configuration(fm_real.robot))
+        h_r = np.asarray(c_real.distances(fm_real.robot.joint_to_world_transforms(q_r))[0])
+        assert float(np.min(h_r)) >= -1e-6, f"{name}: reference-pose h < 0 ({float(np.min(h_r))})"
+
+
+@pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
+def test_vmap_sc_correction_while_loop_golden_parity_and_overhead_gate(tmp_path: Path) -> None:
+    """Opus P1-E + P2-1 gate: bounded while_loop under OfflineRetargeter vmap stays bit-exact."""
+    import time
+
+    from hhtools.retarget.frax_backend._jax_env import configure_jax
+
+    configure_jax()
+    import jax.numpy as jnp
+    from frax.ik import FrameTask, JointLimits, OfflineRetargeter
+
+    from hhtools.retarget.frax_backend.constraints import CapsuleSelfCollision
+    from hhtools.retarget.frax_backend.model import build_frax_robot_model
+    from hhtools.retarget.frax_backend.solvers import (
+        make_accel_smooth_retargeter,
+        make_accel_smooth_solver,
+        make_capped_gain_constraint,
+    )
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    toy = write_toy_robot(tmp_path)
+    model = build_frax_robot_model(toy)
+    robot = model.robot
+    dt = 1.0 / 30.0
+    pelvis_j = robot.nv_floating - 1
+    lf_j, _ = model.link_frame("left_forearm_link")
+    to_j, _ = model.link_frame("torso")
+    caps = CapsuleSelfCollision(
+        robot,
+        joint_idx=[lf_j, to_j],
+        p0=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        p1=[[0.0, 0.0, -0.20], [0.0, 0.0, 0.25]],
+        radius=[0.04, 0.09],
+        pairs=[(0, 1)],
+        max_rows=None,
+        gain=30.0,
+        margin=0.002,
+    )
+    capped_caps = make_capped_gain_constraint(caps, dt=dt, max_gain_dt=0.8)
+    jlim = JointLimits(
+        robot,
+        q_min=robot.actuated_joint_lower_limits,
+        q_max=robot.actuated_joint_upper_limits,
+        gain=30.0,
+    )
+    task = FrameTask(
+        robot,
+        [pelvis_j, lf_j],
+        gain_pos=30.0,
+        weight_pos=np.array([5.0, 3.0]),
+        pos_key="pos",
+        rot_key=None,
+    )
+    solver = make_accel_smooth_solver(
+        robot, [task], [jlim, capped_caps], regularization=0.1, accel_weight=0.05
+    )
+    q_def = np.asarray(robot.default_configuration, dtype=np.float64)
+    tfs0 = np.asarray(robot.joint_to_world_transforms(jnp.asarray(q_def)))
+    n_frames = 60
+    t_arr = np.linspace(0.0, 2.0, n_frames)
+    pos = np.zeros((n_frames, 2, 3), dtype=np.float64)
+    pos[:, 0] = tfs0[pelvis_j, :3, 3] + np.stack(
+        [0.05 * np.sin(t_arr), np.zeros(n_frames), np.zeros(n_frames)], axis=-1
+    )
+    pos[:, 1] = tfs0[lf_j, :3, 3] + np.stack(
+        [0.04 * np.cos(t_arr), np.zeros(n_frames), 0.03 * np.sin(t_arr)], axis=-1
+    )
+    clip = {"pos": pos, "root_vel_ref": np.zeros((n_frames, 3), dtype=np.float64)}
+
+    outputs: dict[int, np.ndarray] = {}
+    warm_times: dict[int, float] = {}
+    for c_steps in (0, 1, 3):
+        ret = make_accel_smooth_retargeter(
+            solver,
+            lambda f: f,
+            lambda _f: jnp.asarray(q_def),
+            steps_per_frame=2,
+            sc_correction_steps=c_steps,
+            sc_correction_tol=5e-4,
+        )
+        offline = OfflineRetargeter(ret, dt, bucket=64, devices="default")
+        # Warmup compilation.
+        _ = offline([clip])
+        samples = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            qs = offline([clip])
+            samples.append(time.perf_counter() - t0)
+        outputs[c_steps] = np.asarray(qs[0])
+        warm_times[c_steps] = float(np.median(samples))
+
+    # Bit-exact parity on clear clip across steps=0, 1, 3.
+    np.testing.assert_allclose(outputs[1], outputs[0], atol=1e-12)
+    np.testing.assert_allclose(outputs[3], outputs[0], atol=1e-12)
+    # Bounded while_loop overhead: steps=3 must NOT cost ~3x QP solve (should stay < 1.35x).
+    assert warm_times[1] <= warm_times[0] * 1.35 + 0.02
+    assert warm_times[3] <= warm_times[0] * 1.35 + 0.02
+
+
+@pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
+def test_teleop_high_abduction_gimbal_saturation(tmp_path: Path) -> None:
+    """Opus P2-3 gate: extreme side-kick target saturates hip roll at <= 80 deg without NaN."""
+    from hhtools.retarget.frax_backend._jax_env import configure_jax
+
+    configure_jax()
+    from hhtools.retarget.teleop.filters import ConditionedTrackerState
+    from hhtools.retarget.teleop.locomotion import (
+        TeleopLocomotionConfig,
+        TeleopLocomotionSolver,
+    )
+    from hhtools.robot.loader import load_robot
+
+    urdf_leg = tmp_path / "abduct_leg.urdf"
+    urdf_leg.write_text(
+        """<robot name="abduct_leg">
+  <link name="pelvis"><visual><geometry><box size="0.2 0.2 0.1"/></geometry></visual></link>
+  <link name="l_hip_p"/><link name="l_hip_r"/><link name="l_thigh"/>
+  <link name="l_shin"/><link name="l_ankle"/><link name="l_foot"/>
+  <joint name="l_hip_pitch" type="revolute">
+    <parent link="pelvis"/><child link="l_hip_p"/><origin xyz="0 0.1 0"/><axis xyz="0 1 0"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="8"/>
+  </joint>
+  <joint name="l_hip_roll" type="revolute">
+    <parent link="l_hip_p"/><child link="l_hip_r"/><origin xyz="0 0 0"/><axis xyz="1 0 0"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="8"/>
+  </joint>
+  <joint name="l_hip_yaw" type="revolute">
+    <parent link="l_hip_r"/><child link="l_thigh"/><origin xyz="0 0 -0.1"/><axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="8"/>
+  </joint>
+  <joint name="l_knee" type="revolute">
+    <parent link="l_thigh"/><child link="l_shin"/><origin xyz="0 0 -0.35"/><axis xyz="0 1 0"/>
+    <limit lower="0.0" upper="2.5" effort="50" velocity="8"/>
+  </joint>
+  <joint name="l_ankle_p" type="revolute">
+    <parent link="l_shin"/><child link="l_ankle"/><origin xyz="0 0 -0.35"/><axis xyz="0 1 0"/>
+    <limit lower="-1.0" upper="1.0" effort="20" velocity="8"/>
+  </joint>
+  <joint name="l_ankle_r" type="revolute">
+    <parent link="l_ankle"/><child link="l_foot"/><origin xyz="0 0 0"/><axis xyz="1 0 0"/>
+    <limit lower="-1.0" upper="1.0" effort="20" velocity="8"/>
+  </joint>
+</robot>""",
+        encoding="utf-8",
+    )
+    preset = RobotPreset(
+        name="abduct_leg",
+        display_name="Abduct Leg",
+        root_dir=tmp_path,
+        urdf_path=urdf_leg,
+        dof_order=["l_hip_pitch", "l_hip_roll", "l_hip_yaw", "l_knee", "l_ankle_p", "l_ankle_r"],
+        ik_map={"hips": "pelvis", "left_ankle": "l_foot"},
+    )
+    rob = load_robot(preset, compile_mjcf=False)
+    solver = TeleopLocomotionSolver(
+        rob,
+        TeleopLocomotionConfig(
+            mode="full",
+            nominal_fps=60.0,
+            hip_gimbal_margin_deg=10.0,
+            scale_to_robot=False,
+            enable_floor=False,
+            enable_self_collision=False,
+        ),
+    )
+    solver.warmup("full", warmup_steps=2)
+    c0 = solver.compile_count
+    geom = solver.geometry
+    pel_p = geom.slot_rest_pos["pelvis"].copy()
+    pel_q = geom.slot_rest_rot_xyzw["pelvis"].copy()
+    foot_q = geom.slot_rest_rot_xyzw["left_ankle"].copy()
+    # Pull left foot far laterally upward (105 deg side kick above horizontal).
+    kick_p = pel_p + np.array([0.0, 0.85, 0.20])
+    roll_idx = 7 + list(rob.dof_names()).index("l_hip_roll")
+    for _ in range(25):
+        obs = {
+            "pelvis": ConditionedTrackerState(
+                name="pelvis", pos=pel_p, quat_xyzw=pel_q, weight_scale=1.0, observed=True
+            ),
+            "left_ankle": ConditionedTrackerState(
+                name="left_ankle", pos=kick_p, quat_xyzw=foot_q, weight_scale=1.0, observed=True
+            ),
+        }
+        out = solver.step(obs, 1.0 / 60.0)
+        assert np.all(np.isfinite(out.joint_q))
+        assert abs(math.degrees(float(out.joint_q[roll_idx]))) <= 80.5
+    assert solver.compile_count == c0

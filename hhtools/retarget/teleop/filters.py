@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -535,14 +535,7 @@ class PoseStreamConditioner:
         if slot is None:
             rot_cut = self.per_tracker_rot_min_cutoff.get(name)
             fcfg = (
-                SE3FilterConfig(
-                    pos=self.filter_config.pos,
-                    rot_min_cutoff=rot_cut,
-                    rot_beta=self.filter_config.rot_beta,
-                    rot_d_cutoff=self.filter_config.rot_d_cutoff,
-                    dt_min=self.filter_config.dt_min,
-                    dt_max=self.filter_config.dt_max,
-                )
+                replace(self.filter_config, rot_min_cutoff=rot_cut)
                 if rot_cut is not None
                 else self.filter_config
             )

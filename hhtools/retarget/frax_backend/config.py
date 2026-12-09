@@ -94,8 +94,11 @@ class FraxConfig:
         stance_contact: Enable foot contact detection, C^2 stance target
             locking with leg-reach attenuation, and QP ``NoSlipTask``.
         contact_speed_fade_mps: Push-off speed fade band (m/s) releasing foot
-            stance weights as a grounded foot accelerates into swing (``0.0``
-            disables push-off gating).
+            stance target lock and ``NoSlipTask`` weights as a grounded foot
+            accelerates into swing (``0.0`` disables push-off gating).
+        contact_speed_thresh_mps: Upper speed threshold (m/s) at which the
+            push-off speed gate reaches ``0.0`` (default ``0.25`` m/s, matching
+            hhtools' stance exit hysteresis threshold).
         self_collision_correction_steps: Number of post-IK hold-in-place
             correction steps executed when any capsule self-collision pair
             remains overlapping past ``self_collision_correction_tol``
@@ -146,6 +149,7 @@ class FraxConfig:
     arm_frames: bool = False
     stance_contact: bool = False
     contact_speed_fade_mps: float = 0.0
+    contact_speed_thresh_mps: float = 0.25
     self_collision_correction_steps: int = 0
     self_collision_correction_tol: float = 0.0005
     no_slip_weight: float = 0.0
@@ -230,6 +234,7 @@ class FraxConfig:
             ("self_collision_margin", True),
             ("solver_tol", False),
             ("contact_speed_fade_mps", True),
+            ("contact_speed_thresh_mps", False),
             ("self_collision_correction_tol", True),
             ("no_slip_weight", True),
             ("plant_weight", True),
@@ -357,6 +362,7 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "self_collision_margin": True,
         "solver_tol": False,
         "contact_speed_fade_mps": True,
+        "contact_speed_thresh_mps": False,
         "self_collision_correction_tol": True,
         "no_slip_weight": True,
         "plant_weight": True,

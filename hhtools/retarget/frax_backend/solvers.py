@@ -750,12 +750,25 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
         steps: int,
         tol: float,
     ) -> Any:
-        """EMR v0.2.0 post-IK hold-in-place correction steps for residual capsule overlaps."""
+        """Bounded ``lax.while_loop`` post-IK hold-in-place self-collision correction steps.
+
+        Uses ``lax.while_loop`` rather than unrolled ``lax.cond`` so compile cost is
+        independent of ``steps`` and ``vmap(batch=1)`` skips the QP on clear frames.
+        Steps integrate by ``dt_corr = 1 / max_constraint_gain`` so no higher-gain CBF
+        (e.g. floor or joint limits) is overshot.
+        """
         if steps <= 0 or not cap_constraints:
             return q_cur
         robot = solver.robot
         eff_gain = min(g for _, g in cap_constraints)
-        dt_corr = 1.0 / max(eff_gain, 1e-6)
+        all_gains = [eff_gain]
+        for c in solver.inequalities:
+            cg = getattr(c, "gain", getattr(getattr(c, "inner", c), "gain", None))
+            if cg is not None:
+                fg = float(cg)
+                if math.isfinite(fg) and fg > 0.0:
+                    all_gains.append(fg)
+        dt_corr = 1.0 / max(max(all_gains), 1e-6)
         stripped = _strip_init_noslip(ref_base)
         ref_corr = (
             {**stripped, "_hold_in_place": True}
@@ -771,7 +784,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 min_h = jnp.minimum(min_h, jnp.min(h_vals))
             return min_h
 
-        # Intersect JointLimits bounds so dt_corr = 1/eff_gain never overshoots URDF limits.
+        # Intersect JointLimits bounds so integration never overshoots URDF limits.
         q_lo_bound: np.ndarray | None = None
         q_hi_bound: np.ndarray | None = None
         for c in solver.inequalities:
@@ -787,20 +800,28 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
         j_lo_j = jnp.asarray(q_lo_bound, dtype=q_cur.dtype) if q_lo_bound is not None else None
         j_hi_j = jnp.asarray(q_hi_bound, dtype=q_cur.dtype) if q_hi_bound is not None else None
         nq_f = int(robot.nq_floating)
+        max_steps = jnp.asarray(int(steps), dtype=jnp.int32)
+        neg_tol = jnp.asarray(-float(tol), dtype=q_cur.dtype)
 
-        def _correct_once(q_val: Any) -> Any:
+        def _cond_fn(carry: tuple[Any, Any, Any]) -> Any:
+            idx, q_val, keep_going = carry
+            return keep_going & (idx < max_steps) & (_min_capsule_h(q_val) < neg_tol)
+
+        def _body_fn(carry: tuple[Any, Any, Any]) -> tuple[Any, Any, Any]:
+            idx, q_val, _keep_going = carry
             v_c, _ws_c, info_c = solver.solve(q_val, ref_corr, ws_cur)
             fb_c = getattr(info_c, "nonfinite_fallback", jnp.asarray(0, dtype=jnp.int32))
             q_n = robot.integrate(q_val, v_c, dt_corr)
             if j_lo_j is not None and j_hi_j is not None:
                 q_n = q_n.at[nq_f:].set(jnp.clip(q_n[nq_f:], j_lo_j, j_hi_j))
             corr_ok = (fb_c == 0) & jnp.all(jnp.isfinite(v_c)) & jnp.all(jnp.isfinite(q_n))
-            return jnp.where(corr_ok, q_n, q_val)
+            return idx + 1, jnp.where(corr_ok, q_n, q_val), corr_ok
 
-        q_out = q_cur
-        for _ in range(steps):
-            need = frame_ok & (_min_capsule_h(q_out) < -float(tol))
-            q_out = jax.lax.cond(need, _correct_once, lambda x: x, q_out)
+        _, q_out, _ = jax.lax.while_loop(
+            _cond_fn,
+            _body_fn,
+            (jnp.asarray(0, dtype=jnp.int32), q_cur, jnp.asarray(frame_ok, dtype=jnp.bool_)),
+        )
         return q_out
 
     @jax.tree_util.register_static

@@ -1834,8 +1834,10 @@ class FraxPipeline(IKPipelineBase):
             "arm_frames": cfg.arm_frames,
             "stance_contact": cfg.stance_contact,
             "contact_speed_fade_mps": cfg.contact_speed_fade_mps,
+            "contact_speed_thresh_mps": cfg.contact_speed_thresh_mps,
             "self_collision_correction_steps": cfg.self_collision_correction_steps,
             "self_collision_correction_tol": cfg.self_collision_correction_tol,
+            "profile_rev": 2,
             "no_slip_weight": cfg.no_slip_weight,
             "plant_weight": cfg.plant_weight,
             "root_smooth_weight": cfg.root_smooth_weight,
@@ -1981,6 +1983,7 @@ class FraxPipeline(IKPipelineBase):
                         ankle_pos,
                         fps=float(motion.framerate),
                         toe_pos=toe_pos,
+                        speed_thresh=float(cfg.contact_speed_thresh_mps),
                         speed_fade=float(cfg.contact_speed_fade_mps),
                     )
                     if float(cfg.contact_speed_fade_mps) > 0.0
@@ -2002,6 +2005,7 @@ class FraxPipeline(IKPipelineBase):
                         fps=float(motion.framerate),
                         max_leg_reach=self._max_leg_reach,
                         hip_leg_reach=self._hip_leg_reach,
+                        gate=pushoff_gate,
                         return_reach_weights=True,
                     )
                     targets[n_init : n_init + n_real] = locked_real

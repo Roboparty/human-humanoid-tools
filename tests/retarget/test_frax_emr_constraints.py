@@ -280,11 +280,12 @@ def test_all_four_constraints_jacobians_match_finite_difference(tmp_path: Path):
         np.testing.assert_allclose(dh_analytic, dh_fd, atol=2e-5, rtol=1e-4)
         np.testing.assert_allclose(dh_analytic, np.asarray(dh_jvp), atol=1e-6, rtol=1e-5)
 
-    # Verify zero-pose margin helper (EMR v0.2.0 sphere-overlap verification):
-    # - When capsules bulge & overlap (d0 < 0) while underlying link spheres are clear,
-    #   verify_sphere_overlap=True clamps margin to 0.0 (touch allowed, penetration blocked).
-    # - With verify_sphere_overlap=False, negative d0 is preserved directly.
-    margins_verified = compute_capsule_zero_pose_margins(
+    # Verify zero-pose margin helper:
+    # - Default (verify_sphere_overlap=False) preserves negative d0 so h(q_ref) >= 0
+    #   (zero artificial push at rest) while keeping clear pairs at full 2 mm margin.
+    # - Opt-in verify_sphere_overlap=True clamps bulge-only capsule overlaps (where real
+    #   link spheres are clear at q_ref) to 0.0.
+    margins = compute_capsule_zero_pose_margins(
         robot,
         joint_idx=[j_pelvis, j_left, j_right],
         p0=[[0, 0, 0], [0, 0, -0.05], [0, 0, -0.05]],
@@ -293,10 +294,10 @@ def test_all_four_constraints_jacobians_match_finite_difference(tmp_path: Path):
         pairs=[[0, 1], [1, 2]],
         margin=0.002,
     )
-    assert margins_verified[0] == pytest.approx(0.0, abs=1e-12)
-    assert margins_verified[1] == pytest.approx(0.002)
+    assert margins[0] < 0.0
+    assert margins[1] == pytest.approx(0.002)
 
-    margins_unverified = compute_capsule_zero_pose_margins(
+    margins_verified = compute_capsule_zero_pose_margins(
         robot,
         joint_idx=[j_pelvis, j_left, j_right],
         p0=[[0, 0, 0], [0, 0, -0.05], [0, 0, -0.05]],
@@ -304,10 +305,10 @@ def test_all_four_constraints_jacobians_match_finite_difference(tmp_path: Path):
         radius=[0.20, 0.05, 0.05],
         pairs=[[0, 1], [1, 2]],
         margin=0.002,
-        verify_sphere_overlap=False,
+        verify_sphere_overlap=True,
     )
-    assert margins_unverified[0] < 0.0
-    assert margins_unverified[1] == pytest.approx(0.002)
+    assert margins_verified[0] == pytest.approx(0.0, abs=1e-12)
+    assert margins_verified[1] == pytest.approx(0.002)
 
 
 def test_overflow_counts_and_coincident_capsule_rows_finite(tmp_path: Path):

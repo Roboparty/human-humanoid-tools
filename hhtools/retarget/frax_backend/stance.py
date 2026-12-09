@@ -371,17 +371,18 @@ def pushoff_speed_gate(
     *,
     fps: float,
     toe_pos: ArrayLike | None = None,
-    speed_thresh: float = 0.30,
-    speed_fade: float = 0.30,
+    speed_thresh: float = 0.25,
+    speed_fade: float = 0.0,
     height_margin: float = 0.03,
     floor_percentile: float = 5.0,
 ) -> NDArray[np.float64]:
     """Smooth push-off speed gate ``(F, N_feet)`` in ``[0, 1]`` for stance weights.
 
-    Adapted from EMR v0.1.9.2 / v0.2.0: for each foot, evaluates the slower
-    point among ankle and (optional) toe within ``height_margin`` of its
-    clip floor percentile. Returns ``1.0`` while speed ``<= speed_thresh - speed_fade``
-    and falls smoothly via cubic smoothstep to ``0.0`` at ``speed_thresh``.
+    For each foot, evaluates the slower point among ankle and (optional) toe
+    within ``height_margin`` of the clip's pooled floor percentile (across all
+    feet so single-leg hops never misestimate the raised foot's floor). Returns
+    ``1.0`` while speed ``<= speed_thresh - speed_fade`` and falls smoothly via
+    cubic smoothstep to ``0.0`` at ``speed_thresh``.
     """
     safe_fps = float(fps)
     if not math.isfinite(safe_fps) or safe_fps <= 0.0:
@@ -407,13 +408,11 @@ def pushoff_speed_gate(
     hm = float(height_margin)
     for pts in point_sets:
         finite = np.all(np.isfinite(pts), axis=-1)
-        any_finite = np.any(finite, axis=0)
-        if not np.any(any_finite):
+        if not np.any(finite):
             continue
-        floor_z = np.full(n_feet, -np.inf, dtype=np.float64)
-        for s in range(n_feet):
-            if any_finite[s]:
-                floor_z[s] = float(np.percentile(pts[finite[:, s], s, 2], pct))
+        # Pool all feet when estimating the clip floor level (matching EMR) so a
+        # permanently lifted leg during a single-leg hop is not mistaken for grounded.
+        floor_z = float(np.percentile(pts[finite, 2], pct))
         diffs = np.linalg.norm(np.diff(pts, axis=0), axis=-1) * safe_fps
         vel = np.full((n_frames, n_feet), np.inf, dtype=np.float64)
         vel[0] = diffs[0]
@@ -428,7 +427,7 @@ def pushoff_speed_gate(
                 0.5 * (d_prev + d_next),
                 np.where(ok_prev, d_prev, np.where(ok_next, d_next, np.inf)),
             )
-        near_floor = finite & (pts[..., 2] < floor_z[None, :] + hm) & np.isfinite(vel)
+        near_floor = finite & (pts[..., 2] < floor_z + hm) & np.isfinite(vel)
         speed = np.minimum(speed, np.where(near_floor, vel, np.inf))
 
     x = np.clip((float(speed_thresh) - speed) / fade, 0.0, 1.0)
@@ -652,6 +651,7 @@ def lock_stance_targets(
     strength: float = 1.0,
     reach_soft_ratio: float = 0.92,
     reach_hard_ratio: float = 1.00,
+    gate: ArrayLike | None = None,
     return_reach_weights: bool = False,
 ) -> NDArray[np.float64] | tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Anchor stance-foot target XY with C^2 quintic blending and leg-reach attenuation.
@@ -699,6 +699,12 @@ def lock_stance_targets(
 
     ramp = max(1, int(round(max(0.0, float(blend_s)) * safe_fps))) if blend_s > 0.0 else 0
     clamped_strength = min(max(float(strength), 0.0), 1.0)
+    gate_arr: NDArray[np.float64] | None = None
+    if gate is not None:
+        gate_raw = np.asarray(gate, dtype=np.float64)
+        if gate_raw.shape != (n, 2):
+            raise ValueError(f"gate shape {gate_raw.shape} must be ({n}, 2)")
+        gate_arr = np.where(np.isfinite(gate_raw), np.clip(gate_raw, 0.0, 1.0), 1.0)
 
     for side in range(2):
         fi = foot_indices[side]
@@ -748,6 +754,10 @@ def lock_stance_targets(
             anchor_xy = np.median(seg_xy[finite_xy], axis=0)
             seg_len = b - a + 1
             w_env = np.ones(seg_len, dtype=np.float64)
+            if gate_arr is not None:
+                run_gate = gate_arr[a : b + 1, side]
+                k_peak = int(np.argmax(run_gate))
+                w_env[k_peak:] *= run_gate[k_peak:]
             if ramp > 0:
                 if a > 0:
                     k = min(seg_len, ramp)

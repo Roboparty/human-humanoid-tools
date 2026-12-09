@@ -92,12 +92,12 @@ class TwoStageHOIConfig:
     contact_leave_m: float = 0.055
     contact_min_frames: int = 2
     contact_ramp: int = 8
-    #: Rest/contact blend profile: half-cosine ``"smooth"`` (EMR v0.1.9.2) or ``"linear"``.
-    rest_ramp_mode: Literal["smooth", "linear"] = "smooth"
+    #: Rest/contact blend profile: ``"linear"`` (default) or half-cosine ``"smooth"``.
+    rest_ramp_mode: Literal["smooth", "linear"] = "linear"
     #: Running median window (frames) applied to Stage 3 refit deltas (1 disables, 3 kills spikes).
-    projection_median: int = 3
-    #: Soft joint-limit easing margin (degrees) during Stage 3 refit smoothing (0 disables).
-    smooth_w_limit_deg: float = 30.0
+    projection_median: int = 1
+    #: Soft joint-limit easing margin (degrees) on non-zero Stage 3 refit deltas (0 disables).
+    smooth_w_limit_deg: float = 0.0
     near_m: float = 0.05
     far_m: float = 0.25
     free_sigma_frames: float = 4.0
@@ -282,26 +282,33 @@ def refit_fingers(
         delta = median_filter(delta, size=(mw | 1, 1), mode="nearest")
     if sigma > 0.0 and len(delta) >= 3:
         delta = gaussian_filter1d(delta, float(sigma), axis=0, mode="constant")
-    out = np.asarray(plan_fingers, dtype=np.float64) + delta
+    plan_arr = np.asarray(plan_fingers, dtype=np.float64)
+    out = plan_arr + delta
     if joint_lower is not None and joint_upper is not None:
         lo = np.asarray(joint_lower, dtype=np.float64)
         hi = np.asarray(joint_upper, dtype=np.float64)
         if float(limit_soft_deg) > 0.0:
             span = np.maximum(hi - lo, 0.0)
             margin = np.minimum(np.radians(float(limit_soft_deg)), 0.25 * span)
-            safe_m = np.where(margin > 1e-9, margin, 1.0)
-            # Soft tanh compression inside [hi - margin, hi] and [lo, lo + margin]
-            # so trajectories ease smoothly into limits instead of hitting a sharp knee.
-            over_hi = out - (hi - margin)
+            plan_c = np.clip(plan_arr, lo, hi)
+            # Compress ONLY the excess driven toward a limit by a non-zero refit delta.
+            # When delta == 0 (including episode boundaries), out == plan_c with zero shift.
+            start_hi = np.maximum(plan_c, hi - margin)
+            room_hi = np.maximum(hi - start_hi, 0.0)
+            safe_r_hi = np.where(room_hi > 1e-9, room_hi, 1.0)
+            excess_hi = (plan_c + delta) - start_hi
             out = np.where(
-                (margin > 1e-9) & (over_hi > 0.0),
-                (hi - margin) + safe_m * np.tanh(over_hi / safe_m),
+                (delta > 0.0) & (excess_hi > 0.0) & (room_hi > 1e-9),
+                start_hi + safe_r_hi * np.tanh(excess_hi / safe_r_hi),
                 out,
             )
-            under_lo = (lo + margin) - out
+            start_lo = np.minimum(plan_c, lo + margin)
+            room_lo = np.maximum(start_lo - lo, 0.0)
+            safe_r_lo = np.where(room_lo > 1e-9, room_lo, 1.0)
+            excess_lo = start_lo - (plan_c + delta)
             out = np.where(
-                (margin > 1e-9) & (under_lo > 0.0),
-                (lo + margin) - safe_m * np.tanh(under_lo / safe_m),
+                (delta < 0.0) & (excess_lo > 0.0) & (room_lo > 1e-9),
+                start_lo - safe_r_lo * np.tanh(excess_lo / safe_r_lo),
                 out,
             )
         out = np.clip(out, lo, hi)

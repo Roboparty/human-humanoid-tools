@@ -83,7 +83,7 @@ class ContactSolverSettings:
     delta_max_mm: float = 1.0  # allowed object penetration tolerance (mm)
     palm_margin_mm: float = 2.0  # finger-to-palm hull clearance margin (mm)
     self_margin_mm: float = 3.0  # cross-finger capsule clearance margin (mm)
-    all_self_capsule_rows: bool = True  # one row per unique cross-finger capsule pair (no hopping)
+    all_self_capsule_rows: bool = False  # opt-in: one row per unique cross-finger capsule pair
     hh_margin_mm: float = 4.0  # bimanual inter-hand clearance margin (mm)
     k_near: int = 48  # closest/deepest hand surface points per frame passed to ElastiQP
     row_penalty: float = 1e5

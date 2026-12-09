@@ -424,8 +424,8 @@ class InteractionMeshSettings:
     sample_alpha: float = 4.0
     topology_stride: int = 4
     topology_disp_tol: float = 0.015
-    #: Reuse top-k object collision surface sample candidates across a frame's inner GN iterations.
-    reuse_collision_candidates: bool = True
+    #: Opt-in: reuse top-k object collision surface sample candidates across inner GN iterations.
+    reuse_collision_candidates: bool = False
     iters_first: int = 12
     warmup_iters_first: int = 8
     iters: int = 6

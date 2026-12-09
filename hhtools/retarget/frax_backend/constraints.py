@@ -373,6 +373,28 @@ class CapsuleSelfCollision(InequalityConstraint):
         return -jac, self.gain * h
 
 
+def _clamped_reference_configuration(robot: Any) -> np.ndarray:
+    """Reference configuration with actuated joints clamped to finite URDF limits.
+
+    Matches the clamped ``qpos0`` reference pose used by
+    :func:`hhtools.retarget.frax_backend.proxies._filter_exclude_pairs`.
+    """
+    q_ref = np.asarray(robot.default_configuration, dtype=np.float64).copy()
+    nq_f = int(getattr(robot, "nq_floating", 0))
+    if len(q_ref) <= nq_f:
+        return q_ref
+    lo_raw = getattr(robot, "actuated_joint_lower_limits", None)
+    hi_raw = getattr(robot, "actuated_joint_upper_limits", None)
+    if lo_raw is not None and hi_raw is not None:
+        lo = np.asarray(lo_raw, dtype=np.float64).reshape(-1)
+        hi = np.asarray(hi_raw, dtype=np.float64).reshape(-1)
+        if len(lo) == len(q_ref) - nq_f and len(hi) == len(lo):
+            valid = np.isfinite(lo) & np.isfinite(hi) & (lo <= hi)
+            act = q_ref[nq_f:]
+            q_ref[nq_f:] = np.where(valid, np.clip(act, lo, hi), act)
+    return q_ref
+
+
 def compute_capsule_zero_pose_margins(
     robot: Any,
     joint_idx: Any,
@@ -382,22 +404,21 @@ def compute_capsule_zero_pose_margins(
     pairs: Any,
     *,
     margin: float = 0.002,
-    verify_sphere_overlap: bool = True,
+    verify_sphere_overlap: bool = False,
 ) -> np.ndarray:
-    """Compute per-pair zero-pose capsule margins with sphere-overlap verification.
+    """Compute per-pair zero-pose capsule margins with optional sphere verification.
 
-    Prevents permanent rest-pose capsule overlaps from exerting artificial forces
-    while keeping full ``margin`` on all clear pairs.  When ``verify_sphere_overlap``
-    is True and ``robot`` carries underlying collision spheres (EMR v0.2.0 rule),
-    a negative zero-pose capsule distance (``d0 < 0``) is retained ONLY when the
-    two links' collision spheres also overlap at the zero pose; otherwise the
-    overlap comes from capsule bulge and is clamped to ``min(margin, 0.0)`` so
-    capsules may touch without permitting real link penetration.
+    Evaluates capsule distances at the limit-clamped reference configuration so
+    default behavior strictly upholds ``h(q_ref) >= 0`` (zero artificial push
+    at rest).  When ``verify_sphere_overlap=True`` (opt-in EMR v0.2.0 rule for
+    tightly hand-fitted capsule sets), a negative reference-pose capsule
+    distance (``d0 < 0``) is retained only when the two links' collision
+    spheres also overlap there; otherwise ``d0`` is clamped to ``0.0``.
     """
     tmp = CapsuleSelfCollision(
         robot, joint_idx, p0, p1, radius, pairs, max_rows=None, gain=1.0, margin=0.0
     )
-    q0 = jnp.asarray(robot.default_configuration, dtype=jnp.float64)
+    q0 = jnp.asarray(_clamped_reference_configuration(robot), dtype=jnp.float64)
     tfs0 = robot.joint_to_world_transforms(q0)
     d0 = np.asarray(tmp.distances(tfs0)[0], dtype=np.float64)
 
@@ -454,8 +475,12 @@ def compute_capsule_zero_pose_margins(
                         if sph_d is not None and sph_d >= 0.0:
                             d0_eff[idx] = 0.0
             d0 = d0_eff
-        except Exception:  # noqa: BLE001 — fall back safely if custom robot mock lacks fields
-            pass
+        except AttributeError as exc:
+            import logging
+
+            logging.getLogger(__name__).debug(
+                "skipping zero-pose sphere-overlap check (missing robot attribute): %s", exc
+            )
 
     return np.minimum(float(margin), d0)
 
