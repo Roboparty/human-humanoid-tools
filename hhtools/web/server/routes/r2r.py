@@ -236,6 +236,12 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             ik_iters = int(body.get("ik_iterations", 24))
             retarget_fps = _parse_optional_fps(body.get("retarget_fps"))
             frax_profile = _normalize_frax_profile(body.get("frax_profile"))
+            if "window_repair" in body:
+                from hhtools.contracts.execution import parse_strict_bool
+
+                window_repair = parse_strict_bool(body["window_repair"], name="window_repair")
+            else:
+                window_repair = False
             rec = state.r2r_sources.get(token)
             if rec is None:
                 raise ValueError("source trajectory expired; re-upload the clip")
@@ -248,6 +254,8 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 raise ValueError(
                     f"frax_profile={frax_profile!r} requires backend='frax', got {backend!r}"
                 )
+            if window_repair and backend != "frax":
+                raise ValueError(f"window_repair requires backend='frax', got {backend!r}")
             r2r_req = {
                 **job.request,
                 "target": target,
@@ -259,6 +267,8 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             }
             if frax_profile is not None:
                 r2r_req["frax_profile"] = frax_profile
+            if window_repair:
+                r2r_req["window_repair"] = True
             job.request = _snapshot_job_request(r2r_req)
 
             from hhtools.retarget import robot_to_robot as r2r
@@ -305,6 +315,7 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 ik_iterations=ik_iters,
                 progress_callback=_cb,
                 frax_profile=frax_profile,
+                window_repair=window_repair,
             )
             from hhtools.io.r2r_export_bundle import r2r_entry_has_scene
             from hhtools.io.r2r_scene import compute_r2r_target_scaled_scene
@@ -475,13 +486,21 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
         body["backend"] = body["backend"] or default_backend_for_motion(
             bool(record.get("has_scene"))
         )
-        if body["backend"] != "frax" and body.get("frax_profile") is not None:
-            raise HTTPException(
-                status_code=422,
-                detail="frax_profile requires backend='frax'",
-            )
+        if body["backend"] != "frax":
+            if body.get("frax_profile") is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="frax_profile requires backend='frax'",
+                )
+            if body.get("window_repair"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="window_repair requires backend='frax'",
+                )
         if body.get("frax_profile") is None:
             body.pop("frax_profile", None)
+        if not body.get("window_repair"):
+            body.pop("window_repair", None)
         job = _schedule_job(
             "r2r_retarget",
             body,
@@ -566,19 +585,38 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             frax_profile = _normalize_frax_profile(request.get("frax_profile"))
         except ValueError as err:
             raise HTTPException(status_code=422, detail=str(err)) from err
+        if "window_repair" in request:
+            from hhtools.contracts.execution import parse_strict_bool
+
+            try:
+                window_repair = parse_strict_bool(request["window_repair"], name="window_repair")
+            except ValueError as err:
+                raise HTTPException(status_code=422, detail=str(err)) from err
+        else:
+            window_repair = False
         raw_backend = str(request.get("backend") or "").strip().lower()
         if raw_backend:
             request["backend"] = raw_backend
         effective_backend = raw_backend or default_ik_backend()
-        if frax_profile is not None and effective_backend != "frax":
-            raise HTTPException(
-                status_code=422,
-                detail="frax_profile requires backend='frax'",
-            )
+        if effective_backend != "frax":
+            if frax_profile is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="frax_profile requires backend='frax'",
+                )
+            if window_repair:
+                raise HTTPException(
+                    status_code=422,
+                    detail="window_repair requires backend='frax'",
+                )
         if frax_profile is not None:
             request["frax_profile"] = frax_profile
         else:
             request.pop("frax_profile", None)
+        if window_repair:
+            request["window_repair"] = True
+        else:
+            request.pop("window_repair", None)
         job = _schedule_job(
             "r2r_batch",
             request,

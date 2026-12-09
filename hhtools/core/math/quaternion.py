@@ -236,11 +236,14 @@ def ensure_continuous(q: NDArray) -> NDArray:
         A copy with per-frame signs adjusted for continuity.
     """
     out = np.array(q, dtype=q.dtype, copy=True)
+    if out.shape[0] <= 1:
+        return out
     flat = out.reshape(out.shape[0], -1, 4)
-    for f in range(1, flat.shape[0]):
-        dots = np.sum(flat[f] * flat[f - 1], axis=-1)
-        flip = dots < 0.0
-        flat[f][flip] *= -1.0
+    dots = np.sum(flat[1:] * flat[:-1], axis=-1)
+    neg = dots < 0.0
+    if np.any(neg):
+        parity = (np.cumsum(neg, axis=0) & 1).astype(bool)
+        flat[1:][parity] *= -1.0
     return out
 
 

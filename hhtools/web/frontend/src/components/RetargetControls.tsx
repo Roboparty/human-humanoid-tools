@@ -14,7 +14,8 @@ export function RetargetControls({
     <div className="grid gap-2.5">
       <div className="grid grid-cols-2 gap-2">
         <Field label={text("Solver", "求解器")}>
-          <select className={fieldClass} defaultValue="newton" disabled>
+          <select className={fieldClass} defaultValue="frax" disabled>
+            <option value="frax">FRAX (EMR)</option>
             <option value="newton">Newton IK</option>
             <option value="interaction-mesh">Interaction-Mesh</option>
           </select>

@@ -118,6 +118,14 @@ def normalize_job_spec(payload: Any) -> dict[str, Any]:
             norm_request["hand_retarget_mode"] = norm_hand
         else:
             norm_request.pop("hand_retarget_mode", None)
+    if "window_repair" in norm_request:
+        from .execution import parse_strict_bool
+
+        try:
+            win_repair = parse_strict_bool(norm_request["window_repair"], name="window_repair")
+        except ValueError as err:
+            raise JobSpecError(str(err)) from err
+        norm_request["window_repair"] = win_repair
     raw_backend = norm_request.get("backend")
     if isinstance(raw_backend, str) and raw_backend.strip():
         eff_backend = raw_backend.strip().lower()
@@ -129,6 +137,8 @@ def normalize_job_spec(payload: Any) -> dict[str, Any]:
                 raise JobSpecError("use_refined_object_poses 仅适用于 FRAX 后端。")
             if norm_request.get("hand_retarget_mode") is not None:
                 raise JobSpecError("hand_retarget_mode 仅适用于 FRAX 后端。")
+            if norm_request.get("window_repair") is True:
+                raise JobSpecError("window_repair 仅适用于 FRAX 后端。")
     return build_job_spec(kind, norm_request)
 
 

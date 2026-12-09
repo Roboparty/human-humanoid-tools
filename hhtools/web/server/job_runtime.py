@@ -335,12 +335,14 @@ class WebJobRuntime:
         else:
             hand_retarget_mode = None
         use_refined_object_poses = bool(request.get("use_refined_object_poses"))
+        window_repair = bool(request.get("window_repair"))
 
         if backend == "interaction_mesh" or frax_scene:
             if not frax_scene and (
                 frax_profile is not None
                 or use_refined_object_poses
                 or hand_retarget_mode is not None
+                or window_repair
             ):
                 return {
                     "available": False,
@@ -379,6 +381,7 @@ class WebJobRuntime:
                 frax_profile is not None
                 or use_refined_object_poses
                 or hand_retarget_mode is not None
+                or window_repair
             ):
                 return {
                     "available": False,
@@ -393,6 +396,8 @@ class WebJobRuntime:
                 args.extend(["--frax-profile", frax_profile])
             if backend == "frax" and hand_retarget_mode is not None:
                 args.extend(["--hand-retarget-mode", hand_retarget_mode])
+            if backend == "frax" and window_repair:
+                args.append("--window-repair")
             if backend == "newton":
                 args.extend(["--ik-iterations", str(ik_iterations)])
             args.extend(

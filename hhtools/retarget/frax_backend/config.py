@@ -169,6 +169,10 @@ class FraxConfig:
     scale_normalize_weights: bool = False
     fast_qp: bool = False
     packed_tape: bool = False
+    window_repair: bool = False
+    window_repair_causes: Literal["constraint", "all"] = "constraint"
+    window_repair_detect_mps3: float = 1350.0
+    window_repair_detect_deg_per_s3: float = 270_000.0
     hand_retarget_mode: HandRetargetMode = "off"
     _explicit_fields: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
 
@@ -212,6 +216,11 @@ class FraxConfig:
             raise ValueError(
                 f"retarget.frax.hand_retarget_mode must be one of {sorted(_VALID_HAND_MODES)}"
             )
+        if not isinstance(self.window_repair_causes, str) or self.window_repair_causes not in (
+            "constraint",
+            "all",
+        ):
+            raise ValueError("retarget.frax.window_repair_causes must be 'constraint' or 'all'")
         for bname in (
             "velocity_limits",
             "floor",
@@ -224,6 +233,7 @@ class FraxConfig:
             "scale_normalize_weights",
             "fast_qp",
             "packed_tape",
+            "window_repair",
         ):
             if not isinstance(getattr(self, bname), bool):
                 raise ValueError(f"retarget.frax.{bname} must be a boolean")
@@ -253,6 +263,8 @@ class FraxConfig:
             ("root_smooth_weight", True),
             ("sca_smooth_weight", True),
             ("accel_weight", True),
+            ("window_repair_detect_mps3", False),
+            ("window_repair_detect_deg_per_s3", False),
         ):
             raw = getattr(self, fname)
             if isinstance(raw, bool) or not isinstance(raw, numbers.Real):

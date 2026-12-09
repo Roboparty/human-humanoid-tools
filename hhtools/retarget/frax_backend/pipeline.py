@@ -1765,9 +1765,19 @@ def _solver_for(pipeline: FraxPipeline, entries: tuple[IKMappingEntry, ...], fps
         if pipeline.frax_config.stance_contact
         else None
     )
+    # Post-solve window_repair does not change the compiled per-frame solver; exclude it from
+    # _SOLVER_CACHE key so toggling window_repair reuses the compiled solver without recompiling.
+    solver_cfg_key = replace(
+        pipeline.frax_config,
+        window_repair=False,
+        window_repair_causes="constraint",
+        window_repair_detect_mps3=1350.0,
+        window_repair_detect_deg_per_s3=270_000.0,
+        _explicit_fields=frozenset(),
+    )
     key = (
         model.cache_key,
-        pipeline.frax_config,
+        solver_cfg_key,
         round(float(pipeline.config.max_joint_velocity), 9),
         round(float(fps), 6),
         tuple(
@@ -2522,6 +2532,41 @@ class FraxPipeline(IKPipelineBase):
         bucket = max(1, int(self.frax_config.frame_bucket))
         return max(bucket, -(-n // bucket) * bucket)
 
+    def _maybe_window_repair(
+        self,
+        solver: _Solver,
+        q: NDArray[np.float64],
+        job: _ClipJob,
+        stats: dict[str, object],
+    ) -> NDArray[np.float64]:
+        """Run optional Phase 6C 21-frame B-spline SQP pop repair in solver space."""
+        if not self.frax_config.window_repair:
+            return q
+        from hhtools.retarget.frax_backend.window_repair import (
+            WindowRepairSettings,
+            repair_solved_trajectory,
+        )
+
+        n_total = int(q.shape[0])
+        n_init = int(job.prepared.n_init)
+        n_stab = int(job.prepared.n_stab)
+        valid_range = (n_init, max(n_init, n_total - n_stab))
+        settings = WindowRepairSettings(
+            causes=self.frax_config.window_repair_causes,
+            detect_mps3=float(self.frax_config.window_repair_detect_mps3),
+            detect_deg_per_s3=float(self.frax_config.window_repair_detect_deg_per_s3),
+        )
+        q_rep, wr_stats = repair_solved_trajectory(
+            solver,
+            q,
+            job.frames,
+            float(job.motion.framerate),
+            settings=settings,
+            valid_range=valid_range,
+        )
+        stats["window_repair"] = wr_stats
+        return q_rep
+
     def _solve_clip(
         self,
         job: _ClipJob,
@@ -2570,6 +2615,7 @@ class FraxPipeline(IKPipelineBase):
             }
             if solver.resolved_qp_weights is not None:
                 stats["resolved_qp_weights"] = solver.resolved_qp_weights.to_dict()
+            q = self._maybe_window_repair(solver, q, job, stats)
             self._last_stats = stats
             _notify(progress_callback, n, n)
             return self.frax_model.joint_q_from_frax_q(q)
@@ -2650,6 +2696,7 @@ class FraxPipeline(IKPipelineBase):
             )
         if solver.resolved_qp_weights is not None:
             stats["resolved_qp_weights"] = solver.resolved_qp_weights.to_dict()
+        q = self._maybe_window_repair(solver, q, job, stats)
         self._last_stats = stats
         _notify(progress_callback, n, n)
         return self.frax_model.joint_q_from_frax_q(q)
@@ -2858,6 +2905,7 @@ class FraxPipeline(IKPipelineBase):
                         batch_stats["mean_active_rows"] = diag["mean_active_rows"]
                     if solver.resolved_qp_weights is not None:
                         batch_stats["resolved_qp_weights"] = solver.resolved_qp_weights.to_dict()
+                    q_arr = self._maybe_window_repair(solver, q_arr, job, batch_stats)
                     self._last_stats = batch_stats
                     saved_mapping, saved_format = self.ik_mapping, self._active_motion_source_format
                     saved_stance = self._active_has_credible_foot_stance

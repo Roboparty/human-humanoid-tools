@@ -77,6 +77,7 @@ class SolverExecutionOptions(ContractModel):
     ik_iterations: PositiveExecutionInt = 24
     retarget_fps: PositiveExecutionFloat | None = None
     frax_profile: FraxProfile | None = None
+    window_repair: Annotated[bool, Field(strict=True)] = False
 
     @field_validator("frax_profile", mode="before")
     @classmethod
@@ -122,6 +123,8 @@ class AgentH2RExecutionParameters(HumanRetargetExecutionOptions):
             raise ValueError(f"{self.backend} execution cannot declare ik_iterations")
         if self.backend != "frax" and self.frax_profile is not None:
             raise ValueError(f"{self.backend} execution cannot declare frax_profile")
+        if self.backend != "frax" and self.window_repair:
+            raise ValueError(f"{self.backend} execution cannot enable window_repair")
         if self.backend != "frax" and self.use_refined_object_poses:
             raise ValueError(f"{self.backend} execution cannot enable use_refined_object_poses")
         if self.backend != "frax" and self.hand_retarget_mode is not None:
@@ -146,6 +149,8 @@ class AgentR2RExecutionParameters(SolverExecutionOptions):
             raise ValueError("frax execution cannot declare ik_iterations")
         if self.backend != "frax" and self.frax_profile is not None:
             raise ValueError(f"{self.backend} execution cannot declare frax_profile")
+        if self.backend != "frax" and self.window_repair:
+            raise ValueError(f"{self.backend} execution cannot enable window_repair")
         if self.run_mode == "full" and self.limit_frames is not None:
             raise ValueError("full execution cannot declare limit_frames")
         return self

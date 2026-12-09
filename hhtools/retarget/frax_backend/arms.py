@@ -188,6 +188,73 @@ def _quintic_smoothstep(x: float) -> float:
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 
 
+def _orthonormal_frame_batch(
+    primary: NDArray[np.float64],
+    secondary: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Vectorized right-handed ``SO(3)`` frames ``(F, 3, 3)`` matching :func:`orthonormal_frame`."""
+    n = primary.shape[0]
+    p = np.asarray(primary, dtype=np.float64)
+    s = np.asarray(secondary, dtype=np.float64)
+
+    n1 = np.linalg.norm(p, axis=-1)
+    ok1 = np.isfinite(n1) & (n1 >= _EPS)
+    e1 = np.where(ok1[:, None], p / np.where(ok1, n1, 1.0)[:, None], 0.0)
+
+    proj = s - np.sum(s * e1, axis=-1, keepdims=True) * e1
+    n2 = np.linalg.norm(proj, axis=-1)
+    ok2 = ok1 & np.isfinite(n2) & (n2 >= _EPS)
+    e2 = np.where(ok2[:, None], proj / np.where(ok2, n2, 1.0)[:, None], 0.0)
+
+    need_arb = ok1 & (~ok2)
+    if np.any(need_arb):
+        u_sub = e1[need_arb]
+        use_y = np.abs(u_sub[:, 0]) > 0.9
+        axis = np.zeros_like(u_sub)
+        axis[~use_y, 0] = 1.0
+        axis[use_y, 1] = 1.0
+        ap = axis - np.sum(axis * u_sub, axis=-1, keepdims=True) * u_sub
+        an = np.linalg.norm(ap, axis=-1)
+        a_ok = np.isfinite(an) & (an >= _EPS)
+        e2[need_arb] = np.where(a_ok[:, None], ap / np.where(a_ok, an, 1.0)[:, None], 0.0)
+
+    e3_raw = np.cross(e1, e2)
+    n3 = np.linalg.norm(e3_raw, axis=-1)
+    ok3 = ok1 & np.isfinite(n3) & (n3 >= _EPS)
+    e3 = np.where(ok3[:, None], e3_raw / np.where(ok3, n3, 1.0)[:, None], 0.0)
+
+    out = np.empty((n, 3, 3), dtype=np.float64)
+    out[:, :, 0] = e1
+    out[:, :, 1] = e2
+    out[:, :, 2] = e3
+    if not np.all(ok1):
+        out[~ok1] = np.eye(3, dtype=np.float64)
+    return out
+
+
+def _infer_torso_forward_batch(
+    p_left_shoulder: NDArray[np.float64],
+    p_right_shoulder: NDArray[np.float64],
+    p_hips: NDArray[np.float64],
+    p_chest: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Vectorized ``(F, 3)`` equivalent of :func:`_infer_torso_forward`."""
+    lv = p_left_shoulder - p_right_shoulder
+    uv = p_chest - p_hips
+    nl = np.linalg.norm(lv, axis=-1)
+    nu = np.linalg.norm(uv, axis=-1)
+    ok_lu = np.isfinite(nl) & (nl > _EPS) & np.isfinite(nu) & (nu > _EPS)
+    left_unit = np.where(ok_lu[:, None], lv / np.where(ok_lu, nl, 1.0)[:, None], 0.0)
+    up_unit = np.where(ok_lu[:, None], uv / np.where(ok_lu, nu, 1.0)[:, None], 0.0)
+    c = np.cross(left_unit, up_unit)
+    nf = np.linalg.norm(c, axis=-1)
+    ok_f = ok_lu & np.isfinite(nf) & (nf > 1e-4)
+    out = np.broadcast_to(np.array([1.0, 0.0, 0.0], dtype=np.float64), lv.shape).copy()
+    if np.any(ok_f):
+        out[ok_f] = c[ok_f] / nf[ok_f, None]
+    return out
+
+
 def _infer_torso_forward(
     p_left_shoulder: NDArray[np.float64] | None,
     p_right_shoulder: NDArray[np.float64] | None,
@@ -428,6 +495,99 @@ def bone_arm_rotations_for_side(
     b_e_t = basis.b_fore.T
     n_upper_local = basis.n_upper_local
 
+    du = pe - ps
+    dv = pw - pe
+    lu = np.linalg.norm(du, axis=-1)
+    lv = np.linalg.norm(dv, axis=-1)
+    valid = np.isfinite(lu) & (lu >= 1e-6) & np.isfinite(lv) & (lv >= 1e-6)
+    u = np.where(valid[:, None], du / np.where(valid, lu, 1.0)[:, None], 0.0)
+    v = np.where(valid[:, None], dv / np.where(valid, lv, 1.0)[:, None], 0.0)
+
+    # Vectorized primary fallback hinge axis: raw shoulder twist projected orthogonal to u.
+    raw_n = np.einsum("fij,j->fi", rs, n_upper_local)
+    fb_proj = raw_n - np.sum(raw_n * u, axis=-1, keepdims=True) * u
+    nh_fb = np.linalg.norm(fb_proj, axis=-1)
+    fb_ok = valid & np.isfinite(nh_fb) & (nh_fb >= 1e-4)
+
+    # Rare degenerate frames (raw shoulder axis nearly parallel to humerus) may chain via h_prev;
+    # fall back to the exact sequential loop only when such a frame occurs.
+    if np.any(valid & (~fb_ok)):
+        return _bone_arm_rotations_sequential(
+            ps, pe, pw, rs, re, b_s_t, b_e_t, n_upper_local, fwd_arr, sin_lo, sin_hi
+        )
+
+    h_fb = np.where(fb_ok[:, None], fb_proj / np.where(fb_ok, nh_fb, 1.0)[:, None], 0.0)
+
+    cross = np.cross(u, v)
+    s = np.linalg.norm(cross, axis=-1)
+    x_clamped = np.clip((s - sin_lo) / (sin_hi - sin_lo), 0.0, 1.0)
+    alpha = x_clamped * x_clamped * x_clamped * (x_clamped * (x_clamped * 6.0 - 15.0) + 10.0)
+
+    straight = (~valid) | (alpha <= 0.0) | (s <= 1e-6)
+    full_bend = valid & (~straight) & (alpha >= 1.0)
+    in_blend = valid & (~straight) & (~full_bend)
+    h_bend = np.where((~straight)[:, None], cross / np.where(~straight, s, 1.0)[:, None], 0.0)
+
+    h_out = np.where(full_bend[:, None], h_bend, h_fb)
+
+    blend_idxs = np.flatnonzero(in_blend)
+    if blend_idxs.size > 0:
+        # Only frames in the straight-to-bent transition band (and any immediately preceding
+        # full-bend frame) participate in S^1 geodesic phase unwrapping.
+        e_b_all = np.cross(u, h_fb)
+        dot_b = np.sum(h_bend * e_b_all, axis=-1)
+        dot_a = np.sum(h_bend * h_fb, axis=-1)
+        phi_raw = np.arctan2(dot_b, dot_a)
+
+        phi_vals = np.empty(blend_idxs.size, dtype=np.float64)
+        two_pi = 2.0 * math.pi
+        inv_two_pi = 1.0 / two_pi
+        prev_t = -2
+        phi_prev: float | None = None
+        for k, t_idx in enumerate(blend_idxs.tolist()):
+            if t_idx != prev_t + 1:
+                phi_prev = (
+                    float(phi_raw[t_idx - 1]) if (t_idx > 0 and full_bend[t_idx - 1]) else None
+                )
+            pr = float(phi_raw[t_idx])
+            if phi_prev is not None:
+                phi = pr + two_pi * round((phi_prev - pr) * inv_two_pi)
+            else:
+                phi = pr
+            phi_prev = phi
+            prev_t = t_idx
+            phi_vals[k] = phi
+
+        ang = alpha[blend_idxs] * phi_vals
+        hb = np.cos(ang)[:, None] * h_fb[blend_idxs] + np.sin(ang)[:, None] * e_b_all[blend_idxs]
+        nh_b = np.linalg.norm(hb, axis=-1)
+        hb_ok = np.isfinite(nh_b) & (nh_b >= _EPS)
+        h_out[blend_idxs] = np.where(
+            hb_ok[:, None], hb / np.where(hb_ok, nh_b, 1.0)[:, None], h_fb[blend_idxs]
+        )
+
+    r_upper = np.einsum("fij,jk->fik", _orthonormal_frame_batch(u, h_out), b_s_t)
+    r_fore = np.einsum("fij,jk->fik", _orthonormal_frame_batch(v, h_out), b_e_t)
+    if not np.all(valid):
+        r_upper[~valid] = rs[~valid]
+        r_fore[~valid] = re[~valid]
+    return r_upper, r_fore
+
+
+def _bone_arm_rotations_sequential(
+    ps: NDArray[np.float64],
+    pe: NDArray[np.float64],
+    pw: NDArray[np.float64],
+    rs: NDArray[np.float64],
+    re: NDArray[np.float64],
+    b_s_t: NDArray[np.float64],
+    b_e_t: NDArray[np.float64],
+    n_upper_local: NDArray[np.float64],
+    fwd_arr: NDArray[np.float64] | None,
+    sin_lo: float,
+    sin_hi: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    n_frames = ps.shape[0]
     r_upper = np.empty((n_frames, 3, 3), dtype=np.float64)
     r_fore = np.empty((n_frames, 3, 3), dtype=np.float64)
 
@@ -443,7 +603,6 @@ def bone_arm_rotations_for_side(
             phi_prev = None
             continue
 
-        # Fallback hinge axis from raw shoulder twist, projected orthogonal to u.
         h_fb, nh_fb = _project_perp(rs[t] @ n_upper_local, u)
         if nh_fb < 1e-4 and h_prev is not None:
             h_fb, nh_fb = _project_perp(h_prev, u)
@@ -457,10 +616,6 @@ def bone_arm_rotations_for_side(
         alpha = _quintic_smoothstep((s - sin_lo) / (sin_hi - sin_lo))
 
         if alpha <= 0.0 or s <= 1e-6:
-            # Straight-arm band (<= straight_blend_lo_deg): pure raw fallback.
-            # Resetting phi_prev here is exact because alpha == 0 makes h_out
-            # independent of phi, so humerus rotation while straight or crossing
-            # 0° from mild hyperextension to flexion can never latch a stale sign.
             h_out = h_fb
             phi_prev = None
         else:
@@ -470,12 +625,8 @@ def bone_arm_rotations_for_side(
             phi_raw = math.atan2(float(np.dot(h_bend, e_b)), float(np.dot(h_bend, e_a)))
             if alpha >= 1.0:
                 h_out = h_bend
-                # Reset to shortest representative in (-pi, pi]; at alpha == 1,
-                # 2*pi shifts leave h_out unchanged and prevent unbounded winding.
                 phi_prev = phi_raw
             else:
-                # Exact geodesic interpolation on S^1 ⊂ u^perp with unwrapped angle
-                # across the antipode (-h_fb) so no 180° branch discontinuity occurs.
                 if phi_prev is not None:
                     phi = phi_raw + 2.0 * math.pi * round((phi_prev - phi_raw) / (2.0 * math.pi))
                 else:
@@ -656,13 +807,7 @@ def apply_bone_arm_rotations(
             c2i["hips"],
             c2i["chest"],
         )
-        fwd_world = np.stack(
-            [
-                _infer_torso_forward(pos[t, ils], pos[t, irs], pos[t, ihip], pos[t, ich])
-                for t in range(n_frames)
-            ],
-            axis=0,
-        )
+        fwd_world = _infer_torso_forward_batch(pos[:, ils], pos[:, irs], pos[:, ihip], pos[:, ich])
 
     rest_c2i: dict[str, int] | None = None
     rest_pos0: NDArray[np.float64] | None = None

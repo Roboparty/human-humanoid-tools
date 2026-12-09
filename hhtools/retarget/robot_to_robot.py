@@ -372,9 +372,7 @@ def source_trajectory_to_motion(
                             upright_ref_z += float((t_root[:3, :3] @ pelvis_offset)[2])
                         if upright_ref_z - zf >= float(UPRIGHT_ROOT_ABOVE_SOLE_M):
                             sole_samples_upright.append((f, zf))
-                if progress_callback is not None and (
-                    f == 0 or f == num_frames - 1 or f % 20 == 0
-                ):
+                if progress_callback is not None and (f == 0 or f == num_frames - 1 or f % 20 == 0):
                     progress_callback(f + 1, num_frames)
         finally:
             source_model.apply_configuration(saved)
@@ -385,9 +383,7 @@ def source_trajectory_to_motion(
             meta[R2R_SOURCE_REST_LEG_HEIGHT_META_KEY] = float(rest_leg_h)
         ref_samples = sole_samples_upright if sole_samples_upright else sole_samples_all
         sole_floor = (
-            robust_floor_z_from_samples([z for _, z in ref_samples])
-            if ref_samples
-            else None
+            robust_floor_z_from_samples([z for _, z in ref_samples]) if ref_samples else None
         )
         if sole_floor is not None:
             # A sole can only ever sit below the ankles that carry it, so a reading
@@ -915,10 +911,7 @@ def _load_npz_trajectory(
                         if isinstance(mj_raw, (bytes, np.bytes_))
                         else str(mj_raw)
                     )
-                if (
-                    mj_str is not None
-                    and len(mj_str.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES
-                ):
+                if mj_str is not None and len(mj_str.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES:
                     try:
                         parsed_meta = json.loads(mj_str)
                     except json.JSONDecodeError:
@@ -1293,10 +1286,14 @@ def _validated_r2r_payload(
     notes = value.get("notes", "")
     if not isinstance(notes, str) or len(notes) > 8_192:
         raise ValueError(f"{path}: calibration notes must be a bounded string")
-    return stored_target, _validated_joint_q(
-        value.get("calibrated_joint_q"),
-        path=path,
-    ), notes
+    return (
+        stored_target,
+        _validated_joint_q(
+            value.get("calibrated_joint_q"),
+            path=path,
+        ),
+        notes,
+    )
 
 
 def _read_r2r_payload(
@@ -1601,10 +1598,9 @@ def save_r2r_calibration(
     )
     overlay_path = _path_below(overlay_directory, _calibration_filename(source))
     bundled_directory = Path(target_dir).expanduser().resolve(strict=False)
-    overlaps_bundle = (
-        user_path.parent.is_relative_to(bundled_directory)
-        or bundled_directory.is_relative_to(user_path.parent)
-    )
+    overlaps_bundle = user_path.parent.is_relative_to(
+        bundled_directory
+    ) or bundled_directory.is_relative_to(user_path.parent)
     if _user_r2r_override_exists(overlay_path) or (prefer_user_overlay and overlaps_bundle):
         if overlay_directory.is_relative_to(bundled_directory):
             raise ValueError("calibration overlay must be outside the registered robot bundle")
@@ -1994,6 +1990,7 @@ def retarget_robot_to_robot(
     progress_callback=None,
     frax_config=None,
     frax_profile: str | None = None,
+    window_repair: bool = False,
 ) -> RetargetedMotion:
     """Retarget a canonical ``source_motion`` (from source FK) onto the target.
 
@@ -2028,9 +2025,9 @@ def retarget_robot_to_robot(
 
         backend = default_ik_backend()
     backend = backend.strip().lower()
-    if backend != "frax" and (norm_profile is not None or frax_config is not None):
+    if backend != "frax" and (norm_profile is not None or frax_config is not None or window_repair):
         raise ValueError(
-            f"frax_profile / frax_config requires backend='frax', got {backend!r}"
+            f"frax_profile / frax_config / window_repair requires backend='frax', got {backend!r}"
         )
     effective_motion = _ensure_r2r_source_geometry_meta(source_model, source_motion)
     cfg, ref = _build_scaler_config(source_model, target_model, calibrated_joint_q)
@@ -2063,8 +2060,15 @@ def retarget_robot_to_robot(
                     "hand_retarget_mode is only supported for H2R retargeting, not R2R "
                     f"(got {hmode!r})"
                 )
-        elif norm_profile is not None:
-            eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_profile)
+            if window_repair and not getattr(eff_frax_cfg, "window_repair", False):
+                eff_frax_cfg = eff_frax_cfg.with_overrides(window_repair=True)
+        elif norm_profile is not None or window_repair:
+            r2r_overrides: dict[str, object] = {}
+            if norm_profile is not None:
+                r2r_overrides["profile"] = norm_profile
+            if window_repair:
+                r2r_overrides["window_repair"] = True
+            eff_frax_cfg = frax_config_for_preset(target_model.preset, **r2r_overrides)
             if getattr(eff_frax_cfg, "hand_retarget_mode", "off") != "off":
                 eff_frax_cfg = eff_frax_cfg.with_overrides(hand_retarget_mode="off")
         if norm_profile is not None:
@@ -2167,8 +2171,15 @@ def retarget_robot_to_robot(
                     "hand_retarget_mode is only supported for H2R retargeting, not R2R "
                     f"(got {hmode!r})"
                 )
-        elif norm_profile is not None:
-            eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_profile)
+            if window_repair and not getattr(eff_frax_cfg, "window_repair", False):
+                eff_frax_cfg = eff_frax_cfg.with_overrides(window_repair=True)
+        elif norm_profile is not None or window_repair:
+            r2r_overrides: dict[str, object] = {}
+            if norm_profile is not None:
+                r2r_overrides["profile"] = norm_profile
+            if window_repair:
+                r2r_overrides["window_repair"] = True
+            eff_frax_cfg = frax_config_for_preset(target_model.preset, **r2r_overrides)
             if getattr(eff_frax_cfg, "hand_retarget_mode", "off") != "off":
                 eff_frax_cfg = eff_frax_cfg.with_overrides(hand_retarget_mode="off")
 

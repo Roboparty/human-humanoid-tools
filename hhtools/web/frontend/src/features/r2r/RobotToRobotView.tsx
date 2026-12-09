@@ -222,7 +222,8 @@ export function RobotToRobotView({
     suggestedBackend(currentSourceResult),
   );
   const [backendTouched, setBackendTouched] = useState(false);
-  const [fraxProfile, setFraxProfile] = useState<"" | R2rFraxProfile>("");
+  const [fraxProfile, setFraxProfile] = useState<"" | R2rFraxProfile>("emr");
+  const [windowRepair, setWindowRepair] = useState(true);
   const fraxAvailable = useFraxAvailable();
   useDefaultIkBackend(backend, setBackend, fraxAvailable, backendTouched);
   const [calibrated, setCalibrated] = useState(false);
@@ -793,6 +794,9 @@ export function RobotToRobotView({
           backend,
           retargetFps: positiveNumber(retargetFps),
           ...(backend === "frax" && fraxProfile ? { fraxProfile } : {}),
+          ...(backend === "frax" && !sourceResult.has_scene && windowRepair
+            ? { windowRepair: true }
+            : {}),
         },
         {
           signal: request.signal,
@@ -1114,27 +1118,50 @@ export function RobotToRobotView({
               </Field>
             </div>
             {backend === "frax" && (
-              <Field label={text("FRAX profile", "FRAX 配置")}>
-                <select
-                  className={fieldClass}
-                  value={fraxProfile}
-                  disabled={busy !== null || calibration !== null}
-                  onChange={(event) => {
-                    setFraxProfile(event.currentTarget.value as "" | R2rFraxProfile);
-                    clearRetargetResult();
-                  }}
-                >
-                  <option value="">
-                    {text("Auto (robot preset)", "自动（机器人预设）")}
-                  </option>
-                  <option value="legacy">
-                    {text("Legacy", "Legacy")}
-                  </option>
-                  <option value="emr">
-                    {text("EMR (contacts & smoothing)", "EMR（接触与平滑优化）")}
-                  </option>
-                </select>
-              </Field>
+              <div className="grid gap-2">
+                <Field label={text("FRAX profile", "FRAX 配置")}>
+                  <select
+                    className={fieldClass}
+                    value={fraxProfile}
+                    disabled={busy !== null || calibration !== null}
+                    onChange={(event) => {
+                      setFraxProfile(event.currentTarget.value as "" | R2rFraxProfile);
+                      clearRetargetResult();
+                    }}
+                  >
+                    <option value="emr">
+                      {text(
+                        "EMR (SOTA · fast & smooth)",
+                        "EMR（SOTA · 极速高质量，默认）",
+                      )}
+                    </option>
+                    <option value="">
+                      {text("Auto (robot preset)", "自动（机器人预设）")}
+                    </option>
+                    <option value="legacy">
+                      {text("Legacy", "Legacy")}
+                    </option>
+                  </select>
+                </Field>
+                {!sourceResult?.has_scene && (
+                  <label className="flex min-h-7 items-center gap-2 text-xs text-foreground">
+                    <input
+                      className="size-3.5 accent-primary"
+                      type="checkbox"
+                      checked={windowRepair}
+                      disabled={busy !== null || calibration !== null}
+                      onChange={(event) => {
+                        setWindowRepair(event.currentTarget.checked);
+                        clearRetargetResult();
+                      }}
+                    />
+                    {text(
+                      "Local pop repair (21-frame SQP)",
+                      "局部跳变修复（21 帧 SQP）",
+                    )}
+                  </label>
+                )}
+              </div>
             )}
             <Button variant="primary" size="sm" disabled={Boolean(blockedReason) || busy !== null} onClick={() => void retarget()}>
               {busy === "retarget"

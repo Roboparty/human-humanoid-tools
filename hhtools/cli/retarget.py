@@ -254,9 +254,7 @@ def _resolve_cli_output_path(
                 f"output path {output} aliases an input motion file; choose a different destination"
             )
         if output.exists() and output.is_dir():
-            raise IsADirectoryError(
-                f"robot output destination {output} exists and is a directory"
-            )
+            raise IsADirectoryError(f"robot output destination {output} exists and is a directory")
         used_destinations.add(_export_path_key(output))
         used_paths.append(output)
         return output
@@ -298,9 +296,7 @@ def _resolve_cli_output_path(
             cand_stem = f"{base_stem}_{n_dup}"
     out_path = output / f"{cand_stem}.{fmt}"
     if out_path.exists() and out_path.is_dir():
-        raise IsADirectoryError(
-            f"robot output destination {out_path} exists and is a directory"
-        )
+        raise IsADirectoryError(f"robot output destination {out_path} exists and is a directory")
     used_destinations.add(_export_path_key(out_path))
     used_paths.append(out_path)
     return out_path
@@ -329,8 +325,7 @@ def _load_input_motion(path: Path):
             return adapter.load_motion(path.name)
         except Exception as amass_err:  # noqa: BLE001 — surface both paths
             raise typer.BadParameter(
-                f"failed to load {path}: not an hhtools NPZ, and AMASS "
-                f"adapter raised: {amass_err}"
+                f"failed to load {path}: not an hhtools NPZ, and AMASS adapter raised: {amass_err}"
             ) from amass_err
 
     raise typer.BadParameter(
@@ -388,15 +383,11 @@ def _load_motion_any(path: Path):  # noqa: PLR0911 - format routing is branch-he
 
         parent = path.parent
         if parent.name != path.stem:
-            raise typer.BadParameter(
-                f"meshmimic holosoma clip must be clip/<clip>.npy; got {path}"
-            )
+            raise typer.BadParameter(f"meshmimic holosoma clip must be clip/<clip>.npy; got {path}")
         holosoma_root = parent.parent
         seq = f"{parent.name}/{path.name}"
         return MeshmimicHolosomaAdapter(root=holosoma_root).load_motion(seq)
-    raise typer.BadParameter(
-        f"unsupported extension for interaction-mesh loader: {path.suffix}"
-    )
+    raise typer.BadParameter(f"unsupported extension for interaction-mesh loader: {path.suffix}")
 
 
 def _scene_progress_echo(label: str):
@@ -476,9 +467,7 @@ def _expand_inputs(inputs: list[Path]) -> list[Path]:
     for raw in inputs:
         if raw.is_dir():
             found = sorted(
-                p
-                for p in raw.iterdir()
-                if p.is_file() and p.suffix.lower() in _RUN_DIR_MOTION_EXTS
+                p for p in raw.iterdir() if p.is_file() and p.suffix.lower() in _RUN_DIR_MOTION_EXTS
             )
             if not found:
                 _log.warning(
@@ -502,7 +491,9 @@ def retarget(
         help="Registered robot name (e.g. unitree_g1__g1_29dof).",
     ),
     output: Path = typer.Option(
-        ..., "--output", "-o",
+        ...,
+        "--output",
+        "-o",
         help="Output directory or single .csv/.npz path (when a single input is given).",
     ),
     ik_iterations: int = typer.Option(
@@ -516,23 +507,28 @@ def retarget(
         help="Subject height in metres (drives the scaler's ratio correction).",
     ),
     joint_limit_weight: float = typer.Option(
-        10.0, "--joint-limit-weight",
+        10.0,
+        "--joint-limit-weight",
         help="Hard IKObjectiveJointLimit weight; 0 disables.",
     ),
     smooth_joint_filter_weight: float = typer.Option(
-        0.0, "--smooth-joint-filter-weight",
+        0.0,
+        "--smooth-joint-filter-weight",
         help="Soft pull-to-midpoint joint-limit weight; 0 disables (upstream default).",
     ),
     max_joint_velocity: float = typer.Option(
-        0.0, "--max-joint-velocity",
+        0.0,
+        "--max-joint-velocity",
         help="Rate-limit non-root DOFs (rad/s); 0 disables.",
     ),
     apply_feet_stabilizer: bool = typer.Option(
-        False, "--feet-stabilizer/--no-feet-stabilizer",
+        False,
+        "--feet-stabilizer/--no-feet-stabilizer",
         help="Enable the foot-plant/ground-contact constraints before IK.",
     ),
     limit_frames: int | None = typer.Option(
-        None, "--limit-frames",
+        None,
+        "--limit-frames",
         help="Optional per-clip frame cap — useful for smoke-testing.",
     ),
     calibration_reference: str = typer.Option(
@@ -574,6 +570,14 @@ def retarget(
             "Scene clips use FraxScenePipeline."
         ),
     ),
+    window_repair: bool | None = typer.Option(
+        None,
+        "--window-repair/--no-window-repair",
+        help=(
+            "Flat FRAX only: run 21-frame local B-spline SQP repair on detected single-frame "
+            "constraint pops before post-solve grounding (default: off)."
+        ),
+    ),
     hand_retarget_mode: str | None = typer.Option(
         None,
         "--hand-retarget-mode",
@@ -613,6 +617,8 @@ def retarget(
                 f"--frax-profile must be one of {sorted(PROFILE_EXPANSIONS)}, got {frax_profile!r}"
             )
         frax_profile = norm_prof
+    if window_repair is not None and backend != "frax":
+        raise typer.BadParameter("--window-repair is only supported with --backend frax")
     if hand_retarget_mode is not None:
         from hhtools.contracts.execution import normalize_hand_retarget_mode
 
@@ -683,8 +689,7 @@ def retarget(
     # user's hhtools robot configuration directory.
     if preset.urdf_path is None:
         raise typer.BadParameter(
-            f"robot preset {robot!r} has no URDF on disk; calibration "
-            "cannot be resolved."
+            f"robot preset {robot!r} has no URDF on disk; calibration cannot be resolved."
         )
     cal_path = resolve_preset_calibration_file(preset, calibration_reference)
     if cal_path is None:
@@ -699,14 +704,12 @@ def retarget(
         )
     calibration = load_calibration(cal_path)
 
-    output_is_file = (
-        output.suffix.lower() in (".csv", ".npz")
-        or (len(files) == 1 and not output.is_dir())
+    output_is_file = output.suffix.lower() in (".csv", ".npz") or (
+        len(files) == 1 and not output.is_dir()
     )
     if output_is_file and len(files) != 1:
         raise typer.BadParameter(
-            "--output is a file path but multiple inputs were given; "
-            "pass a directory instead."
+            "--output is a file path but multiple inputs were given; pass a directory instead."
         )
     input_paths, input_keys = _validate_cli_output_against_inputs(
         files, output, fmt, output_is_file=output_is_file
@@ -726,13 +729,9 @@ def retarget(
         joint_limit_weight=joint_limit_weight,
         smooth_joint_filter_weight=smooth_joint_filter_weight,
         max_joint_velocity=(
-            max_joint_velocity
-            if max_joint_velocity > 0.0
-            else pipeline_cfg.max_joint_velocity
+            max_joint_velocity if max_joint_velocity > 0.0 else pipeline_cfg.max_joint_velocity
         ),
-        apply_feet_stabilizer=(
-            apply_feet_stabilizer or pipeline_cfg.apply_feet_stabilizer
-        ),
+        apply_feet_stabilizer=(apply_feet_stabilizer or pipeline_cfg.apply_feet_stabilizer),
     )
     feet_stabilizer_config = None
     if pipeline_cfg.apply_feet_stabilizer:
@@ -753,6 +752,8 @@ def retarget(
             overrides["floor"] = frax_floor
         if frax_self_collision is not None:
             overrides["self_collision"] = frax_self_collision
+        if window_repair is not None:
+            overrides["window_repair"] = window_repair
         if hand_retarget_mode is not None:
             overrides["hand_retarget_mode"] = hand_retarget_mode
         try:
@@ -850,7 +851,10 @@ def retarget(
             # see :mod:`hhtools.retarget.calibration`.
             try:
                 scaler_cfg = build_scaler_config_for_robot(
-                    calibration, robot_model, motion, human_height=human_height,
+                    calibration,
+                    robot_model,
+                    motion,
+                    human_height=human_height,
                 )
             except Exception as err:  # noqa: BLE001
                 errors.append((src, f"calibration: {err}"))
@@ -997,7 +1001,10 @@ def interaction_mesh_precompute_laplacian(
     ),
     robot: str = typer.Option(..., "--robot", help="Registered robot preset name."),
     output: Path = typer.Option(
-        ..., "--output", "-o", help="Output .npz with stacked target Laplacians.",
+        ...,
+        "--output",
+        "-o",
+        help="Output .npz with stacked target Laplacians.",
     ),
     human_height: float = typer.Option(1.7, "--human-height"),
     calibration_reference: str = typer.Option(
@@ -1009,7 +1016,9 @@ def interaction_mesh_precompute_laplacian(
         ),
     ),
     limit_frames: int | None = typer.Option(
-        None, "--limit-frames", help="Optional frame cap for smoke tests.",
+        None,
+        "--limit-frames",
+        help="Optional frame cap for smoke tests.",
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
@@ -1051,8 +1060,8 @@ def interaction_mesh_precompute_laplacian(
         str(cal_path),
         human_height=human_height,
     )
-    targets, _robot_links, _z_min, _smpl_scale, _robot_points = (
-        pipe.precompute_laplacian_targets(motion)
+    targets, _robot_links, _z_min, _smpl_scale, _robot_points = pipe.precompute_laplacian_targets(
+        motion
     )
     stacked = np.stack([t.target_laplacian for t in targets], axis=0)
     output = Path(output)
@@ -1072,10 +1081,7 @@ def interaction_mesh_precompute_laplacian(
 def interaction_mesh_run(
     inputs: list[Path] = typer.Argument(
         ...,
-        help=(
-            "NPZ, OMOMO .pkl, meshmimic .npy, OmniContact capture dir, "
-            "or dataset root."
-        ),
+        help=("NPZ, OMOMO .pkl, meshmimic .npy, OmniContact capture dir, or dataset root."),
     ),
     robot: str = typer.Option(..., "--robot", help="Registered robot preset name."),
     output: Path = typer.Option(
@@ -1258,7 +1264,10 @@ def interaction_mesh_run(
             )
         else:
             pipe = InteractionMeshPipeline.from_calibration(
-                robot_model, motion, str(cal_path), human_height=human_height,
+                robot_model,
+                motion,
+                str(cal_path),
+                human_height=human_height,
             )
         ret = pipe.run(motion, progress_callback=_scene_progress_echo(f"interaction-mesh/{solver}"))
         from hhtools.io.export_bundle import (
@@ -1373,9 +1382,7 @@ def interaction_mesh_run(
                 object_blobs=obj_blobs,
                 terrain_robot=terr_robot,
                 object_poses_source=(
-                    object_poses_src_label or "raw"
-                    if getattr(motion, "objects", None)
-                    else None
+                    object_poses_src_label or "raw" if getattr(motion, "objects", None) else None
                 ),
             )
         else:

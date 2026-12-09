@@ -12,6 +12,15 @@ All notable changes to this project will be documented in this file. The format 
   self-collision correction (`self_collision_correction_steps`), opt-in push-off speed gating
   (`contact_speed_fade_mps` / `contact_speed_thresh_mps`), hip gimbal-lock avoidance margin in
   teleop (`hip_gimbal_margin_deg`), and opt-in HOI/dexterous smoothing and self-collision options.
+- EMR v0.2.0 Phase 6C (`--window-repair`, H2 teleop fix, offline prep acceleration & WebUI/GUI
+  SOTA EMR defaults): 21-frame local B-spline SQP pop repair (`frax_backend/window_repair.py`)
+  with physical-unit fps-normalized pop detection (`m/s^3`, `deg/s^3` across 30/60/120 Hz), strict
+  non-degradation guard, shared `_SOLVER_CACHE`, CLI `--window-repair`, and H2R/R2R/Batch Web API
+  wiring; `TeleopLocomotionConfig.qp_max_iter` default `40 -> 60` with 2x cold-start Ruiz retry
+  budget fixing Unitree H2 `full` non-convergence latch-up (`8.17% -> 0.00%` on 10x600f LAFAN1);
+  vectorized `arms.py`, `quaternion.ensure_continuous`, and content-byte LRU `load_calibration`
+  cutting 65,569-frame offline non-solve overhead ~3x; WebUI and Electron Desktop GUI default to
+  the SOTA EMR route (`FRAX` + `frax_profile="emr"` + `window_repair=true` + refined object poses).
 - EMR v0.2.0 Phase 6B full-pipeline speedups: shared-FK QP assembly (`AccelSmoothSolver.evaluate_qp`),
   `fast_qp` (`ruiz=False, target_kappa=0.0` with `ruiz=True` fallback) and single-compilation
   `packed_tape` (`TAPE_BLOCK <= 64`) enabled on the `emr` profile (`legacy` unchanged; scene/HOI

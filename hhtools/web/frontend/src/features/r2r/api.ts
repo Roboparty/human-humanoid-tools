@@ -272,6 +272,7 @@ export async function runR2rRetarget(
     readonly backend: R2rBackend;
     readonly retargetFps?: number;
     readonly fraxProfile?: R2rFraxProfile;
+    readonly windowRepair?: boolean;
   },
   options: JobOptions<R2rRetargetResult> = {},
 ): Promise<R2rRetargetResult> {
@@ -285,6 +286,9 @@ export async function runR2rRetarget(
       retarget_fps: validFps(request.retargetFps),
       ...(request.backend === "frax" && request.fraxProfile !== undefined
         ? { frax_profile: request.fraxProfile }
+        : {}),
+      ...(request.backend === "frax" && request.windowRepair
+        ? { window_repair: true }
         : {}),
     },
     options,

@@ -306,6 +306,7 @@ export interface CommonBatchSettingsValue {
   fraxProfile: "" | BatchFraxProfile;
   handRetargetMode?: "" | BatchHandRetargetMode;
   useRefinedObjectPoses: boolean;
+  windowRepair: boolean;
   format: BatchFormat;
   csvHeader: boolean;
   retargetFps: string;
@@ -377,17 +378,37 @@ export function CommonBatchSettings({
                 })
               }
             >
+              <option value="emr">
+                {text(
+                  "EMR (SOTA · fast & smooth)",
+                  "EMR（SOTA · 极速高质量，默认）",
+                )}
+              </option>
               <option value="">
                 {text("Auto (robot preset)", "自动（机器人预设）")}
               </option>
               <option value="legacy">
                 {text("Legacy", "Legacy")}
               </option>
-              <option value="emr">
-                {text("EMR (contacts & smoothing)", "EMR（接触与平滑优化）")}
-              </option>
             </select>
           </Field>
+          <label className="flex min-h-7 items-center gap-2 text-xs text-foreground">
+            <input
+              className="size-3.5 accent-primary"
+              type="checkbox"
+              checked={value.windowRepair}
+              disabled={disabled}
+              onChange={(event) =>
+                onChange({
+                  windowRepair: event.currentTarget.checked,
+                })
+              }
+            />
+            {text(
+              "Local pop repair (21-frame SQP)",
+              "局部跳变修复（21 帧 SQP）",
+            )}
+          </label>
           {allowRefinedObjectPoses && (
             <Field label={text("Dexterous hands", "灵巧手重定向")}>
               <select

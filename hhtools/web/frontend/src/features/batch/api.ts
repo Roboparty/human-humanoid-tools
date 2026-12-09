@@ -174,13 +174,20 @@ export interface HumanBatchRequest {
   readonly frax_profile?: BatchFraxProfile;
   readonly use_refined_object_poses?: boolean;
   readonly hand_retarget_mode?: BatchHandRetargetMode;
+  readonly window_repair?: boolean;
 }
 
 export async function runHumanBatch(
   request: HumanBatchRequest,
   options: JobOptions<BatchResult> = {},
 ): Promise<CompletedBatch> {
-  const { frax_profile, use_refined_object_poses, hand_retarget_mode, ...rest } = request;
+  const {
+    frax_profile,
+    use_refined_object_poses,
+    hand_retarget_mode,
+    window_repair,
+    ...rest
+  } = request;
   const payload: HumanBatchRequest = {
     ...rest,
     ...(request.backend === "frax" && frax_profile !== undefined
@@ -191,6 +198,9 @@ export async function runHumanBatch(
       : {}),
     ...(request.backend === "frax" && hand_retarget_mode !== undefined
       ? { hand_retarget_mode }
+      : {}),
+    ...(request.backend === "frax" && window_repair
+      ? { window_repair: true }
       : {}),
   };
   return postJob("/api/batch/retarget", "batch", payload, options);
@@ -210,17 +220,21 @@ export interface R2rBatchRequest {
   readonly t_start?: number;
   readonly t_end?: number;
   readonly frax_profile?: BatchFraxProfile;
+  readonly window_repair?: boolean;
 }
 
 export async function runR2rBatch(
   request: R2rBatchRequest,
   options: JobOptions<BatchResult> = {},
 ): Promise<CompletedBatch> {
-  const { frax_profile, ...rest } = request;
+  const { frax_profile, window_repair, ...rest } = request;
   const payload: R2rBatchRequest = {
     ...rest,
     ...(request.backend === "frax" && frax_profile !== undefined
       ? { frax_profile }
+      : {}),
+    ...(request.backend === "frax" && window_repair
+      ? { window_repair: true }
       : {}),
   };
   return postJob("/api/r2r/batch/retarget", "r2r_batch", payload, options);
