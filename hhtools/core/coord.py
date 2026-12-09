@@ -127,8 +127,10 @@ def _rotate_mesh_meta(meta: dict, rot_mat: NDArray) -> None:
     frame, leaving both alone means ``v_world`` naturally comes out in the new
     frame: ``v_world_new = R · G · B⁻¹ · v_rest = G_new · B⁻¹ · v_rest``.
     """
+    from hhtools.core.hand_meta import rotate_motion_hand_meta
     from hhtools.core.skinning import BakedMesh  # lazy, avoid import cycles
 
+    rotate_motion_hand_meta(meta, rot_mat)
     baked = meta.get("baked_mesh")
     if isinstance(baked, BakedMesh):
         new_verts = (baked.vertices @ rot_mat.T).astype(np.float32)

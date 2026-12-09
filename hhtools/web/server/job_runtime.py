@@ -144,11 +144,12 @@ class WebJobRuntime:
                 "command": None,
                 "reason": "当前 CLI 尚未提供同等的脚部防穿透参数。",
             }
-        if str(request.get("format") or "csv").lower() != "csv":
+        req_fmt = str(request.get("format") or "csv").strip().lower()
+        if req_fmt not in ("csv", "npz"):
             return {
                 "available": False,
                 "command": None,
-                "reason": "当前 hhtools retarget CLI 仅能复现 CSV 导出。",
+                "reason": "当前 hhtools retarget CLI 仅能复现 CSV 或 NPZ 导出。",
             }
 
         entries = request.get("entries")
@@ -316,7 +317,8 @@ class WebJobRuntime:
                 "reason": "当前 CLI 尚未提供无表头 CSV 导出参数。",
             }
         output = str(
-            request.get("out_dir") or ("batch_export" if kind == "batch" else "retarget_output.csv")
+            request.get("out_dir")
+            or ("batch_export" if kind == "batch" else f"retarget_output.{req_fmt}")
         )
         reference = resolved_batch_reference or fallback_ref
         human_height = float(request.get("human_height") or 1.7)
@@ -327,10 +329,19 @@ class WebJobRuntime:
             frax_profile = frax_profile.strip().lower() or None
         else:
             frax_profile = None
+        hand_retarget_mode = request.get("hand_retarget_mode")
+        if isinstance(hand_retarget_mode, str):
+            hand_retarget_mode = hand_retarget_mode.strip().lower() or None
+        else:
+            hand_retarget_mode = None
         use_refined_object_poses = bool(request.get("use_refined_object_poses"))
 
         if backend == "interaction_mesh" or frax_scene:
-            if not frax_scene and (frax_profile is not None or use_refined_object_poses):
+            if not frax_scene and (
+                frax_profile is not None
+                or use_refined_object_poses
+                or hand_retarget_mode is not None
+            ):
                 return {
                     "available": False,
                     "command": None,
@@ -343,6 +354,8 @@ class WebJobRuntime:
             args.extend(["--solver", "frax" if frax_scene else "osqp"])
             if frax_scene and frax_profile is not None:
                 args.extend(["--frax-profile", frax_profile])
+            if frax_scene and hand_retarget_mode is not None:
+                args.extend(["--hand-retarget-mode", hand_retarget_mode])
             if frax_scene and use_refined_object_poses:
                 args.append("--use-refined-object-poses")
             args.extend(
@@ -357,10 +370,16 @@ class WebJobRuntime:
                     reference,
                 ]
             )
+            if req_fmt == "npz":
+                args.extend(["--format", "npz"])
             if request.get("limit_frames") is not None:
                 args.extend(["--limit-frames", str(int(request["limit_frames"]))])
         elif backend in ("newton", "frax"):
-            if backend != "frax" and (frax_profile is not None or use_refined_object_poses):
+            if backend != "frax" and (
+                frax_profile is not None
+                or use_refined_object_poses
+                or hand_retarget_mode is not None
+            ):
                 return {
                     "available": False,
                     "command": None,
@@ -372,6 +391,8 @@ class WebJobRuntime:
             args.extend(["--robot", robot, "--output", output, "--backend", backend])
             if backend == "frax" and frax_profile is not None:
                 args.extend(["--frax-profile", frax_profile])
+            if backend == "frax" and hand_retarget_mode is not None:
+                args.extend(["--hand-retarget-mode", hand_retarget_mode])
             if backend == "newton":
                 args.extend(["--ik-iterations", str(ik_iterations)])
             args.extend(
@@ -382,6 +403,8 @@ class WebJobRuntime:
                     reference,
                 ]
             )
+            if req_fmt == "npz":
+                args.extend(["--format", "npz"])
             if request.get("limit_frames") is not None:
                 args.extend(["--limit-frames", str(int(request["limit_frames"]))])
         else:

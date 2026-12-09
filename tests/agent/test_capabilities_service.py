@@ -56,7 +56,7 @@ def test_capabilities_report_unlimited_defaults_and_backend_specific_dependencie
     assert response.scheduler.mode is SchedulerMode.UNLIMITED
     assert response.scheduler.max_running_jobs == 0
     assert response.scheduler.max_queued_jobs == 0
-    assert response.supported_output_formats == ["csv", "pkl"]
+    assert response.supported_output_formats == ["csv", "pkl", "npz"]
     assert response.features == {
         "agent_rest": True,
         "asset_inspection": False,

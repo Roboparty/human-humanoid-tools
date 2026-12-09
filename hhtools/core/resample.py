@@ -91,6 +91,17 @@ def resample_motion(motion, target_fps: float):  # type: ignore[no-untyped-def]
     pos = resample_time_series(motion.positions, motion.framerate, target_fps)
     quat = resample_quaternion_series(motion.quaternions, motion.framerate, target_fps)
 
+    from hhtools.core.hand_meta import resample_motion_hand_meta
+
+    new_meta = resample_motion_hand_meta(
+        motion.meta,
+        motion.framerate,
+        target_fps,
+        int(pos.shape[0]),
+        expected_frames=int(motion.positions.shape[0]),
+    )
+    new_meta["resampled_from_fps"] = motion.framerate
+
     # Heightfield terrain is time-invariant — it survives resampling
     # untouched.  SceneObject trajectories are dropped here as they
     # were before this refactor; resampling object trajectories needs
@@ -103,7 +114,7 @@ def resample_motion(motion, target_fps: float):  # type: ignore[no-untyped-def]
         framerate=target_fps,
         up_axis=motion.up_axis,
         source_format=motion.source_format,
-        meta={**motion.meta, "resampled_from_fps": motion.framerate},
+        meta=new_meta,
         terrain=motion.terrain,
     )
 
@@ -129,7 +140,16 @@ def resample_motion_with_objects(motion, target_fps: float):  # type: ignore[no-
     pos = resample_time_series(motion.positions, motion.framerate, target_fps)
     quat = resample_quaternion_series(motion.quaternions, motion.framerate, target_fps)
 
-    new_meta = {**motion.meta, "resampled_from_fps": motion.framerate}
+    from hhtools.core.hand_meta import resample_motion_hand_meta
+
+    new_meta = resample_motion_hand_meta(
+        motion.meta,
+        motion.framerate,
+        target_fps,
+        int(pos.shape[0]),
+        expected_frames=int(motion.positions.shape[0]),
+    )
+    new_meta["resampled_from_fps"] = motion.framerate
 
     new_objects: list[SceneObject] = []
     for ob in motion.objects or []:

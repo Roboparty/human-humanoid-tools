@@ -59,6 +59,7 @@ import {
   type CalibrationProposal,
   type CalibrationStatus,
   type FraxProfile,
+  type HandRetargetMode,
   type RetargetResult,
   type ScaledPreviewResult,
 } from "./api";
@@ -253,6 +254,7 @@ export function HumanToRobotView({
   const [backend, setBackend] = useState<Backend>("newton");
   const [backendTouched, setBackendTouched] = useState(false);
   const [fraxProfile, setFraxProfile] = useState<"" | FraxProfile>("");
+  const [handRetargetMode, setHandRetargetMode] = useState<"" | HandRetargetMode>("");
   const [useRefinedObjectPoses, setUseRefinedObjectPoses] = useState(false);
   const hasObjects = Boolean(motion?.objects?.length);
   const hasScene = Boolean(motion?.terrain || hasObjects);
@@ -731,6 +733,7 @@ export function HumanToRobotView({
           ...(backend === "frax"
             ? {
                 ...(fraxProfile ? { frax_profile: fraxProfile } : {}),
+                ...(handRetargetMode ? { hand_retarget_mode: handRetargetMode } : {}),
                 ...(fraxProfile !== "legacy" && hasObjects && useRefinedObjectPoses
                   ? { use_refined_object_poses: true }
                   : {}),
@@ -1029,6 +1032,34 @@ export function HumanToRobotView({
                     </option>
                     <option value="emr">
                       {text("EMR (contacts & smoothing)", "EMR（接触与平滑优化）")}
+                    </option>
+                  </select>
+                </Field>
+                <Field label={text("Dexterous hands", "灵巧手重定向")}>
+                  <select
+                    className={fieldClass}
+                    value={handRetargetMode}
+                    disabled={Boolean(busy || session)}
+                    onChange={(event) => {
+                      setHandRetargetMode(
+                        event.currentTarget.value as "" | HandRetargetMode,
+                      );
+                      clearResult();
+                    }}
+                  >
+                    <option value="">
+                      {text("Auto (robot preset)", "自动（机器人预设）")}
+                    </option>
+                    <option value="off">{text("Off", "关闭")}</option>
+                    <option value="auto">
+                      {text("Auto (KP / two-stage)", "自动（KP / 两阶段）")}
+                    </option>
+                    <option value="kp">{text("Keypoints (KP)", "关键点（KP）")}</option>
+                    <option value="hm">
+                      {text("Contact-anchored (HM)", "接触锚定（HM）")}
+                    </option>
+                    <option value="two_stage">
+                      {text("Two-stage HOI", "两阶段 HOI")}
                     </option>
                   </select>
                 </Field>

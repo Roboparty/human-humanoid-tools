@@ -51,6 +51,7 @@ interface ReferenceCheck {
 const initialSettings: CommonBatchSettingsValue = {
   backend: "newton",
   fraxProfile: "",
+  handRetargetMode: "",
   useRefinedObjectPoses: false,
   format: "pkl",
   csvHeader: true,
@@ -314,6 +315,9 @@ export function HumanBatchView({
           ...(settings.backend === "frax"
             ? {
                 ...(settings.fraxProfile ? { frax_profile: settings.fraxProfile } : {}),
+                ...(settings.handRetargetMode
+                  ? { hand_retarget_mode: settings.handRetargetMode }
+                  : {}),
                 ...(settings.fraxProfile !== "legacy" && settings.useRefinedObjectPoses
                   ? { use_refined_object_poses: true }
                   : {}),

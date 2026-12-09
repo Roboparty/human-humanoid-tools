@@ -1,4 +1,4 @@
-export type ExportFormat = "csv" | "pkl";
+export type ExportFormat = "csv" | "pkl" | "npz";
 
 export interface TrackingDiagnosticPoint {
   readonly frame: number;

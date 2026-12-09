@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -43,6 +44,8 @@ def trajectory_robot_name(path: Path) -> str | None:
 def sniff_robot_csv(path: Path) -> bool:  # noqa: PLR0911 - each format exit is explicit
     """Return whether a CSV looks like a robot trajectory rather than an object track."""
 
+    comment_meta: dict[str, str] = {}
+    first_row: list[str] | None = None
     try:
         with path.open(encoding="utf-8") as stream:
             for line in stream:
@@ -50,24 +53,31 @@ def sniff_robot_csv(path: Path) -> bool:  # noqa: PLR0911 - each format exit is 
                 if not stripped:
                     continue
                 if stripped.startswith("#"):
-                    lowered = stripped.lower()
-                    if "frame:" in lowered and "retarget_robot" in lowered:
-                        return False
+                    body = stripped.lstrip("#").strip()
+                    key, sep, val = body.partition(":")
+                    if sep:
+                        comment_meta[key.strip().lower()] = val.strip().lower()
                     continue
-                raw_columns = [column.strip() for column in stripped.split(",")]
-                columns = [column.lower() for column in raw_columns]
-                if "pos_x" in columns and "root_x" not in columns:
-                    return False
-                if "root_x" in columns or any(column.startswith("dof_") for column in columns):
-                    return True
-                try:
-                    numbers = [float(column) for column in raw_columns]
-                except ValueError:
-                    return False
-                return len(numbers) >= 8
+                first_row = [column.strip() for column in stripped.split(",")]
+                break
     except (OSError, UnicodeDecodeError):
         return False
-    return False
+    if first_row is None:
+        return False
+    columns = [column.lower() for column in first_row]
+    # Authoritative robot header columns always win (matches load_robot_csv).
+    if "root_x" in columns or any(column.startswith("dof_") for column in columns):
+        return True
+    if "pos_x" in columns:
+        return False
+    has_robot_meta = bool(comment_meta.keys() & {"robot", "source_robot", "retarget_backend"})
+    if not has_robot_meta and comment_meta.get("frame") == "retarget_robot":
+        return False
+    try:
+        numbers = [float(column) for column in first_row]
+    except ValueError:
+        return False
+    return len(numbers) >= 8
 
 
 def joint_q_width_from_pkl(path: Path) -> int:  # noqa: PLR0911 - defensive format sniffer
@@ -126,13 +136,60 @@ def joint_q_width_from_npz(path: Path) -> int:
         return 0
 
 
+_TRACK_OBJECT_SIDECAR_RE = re.compile(r"^track_(?:\d+_)?object_\d+_.*\.csv$", re.IGNORECASE)
+
+
+def _is_headerless_track_object_sidecar(path: Path) -> bool:
+    """True when ``track_[n_]object_<idx>_*.csv`` is an object sidecar rather than a robot CSV."""
+    if not _TRACK_OBJECT_SIDECAR_RE.match(path.name):
+        return False
+    comment_meta: dict[str, str] = {}
+    first_row: list[str] | None = None
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("#"):
+                    body = stripped.lstrip("#").strip()
+                    k, sep, v = body.partition(":")
+                    if sep:
+                        comment_meta[k.strip().lower()] = v.strip().lower()
+                    continue
+                first_row = [c.strip() for c in stripped.split(",")]
+                break
+    except (OSError, UnicodeDecodeError):
+        return False
+    # Authoritative robot comment metadata or robot header columns ALWAYS take precedence.
+    if comment_meta.keys() & {"robot", "source_robot", "retarget_backend"}:
+        return False
+    if first_row is not None:
+        cols_low = [c.lower() for c in first_row]
+        if "root_x" in cols_low or any(c.startswith("dof_") for c in cols_low):
+            return False
+        if "pos_x" in cols_low:
+            return True
+    if "object" in comment_meta or comment_meta.get("frame") == "retarget_robot":
+        return True
+    if first_row is not None:
+        try:
+            nums = [float(c) for c in first_row]
+        except ValueError:
+            return False
+        return 8 <= len(nums) <= 11
+    return False
+
+
 def is_human_sidecar_csv(path: Path) -> bool:
     """Return whether a CSV name is reserved for a human/object sidecar."""
 
     name = path.name.lower()
-    return name == "motion_actor.csv" or (
+    if name == "motion_actor.csv" or (
         name.endswith(".csv") and name.startswith(("prop_", "object_"))
-    )
+    ):
+        return True
+    return _is_headerless_track_object_sidecar(path)
 
 
 def is_robot_export_trajectory(path: Path) -> bool:

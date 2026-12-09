@@ -456,9 +456,7 @@ def _hull_cut_section_and_samples(
     if on_plane.shape[0] > 0:
         section_list.append(on_plane)
 
-    section = (
-        np.vstack(section_list) if section_list else np.zeros((0, 3), dtype=np.float64)
-    )
+    section = np.vstack(section_list) if section_list else np.zeros((0, 3), dtype=np.float64)
     verify_pts = np.vstack(verify_chunks)
     return section, verify_pts
 
@@ -1160,6 +1158,7 @@ def _compute_content_hash(
     shrink_m: float,
     n_random_poses: int,
     seed: int,
+    exclude_links: tuple[str, ...] = (),
 ) -> str:
     import mujoco
 
@@ -1189,6 +1188,8 @@ def _compute_content_hash(
         ),
         "seed": int(seed),
     }
+    if exclude_links:
+        header["exclude_links"] = list(exclude_links)
     h.update(json.dumps(header, sort_keys=True, default=str).encode("utf-8"))
     if preset.urdf_path is not None and Path(preset.urdf_path).is_file():
         h.update(Path(preset.urdf_path).read_bytes())
@@ -1395,6 +1396,7 @@ def build_robot_geometry_proxies(
     seed: int = DEFAULT_RANDOM_SEED,
     use_cache: bool = True,
     cache_dir: Path | None = None,
+    exclude_links: frozenset[str] | set[str] | None = None,
 ) -> RobotGeometryProxies:
     """Fit (or load from disk cache) orientation-bounded floor points and capsules.
 
@@ -1403,6 +1405,8 @@ def build_robot_geometry_proxies(
     from hhtools.robot.loader import ensure_mujoco_model
 
     mj_model = ensure_mujoco_model(robot)
+    excl_tuple = tuple(sorted(str(x) for x in exclude_links)) if exclude_links else ()
+    excl_set = frozenset(excl_tuple)
     digest = _compute_content_hash(
         robot,
         mj_model,
@@ -1413,6 +1417,7 @@ def build_robot_geometry_proxies(
         shrink_m=shrink_m,
         n_random_poses=n_random_poses,
         seed=seed,
+        exclude_links=excl_tuple,
     )
 
     req_name = str(robot.preset.name)
@@ -1448,6 +1453,9 @@ def build_robot_geometry_proxies(
         link_to_bid, _link_points, body_geoms, body_hulls, has_free = (
             _urdf_link_geometry_in_mj_bodies(robot, mj_model)
         )
+        if excl_set:
+            link_to_bid = {k: v for k, v in link_to_bid.items() if k not in excl_set}
+            body_hulls = {k: v for k, v in body_hulls.items() if k not in excl_set}
 
         # Sanity-check overall robot scale (detect mm-unit wild URDFs early).
         import mujoco
@@ -1814,11 +1822,7 @@ def sample_sole_edge_points(
             arr_2d = np.vstack([arr_2d[seed_idxs], extra]) if len(extra) else arr_2d[seed_idxs]
 
     z_center = z_min + rad
-    return (
-        arr_2d[:, 0:1] * e1[None, :]
-        + arr_2d[:, 1:2] * e2[None, :]
-        + z_center * up[None, :]
-    )
+    return arr_2d[:, 0:1] * e1[None, :] + arr_2d[:, 1:2] * e2[None, :] + z_center * up[None, :]
 
 
 def foot_sole_edge_points(

@@ -39,6 +39,7 @@ import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -750,6 +751,123 @@ def _load_pkl_trajectory(
     )
 
 
+def _decode_bounded_npy_scalar(
+    raw_bytes: bytes,
+    *,
+    allowed_kinds: tuple[str, ...],
+    max_payload_bytes: int,
+    allow_raw_utf8: bool = False,
+) -> Any | None:
+    """Decode a scalar ``()`` or singleton ``(1,)`` NPY value with strict pre-allocation checks."""
+    import io
+
+    if not raw_bytes.startswith(b"\x93NUMPY"):
+        if allow_raw_utf8 and len(raw_bytes) <= int(max_payload_bytes):
+            return raw_bytes.decode("utf-8", errors="ignore")
+        return None
+    bio = io.BytesIO(raw_bytes)
+    try:
+        version = np.lib.format.read_magic(bio)
+        if version == (1, 0):
+            shape, _fortran, dtype = np.lib.format.read_array_header_1_0(bio)
+        elif version in {(2, 0), (3, 0)}:
+            shape, _fortran, dtype = np.lib.format.read_array_header_2_0(bio)
+        else:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    if dtype.hasobject or dtype.kind not in allowed_kinds:
+        return None
+    # Strictly scalar () or 1-element 1D (1,); reject (0,), multi-element, or higher-rank shapes.
+    if shape not in ((), (1,)):
+        return None
+    nbytes = int(dtype.itemsize)
+    avail = len(raw_bytes) - bio.tell()
+    if nbytes < 0 or nbytes > avail or nbytes > int(max_payload_bytes):
+        return None
+    if nbytes == 0:
+        return "" if dtype.kind in ("U", "S") else None
+    payload = raw_bytes[bio.tell() : bio.tell() + nbytes]
+    return np.frombuffer(payload, dtype=dtype, count=1)[0]
+
+
+def _decode_bounded_npy_scalar_str(raw_bytes: bytes, *, max_utf8_bytes: int) -> str | None:
+    """Decode a scalar/singleton NPY string array with strict pre-allocation header validation."""
+    val = _decode_bounded_npy_scalar(
+        raw_bytes,
+        allowed_kinds=("U", "S"),
+        max_payload_bytes=int(max_utf8_bytes) * 4,
+        allow_raw_utf8=True,
+    )
+    if val is None:
+        return None
+    if isinstance(val, (bytes, np.bytes_)):
+        return bytes(val).decode("utf-8", errors="ignore")
+    return str(val)
+
+
+def _read_bounded_npz_scalar(
+    zip_obj: Any,
+    zip_names: set[str],
+    key: str,
+    *,
+    allowed_kinds: tuple[str, ...],
+    max_payload_bytes: int,
+    allow_raw_utf8: bool = False,
+) -> Any | None:
+    """Read a scalar/singleton NPZ member using NpzFile precedence without oversized allocation."""
+    if zip_obj is None:
+        return None
+    member_name = key if key in zip_names else (f"{key}.npy" if f"{key}.npy" in zip_names else None)
+    if member_name is None:
+        return None
+    info = zip_obj.getinfo(member_name)
+    max_raw_bytes = int(max_payload_bytes) + 4096
+    if int(info.file_size) > max_raw_bytes:
+        return None
+    try:
+        with zip_obj.open(info, "r") as zfp:
+            raw_bytes = zfp.read(max_raw_bytes + 1)
+    except Exception:  # noqa: BLE001
+        return None
+    if len(raw_bytes) > max_raw_bytes:
+        return None
+    return _decode_bounded_npy_scalar(
+        raw_bytes,
+        allowed_kinds=allowed_kinds,
+        max_payload_bytes=max_payload_bytes,
+        allow_raw_utf8=allow_raw_utf8,
+    )
+
+
+def _parse_npz_bool_scalar(val: Any) -> bool | None:
+    """Strictly parse a scalar NPZ boolean value (rejects ``"False"`` / ``"0"`` as False)."""
+    if val is None:
+        return None
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (int, float, np.integer, np.floating)):
+        return bool(val != 0) if np.isfinite(val) else None
+    if isinstance(val, (bytes, np.bytes_)):
+        text = bytes(val).decode("utf-8", errors="ignore").strip().lower()
+    elif isinstance(val, (str, np.str_)):
+        text = str(val).strip().lower()
+    else:
+        return None
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return None
+
+
+def _parse_npz_bool_flag(arr: np.ndarray) -> bool | None:
+    """Strictly parse a scalar NPZ boolean flag array (rejects ``"False"`` / ``"0"`` as False)."""
+    if arr.size < 1:
+        return None
+    return _parse_npz_bool_scalar(arr.reshape(-1)[0])
+
+
 def _load_npz_trajectory(
     path: Path,
     *,
@@ -758,6 +876,8 @@ def _load_npz_trajectory(
 ) -> SourceTrajectory:
     with np.load(path, allow_pickle=False) as data:
         keys = set(data.files)
+        zip_obj = getattr(data, "zip", None)
+        zip_names = set(zip_obj.namelist()) if zip_obj is not None else set()
         jq_key = next((k for k in ("joint_q", "qpos", "q") if k in keys), None)
         meta = {}
         if jq_key is None:
@@ -777,15 +897,125 @@ def _load_npz_trajectory(
                     joint_q.shape[1] - 7,
                     fallback_dof_names,
                 )
+            if "hhtools_export" in keys and "meta_json" in keys:
+                import json
+
+                mj_raw = _read_bounded_npz_scalar(
+                    zip_obj,
+                    zip_names,
+                    "meta_json",
+                    allowed_kinds=("U", "S"),
+                    max_payload_bytes=_MAX_R2R_CALIBRATION_BYTES * 4,
+                    allow_raw_utf8=True,
+                )
+                mj_str: str | None = None
+                if mj_raw is not None:
+                    mj_str = (
+                        bytes(mj_raw).decode("utf-8", errors="ignore")
+                        if isinstance(mj_raw, (bytes, np.bytes_))
+                        else str(mj_raw)
+                    )
+                if (
+                    mj_str is not None
+                    and len(mj_str.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES
+                ):
+                    try:
+                        parsed_meta = json.loads(mj_str)
+                    except json.JSONDecodeError:
+                        parsed_meta = None
+                    if isinstance(parsed_meta, dict):
+                        for mk, mv in parsed_meta.items():
+                            if isinstance(mv, (bool, int, float, str)):
+                                meta[str(mk)] = mv
+            # Dedicated top-level grounding flags are authoritative even if meta_json is large;
+            # decode them with pre-allocation NPY header validation too.
+            for flag_k in (
+                "flight_preserved",
+                "sole_grounded",
+                "terrain_grounded",
+                "objects_grounded",
+            ):
+                if flag_k in keys:
+                    raw_flag = _read_bounded_npz_scalar(
+                        zip_obj,
+                        zip_names,
+                        flag_k,
+                        allowed_kinds=("b", "i", "u", "f", "U", "S"),
+                        max_payload_bytes=256,
+                    )
+                    flag_val = _parse_npz_bool_scalar(raw_flag)
+                    if flag_val is True:
+                        meta[flag_k] = True
+                    elif flag_val is False and flag_k in meta:
+                        meta[flag_k] = False
+            if "robot_name" in keys:
+                rn_raw = _read_bounded_npz_scalar(
+                    zip_obj,
+                    zip_names,
+                    "robot_name",
+                    allowed_kinds=("U", "S"),
+                    max_payload_bytes=_MAX_R2R_CALIBRATION_BYTES * 4,
+                )
+                if rn_raw is not None:
+                    rn = (
+                        bytes(rn_raw).decode("utf-8", errors="ignore")
+                        if isinstance(rn_raw, (bytes, np.bytes_))
+                        else str(rn_raw)
+                    ).strip()
+                    if rn and len(rn.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES:
+                        meta["robot"] = rn
+            if "retarget_backend" in keys and "retarget_backend" not in meta:
+                rb_raw = _read_bounded_npz_scalar(
+                    zip_obj,
+                    zip_names,
+                    "retarget_backend",
+                    allowed_kinds=("U", "S"),
+                    max_payload_bytes=1024,
+                )
+                if rb_raw is not None:
+                    rb = (
+                        bytes(rb_raw).decode("utf-8", errors="ignore")
+                        if isinstance(rb_raw, (bytes, np.bytes_))
+                        else str(rb_raw)
+                    ).strip()
+                    if rb:
+                        meta["retarget_backend"] = rb
         declared = None
         for k in ("sample_rate", "fps", "framerate"):
             if k in keys:
-                declared = float(np.asarray(data[k]).reshape(-1)[0])
+                sr_raw = _read_bounded_npz_scalar(
+                    zip_obj,
+                    zip_names,
+                    k,
+                    allowed_kinds=("i", "u", "f", "U", "S"),
+                    max_payload_bytes=256,
+                )
+                if sr_raw is not None:
+                    try:
+                        declared = float(
+                            bytes(sr_raw).decode("utf-8", errors="ignore")
+                            if isinstance(sr_raw, (bytes, np.bytes_))
+                            else sr_raw
+                        )
+                    except (TypeError, ValueError):
+                        declared = None
                 break
         fps = _resolve_source_framerate(declared, source_fps)
         quat_fmt = "xyzw"
         if jq_key is not None and "root_quat_format" in keys:
-            quat_fmt = str(data["root_quat_format"]).lower()
+            qf_raw = _read_bounded_npz_scalar(
+                zip_obj,
+                zip_names,
+                "root_quat_format",
+                allowed_kinds=("U", "S"),
+                max_payload_bytes=256,
+            )
+            if qf_raw is not None:
+                quat_fmt = (
+                    bytes(qf_raw).decode("utf-8", errors="ignore")
+                    if isinstance(qf_raw, (bytes, np.bytes_))
+                    else str(qf_raw)
+                ).lower()
     if quat_fmt == "wxyz":
         joint_q = _wxyz_to_xyzw(joint_q)
     return SourceTrajectory(joint_q=joint_q, dof_names=dof_names, framerate=fps, meta=meta)
@@ -849,11 +1079,22 @@ def trajectory_to_retargeted_motion(
     Used purely to *visualise / play back* the uploaded source clip through the
     existing ``serialize_robot_trajectory`` path (no retarget involved).
     """
-    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, is_meta_flag_true
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        is_meta_flag_true,
+    )
 
+    traj_meta = getattr(traj, "meta", None)
     meta_out: dict[str, object] = {"robot": source_model.preset.name}
-    if is_meta_flag_true(getattr(traj, "meta", None), FLIGHT_PRESERVED_META_KEY):
-        meta_out[FLIGHT_PRESERVED_META_KEY] = True
+    for flag_key in (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        "terrain_grounded",
+        "objects_grounded",
+    ):
+        if is_meta_flag_true(traj_meta, flag_key):
+            meta_out[flag_key] = True
     return RetargetedMotion(
         name=name,
         joint_q=np.asarray(traj.joint_q, dtype=np.float32),
@@ -1815,9 +2056,18 @@ def retarget_robot_to_robot(
         )
         eff_frax_cfg = frax_config
         eff_scene_cfg = None
+        if eff_frax_cfg is not None:
+            hmode = getattr(eff_frax_cfg, "hand_retarget_mode", "off")
+            if hmode != "off":
+                raise ValueError(
+                    "hand_retarget_mode is only supported for H2R retargeting, not R2R "
+                    f"(got {hmode!r})"
+                )
+        elif norm_profile is not None:
+            eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_profile)
+            if getattr(eff_frax_cfg, "hand_retarget_mode", "off") != "off":
+                eff_frax_cfg = eff_frax_cfg.with_overrides(hand_retarget_mode="off")
         if norm_profile is not None:
-            if eff_frax_cfg is None:
-                eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_profile)
             eff_scene_cfg = FraxSceneConfig.from_profile(norm_profile)
 
         def _scene_cb(stage: str, cur: int, tot: int) -> None:
@@ -1842,6 +2092,7 @@ def retarget_robot_to_robot(
             front_config=InteractionMeshPipelineConfig(clip_floor_snap_robust=True),
             frax_config=eff_frax_cfg,
             scene_config=eff_scene_cfg,
+            is_r2r=True,
         ).run(effective_motion, progress_callback=_scene_cb)
         return _mark_r2r_sole_grounded(ret, effective_motion)
 
@@ -1909,8 +2160,17 @@ def retarget_robot_to_robot(
         from hhtools.retarget.frax_backend import FraxPipeline, frax_config_for_preset
 
         eff_frax_cfg = frax_config
-        if eff_frax_cfg is None and norm_profile is not None:
+        if eff_frax_cfg is not None:
+            hmode = getattr(eff_frax_cfg, "hand_retarget_mode", "off")
+            if hmode != "off":
+                raise ValueError(
+                    "hand_retarget_mode is only supported for H2R retargeting, not R2R "
+                    f"(got {hmode!r})"
+                )
+        elif norm_profile is not None:
             eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_profile)
+            if getattr(eff_frax_cfg, "hand_retarget_mode", "off") != "off":
+                eff_frax_cfg = eff_frax_cfg.with_overrides(hand_retarget_mode="off")
 
         pipeline = FraxPipeline(
             target_model,

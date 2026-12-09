@@ -60,7 +60,7 @@ from hhtools.services.routing import compatible_backends_for_category
 from hhtools.utils.paths import user_robot_dir
 
 _PLAN_SEMANTICS = "hhtools.retarget.plan.v1"
-_SUPPORTED_OUTPUT_FORMATS = frozenset({"csv", "pkl"})
+_SUPPORTED_OUTPUT_FORMATS = frozenset({"csv", "pkl", "npz"})
 _PARAMETERS = frozenset(
     {
         "run_mode",
@@ -71,6 +71,7 @@ _PARAMETERS = frozenset(
         "foot_clamp_anti_penetration",
         "frax_profile",
         "use_refined_object_poses",
+        "hand_retarget_mode",
     }
 )
 _ACTUATED_JOINT_TYPES = frozenset({"revolute", "continuous", "prismatic"})
@@ -554,6 +555,28 @@ def _normalize_parameters(
             details={"parameter": "use_refined_object_poses", "backend": backend.backend_id},
         )
 
+    hand_retarget_mode: str | None = None
+    if "hand_retarget_mode" in raw and raw["hand_retarget_mode"] is not None:
+        from hhtools.contracts.execution import normalize_hand_retarget_mode
+
+        try:
+            norm_hand_mode = normalize_hand_retarget_mode(
+                raw["hand_retarget_mode"], allow_empty_as_none=False
+            )
+        except ValueError:
+            _fail(
+                "INVALID_PARAMETER",
+                "hand_retarget_mode must be one of off, auto, kp, hm, or two_stage.",
+                details={"parameter": "hand_retarget_mode"},
+            )
+        if backend.backend_id != "frax":
+            _fail(
+                "INVALID_PARAMETER",
+                "hand_retarget_mode is only supported by the FRAX backend.",
+                details={"parameter": "hand_retarget_mode", "backend": backend.backend_id},
+            )
+        hand_retarget_mode = norm_hand_mode
+
     normalized: dict[str, Any] = {
         "run_mode": run_mode,
         "limit_frames": limit_frames,
@@ -569,6 +592,8 @@ def _normalize_parameters(
         normalized["frax_profile"] = frax_profile
     if use_refined_object_poses:
         normalized["use_refined_object_poses"] = True
+    if hand_retarget_mode is not None:
+        normalized["hand_retarget_mode"] = hand_retarget_mode
     return normalized
 
 

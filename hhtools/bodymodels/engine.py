@@ -44,6 +44,8 @@ class ForwardResult:
     vertices: np.ndarray | None  # (T, V, 3) or None when not requested
     faces: np.ndarray | None  # (F, 3) or None when not requested
     layout: BodyModelLayout
+    hand_tips_left: np.ndarray | None = None  # (T, 5, 3) thumb..pinky tips when available
+    hand_tips_right: np.ndarray | None = None  # (T, 5, 3) thumb..pinky tips when available
 
 
 class SmplxEngine:
@@ -126,12 +128,17 @@ class SmplxEngine:
 
         all_joints = np.empty((T, J, 3), dtype=np.float32)
         all_quats = np.empty((T, J, 4), dtype=np.float32)
+        all_tips_left: np.ndarray | None = None
+        all_tips_right: np.ndarray | None = None
         all_vertices: np.ndarray | None = None
         faces_arr: np.ndarray | None = None
         if return_mesh:
             faces_arr = np.asarray(self._model.faces, dtype=np.int32)
 
         parents = self._parents[:J]
+        # SMPL-H tip vertex IDs in thumb, index, middle, ring, pinky order (from smplx.vertex_ids).
+        smplh_l_vids = (2746, 2319, 2445, 2556, 2673)
+        smplh_r_vids = (6191, 5782, 5905, 6016, 6133)
 
         stage = "烘焙身体网格" if return_mesh else "计算骨架"
         if progress_callback is not None:
@@ -141,8 +148,22 @@ class SmplxEngine:
             fn_kwargs = self._chunk_kwargs(params, start, end)
             with torch.no_grad():
                 out = self._model(return_verts=return_mesh, **fn_kwargs)
-            joints_chunk = out.joints.detach().cpu().numpy()[:, :J].astype(np.float32)
-            all_joints[start:end] = joints_chunk
+            full_joints = out.joints.detach().cpu().numpy().astype(np.float32)
+            all_joints[start:end] = full_joints[:, :J]
+            # Preserve SMPL-X (66..75) and SMPL-H (63..72) fingertip landmarks directly from
+            # out.joints so skeleton-only and mesh-enabled paths report identical fingertips.
+            if self.family == "smplx" and full_joints.shape[1] >= 76:
+                if all_tips_left is None:
+                    all_tips_left = np.empty((T, 5, 3), dtype=np.float32)
+                    all_tips_right = np.empty((T, 5, 3), dtype=np.float32)
+                all_tips_left[start:end] = full_joints[:, 66:71]
+                all_tips_right[start:end] = full_joints[:, 71:76]
+            elif self.family == "smplh" and full_joints.shape[1] >= 73:
+                if all_tips_left is None:
+                    all_tips_left = np.empty((T, 5, 3), dtype=np.float32)
+                    all_tips_right = np.empty((T, 5, 3), dtype=np.float32)
+                all_tips_left[start:end] = full_joints[:, 63:68]
+                all_tips_right[start:end] = full_joints[:, 68:73]
             # Local -> global quaternions.
             local_quats = self._local_quaternions(params, start, end)
             all_quats[start:end] = self._compose_global(local_quats, parents)
@@ -151,6 +172,23 @@ class SmplxEngine:
                 if all_vertices is None:
                     all_vertices = np.empty((T, verts_chunk.shape[1], 3), dtype=np.float32)
                 all_vertices[start:end] = verts_chunk
+                if (
+                    self.family == "smplh"
+                    and all_tips_left is None
+                    and verts_chunk.shape[1] > max(smplh_r_vids)
+                ):
+                    all_tips_left = np.empty((T, 5, 3), dtype=np.float32)
+                    all_tips_right = np.empty((T, 5, 3), dtype=np.float32)
+                    all_tips_left[start:end] = verts_chunk[:, smplh_l_vids]
+                    all_tips_right[start:end] = verts_chunk[:, smplh_r_vids]
+                elif (
+                    self.family == "smplh"
+                    and full_joints.shape[1] < 73
+                    and all_tips_left is not None
+                    and all_tips_right is not None
+                ):
+                    all_tips_left[start:end] = verts_chunk[:, smplh_l_vids]
+                    all_tips_right[start:end] = verts_chunk[:, smplh_r_vids]
             if progress_callback is not None:
                 progress_callback(
                     end / max(T, 1),
@@ -163,6 +201,8 @@ class SmplxEngine:
             vertices=all_vertices,
             faces=faces_arr,
             layout=layout,
+            hand_tips_left=all_tips_left,
+            hand_tips_right=all_tips_right,
         )
 
     def to_motion(
@@ -216,6 +256,10 @@ class SmplxEngine:
             joint_layout=self.family,
             model_path=str(self._model_path),
         )
+        if result.hand_tips_left is not None:
+            meta["hand_tips_left"] = result.hand_tips_left
+        if result.hand_tips_right is not None:
+            meta["hand_tips_right"] = result.hand_tips_right
         if return_mesh and result.vertices is not None and result.faces is not None:
             from hhtools.core.skinning import BakedMesh  # local import keeps core lean
 

@@ -18,7 +18,7 @@ import math
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, Literal
 
@@ -1060,6 +1060,9 @@ def _build_scene_solver(
     no_slip_feet_support: tuple[tuple[NDArray, NDArray], ...] = (),
     arm_joints: list[int] | None = None,
     object_modes: tuple[str, ...] = (),
+    extra_tasks: Sequence[Any] = (),
+    extra_constraints: Sequence[Any] = (),
+    extra_term_names: Sequence[str] = (),
 ) -> _SceneSolver:
     if has_stick and has_no_slip:
         raise ValueError("FootStickConstraint and NoSlipTask are mutually exclusive")
@@ -1135,6 +1138,9 @@ def _build_scene_solver(
             )
         )
         task_names.append("arm_rot")
+    if extra_tasks:
+        tasks.extend(extra_tasks)
+        task_names.extend(str(n) for n in extra_term_names if n != "hand_spheres_body")
 
     lower, upper = _actuated_limits(model, frax_config)
     v_max = None
@@ -1336,6 +1342,11 @@ def _build_scene_solver(
 
             sc_gap_fn = jax.jit(jax.vmap(_sc_sph_gap))
 
+    if extra_constraints:
+        constraints.extend(extra_constraints)
+        if "hand_spheres_body" in extra_term_names:
+            names.append("hand_spheres_body")
+
     solver = DiffIKSolver(
         robot,
         tasks,
@@ -1523,8 +1534,10 @@ class FraxScenePipeline:
         frax_config: FraxConfig | None = None,
         scene_config: FraxSceneConfig | None = None,
         front_config: InteractionMeshPipelineConfig | None = None,
+        is_r2r: bool = False,
     ) -> None:
         self._jax_state = configure_jax()
+        self._is_r2r = bool(is_r2r)
         self.robot = robot
         # FRAX collides with the terrain columns, so its foot targets only need to clear those
         # (not the interpolated surface that the interaction-mesh solver uses).
@@ -1536,9 +1549,26 @@ class FraxScenePipeline:
                 terrain_foot_target_surface="columns",
             ),
         )
-        self.frax_config = (
-            frax_config if frax_config is not None else frax_config_for_preset(robot.preset)
-        )
+        if self._is_r2r:
+            if frax_config is not None:
+                hmode = getattr(frax_config, "hand_retarget_mode", "off")
+                if hmode != "off":
+                    raise ValueError(
+                        "hand_retarget_mode is only supported for H2R retargeting, not R2R "
+                        f"(got {hmode!r})"
+                    )
+                self.frax_config = frax_config
+            else:
+                preset_cfg = frax_config_for_preset(robot.preset)
+                self.frax_config = (
+                    preset_cfg.with_overrides(hand_retarget_mode="off")
+                    if preset_cfg.hand_retarget_mode != "off"
+                    else preset_cfg
+                )
+        else:
+            self.frax_config = (
+                frax_config if frax_config is not None else frax_config_for_preset(robot.preset)
+            )
         if scene_config is not None:
             self.scene_config = scene_config
         else:
@@ -1546,14 +1576,29 @@ class FraxScenePipeline:
                 str(getattr(self.frax_config, "profile", "legacy") or "legacy").strip().lower()
             )
             self.scene_config = (
-                FraxSceneConfig.from_profile("emr")
-                if resolved_prof == "emr"
-                else FraxSceneConfig()
+                FraxSceneConfig.from_profile("emr") if resolved_prof == "emr" else FraxSceneConfig()
             )
         # Collision spheres are needed for the terrain barrier even with the flat floor off.
-        self.frax_model = _frax_model_for(robot, self.frax_config.with_overrides(floor=True))
+        # Keep full finger collision geometry until a motion's actual planned hand sides are known.
+        self.frax_model = _frax_model_for(
+            robot,
+            self.frax_config.with_overrides(floor=True),
+            active_hand_sides=frozenset(),
+        )
+        self._last_active_frax_model = self.frax_model
         self._scene: MujocoScene | None = None
         self._point_frames: dict[tuple, tuple[list[int], NDArray]] = {}
+        self._hand_stage: Any = None
+        if self.frax_config.hand_retarget_mode != "off":
+            from hhtools.retarget.frax_backend.hoi_two_stage import (
+                HandStage,
+                TwoStageHOIConfig,
+            )
+
+            self._hand_stage = HandStage(
+                robot,
+                TwoStageHOIConfig(mode=self.frax_config.hand_retarget_mode),
+            )
 
     @classmethod
     def from_calibration(
@@ -1616,12 +1661,15 @@ class FraxScenePipeline:
         no_slip_feet_support=(),
         arm_joints=(),
         object_modes=(),
+        extra_tasks=(),
+        extra_constraints=(),
+        extra_term_names=(),
+        extra_key=(),
+        model: FraxRobotModel | None = None,
     ) -> _SceneSolver:
-        model = self.frax_model
-        ns_key = tuple(
-            (tuple(int(x) for x in j), _offset_key(p)) for j, p in no_slip_feet_support
-        )
-        key = (
+        model = self.frax_model if model is None else model
+        ns_key = tuple((tuple(int(x) for x in j), _offset_key(p)) for j, p in no_slip_feet_support)
+        key: tuple[Any, ...] = (
             model.cache_key,
             self.frax_config,
             self.scene_config,
@@ -1649,6 +1697,8 @@ class FraxScenePipeline:
             tuple(arm_joints),
             tuple(object_modes),
         )
+        if extra_key:
+            key = (*key, extra_key)
         with _CACHE_LOCK:
             solver = _SCENE_SOLVER_CACHE.get(key)
             if solver is not None:
@@ -1681,6 +1731,9 @@ class FraxScenePipeline:
                 no_slip_feet_support=tuple(no_slip_feet_support),
                 arm_joints=list(arm_joints),
                 object_modes=tuple(object_modes),
+                extra_tasks=extra_tasks,
+                extra_constraints=extra_constraints,
+                extra_term_names=extra_term_names,
             )
             _SCENE_SOLVER_CACHE[key] = solver
             while len(_SCENE_SOLVER_CACHE) > _MAX_CACHED_SCENE_SOLVERS:
@@ -1757,9 +1810,9 @@ class FraxScenePipeline:
         # Delta torso rotation from robot rest frame to frame t: R_torso_t @ R_torso0^T
         dR_torso = np.einsum("tij,kj->tik", R_torso_t, R_torso0)
 
-        torso_joints = {
-            point_joints[idx] for idx in (i_hip, i_ch) if idx is not None
-        } | set(range(model.nv_floating))
+        torso_joints = {point_joints[idx] for idx in (i_hip, i_ch) if idx is not None} | set(
+            range(model.nv_floating)
+        )
 
         arm_joints: list[int] = []
         rmats_per_joint: list[NDArray[np.float64]] = []
@@ -1847,9 +1900,19 @@ class FraxScenePipeline:
             },
         )
 
-    def _initial_q(self, points, joints, offsets, pos0, root_rmat0, w_root0) -> NDArray:
+    def _initial_q(
+        self,
+        points,
+        joints,
+        offsets,
+        pos0,
+        root_rmat0,
+        w_root0,
+        *,
+        model: FraxRobotModel | None = None,
+    ) -> NDArray:
         """Frax ``q`` at the first frame: mid-range joints, root fitted to the first targets."""
-        model = self.frax_model
+        model = self.frax_model if model is None else model
         lower, upper = _actuated_limits(model, self.frax_config)
         joints0 = np.zeros(len(lower))
         outside = (joints0 < lower) | (joints0 > upper)
@@ -2050,6 +2113,65 @@ class FraxScenePipeline:
                 points_per_slice=int(cfg.head_clearance_points_per_slice),
             )
 
+        # ---- Phase 4 Stage 1: optional dexterous hand planning ----
+        hand_plan: Any = None
+        hand_extra_tasks: list[Any] = []
+        hand_extra_constraints: list[Any] = []
+        hand_extra_names: list[str] = []
+        hand_extra_frames: dict[str, Any] = {}
+        hand_extra_key: tuple[Any, ...] = ()
+        active_hand_sides: frozenset[str] = frozenset()
+        active_hand_descendants: frozenset[str] = frozenset()
+        if self._hand_stage is not None:
+            hand_plan = self._hand_stage.solve(
+                motion,
+                z_min=float(st.z_min),
+                smpl_scale=float(st.smpl_scale),
+                object_sdfs=object_sdfs,
+                object_pos=object_pos,
+                object_rot=object_rot,
+            )
+            if hand_plan is not None:
+                from hhtools.retarget.dexterous.model import hand_descendant_links
+                from hhtools.retarget.frax_backend.hoi_two_stage import make_two_stage_body_terms
+
+                active_hand_sides = frozenset(hand_plan.sides)
+                active_hand_descendants = frozenset(
+                    hand_descendant_links(self.robot, sides=active_hand_sides)
+                )
+                model = _frax_model_for(
+                    self.robot,
+                    self.frax_config.with_overrides(floor=True),
+                    active_hand_sides=active_hand_sides,
+                )
+                (
+                    hand_extra_tasks,
+                    hand_extra_constraints,
+                    hand_extra_names,
+                    hand_extra_frames,
+                ) = make_two_stage_body_terms(
+                    model,
+                    hand_plan,
+                    fps=fps,
+                    config=self._hand_stage.config,
+                    ik_map=self.robot.preset.ik_map,
+                )
+                sph_s = (
+                    int(hand_extra_frames["hand_sph_c"].shape[2])
+                    if "hand_sph_c" in hand_extra_frames
+                    else 0
+                )
+                hand_extra_key = (
+                    tuple(hand_plan.sides),
+                    tuple(hand_extra_names),
+                    sph_s,
+                )
+        self._last_active_frax_model = model
+        hand_body_constraint = next(
+            (c for c in hand_extra_constraints if hasattr(c, "gap_per_frame")),
+            None,
+        )
+
         hand_joints: list[int] = []
         hand_offsets = np.zeros((0, 4, 4))
         hand_sphere_joints: tuple[int, ...] = ()
@@ -2059,7 +2181,11 @@ class FraxScenePipeline:
             obj_surface_pts: list[RobotMpcPoint] = []
             hand_only_pts: list[RobotMpcPoint] = []
             if cfg.object_hand_points:
-                hand_only_pts = hand_surface_points(scene.model, int(cfg.object_points_per_body))
+                hand_only_pts = hand_surface_points(
+                    scene.model,
+                    int(cfg.object_points_per_body),
+                    exclude_bodies=active_hand_descendants or None,
+                )
                 obj_surface_pts.extend(hand_only_pts)
             n_hand_obj_pts = len(hand_only_pts)
             if head_pts:
@@ -2070,7 +2196,9 @@ class FraxScenePipeline:
                     hand_sphere_joints = hand_body_joints(
                         hand_only_pts, hand_joints[: len(hand_only_pts)]
                     )
-            if cfg.object_contact_targets:
+            if cfg.object_contact_targets and not (
+                hand_plan is not None and hand_plan.resolved_mode == "two_stage"
+            ):
                 targets, object_contact = project_hand_targets(
                     targets,
                     points,
@@ -2092,7 +2220,11 @@ class FraxScenePipeline:
             t_surf_pts: list[RobotMpcPoint] = []
             if cfg.terrain_hand_points and int(cfg.terrain_points_per_body) > 0:
                 t_surf_pts.extend(
-                    hand_surface_points(scene.model, int(cfg.terrain_points_per_body))
+                    hand_surface_points(
+                        scene.model,
+                        int(cfg.terrain_points_per_body),
+                        exclude_bodies=active_hand_descendants or None,
+                    )
                 )
             if head_pts:
                 t_surf_pts.extend(head_pts)
@@ -2265,6 +2397,9 @@ class FraxScenePipeline:
                     (T, len(arm_joints)), float(cfg.arm_rotation_weight), dtype=np.float64
                 )
 
+        if hand_extra_frames:
+            frames.update(hand_extra_frames)
+
         bucket = max(1, int(self.frax_config.frame_bucket))
         padded_len = max(bucket, -(-T // bucket) * bucket)
         padded = _pad_frames(frames, padded_len)
@@ -2297,6 +2432,11 @@ class FraxScenePipeline:
             tuple(no_slip_feet_support),
             arm_joints,
             tuple(object_modes),
+            tuple(hand_extra_tasks),
+            tuple(hand_extra_constraints),
+            tuple(hand_extra_names),
+            hand_extra_key,
+            model=model,
         )
         q0 = self._initial_q(
             points,
@@ -2305,6 +2445,7 @@ class FraxScenePipeline:
             frames["pos"][0],
             frames["root_rmat"][0, 0],
             float(frames["w_root"][0, 0]),
+            model=model,
         )
 
         stage("build", n, n)
@@ -2434,6 +2575,8 @@ class FraxScenePipeline:
                         )
             obj_qp_margins = np.concatenate(o_m_parts, axis=0)
 
+        hand_body_pre_frax: list[NDArray | None] = [None]
+
         def guard_gaps(jq: NDArray) -> NDArray:
             """Active QP residuals for floor, terrain, object, self-collision, and velocity."""
             parts = []
@@ -2453,6 +2596,27 @@ class FraxScenePipeline:
             if solver.self_collision_gap_fn is not None:
                 q_sc = jnp.asarray(model.frax_q_from_joint_q(jq))
                 parts.append(np.asarray(solver.self_collision_gap_fn(q_sc), dtype=np.float64))
+            if hand_body_constraint is not None and "hand_sph_c" in frames:
+                q_hb_cur = model.frax_q_from_joint_q(jq)
+                if hand_body_pre_frax[0] is not None and hasattr(
+                    hand_body_constraint, "pair_violation_margin_per_frame"
+                ):
+                    parts.append(
+                        hand_body_constraint.pair_violation_margin_per_frame(
+                            hand_body_pre_frax[0],
+                            q_hb_cur,
+                            frames["hand_sph_c"],
+                            frames["hand_sph_r"],
+                        )
+                    )
+                else:
+                    parts.append(
+                        hand_body_constraint.gap_per_frame(
+                            q_hb_cur,
+                            frames["hand_sph_c"],
+                            frames["hand_sph_r"],
+                        )
+                    )
             if urdf_vmax is not None and len(jq) >= 2:
                 finite_cols = np.isfinite(urdf_vmax)
                 lim = urdf_vmax[finite_cols]
@@ -2506,6 +2670,8 @@ class FraxScenePipeline:
         smoother_meta: dict[str, Any] | None = None
         if cfg.post_smoother and T > 2:
             pre_sm = joint_q.copy()
+            if hand_body_constraint is not None and "hand_sph_c" in frames:
+                hand_body_pre_frax[0] = model.frax_q_from_joint_q(pre_sm)
             stance_active = stance_mask if has_no_slip else planted
             track_w = np.where(stance_active.any(axis=1), 2.0, 1.0) if foot_idx else np.ones(T)
             q_sm, sm_chunks, sm_gn = smooth_trajectory_banded(
@@ -2524,6 +2690,7 @@ class FraxScenePipeline:
                 or flat_floor_spheres
                 or object_gap_per_frame is not None
                 or solver.self_collision_gap_fn is not None
+                or (hand_body_constraint is not None and "hand_sph_c" in frames)
                 or urdf_vmax is not None
             )
             if has_guard:
@@ -2547,6 +2714,9 @@ class FraxScenePipeline:
                         if object_sdfs:
                             proj_frames["object_pos"] = frames["object_pos"][a:b]
                             proj_frames["object_rot"] = frames["object_rot"][a:b]
+                        if "hand_sph_c" in frames:
+                            proj_frames["hand_sph_c"] = frames["hand_sph_c"][a:b]
+                            proj_frames["hand_sph_r"] = frames["hand_sph_r"][a:b]
                         win_pad = _pad_frames(proj_frames, win_padded_len)
                         q0_w = np.asarray(q_frax_win[0], dtype=np.float64)
                         fn_w, _ = solver.project_compiled_for(win_pad, static, q0_w)
@@ -2702,9 +2872,9 @@ class FraxScenePipeline:
                 h_off_t = np.asarray(
                     [point_offsets[i, :3, 3] for i in h_ref_indices], dtype=np.float64
                 )
-                tfs_h_all = np.asarray(
-                    jax.vmap(model.robot.joint_to_world_transforms)(q_out)
-                )[:, h_j_ids]  # (T, H, 4, 4)
+                tfs_h_all = np.asarray(jax.vmap(model.robot.joint_to_world_transforms)(q_out))[
+                    :, h_j_ids
+                ]  # (T, H, 4, 4)
                 h_rot = tfs_h_all[:, :, :3, :3]
                 h_pos = np.einsum("thij,hj->thi", h_rot, h_off_t) + tfs_h_all[:, :, :3, 3]
                 grasp_mask = np.zeros((T, H_cnt, K_cnt), dtype=bool)
@@ -2745,6 +2915,33 @@ class FraxScenePipeline:
                 ]
             )
 
+        # ---- Phase 4 Stage 3: fixed-palm finger refit + merge into joint_q ----
+        # Recompute FRAX FK from the FINAL snapped joint_q so palm-miss masks, refits,
+        # and reported diagnostics match the exported robot pose.
+        hand_retarget_meta: dict[str, Any] | None = None
+        if hand_plan is not None and self._hand_stage is not None:
+            q_frax_final = np.asarray(model.frax_q_from_joint_q(joint_q), dtype=np.float64)
+            joint_q, hand_retarget_meta = self._hand_stage.refit_and_merge(
+                hand_plan,
+                model,
+                q_frax_final,
+                joint_q,
+                dof_names,
+                object_pos=object_pos,
+                object_rot=object_rot,
+            )
+            hand_retarget_meta["status"] = "applied"
+            hand_retarget_meta["requested_mode"] = self.frax_config.hand_retarget_mode
+        elif self.frax_config.hand_retarget_mode != "off" and self._hand_stage is not None:
+            hand_retarget_meta = {
+                "status": (
+                    "no_robot_hands"
+                    if not self._hand_stage.hand_specs
+                    else "no_human_hand_keypoints"
+                ),
+                "requested_mode": self.frax_config.hand_retarget_mode,
+            }
+
         robot_pts = np.array(solver.points_fn(q_out))
         robot_pts[..., 2] -= floor_offset  # the snaps only translate the root vertically
         # ``alignment_*``: against the solver targets (foot targets moved out of the terrain and
@@ -2762,6 +2959,7 @@ class FraxScenePipeline:
             return float(err[:, cols].mean()) if cols else float("nan")
 
         meta: dict[str, object] = {
+            "robot": self.robot.preset.name,
             "retarget_backend": "frax",
             "scene_solver": "frax",
             "contact_points": P,
@@ -2832,6 +3030,10 @@ class FraxScenePipeline:
             meta["frax"]["smoother"] = smoother_meta
         if object_feedback_meta is not None:
             meta["object_feedback"] = object_feedback_meta
+        if hand_retarget_meta is not None:
+            meta["hand_retarget"] = hand_retarget_meta
+            meta["frax"]["hand_retarget_mode"] = self.frax_config.hand_retarget_mode
+            meta["frax"]["hand_excluded_sides"] = sorted(active_hand_sides)
         if grid is not None:
             meta["frax"]["terrain_hand_points"] = len(terrain_hand_joints)
         if object_sdfs:

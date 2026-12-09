@@ -10,7 +10,8 @@ import type { MotionLibraryEntry } from "@/features/motion/api";
 
 export type BatchBackend = "newton" | "interaction_mesh" | "frax";
 export type BatchFraxProfile = "legacy" | "emr";
-export type BatchFormat = "csv" | "pkl";
+export type BatchHandRetargetMode = "off" | "auto" | "kp" | "hm" | "two_stage";
+export type BatchFormat = "csv" | "pkl" | "npz";
 
 export interface BatchFailure {
   readonly stem?: string;
@@ -172,13 +173,14 @@ export interface HumanBatchRequest {
   readonly t_end?: number;
   readonly frax_profile?: BatchFraxProfile;
   readonly use_refined_object_poses?: boolean;
+  readonly hand_retarget_mode?: BatchHandRetargetMode;
 }
 
 export async function runHumanBatch(
   request: HumanBatchRequest,
   options: JobOptions<BatchResult> = {},
 ): Promise<CompletedBatch> {
-  const { frax_profile, use_refined_object_poses, ...rest } = request;
+  const { frax_profile, use_refined_object_poses, hand_retarget_mode, ...rest } = request;
   const payload: HumanBatchRequest = {
     ...rest,
     ...(request.backend === "frax" && frax_profile !== undefined
@@ -186,6 +188,9 @@ export async function runHumanBatch(
       : {}),
     ...(request.backend === "frax" && use_refined_object_poses
       ? { use_refined_object_poses: true }
+      : {}),
+    ...(request.backend === "frax" && hand_retarget_mode !== undefined
+      ? { hand_retarget_mode }
       : {}),
   };
   return postJob("/api/batch/retarget", "batch", payload, options);

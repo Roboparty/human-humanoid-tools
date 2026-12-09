@@ -146,6 +146,7 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
         """Serve an interaction-object mesh from an uploaded R2R clip folder."""
         from types import SimpleNamespace
 
+        from hhtools.io.r2r_scene import _is_confined_mesh_file
         from hhtools.io.scene_serialize import object_mesh_glb
 
         rec = state.r2r_sources.get(token)
@@ -153,13 +154,17 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             raise HTTPException(status_code=404, detail="r2r source token not found")
         clip_dir = Path(rec.get("clip_dir") or Path(rec["source_path"]).parent)
         safe = Path(mesh).name
-        path = (clip_dir / safe).resolve()
-        if not path.is_file() or clip_dir.resolve() not in path.parents:
+        if not safe or safe != mesh or "/" in mesh or "\\" in mesh or safe in {".", ".."}:
             raise HTTPException(status_code=404, detail="mesh not found")
+        cand = clip_dir / safe
+        if not _is_confined_mesh_file(clip_dir, cand):
+            raise HTTPException(status_code=404, detail="mesh not found")
+        path = cand.resolve()
         scale_override = float(scale) if scale is not None and scale > 0 else None
         glb = object_mesh_glb(
             SimpleNamespace(mesh_path=str(path), scale=scale_override or 1.0),
             scale=scale_override,
+            confined=True,
         )
         if glb is None:
             raise HTTPException(status_code=404, detail="mesh export failed")
@@ -551,6 +556,11 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             raise HTTPException(
                 status_code=422,
                 detail="use_refined_object_poses is only supported for H2R retargeting",
+            )
+        if "hand_retarget_mode" in request:
+            raise HTTPException(
+                status_code=422,
+                detail="hand_retarget_mode is only supported for H2R retargeting",
             )
         try:
             frax_profile = _normalize_frax_profile(request.get("frax_profile"))

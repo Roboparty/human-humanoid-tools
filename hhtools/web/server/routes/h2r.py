@@ -19,6 +19,7 @@ from hhtools.application.previews import (
 )
 from hhtools.application.retarget import (
     _normalize_frax_profile,
+    _normalize_hand_retarget_mode,
     _request_human_height,
     _retarget_single,
 )
@@ -351,6 +352,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
             ik_iters = int(body.get("ik_iterations", 24))
             foot_clamp_anti_penetration = bool(body.get("foot_clamp_anti_penetration", False))
             frax_profile = _normalize_frax_profile(body.get("frax_profile"))
+            hand_retarget_mode = _normalize_hand_retarget_mode(body.get("hand_retarget_mode"))
             if "use_refined_object_poses" in body:
                 from hhtools.contracts.execution import parse_strict_bool
 
@@ -380,6 +382,11 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                     raise ValueError(
                         f"use_refined_object_poses requires backend='frax', got {backend!r}"
                     )
+                if hand_retarget_mode is not None:
+                    raise ValueError(
+                        f"hand_retarget_mode={hand_retarget_mode!r} requires backend='frax', "
+                        f"got {backend!r}"
+                    )
             source_entry = rec.get("library_entry")
             snap_req = {
                 **job.request,
@@ -398,6 +405,8 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 snap_req["frax_profile"] = frax_profile
             if use_refined_object_poses:
                 snap_req["use_refined_object_poses"] = True
+            if hand_retarget_mode is not None:
+                snap_req["hand_retarget_mode"] = hand_retarget_mode
             job.request = _snapshot_job_request(snap_req)
             motion_src = rec["motion"]
             motion_source_fps = float(motion_src.framerate)
@@ -420,6 +429,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 state=state,
                 foot_clamp_anti_penetration=foot_clamp_anti_penetration,
                 frax_profile=frax_profile,
+                hand_retarget_mode=hand_retarget_mode,
             )
             traj, scaled, diagnostics, scaled_scene = _build_h2r_result_preview_bundle(
                 model,
@@ -506,6 +516,10 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
             }
             if frax_profile is not None:
                 job.result["frax_profile"] = frax_profile
+            if hand_retarget_mode is not None:
+                job.result["hand_retarget_mode"] = hand_retarget_mode
+            if isinstance(ret_meta, dict) and isinstance(ret_meta.get("hand_retarget"), dict):
+                job.result["hand_retarget"] = ret_meta["hand_retarget"]
             job.progress = 1.0
             job.message = "done"
             job.mark_terminal("done")
@@ -551,10 +565,17 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                     status_code=422,
                     detail="use_refined_object_poses requires backend='frax'",
                 )
+            if body.get("hand_retarget_mode") is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="hand_retarget_mode requires backend='frax'",
+                )
         if body.get("frax_profile") is None:
             body.pop("frax_profile", None)
         if not body.get("use_refined_object_poses"):
             body.pop("use_refined_object_poses", None)
+        if body.get("hand_retarget_mode") is None:
+            body.pop("hand_retarget_mode", None)
         job = _schedule_job("retarget", body, _run_retarget_job, args=(body,))
         return {"job_id": job.id}
 

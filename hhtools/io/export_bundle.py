@@ -22,15 +22,20 @@ into the user's default browser save folder (never written under ``assets/``).
 from __future__ import annotations
 
 import csv
+import json
 import logging
+import math
 import os
 import pickle
 import shutil
 import unicodedata
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+_SUPPORTED_EXPORT_FORMATS = frozenset({"csv", "pkl", "npz"})
 
 _log = logging.getLogger(__name__)
 
@@ -310,6 +315,433 @@ def _robot_pkl_blob(
     }
 
 
+def _json_safe_export_value(value: Any, *, depth: int = 0) -> Any:  # noqa: PLR0911
+    """Convert nested metadata into strict JSON-serializable values (no NaN/Inf/pickle)."""
+    if depth > 8:
+        return str(value)
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        f = float(value)
+        return f if math.isfinite(f) else None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.ndarray):
+        if value.size > 256:
+            return {"shape": [int(s) for s in value.shape], "dtype": str(value.dtype)}
+        return _json_safe_export_value(value.tolist(), depth=depth + 1)
+    if isinstance(value, Mapping):
+        return {
+            str(k): _json_safe_export_value(v, depth=depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_export_value(v, depth=depth + 1) for v in value]
+    return str(value)
+
+
+def _export_meta_for_npz(meta: Mapping[str, Any] | None, *, backend: str) -> dict[str, Any]:
+    """Build a compact JSON-serializable metadata dict for pickle-free NPZ exports."""
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        is_meta_flag_true,
+    )
+
+    raw = dict(meta or {})
+    # Strip bulky per-frame object pose arrays already exported into dedicated NPZ arrays.
+    fb = raw.get("object_feedback")
+    if isinstance(fb, Mapping):
+        raw["object_feedback"] = {
+            k: v
+            for k, v in fb.items()
+            if k not in ("raw_object_poses", "refined_object_poses")
+        }
+    safe = _json_safe_export_value(raw)
+    if not isinstance(safe, dict):
+        safe = {}
+    safe["retarget_backend"] = str(backend)
+    if FLIGHT_PRESERVED_META_KEY in raw:
+        safe[FLIGHT_PRESERVED_META_KEY] = bool(is_meta_flag_true(raw, FLIGHT_PRESERVED_META_KEY))
+    if SOLE_GROUNDED_META_KEY in raw:
+        safe[SOLE_GROUNDED_META_KEY] = bool(is_meta_flag_true(raw, SOLE_GROUNDED_META_KEY))
+    return safe
+
+
+_RESERVED_NPZ_KEYS: frozenset[str] = frozenset(
+    {
+        "file",
+        "allow_pickle",
+        "args",
+        "kwds",
+        "hhtools_export",
+        "format",
+        "retarget_backend",
+        "robot_name",
+        "clip_name",
+        "joint_q",
+        "root_quat_format",
+        "root_coord_count",
+        "dof_names",
+        "sample_rate",
+        "smpl_scale",
+        "z_offset",
+        "flight_preserved",
+        "sole_grounded",
+        "terrain_grounded",
+        "objects_grounded",
+        "meta_json",
+        "object_names",
+        "object_positions",
+        "object_quaternions_xyzw",
+        "object_extents",
+        "object_poses_source",
+        "terrain_heights",
+        "terrain_min_point",
+        "terrain_dx",
+    }
+)
+_MAX_NPZ_META_JSON_BYTES = 512 * 1024
+
+
+def _select_csv_scalar_meta(
+    raw_meta: Mapping[str, Any] | None,
+    *,
+    backend: str,
+    extra_scalars: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """Select only flat scalar metadata + concise summaries for ``# key: value`` CSV headers.
+
+    Never stringifies nested dicts (such as ``frax``, ``execution_provenance``,
+    ``hand_retarget``, or ``object_feedback``) or arrays into raw Python reprs.
+    """
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        is_meta_flag_true,
+        serialize_meta_strings,
+    )
+
+    meta = dict(raw_meta or {})
+    selected: dict[str, Any] = {}
+    if extra_scalars:
+        for k, v in extra_scalars.items():
+            if v is not None and not isinstance(v, (dict, list, tuple, set, np.ndarray)):
+                selected[str(k)] = v
+    selected["retarget_backend"] = str(backend)
+
+    # Copy scalar top-level metadata keys, explicitly skipping nested structures.
+    for key, val in meta.items():
+        k = str(key)
+        if k in ("frax", "execution_provenance", "hand_retarget", "object_feedback"):
+            continue
+        if isinstance(val, (dict, Mapping, list, tuple, set, np.ndarray)):
+            continue
+        if isinstance(val, float) and not math.isfinite(val):
+            continue
+        if val is None:
+            continue
+        selected[k] = val
+
+    if is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY):
+        selected[FLIGHT_PRESERVED_META_KEY] = True
+    if is_meta_flag_true(meta, SOLE_GROUNDED_META_KEY):
+        selected[SOLE_GROUNDED_META_KEY] = True
+
+    fb_meta = meta.get("object_feedback")
+    if isinstance(fb_meta, Mapping):
+        selected["object_feedback_changed"] = bool(fb_meta.get("changed", False))
+        if "grasp_feedback_frames" in fb_meta:
+            selected["object_feedback_grasp_frames"] = int(fb_meta.get("grasp_feedback_frames", 0))
+        if "rest_hold_frames" in fb_meta:
+            selected["object_feedback_rest_hold_frames"] = int(fb_meta.get("rest_hold_frames", 0))
+        if "max_pos_delta_m" in fb_meta:
+            selected["object_feedback_max_pos_delta_m"] = (
+                f"{float(fb_meta.get('max_pos_delta_m', 0.0)):.6f}"
+            )
+
+    hr_meta = meta.get("hand_retarget")
+    if isinstance(hr_meta, Mapping):
+        if hr_meta.get("status"):
+            selected["hand_retarget_status"] = str(hr_meta["status"])
+        if hr_meta.get("requested_mode") or hr_meta.get("mode"):
+            selected["hand_retarget_mode"] = str(
+                hr_meta.get("requested_mode") or hr_meta.get("mode")
+            )
+
+    return serialize_meta_strings(selected)
+
+
+def _robot_npz_arrays(
+    retargeted,
+    joint_q: np.ndarray,
+    sample_rate: float,
+    meta: Mapping[str, Any] | None,
+    *,
+    backend: str,
+    robot_name: str | None = None,
+    export_schema: str = "retarget_v1",
+    object_blobs: list[dict[str, object]] | tuple[dict[str, object], ...] = (),
+    terrain_robot: Any = None,
+    object_poses_source: str | None = None,
+    extra_arrays: Mapping[str, np.ndarray] | None = None,
+) -> dict[str, np.ndarray]:
+    """Assemble strictly pickle-free (``allow_pickle=False``) NumPy arrays for NPZ export."""
+    jq = np.asarray(joint_q, dtype=np.float32)
+    root_cc = int(getattr(retargeted, "root_coord_count", 7))
+    dof_all = list(getattr(retargeted, "dof_names", []) or [])
+    nq_act = max(0, int(jq.shape[1]) - root_cc) if jq.ndim == 2 else 0
+    actuated_dof_names = [
+        str(n) for n in (dof_all[-nq_act:] if nq_act > 0 and len(dof_all) >= nq_act else dof_all)
+    ]
+    dof_arr = (
+        np.asarray(actuated_dof_names, dtype=str)
+        if actuated_dof_names
+        else np.array([], dtype="<U1")
+    )
+
+    meta_dict = dict(meta or {})
+    safe_meta = _export_meta_for_npz(meta_dict, backend=backend)
+    if object_poses_source is not None:
+        safe_meta["object_poses_source"] = str(object_poses_source)
+
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        is_meta_flag_true,
+    )
+
+    clip_name = str(getattr(retargeted, "name", "") or "retargeted")
+    resolved_robot = str(
+        robot_name
+        or meta_dict.get("robot")
+        or meta_dict.get("robot_name")
+        or ""
+    ).strip()
+    if resolved_robot:
+        # Target robot preset identity is authoritative over any stale incoming metadata.
+        safe_meta["robot"] = resolved_robot
+    safe_meta["clip_name"] = clip_name
+
+    flight_preserved = bool(is_meta_flag_true(meta_dict, FLIGHT_PRESERVED_META_KEY))
+    sole_grounded = bool(is_meta_flag_true(meta_dict, SOLE_GROUNDED_META_KEY))
+    terrain_grounded = bool(is_meta_flag_true(meta_dict, "terrain_grounded"))
+    objects_grounded = bool(is_meta_flag_true(meta_dict, "objects_grounded"))
+
+    def _utf8_truncate(text: str, max_bytes: int) -> str:
+        raw = text.encode("utf-8")
+        if len(raw) <= max_bytes:
+            return text
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+    meta_json_str = json.dumps(safe_meta, ensure_ascii=False, allow_nan=False, sort_keys=True)
+    if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
+        compact_meta = {
+            k: v
+            for k, v in safe_meta.items()
+            if isinstance(v, (bool, int, float))
+            or (isinstance(v, str) and len(v) <= 2048)
+        }
+        if resolved_robot:
+            compact_meta["robot"] = resolved_robot
+        compact_meta["clip_name"] = clip_name
+        compact_meta["meta_json_truncated"] = True
+        meta_json_str = json.dumps(
+            compact_meta, ensure_ascii=False, allow_nan=False, sort_keys=True
+        )
+        if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
+            # Preserve the full explicit robot name whenever it fits under the cap by
+            # trimming clip_name first, and only trimming robot if robot alone overflows.
+            def _serialize_minimal(r_val: str, c_val: str) -> str:
+                return json.dumps(
+                    {
+                        "retarget_backend": _utf8_truncate(str(backend), 256),
+                        "robot": r_val,
+                        "clip_name": c_val,
+                        FLIGHT_PRESERVED_META_KEY: flight_preserved,
+                        SOLE_GROUNDED_META_KEY: sole_grounded,
+                        "terrain_grounded": terrain_grounded,
+                        "objects_grounded": objects_grounded,
+                        "meta_json_truncated": True,
+                    },
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
+                )
+
+            meta_json_str = _serialize_minimal(resolved_robot, _utf8_truncate(clip_name, 1024))
+            if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
+                meta_json_str = _serialize_minimal(resolved_robot, "")
+            if len(meta_json_str.encode("utf-8")) > _MAX_NPZ_META_JSON_BYTES:
+                lo_c, hi_c = 0, len(resolved_robot)
+                best_json = _serialize_minimal("", "")
+                while lo_c <= hi_c:
+                    mid_c = (lo_c + hi_c) // 2
+                    cand_json = _serialize_minimal(resolved_robot[:mid_c], "")
+                    if len(cand_json.encode("utf-8")) <= _MAX_NPZ_META_JSON_BYTES:
+                        best_json = cand_json
+                        lo_c = mid_c + 1
+                    else:
+                        hi_c = mid_c - 1
+                meta_json_str = best_json
+
+    arrays: dict[str, np.ndarray] = {
+        "hhtools_export": np.array(str(export_schema)),
+        "format": np.array("npz"),
+        "retarget_backend": np.array(str(backend)),
+        "robot_name": np.array(resolved_robot),
+        "clip_name": np.array(clip_name),
+        "joint_q": jq,
+        "root_quat_format": np.array("xyzw"),
+        "root_coord_count": np.array(root_cc, dtype=np.int64),
+        "dof_names": dof_arr,
+        "sample_rate": np.array(float(sample_rate), dtype=np.float64),
+        "smpl_scale": np.array(float(meta_dict.get("smpl_scale", 1.0)), dtype=np.float64),
+        "z_offset": np.array(float(meta_dict.get("source_z_min", 0.0)), dtype=np.float64),
+        "flight_preserved": np.array(flight_preserved, dtype=np.bool_),
+        "sole_grounded": np.array(sole_grounded, dtype=np.bool_),
+        "terrain_grounded": np.array(terrain_grounded, dtype=np.bool_),
+        "objects_grounded": np.array(objects_grounded, dtype=np.bool_),
+        "meta_json": np.array(meta_json_str),
+    }
+
+    if object_blobs:
+        obj_names = [str(b["name"]) for b in object_blobs]
+        obj_pos = np.stack(
+            [np.asarray(b["positions"], dtype=np.float32) for b in object_blobs],
+            axis=1,
+        )
+        obj_quats_xyzw = []
+        for b in object_blobs:
+            qwxyz = np.asarray(b["quaternions"], dtype=np.float32)
+            qxyzw = np.empty_like(qwxyz)
+            qxyzw[..., :3] = qwxyz[..., 1:]
+            qxyzw[..., 3] = qwxyz[..., 0]
+            obj_quats_xyzw.append(qxyzw)
+        obj_extents = np.stack(
+            [np.asarray(b["extents"], dtype=np.float32).reshape(3) for b in object_blobs],
+            axis=0,
+        )
+        arrays["object_names"] = np.asarray(obj_names, dtype=str)
+        arrays["object_positions"] = obj_pos
+        arrays["object_quaternions_xyzw"] = np.stack(obj_quats_xyzw, axis=1)
+        arrays["object_extents"] = obj_extents
+        arrays["object_poses_source"] = np.array(str(object_poses_source or "raw"))
+
+    if terrain_robot is not None:
+        heights = getattr(terrain_robot, "hf", None)
+        if heights is None:
+            heights = getattr(terrain_robot, "heights", None)
+        if heights is not None:
+            arrays["terrain_heights"] = np.asarray(heights, dtype=np.float32)
+        min_point = getattr(terrain_robot, "min_point", None)
+        if min_point is not None:
+            arrays["terrain_min_point"] = np.asarray(min_point, dtype=np.float32)
+        dx = getattr(terrain_robot, "dx", None)
+        if dx is not None:
+            arrays["terrain_dx"] = np.array(float(dx), dtype=np.float64)
+
+    if extra_arrays:
+        reserved = set(arrays.keys()) | _RESERVED_NPZ_KEYS
+        for key, arr in extra_arrays.items():
+            k = str(key)
+            if not k or "/" in k or "\\" in k or ".." in k:
+                raise ValueError(f"invalid extra_arrays key {k!r}")
+            if k in reserved:
+                raise ValueError(
+                    f"extra_arrays key {k!r} collides with reserved NPZ schema key"
+                )
+            a = np.asarray(arr)
+            if a.dtype.hasobject:
+                raise ValueError(
+                    f"extra_arrays[{k!r}] has object dtype ({a.dtype}), which requires pickle"
+                )
+            arrays[k] = a
+    for k, a in arrays.items():
+        if a.dtype.hasobject:
+            raise ValueError(
+                f"NPZ member {k!r} has object dtype ({a.dtype}), which requires pickle"
+            )
+    return arrays
+
+
+def save_robot_npz(
+    path: str | Path,
+    retargeted,
+    joint_q: np.ndarray,
+    sample_rate: float,
+    meta: Mapping[str, Any] | None = None,
+    *,
+    backend: str = "frax",
+    robot_name: str | None = None,
+    export_schema: str = "retarget_v1",
+    object_blobs: list[dict[str, object]] | tuple[dict[str, object], ...] = (),
+    terrain_robot: Any = None,
+    object_poses_source: str | None = None,
+    extra_arrays: Mapping[str, np.ndarray] | None = None,
+) -> Path:
+    """Write a portable, pickle-free compressed ``.npz`` robot trajectory archive atomically."""
+    import tempfile
+
+    arrays = _robot_npz_arrays(
+        retargeted,
+        joint_q,
+        sample_rate,
+        meta,
+        backend=backend,
+        robot_name=robot_name,
+        export_schema=export_schema,
+        object_blobs=object_blobs,
+        terrain_robot=terrain_robot,
+        object_poses_source=object_poses_source,
+        extra_arrays=extra_arrays,
+    )
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.stem}_", suffix=".tmp.npz")
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            np.savez_compressed(fp, **arrays)
+        os.replace(tmp_name, dst)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return dst
+
+
+def _save_object_track_npz(path: Path, blob: Mapping[str, object]) -> Path:
+    """Write one interaction-object trajectory as a pickle-free compressed NPZ."""
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    positions = np.asarray(blob["positions"], dtype=np.float32)
+    qwxyz = np.asarray(blob["quaternions"], dtype=np.float32)
+    qxyzw = np.empty_like(qwxyz)
+    qxyzw[..., :3] = qwxyz[..., 1:]
+    qxyzw[..., 3] = qwxyz[..., 0]
+    extents = np.asarray(blob["extents"], dtype=np.float32).reshape(3)
+    with dst.open("wb") as fp:
+        np.savez_compressed(
+            fp,
+            name=np.array(str(blob["name"])),
+            positions=positions,
+            quaternions_xyzw=qxyzw,
+            extents=extents,
+            mesh_filename=np.array(str(blob.get("mesh_filename", ""))),
+            sample_rate=np.array(float(blob["sample_rate"]), dtype=np.float64),
+            quat_format=np.array("xyzw"),
+            frame=np.array("retarget_robot"),
+            object_poses_source=np.array(str(blob.get("object_poses_source", "raw"))),
+        )
+    return dst
+
+
 def _object_track_blob(
     ob,
     retargeted,
@@ -548,6 +980,87 @@ def _export_path_key(path: Path) -> str:
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", resolved).casefold())
 
 
+def _paths_same_or_alias(a: Path, b: Path) -> bool:
+    """True when ``a`` and ``b`` resolve to the same path or existing filesystem inode."""
+    if _export_path_key(a) == _export_path_key(b):
+        return True
+    try:
+        if a.exists() and b.exists() and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _path_is_within_or_same_dir(path: Path, directory: Path) -> bool:
+    """True if ``path`` (or its symlink location) equals or lies inside ``directory``."""
+    d_res = Path(directory).resolve()
+    dir_key = _export_path_key(d_res).rstrip(os.sep)
+    p_raw = Path(path).expanduser()
+    # Keep un-dereferenced abspath (catches files beneath symlinked subdirs inside clip_dir),
+    # un-dereferenced leaf location (symlink inside clip_dir pointing outside), and resolved target.
+    candidates = [
+        Path(os.path.abspath(str(p_raw))),
+        p_raw.parent.resolve() / p_raw.name,
+        p_raw.resolve(),
+    ]
+    for cand in candidates:
+        cand_key = os.path.normcase(str(cand))
+        cand_norm = unicodedata.normalize(
+            "NFC", unicodedata.normalize("NFD", cand_key).casefold()
+        ).rstrip(os.sep)
+        if cand_norm == dir_key or cand_norm.startswith(dir_key + os.sep):
+            return True
+        if any(_paths_same_or_alias(anc, d_res) for anc in (cand, *cand.parents)):
+            return True
+    return False
+
+
+def _validate_export_target_against_source(
+    clip_dir: Path,
+    primary_path: Path,
+    *,
+    source_path: str | Path | None = None,
+    source_dir: str | Path | None = None,
+    extra_source_files: tuple[str | Path, ...] | list[str | Path] = (),
+    extra_source_dirs: tuple[str | Path, ...] | list[str | Path] = (),
+    will_wipe_clip_dir: bool = False,
+) -> None:
+    """Reject export destinations that would overwrite or recursively delete source inputs."""
+    clip_res = Path(clip_dir).resolve()
+    all_source_files: list[Path] = []
+    if source_path is not None and str(source_path).strip():
+        all_source_files.append(Path(source_path).expanduser())
+    for raw_extra in extra_source_files:
+        if raw_extra is not None and str(raw_extra).strip():
+            all_source_files.append(Path(raw_extra).expanduser())
+
+    for src_file in all_source_files:
+        if _paths_same_or_alias(primary_path, src_file):
+            raise ValueError(
+                f"export primary destination {primary_path} aliases source file {src_file}; "
+                "choose a different output path"
+            )
+        if will_wipe_clip_dir and _path_is_within_or_same_dir(src_file, clip_res):
+            raise ValueError(
+                f"export directory {clip_dir} would overwrite or delete source input "
+                f"{src_file}; choose a different output directory"
+            )
+    if will_wipe_clip_dir:
+        all_source_dirs: list[Path] = []
+        if source_dir is not None and str(source_dir).strip():
+            all_source_dirs.append(Path(source_dir).expanduser())
+        for raw_dir in extra_source_dirs:
+            if raw_dir is not None and str(raw_dir).strip():
+                all_source_dirs.append(Path(raw_dir).expanduser())
+        for src_dir_raw in all_source_dirs:
+            if _path_is_within_or_same_dir(src_dir_raw, clip_res):
+                raise ValueError(
+                    f"export directory {clip_dir} would overwrite or delete source clip directory "
+                    f"{src_dir_raw}; choose a different output directory"
+                )
+
+
 def _plan_object_tracks(
     clip_dir: Path,
     retargeted,
@@ -562,13 +1075,15 @@ def _plan_object_tracks(
     filename_prefix: str = "",
     protected_paths: tuple[Path, ...] | list[Path] | set[Path] = (),
 ) -> list[tuple[Path, dict]]:
-    """Plan and pre-validate ``<prefix>object_<i>_<name>.{csv|pkl}`` destinations.
+    """Plan and pre-validate ``<prefix>object_<i>_<name>.{csv|pkl|npz}`` destinations.
 
     Checks every planned sidecar against ``protected_paths`` and prior planned sidecars
     using both canonical normalized path keys and ``os.path.samefile`` so colliding
     aliases, symlinks, or pre-existing hard links fail BEFORE any file is opened.
     """
-    use_csv = (fmt or "csv").lower() == "csv"
+    fmt_norm = (fmt or "csv").lower()
+    if fmt_norm not in _SUPPORTED_EXPORT_FORMATS:
+        raise ValueError(f"unsupported export format: {fmt!r}")
     protected_list = [Path(p) for p in protected_paths]
     protected = {_export_path_key(p) for p in protected_list}
     planned: list[tuple[Path, dict]] = []
@@ -583,7 +1098,7 @@ def _plan_object_tracks(
         source_num_frames=source_num_frames,
         use_refined_object_poses=use_refined_object_poses,
     )
-    ext = "csv" if use_csv else "pkl"
+    ext = fmt_norm
     for idx, blob in enumerate(blobs):
         safe_name = "".join(
             (c if c.isalnum() or c in "._-" else "_" for c in str(blob["name"])),
@@ -617,8 +1132,10 @@ def _write_planned_object_tracks(
 ) -> list[str]:
     """Write pre-validated ``(obj_path, blob)`` sidecars with just-in-time inode re-checks."""
     written: list[str] = []
-    use_csv = (fmt or "csv").lower() == "csv"
-    ext = "csv" if use_csv else "pkl"
+    fmt_norm = (fmt or "csv").lower()
+    if fmt_norm not in _SUPPORTED_EXPORT_FORMATS:
+        raise ValueError(f"unsupported export format: {fmt!r}")
+    ext = fmt_norm
     protected_list = [Path(p) for p in protected_paths]
     written_paths: list[Path] = []
     for obj_path, blob in planned:
@@ -628,13 +1145,15 @@ def _write_planned_object_tracks(
             raise ValueError(
                 f"object track destination {obj_path} collides with protected or prior output path"
             )
-        if use_csv:
+        if ext == "csv":
             _save_object_track_csv(
                 obj_path,
                 blob,
                 meta={"object_poses_source": str(blob.get("object_poses_source", "raw"))},
                 include_header=csv_header,
             )
+        elif ext == "npz":
+            _save_object_track_npz(obj_path, blob)
         else:
             clip_dir.mkdir(parents=True, exist_ok=True)
             with open(obj_path, "wb") as f:
@@ -697,7 +1216,12 @@ def _export_scaled_object_mesh(ob, dst: Path, mesh_scale: float) -> bool:
     try:
         import trimesh
 
-        loaded = trimesh.load(str(src), force="mesh", process=False)
+        from hhtools.io.r2r_scene import _ALLOWED_OBJECT_MESH_EXTS, _load_confined_trimesh
+
+        if src.suffix.lower() in _ALLOWED_OBJECT_MESH_EXTS:
+            loaded = _load_confined_trimesh(src)
+        else:
+            loaded = trimesh.load(str(src), force="mesh", process=False)
         verts = np.asarray(getattr(loaded, "vertices", np.zeros((0, 3))), dtype=np.float64)
         faces = np.asarray(getattr(loaded, "faces", np.zeros((0, 3))), dtype=np.int64)
         if verts.size == 0 or faces.size == 0:
@@ -869,16 +1393,25 @@ def slice_motion_frames(motion: Any, i0: int, i1: int) -> Any:
     if a == 0 and b == n:
         return motion
     objs = [_slice_scene_object(ob, a, b) for ob in (getattr(motion, "objects", None) or [])]
+    from hhtools.core.hand_meta import slice_motion_hand_meta
+
+    sliced_meta = slice_motion_hand_meta(
+        getattr(motion, "meta", None),
+        slice(a, b),
+        expected_frames=n,
+    )
     if dataclasses.is_dataclass(motion) and not isinstance(motion, type):
         return dataclasses.replace(
             motion,
             positions=pos[a:b].astype(np.float32, copy=True),
             quaternions=np.asarray(motion.quaternions, dtype=np.float32)[a:b].copy(),
             objects=objs,
+            meta=sliced_meta,
         )
     motion.positions = pos[a:b].astype(np.float32, copy=True)
     motion.quaternions = np.asarray(motion.quaternions, dtype=np.float32)[a:b].copy()
     motion.objects = objs
+    motion.meta = sliced_meta
     return motion
 
 
@@ -989,12 +1522,15 @@ def write_retarget_export_bundle(
     from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, is_meta_flag_true
 
     fmt = (fmt or "csv").lower()
+    if fmt not in _SUPPORTED_EXPORT_FORMATS:
+        expected = sorted(_SUPPORTED_EXPORT_FORMATS)
+        raise ValueError(f"unsupported export format {fmt!r}; expected one of {expected}")
     raw_meta = getattr(retargeted, "meta", {}) or {}
-    if fmt != "pkl" and not csv_header and is_meta_flag_true(raw_meta, FLIGHT_PRESERVED_META_KEY):
+    if fmt == "csv" and not csv_header and is_meta_flag_true(raw_meta, FLIGHT_PRESERVED_META_KEY):
         raise ValueError(
             "cannot export a flight_preserved trajectory as a headerless CSV "
             "(csv_header=False drops '# flight_preserved: True', causing reload "
-            "playback to ground the clip); export with csv_header=True or fmt='pkl'"
+            "playback to ground the clip); export with csv_header=True, fmt='pkl', or fmt='npz'"
         )
 
     out_root = Path(out_root)
@@ -1046,13 +1582,34 @@ def write_retarget_export_bundle(
         csv_meta["object_poses_source"] = (
             "refined" if (use_refined_object_poses and has_refined) else "raw"
         )
+    if isinstance(meta.get("hand_retarget"), dict):
+        hr_meta = meta["hand_retarget"]
+        if hr_meta.get("status"):
+            csv_meta["hand_retarget_status"] = str(hr_meta["status"])
+        if hr_meta.get("requested_mode") or hr_meta.get("mode"):
+            csv_meta["hand_retarget_mode"] = str(
+                hr_meta.get("requested_mode") or hr_meta.get("mode")
+            )
 
-    primary_ext = "pkl" if fmt == "pkl" else "csv"
+    primary_ext = fmt
     primary_path = ensure_export_path(out_root, clip_dir / f"{stem}.{primary_ext}")
     if primary_path.exists() and primary_path.is_dir():
         raise IsADirectoryError(
             f"primary export destination {primary_path} exists and is a directory"
         )
+    source_mesh_files = [
+        str(getattr(ob, "mesh_path", "") or "").strip()
+        for ob in (getattr(source_motion, "objects", None) or ())
+        if str(getattr(ob, "mesh_path", "") or "").strip()
+    ]
+    _validate_export_target_against_source(
+        clip_dir,
+        primary_path,
+        source_path=source_path,
+        source_dir=Path(source_path).expanduser().resolve().parent if source_path else None,
+        extra_source_files=source_mesh_files,
+        will_wipe_clip_dir=not flat_shared_dir,
+    )
     primary_key = _export_path_key(primary_path)
 
     # Reserve primary artifact path before touching disk: if any object sidecar filename
@@ -1126,6 +1683,29 @@ def write_retarget_export_bundle(
             blob["terrain_data"] = terrain_robot.to_ms_terrain_data_dict()
         with open(primary_path, "wb") as f:
             pickle.dump(blob, f)
+    elif fmt == "npz":
+        object_blobs = _object_track_blobs(
+            ret2,
+            source_motion,
+            smpl_scale=smpl_scale,
+            z_offset=z_offset,
+            source_rate=float(retargeted.sample_rate),
+            source_num_frames=orig_robot_frames or None,
+            use_refined_object_poses=use_refined_object_poses,
+        )
+        terrain_robot = _scaled_terrain(source_motion, smpl_scale, z_terrain)
+        save_robot_npz(
+            primary_path,
+            ret2,
+            joint_q,
+            sample_rate,
+            meta,
+            backend=backend,
+            robot_name=getattr(getattr(model, "preset", None), "name", None),
+            object_blobs=object_blobs,
+            terrain_robot=terrain_robot,
+            object_poses_source=csv_meta.get("object_poses_source") if raw_objects else None,
+        )
     else:
         from hhtools.io.robot_csv import save_robot_csv
 
