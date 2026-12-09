@@ -408,15 +408,42 @@ def test_teleop_locomotion_qp_warm_start_latchup_recovery(tmp_path) -> None:
     assert out_nan.qp_converged is True
     assert solver.compile_count == c_after_warm
 
-    # 3. Verify unconverged solve resets carried dual warm start to zeros (no stale ws).
+    # 3. Unconditionally verify non-converged solve clears dual warm start and separates
+    # qp_slack_rejected from nonfinite_fallback.
     tiny_solver = TeleopLocomotionSolver(
         robot,
-        TeleopLocomotionConfig(mode="full", nominal_fps=30.0, qp_max_iter=1),
+        TeleopLocomotionConfig(
+            mode="full",
+            nominal_fps=30.0,
+            qp_max_iter=1,
+            max_unconverged_slack=0.0,
+        ),
     )
     tiny_solver.warmup("full", warmup_steps=1)
-    tiny_out = tiny_solver.step(poses, dt)
+    # Drive a large single-step displacement into floor/limits so 1-iter QP cannot converge.
+    hard_poses = {
+        "pelvis": ConditionedTrackerState("pelvis", np.array([0.0, 0.0, 0.20]), id_q, 1.0, True),
+        "head": ConditionedTrackerState("head", np.array([0.8, 0.0, 0.30]), id_q, 1.0, True),
+        "left_wrist": ConditionedTrackerState(
+            "left_wrist", np.array([0.9, 0.6, -0.30]), id_q, 1.0, True
+        ),
+        "right_wrist": ConditionedTrackerState(
+            "right_wrist", np.array([-0.9, -0.6, -0.30]), id_q, 1.0, True
+        ),
+        "left_ankle": ConditionedTrackerState(
+            "left_ankle", np.array([0.0, 0.10, -0.40]), id_q, 1.0, True
+        ),
+        "right_ankle": ConditionedTrackerState(
+            "right_ankle", np.array([0.0, -0.10, -0.40]), id_q, 1.0, True
+        ),
+    }
+    tiny_solver.step(poses, dt)
+    tiny_out = tiny_solver.step(hard_poses, dt)
     assert np.all(np.isfinite(tiny_out.joint_q))
-    if not tiny_out.qp_converged:
-        _, _, ws_after = tiny_solver._state
-        assert float(np.max(np.abs(np.asarray(ws_after[0])))) == 0.0
-        assert float(np.max(np.abs(np.asarray(ws_after[2])))) == 0.0
+    assert tiny_out.qp_converged is False
+    assert tiny_out.nonfinite_fallback is False
+    if tiny_out.max_slack > 0.0:
+        assert tiny_out.qp_slack_rejected is True
+    _, _, ws_after = tiny_solver._state
+    assert float(np.max(np.abs(np.asarray(ws_after[0])))) == 0.0
+    assert float(np.max(np.abs(np.asarray(ws_after[2])))) == 0.0

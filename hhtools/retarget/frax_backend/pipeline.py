@@ -1765,10 +1765,11 @@ class FraxPipeline(IKPipelineBase):
         if not np.isfinite(shift):
             return out_f32, 0.0, False
         is_flight = bool(self.frax_config.stance_contact and credible_stance is False)
-        if not is_flight:
+        grounded = (not is_flight) and (has_upright or shift > 1e-6)
+        if grounded:
             self._last_proxy_sole_grounded = True
         if abs(shift) < 1e-6:
-            return out_f32, 0.0, not is_flight
+            return out_f32, 0.0, grounded
         snapped = out_f32.copy()
         snapped[:, 2] = (np.asarray(joint_q_out[:, 2], dtype=np.float64) + shift).astype(np.float32)
         return snapped, float(shift), True

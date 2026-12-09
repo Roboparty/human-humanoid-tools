@@ -606,6 +606,8 @@ class TeleopLocomotionConfig:
     reach_max_ratio: float = 0.99
     solver_tol: float = 1e-4
     qp_max_iter: int = 40
+    #: Maximum constraint slack allowed when integrating a finite, non-converged QP step.
+    max_unconverged_slack: float = 0.25
     penalty: float = 1e5
     dt_min: float = 1.0 / 240.0
     dt_max: float = 1.0 / 10.0
@@ -640,6 +642,11 @@ class TeleopLocomotionConfig:
                 raise ValueError(f"{name} must be positive and finite, got {val!r}")
         if float(self.dt_min) > float(self.dt_max):
             raise ValueError(f"dt_min ({self.dt_min}) must be <= dt_max ({self.dt_max})")
+        mus = float(self.max_unconverged_slack)
+        if not math.isfinite(mus) or mus < 0.0:
+            raise ValueError(
+                f"max_unconverged_slack must be finite and >= 0, got {self.max_unconverged_slack!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -655,6 +662,7 @@ class LocomotionStepOutput:
     qp_iters: int
     max_slack: float
     nonfinite_fallback: bool
+    qp_slack_rejected: bool = False
     reach_clamped_sides: tuple[str, ...] = ()
     active_slots: tuple[str, ...] = ()
     scale_ratio: float = 1.0
@@ -1151,7 +1159,8 @@ def _build_mode_bundle(
             )
             ws_in = jax.tree.map(lambda a, z: jnp.where(ws_ok, a, z), ws, zero_ws)
 
-            cold_max_iter = max(2 * int(cfg.qp_max_iter), 80)
+            cold_max_iter = int(cfg.qp_max_iter)
+            max_unconv_slack = float(cfg.max_unconverged_slack)
 
             res1 = elastiqp.jax.solve(
                 P_s,
@@ -1173,8 +1182,8 @@ def _build_mode_bundle(
             )
             conv1 = (res1.converged != 0) & sol1_ok
 
-            # If a warm-started solve stalls at max_iter (ADMM/active-set cycle), retry once from
-            # a clean cold start with a larger budget (skipped on converged steady-state steps).
+            # If a warm-started solve stalls at max_iter (active-set cycle), retry once from a
+            # true cold start (warm_start=None -> warm=False). Skipped on converged steady steps.
             def _keep_first(_):
                 return (
                     res1.x,
@@ -1196,7 +1205,7 @@ def _build_mode_bundle(
                     b=b_s,
                     eps_abs=self.solver_tol,
                     max_iter=cold_max_iter,
-                    warm_start=zero_ws,
+                    warm_start=None,
                 )
                 sol2_ok = (
                     qp_ok
@@ -1242,7 +1251,8 @@ def _build_mode_bundle(
                 else jnp.asarray(0.0, dtype=q.dtype)
             )
             # Reject grossly infeasible unconverged iterates rather than integrating stalled vel.
-            step_safe = sol_ok & (conv_ok | (max_slack <= 0.25))
+            slack_rejected = sol_ok & (~conv_ok) & (max_slack > max_unconv_slack)
+            step_safe = sol_ok & (~slack_rejected)
             v_out = jnp.where(step_safe, v, jnp.zeros_like(v))
             # NEVER carry a non-converged dual warm start into the next frame (prevents latch-up).
             ws_out = jax.tree.map(
@@ -1256,7 +1266,8 @@ def _build_mode_bundle(
                 conv_ok,
                 iters_used,
                 max_slack,
-                ~step_safe,
+                ~sol_ok,
+                slack_rejected,
             )
 
     solver = _TeleopDiffIKSolver()
@@ -1280,15 +1291,20 @@ def _build_mode_bundle(
         ref_init["dt"] = jnp.asarray(1.0 / max(cfg.nominal_fps, 30.0), dtype=jnp.float64)
 
         def _body(_i, carry):
-            q_c, ws_c, conv_c, it_c, sl_c, fb_c = carry
-            v_s, ws_n, conv_n, it_n, sl_n, fb_n = solver.solve_safe(q_c, ref_init, ws_c)
+            q_c, ws_c, conv_c, it_c, sl_c, fb_c, sr_c = carry
+            v_s, ws_n, conv_n, it_n, sl_n, fb_n, sr_n = solver.solve_safe(q_c, ref_init, ws_c)
             q_n = robot.integrate(q_c, v_s, ref_init["dt"])
-            ok = (~fb_n) & jnp.all(jnp.isfinite(q_n))
+            nf_n = fb_n | (~jnp.all(jnp.isfinite(q_n)))
+            ok = (~nf_n) & (~sr_n)
             q_out = jnp.where(ok, q_n, q_c)
-            ws_out = jax.tree.map(lambda a, b: jnp.where(ok, a, b), ws_n, zero_ws_init)
-            return (q_out, ws_out, conv_n & ok, it_n, sl_n, fb_c | (~ok))
+            ws_out = jax.tree.map(
+                lambda a, b, _keep=ok & conv_n: jnp.where(_keep, a, b),
+                ws_n,
+                zero_ws_init,
+            )
+            return (q_out, ws_out, conv_n & ok, it_n, sl_n, fb_c | nf_n, sr_c | sr_n)
 
-        q_f, ws_f, conv_f, it_f, sl_f, fb_f = jax.lax.fori_loop(
+        q_f, ws_f, conv_f, it_f, sl_f, fb_f, sr_f = jax.lax.fori_loop(
             0,
             24,
             _body,
@@ -1299,9 +1315,10 @@ def _build_mode_bundle(
                 jnp.asarray(0, dtype=jnp.int32),
                 jnp.asarray(0.0, dtype=jnp.float64),
                 jnp.asarray(False),
+                jnp.asarray(False),
             ),
         )
-        return (q_f, zero_v, ws_f), (conv_f, it_f, sl_f, fb_f)
+        return (q_f, zero_v, ws_f), (conv_f, it_f, sl_f, fb_f, sr_f)
 
     def _step_fn(state, ref):
         q_cur, v_prev, ws_cur = state
@@ -1313,14 +1330,18 @@ def _build_mode_bundle(
         iters_tot = jnp.asarray(0, dtype=jnp.int32)
         max_sl = jnp.asarray(0.0, dtype=jnp.float64)
         any_fb = jnp.asarray(False)
+        any_sr = jnp.asarray(False)
 
         for _ in range(k_steps):
             ref_k = dict(ref)
             ref_k["v_prev"] = v_prev / float(k_steps)
             ref_k["use_acc"] = jnp.asarray(1.0, dtype=jnp.float64)
-            v_k, ws_n, conv_k, it_k, sl_k, fb_k = solver.solve_safe(q_work, ref_k, ws_work)
+            v_k, ws_n, conv_k, it_k, sl_k, fb_k, sr_k = solver.solve_safe(
+                q_work, ref_k, ws_work
+            )
             q_next = robot.integrate(q_work, v_k, dt)
-            ok = (~fb_k) & jnp.all(jnp.isfinite(q_next))
+            nf_k = fb_k | (~jnp.all(jnp.isfinite(q_next)))
+            ok = (~nf_k) & (~sr_k)
             q_work = jnp.where(ok, q_next, q_work)
             ws_work = jax.tree.map(
                 lambda a, b, _keep=ok & conv_k: jnp.where(_keep, a, b),
@@ -1331,10 +1352,11 @@ def _build_mode_bundle(
             conv_all = conv_all & conv_k & ok
             iters_tot = iters_tot + it_k
             max_sl = jnp.maximum(max_sl, sl_k)
-            any_fb = any_fb | (~ok)
+            any_fb = any_fb | nf_k
+            any_sr = any_sr | sr_k
 
-        v_next = jnp.where(any_fb, zero_v, v_sum)
-        return (q_work, v_next, ws_work), (conv_all, iters_tot, max_sl, any_fb)
+        v_next = jnp.where(any_fb | any_sr, zero_v, v_sum)
+        return (q_work, v_next, ws_work), (conv_all, iters_tot, max_sl, any_fb, any_sr)
 
     example_ref = {
         "frame_pos": jnp.zeros((n_slots, 3), dtype=jnp.float64),
@@ -1966,7 +1988,7 @@ class TeleopLocomotionSolver:
         self._state_mode = use_mode
 
         q_frax = np.asarray(self._state[0], dtype=np.float64)
-        conv, iters, max_sl, fb = diag
+        conv, iters, max_sl, fb, sr = diag
         solve_ms = (time.perf_counter() - t0) * 1000.0
         self._step_count += 1
 
@@ -1981,6 +2003,7 @@ class TeleopLocomotionSolver:
             qp_iters=int(iters),
             max_slack=float(max_sl),
             nonfinite_fallback=bool(fb),
+            qp_slack_rejected=bool(sr),
             reach_clamped_sides=clamped_sides,
             active_slots=active_slots,
             scale_ratio=float(self._scale_ratio),

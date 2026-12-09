@@ -527,6 +527,7 @@ class TeleopStepResult:
     qp_iters: int
     max_slack: float
     nonfinite_fallback: bool
+    qp_slack_rejected: bool = False
     gated_trackers: tuple[str, ...] = ()
     dropped_trackers: tuple[str, ...] = ()
     reach_clamped_sides: tuple[str, ...] = ()
@@ -549,6 +550,7 @@ class TeleopStepResult:
                 "qp_iters": self.qp_iters,
                 "max_slack": round(self.max_slack, 6),
                 "nonfinite_fallback": self.nonfinite_fallback,
+                "qp_slack_rejected": self.qp_slack_rejected,
                 "gated_trackers": list(self.gated_trackers),
                 "dropped_trackers": list(self.dropped_trackers),
                 "reach_clamped_sides": list(self.reach_clamped_sides),
@@ -895,6 +897,7 @@ class TeleopEngine:
             qp_iters=body_out.qp_iters,
             max_slack=body_out.max_slack,
             nonfinite_fallback=any_fb,
+            qp_slack_rejected=body_out.qp_slack_rejected,
             gated_trackers=gated,
             dropped_trackers=dropped,
             reach_clamped_sides=body_out.reach_clamped_sides,

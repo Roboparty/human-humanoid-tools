@@ -386,15 +386,15 @@ class JumpGateConfig:
     """Position/rotation outlier gating, dropout decay, and smooth re-acquisition."""
 
     max_pos_jump_m: float = 0.25
-    max_linear_speed_mps: float = 12.0
+    max_linear_speed_mps: float = 6.0
     max_rot_jump_rad: float = 0.85
-    max_angular_speed_rps: float = 28.0
+    max_angular_speed_rps: float = 16.0
     #: Consecutive consistent relocated frames before starting slew-rate re-acquisition.
     reacquire_frames: int = 3
     reacquire_consistency_m: float = 0.08
     reacquire_consistency_rad: float = 0.35
-    reacquire_speed_mps: float = 4.5
-    reacquire_ang_speed_rps: float = 8.0
+    reacquire_speed_mps: float = 2.5
+    reacquire_ang_speed_rps: float = 6.0
     #: Hold last filtered pose at full weight for this duration on tracker dropout.
     dropout_hold_s: float = 0.15
     #: Smooth cosine decay of tracking weight after ``dropout_hold_s``.

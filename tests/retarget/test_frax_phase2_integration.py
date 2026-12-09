@@ -950,3 +950,15 @@ def test_phase2_emr_h2r_stamps_sole_grounded_and_avoids_export_double_shift(
     assert not batch_res[0].meta.get("flight_preserved")
     assert batch_res[1].meta.get("flight_preserved") is True
     assert not batch_res[1].meta.get("sole_grounded")
+
+    # Negative case 4: a floating prone clip (no upright frames, shift == 0) must NOT be
+    # falsely stamped sole_grounded=True or applied=True.
+    jq_prone = res_emr.joint_q[:4].copy()
+    # Pitch root 90 deg onto its back (xyzw) and hover 0.50 m in the air so root_z - foot_z < 0.25.
+    jq_prone[:, 3:7] = np.array([0.0, np.sin(np.pi / 4.0), 0.0, np.cos(np.pi / 4.0)], np.float32)
+    jq_prone[:, 2] = 0.80
+    emr_pipe._active_has_credible_foot_stance = None
+    _snapped_p, shift_p, applied_p = emr_pipe._apply_clip_floor_snap(jq_prone)
+    assert shift_p == pytest.approx(0.0, abs=1e-9)
+    assert applied_p is False
+    assert emr_pipe._last_proxy_sole_grounded is False
