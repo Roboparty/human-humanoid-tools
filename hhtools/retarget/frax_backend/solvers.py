@@ -565,11 +565,14 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
 
         def _qp(self, q: Any, ref: Any):
             P, c, G, h, A, b, cost = super()._qp(q, ref)
-            if isinstance(ref, dict) and "_w_acc" in ref and "_v_ref" in ref:
-                w_acc = jnp.asarray(ref["_w_acc"], dtype=P.dtype)
-                v_ref = jnp.asarray(ref["_v_ref"], dtype=c.dtype)
-                P = P + jnp.diag(w_acc)
-                c = c - w_acc * v_ref
+            if isinstance(ref, dict):
+                if ref.get("_hold_in_place", False):
+                    c = jnp.zeros_like(c)
+                elif "_w_acc" in ref and "_v_ref" in ref:
+                    w_acc = jnp.asarray(ref["_w_acc"], dtype=P.dtype)
+                    v_ref = jnp.asarray(ref["_v_ref"], dtype=c.dtype)
+                    P = P + jnp.diag(w_acc)
+                    c = c - w_acc * v_ref
             return P, c, G, h, A, b, cost
 
         def solve(self, q: Any, ref: Any, qp_warm_start: tuple[Any, Any, Any]):
@@ -725,6 +728,102 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
         ws_out = jax.tree.map(lambda a, z: jnp.where(conv_ok, a, z), qp_warm_start, zero_ws)
         return type(state)(q=q_out, qp_warm_start=ws_out), iters, conv_ok, max_ov
 
+    def _collect_capsule_sc_constraints(solver: Any) -> tuple[tuple[Any, float], ...]:
+        """Collect ``(inner_capsule_constraint, effective_gain)`` pairs for post-IK correction."""
+        out: list[tuple[Any, float]] = []
+        for c in solver.inequalities:
+            inner = getattr(c, "inner", c)
+            if hasattr(inner, "distances") and hasattr(inner, "pairs"):
+                eff_gain = float(getattr(c, "gain", getattr(inner, "gain", 1.0)))
+                if math.isfinite(eff_gain) and eff_gain > 0.0:
+                    out.append((inner, eff_gain))
+        return tuple(out)
+
+    def _run_sc_correction_steps(
+        solver: Any,
+        cap_constraints: tuple[tuple[Any, float], ...],
+        q_cur: Any,
+        ws_cur: tuple[Any, Any, Any],
+        ref_base: Any,
+        frame_ok: Any,
+        *,
+        steps: int,
+        tol: float,
+    ) -> Any:
+        """Bounded ``lax.while_loop`` post-IK hold-in-place self-collision correction steps.
+
+        Uses ``lax.while_loop`` rather than unrolled ``lax.cond`` so compile cost is
+        independent of ``steps`` and ``vmap(batch=1)`` skips the QP on clear frames.
+        Steps integrate by ``dt_corr = 1 / max_constraint_gain`` so no higher-gain CBF
+        (e.g. floor or joint limits) is overshot.
+        """
+        if steps <= 0 or not cap_constraints:
+            return q_cur
+        robot = solver.robot
+        eff_gain = min(g for _, g in cap_constraints)
+        all_gains = [eff_gain]
+        for c in solver.inequalities:
+            cg = getattr(c, "gain", getattr(getattr(c, "inner", c), "gain", None))
+            if cg is not None:
+                fg = float(cg)
+                if math.isfinite(fg) and fg > 0.0:
+                    all_gains.append(fg)
+        dt_corr = 1.0 / max(max(all_gains), 1e-6)
+        stripped = _strip_init_noslip(ref_base)
+        ref_corr = (
+            {**stripped, "_hold_in_place": True}
+            if isinstance(stripped, dict)
+            else {"_raw": stripped, "_hold_in_place": True}
+        )
+
+        def _min_capsule_h(q_val: Any) -> Any:
+            tfs = robot.joint_to_world_transforms(q_val)
+            min_h = jnp.asarray(jnp.inf, dtype=q_val.dtype)
+            for cap_c, _ in cap_constraints:
+                h_vals, _, _ = cap_c.distances(tfs)
+                min_h = jnp.minimum(min_h, jnp.min(h_vals))
+            return min_h
+
+        # Intersect JointLimits bounds so integration never overshoots URDF limits.
+        q_lo_bound: np.ndarray | None = None
+        q_hi_bound: np.ndarray | None = None
+        for c in solver.inequalities:
+            inner_c = getattr(c, "inner", c)
+            c_lo = getattr(inner_c, "q_min", None)
+            c_hi = getattr(inner_c, "q_max", None)
+            if c_lo is not None and c_hi is not None:
+                lo_arr = np.asarray(c_lo, dtype=np.float64).reshape(-1)
+                hi_arr = np.asarray(c_hi, dtype=np.float64).reshape(-1)
+                if len(lo_arr) == robot.nq - robot.nq_floating:
+                    q_lo_bound = lo_arr if q_lo_bound is None else np.maximum(q_lo_bound, lo_arr)
+                    q_hi_bound = hi_arr if q_hi_bound is None else np.minimum(q_hi_bound, hi_arr)
+        j_lo_j = jnp.asarray(q_lo_bound, dtype=q_cur.dtype) if q_lo_bound is not None else None
+        j_hi_j = jnp.asarray(q_hi_bound, dtype=q_cur.dtype) if q_hi_bound is not None else None
+        nq_f = int(robot.nq_floating)
+        max_steps = jnp.asarray(int(steps), dtype=jnp.int32)
+        neg_tol = jnp.asarray(-float(tol), dtype=q_cur.dtype)
+
+        def _cond_fn(carry: tuple[Any, Any, Any]) -> Any:
+            idx, q_val, keep_going = carry
+            return keep_going & (idx < max_steps) & (_min_capsule_h(q_val) < neg_tol)
+
+        def _body_fn(carry: tuple[Any, Any, Any]) -> tuple[Any, Any, Any]:
+            idx, q_val, _keep_going = carry
+            v_c, _ws_c, info_c = solver.solve(q_val, ref_corr, ws_cur)
+            fb_c = getattr(info_c, "nonfinite_fallback", jnp.asarray(0, dtype=jnp.int32))
+            q_n = robot.integrate(q_val, v_c, dt_corr)
+            if j_lo_j is not None and j_hi_j is not None:
+                q_n = q_n.at[nq_f:].set(jnp.clip(q_n[nq_f:], j_lo_j, j_hi_j))
+            corr_ok = (fb_c == 0) & jnp.all(jnp.isfinite(v_c)) & jnp.all(jnp.isfinite(q_n))
+            return idx + 1, jnp.where(corr_ok, q_n, q_val), corr_ok
+
+        _, q_out, _ = jax.lax.while_loop(
+            _cond_fn,
+            _body_fn,
+            (jnp.asarray(0, dtype=jnp.int32), q_cur, jnp.asarray(frame_ok, dtype=jnp.bool_)),
+        )
+        return q_out
+
     @jax.tree_util.register_static
     class MultiStepRetargeter(Retargeter):
         """Semantic B multi-substep retargeter (``K`` re-linearized steps per frame).
@@ -741,6 +840,8 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             initial_q: Callable[[Any], Any],
             *,
             steps_per_frame: int = 2,
+            sc_correction_steps: int = 0,
+            sc_correction_tol: float = 5e-4,
             converge_max_iters: int = 300,
             converge_dt: float | None = None,
             converge_tol: float = 1e-3,
@@ -750,6 +851,16 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             k = int(steps_per_frame)
             if k < 1:
                 raise ValueError(f"steps_per_frame must be >= 1, got {steps_per_frame!r}")
+            c_steps = int(sc_correction_steps)
+            if c_steps < 0:
+                raise ValueError(
+                    f"sc_correction_steps must be >= 0, got {sc_correction_steps!r}"
+                )
+            c_tol = float(sc_correction_tol)
+            if not math.isfinite(c_tol) or c_tol < 0.0:
+                raise ValueError(
+                    f"sc_correction_tol must be finite and >= 0, got {sc_correction_tol!r}"
+                )
             super().__init__(
                 solver,
                 preprocess,
@@ -761,6 +872,9 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 global_ik_seed=global_ik_seed,
             )
             self.steps_per_frame = k
+            self.sc_correction_steps = c_steps
+            self.sc_correction_tol = c_tol
+            self._cap_sc_constraints = _collect_capsule_sc_constraints(solver)
             self._overflow_constraints = _collect_overflow_constraints(solver)
 
         def _init_with_diagnostics(self, frame: Any):
@@ -838,6 +952,18 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 )
                 max_ov = jnp.maximum(max_ov, ov_k)
 
+            if self.sc_correction_steps > 0 and self._cap_sc_constraints:
+                q_cur = _run_sc_correction_steps(
+                    self.solver,
+                    self._cap_sc_constraints,
+                    q_cur,
+                    ws_cur,
+                    ref,
+                    frame_ok,
+                    steps=self.sc_correction_steps,
+                    tol=self.sc_correction_tol,
+                )
+
             # Atomic whole-frame commit: if ANY substep failed, restore state.q verbatim.
             q_out = jnp.where(frame_ok, q_cur, state.q)
             ws_out = jax.tree.map(lambda a, z: jnp.where(frame_ok, a, z), ws_cur, zero_ws)
@@ -900,6 +1026,8 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             sca_decay: float = DEFAULT_SCA_DECAY,
             sca_dist_thresh: float = DEFAULT_SCA_DIST_THRESH,
             sc_constraints: Sequence[Any] = (),
+            sc_correction_steps: int = 0,
+            sc_correction_tol: float = 5e-4,
             converge_max_iters: int = 300,
             converge_dt: float | None = None,
             converge_tol: float = 1e-3,
@@ -917,6 +1045,16 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 raise ValueError(
                     f"sca_dist_thresh must be finite and >= 0, got {sca_dist_thresh!r}"
                 )
+            c_steps = int(sc_correction_steps)
+            if c_steps < 0:
+                raise ValueError(
+                    f"sc_correction_steps must be >= 0, got {sc_correction_steps!r}"
+                )
+            c_tol = float(sc_correction_tol)
+            if not math.isfinite(c_tol) or c_tol < 0.0:
+                raise ValueError(
+                    f"sc_correction_tol must be finite and >= 0, got {sc_correction_tol!r}"
+                )
             super().__init__(
                 solver,
                 preprocess,
@@ -930,6 +1068,9 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             self.steps_per_frame = k
             self.sca_decay = dec
             self.sca_dist_thresh = dth
+            self.sc_correction_steps = c_steps
+            self.sc_correction_tol = c_tol
+            self._cap_sc_constraints = _collect_capsule_sc_constraints(solver)
             # Auto-discover self-collision constraints with active_dof_mask if not supplied.
             if sc_constraints:
                 self.sc_constraints = tuple(sc_constraints)
@@ -1087,6 +1228,18 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 )
                 max_ov = jnp.maximum(max_ov, ov_k)
 
+            if self.sc_correction_steps > 0 and self._cap_sc_constraints:
+                q_cur = _run_sc_correction_steps(
+                    self.solver,
+                    self._cap_sc_constraints,
+                    q_cur,
+                    ws_cur,
+                    ref_base,
+                    frame_ok,
+                    steps=self.sc_correction_steps,
+                    tol=self.sc_correction_tol,
+                )
+
             # Update per-DOF SCA activity once per frame with fps-invariant decay.
             if self.solver.sca_smooth_weight > 0.0:
                 trig = self._sca_trigger(q_cur, ref_base, ws_cur)
@@ -1187,6 +1340,8 @@ def make_multi_step_retargeter(
     initial_q: Any,
     *,
     steps_per_frame: int = 2,
+    sc_correction_steps: int = 0,
+    sc_correction_tol: float = 5e-4,
     converge_max_iters: int = 300,
     converge_dt: float | None = None,
     converge_tol: float = 1e-3,
@@ -1200,6 +1355,8 @@ def make_multi_step_retargeter(
         preprocess,
         initial_q,
         steps_per_frame=steps_per_frame,
+        sc_correction_steps=sc_correction_steps,
+        sc_correction_tol=sc_correction_tol,
         converge_max_iters=converge_max_iters,
         converge_dt=converge_dt,
         converge_tol=converge_tol,
@@ -1217,6 +1374,8 @@ def make_accel_smooth_retargeter(
     sca_decay: float = DEFAULT_SCA_DECAY,
     sca_dist_thresh: float = DEFAULT_SCA_DIST_THRESH,
     sc_constraints: Any = (),
+    sc_correction_steps: int = 0,
+    sc_correction_tol: float = 5e-4,
     converge_max_iters: int = 300,
     converge_dt: float | None = None,
     converge_tol: float = 1e-3,
@@ -1233,6 +1392,8 @@ def make_accel_smooth_retargeter(
         sca_decay=sca_decay,
         sca_dist_thresh=sca_dist_thresh,
         sc_constraints=sc_constraints,
+        sc_correction_steps=sc_correction_steps,
+        sc_correction_tol=sc_correction_tol,
         converge_max_iters=converge_max_iters,
         converge_dt=converge_dt,
         converge_tol=converge_tol,

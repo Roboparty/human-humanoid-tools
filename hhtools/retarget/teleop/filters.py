@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -470,10 +470,20 @@ class PoseStreamConditioner:
         filter_config: SE3FilterConfig | None = None,
         gate_config: JumpGateConfig | None = None,
         max_slots: int = 64,
+        per_tracker_rot_min_cutoff: Mapping[str, float] | None = None,
     ) -> None:
         self.filter_config = filter_config or SE3FilterConfig()
         self.gate_config = gate_config or JumpGateConfig()
         self.max_slots = max(1, int(max_slots))
+        self.per_tracker_rot_min_cutoff: dict[str, float] = {}
+        if per_tracker_rot_min_cutoff:
+            for k, v in per_tracker_rot_min_cutoff.items():
+                fv = float(v)
+                if not math.isfinite(fv) or fv <= 0.0:
+                    raise ValueError(
+                        f"per_tracker_rot_min_cutoff[{k!r}] must be positive and finite, got {v!r}"
+                    )
+                self.per_tracker_rot_min_cutoff[str(k)] = fv
         self._slots: dict[str, _TrackerSlot] = {}
         self._step_counter: int = 0
         self._slot_last_seen_step: dict[str, int] = {}
@@ -523,7 +533,13 @@ class PoseStreamConditioner:
     def _slot(self, name: str) -> _TrackerSlot:
         slot = self._slots.get(name)
         if slot is None:
-            slot = _TrackerSlot(filt=SE3Filter(self.filter_config))
+            rot_cut = self.per_tracker_rot_min_cutoff.get(name)
+            fcfg = (
+                replace(self.filter_config, rot_min_cutoff=rot_cut)
+                if rot_cut is not None
+                else self.filter_config
+            )
+            slot = _TrackerSlot(filt=SE3Filter(fcfg))
             self._slots[name] = slot
         return slot
 

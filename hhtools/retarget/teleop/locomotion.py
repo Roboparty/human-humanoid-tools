@@ -57,6 +57,7 @@ __all__ = [
     "apply_spine_arc_displacement",
     "canonicalize_tracker_name",
     "extract_teleop_robot_geometry",
+    "hip_gimbal_ranges",
     "project_hand_to_reach_sphere",
 ]
 
@@ -613,6 +614,12 @@ class TeleopLocomotionConfig:
     dt_max: float = 1.0 / 10.0
     human_height_m: float | None = None
     scale_to_robot: bool = True
+    #: Optional margin (degrees) keeping each leg's middle hip joint away from its gimbal-lock
+    #: singularity where the first and third hip axes align (EMR v0.2.0; ``None`` disables).
+    hip_gimbal_margin_deg: float | None = 10.0
+    #: Multiplier applied to pelvis vertical (Z) tracking weight (e.g. >1 reduces knee dip during
+    #: high overhead reaches in sparse modes; ``1.0`` keeps uniform XYZ pelvis weight).
+    root_z_weight_scale: float = 1.0
     #: Align incoming world-space bone/tracker orientations to robot rest link frames on first
     #: observation (or explicit ``calibrate()``). Keep ``True`` for BVH / SMPL / VR tracker
     #: streams whose local bone axes differ from URDF link frames; set ``False`` only when
@@ -647,6 +654,18 @@ class TeleopLocomotionConfig:
             raise ValueError(
                 f"max_unconverged_slack must be finite and >= 0, got {self.max_unconverged_slack!r}"
             )
+        if self.hip_gimbal_margin_deg is not None:
+            hgm = float(self.hip_gimbal_margin_deg)
+            if not math.isfinite(hgm) or hgm < 0.0 or hgm >= 90.0:
+                raise ValueError(
+                    "hip_gimbal_margin_deg must be None or in [0, 90), "
+                    f"got {self.hip_gimbal_margin_deg!r}"
+                )
+        rzs = float(self.root_z_weight_scale)
+        if not math.isfinite(rzs) or rzs <= 0.0:
+            raise ValueError(
+                f"root_z_weight_scale must be positive and finite, got {self.root_z_weight_scale!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -680,6 +699,99 @@ class _CompiledModeBundle:
     floor_active: bool = False
     self_collision_active: bool = False
     primary_task: Any = None
+
+
+def hip_gimbal_ranges(
+    robot: Any,
+    foot_joint_indices: Sequence[int],
+    margin_rad: float,
+) -> list[tuple[int, float, float]]:
+    """Compute safe ``(actuated_index, lo, hi)`` bounds avoiding hip gimbal-lock singularities.
+
+    Adapted from EMR v0.2.0: for each leg chain ending at a foot joint, finds the last 6
+    revolute joints and inspects its first 3 hip joints ``(j1, j2, j3)``. When the first/second
+    and second/third axes are nearly orthogonal (``|cos| <= 0.1``) at the robot's default pose,
+    computes the two nearest middle-joint angles where ``axis_3`` aligns with ``±axis_1`` and
+    returns an interval around the default pose keeping ``margin_rad`` clearance from both.
+    """
+    margin = float(margin_rad)
+    if not math.isfinite(margin) or margin < 0.0:
+        raise ValueError(f"margin_rad must be finite and >= 0, got {margin_rad!r}")
+    if margin == 0.0 or not foot_joint_indices:
+        return []
+
+    q0 = np.asarray(robot.default_configuration, dtype=np.float64)
+    tfs = np.asarray(robot.joint_to_world_transforms(q0), dtype=np.float64)
+    axes = np.asarray(robot.joint_axes, dtype=np.float64)
+    rev = np.asarray(robot.revolute_mask, dtype=bool)
+    parents = np.asarray(robot.parent_idxs, dtype=np.int64)
+    n_base = int(len(robot.joint_names) - int(robot.num_actuated_joints))
+    nq_float = int(robot.nq_floating)
+
+    seen_mid: set[int] = set()
+    out: list[tuple[int, float, float]] = []
+    for foot_j in foot_joint_indices:
+        chain_rev: list[int] = []
+        cur = int(foot_j)
+        visited: set[int] = set()
+        while 0 <= cur < len(parents) and cur not in visited:
+            visited.add(cur)
+            if cur >= n_base and bool(rev[cur]):
+                chain_rev.append(cur)
+            nxt = int(parents[cur])
+            if nxt == cur or nxt < 0:
+                break
+            cur = nxt
+        chain_rev.reverse()
+        if len(chain_rev) < 5:
+            continue
+        # 6+ joint chains (standard 6-DoF leg, or waist + 6-DoF leg) select the first 3 of
+        # the last 6 revolute joints; 5-joint chains (5-DoF leg or proximal ankle link such
+        # as Unitree H2's ankle_roll_link) select the 3 hip joints at chain_rev[:3].
+        j1, j2, j3 = (
+            (chain_rev[-6], chain_rev[-5], chain_rev[-4])
+            if len(chain_rev) >= 6
+            else (chain_rev[0], chain_rev[1], chain_rev[2])
+        )
+        act_mid = int(j2 - n_base)
+        if act_mid < 0 or act_mid in seen_mid:
+            continue
+
+        u1 = tfs[j1, :3, :3] @ axes[j1]
+        u2 = tfs[j2, :3, :3] @ axes[j2]
+        u3 = tfs[j3, :3, :3] @ axes[j3]
+        n1, n2, n3 = np.linalg.norm(u1), np.linalg.norm(u2), np.linalg.norm(u3)
+        if n1 < 1e-8 or n2 < 1e-8 or n3 < 1e-8:
+            continue
+        u1, u2, u3 = u1 / n1, u2 / n2, u3 / n3
+        if abs(float(np.dot(u1, u2))) > 0.1 or abs(float(np.dot(u2, u3))) > 0.1:
+            continue
+
+        v1 = u1 - float(np.dot(u1, u2)) * u2
+        v3 = u3 - float(np.dot(u3, u2)) * u2
+        nv1, nv3 = np.linalg.norm(v1), np.linalg.norm(v3)
+        if nv1 < 1e-8 or nv3 < 1e-8:
+            continue
+        v1, v3 = v1 / nv1, v3 / nv3
+
+        # Angle delta_theta about u2 that rotates v3 onto +v1; singularities at phi and phi ± pi.
+        phi = math.atan2(float(np.dot(u2, np.cross(v3, v1))), float(np.dot(v3, v1)))
+        if abs(phi) < 1e-6 or abs(abs(phi) - math.pi) < 1e-6:
+            continue
+        if phi > 0.0:
+            lo_sing = phi - math.pi
+            hi_sing = phi
+        else:
+            lo_sing = phi
+            hi_sing = phi + math.pi
+
+        q0_mid = float(q0[nq_float + act_mid]) if nq_float + act_mid < len(q0) else 0.0
+        lo = q0_mid + lo_sing + margin
+        hi = q0_mid + hi_sing - margin
+        if lo < hi:
+            seen_mid.add(act_mid)
+            out.append((act_mid, lo, hi))
+    return out
 
 
 def _build_mode_bundle(
@@ -745,6 +857,8 @@ def _build_mode_bundle(
             kp_pos: float,
             kp_rot: float,
             max_gain_dt: float,
+            pelvis_slot_idx: int | None = None,
+            root_z_weight_scale: float = 1.0,
         ) -> None:
             super().__init__(
                 rob,
@@ -761,6 +875,12 @@ def _build_mode_bundle(
             self.kp_rot = float(kp_rot)
             self.max_gain_dt = float(max_gain_dt)
             self._n_slots = int(len(j_arr))
+            self._pelvis_z_row = (
+                6 * int(pelvis_slot_idx) + 2
+                if pelvis_slot_idx is not None and abs(float(root_z_weight_scale) - 1.0) > 1e-12
+                else None
+            )
+            self._root_z_weight_scale = float(root_z_weight_scale)
 
         def linearize(self, q, ref):
             J, v_unit, _ = super().linearize(q, ref)
@@ -773,8 +893,11 @@ def _build_mode_bundle(
             w_pos_3 = jnp.repeat(ref["w_pos"][:, None], 3, axis=1)
             w_rot_3 = jnp.repeat(ref["w_rot"][:, None], 3, axis=1)
             w_all = jnp.concatenate([w_pos_3, w_rot_3], axis=1).reshape(-1)
+            if self._pelvis_z_row is not None:
+                w_all = w_all.at[self._pelvis_z_row].multiply(self._root_z_weight_scale)
             return J, v_des, w_all
 
+    pelvis_slot_idx = slots.index("pelvis") if "pelvis" in slots else None
     primary_task = _DynamicDtFrameTask(
         robot,
         joints_arr,
@@ -782,6 +905,8 @@ def _build_mode_bundle(
         kp_pos=cfg.kp_pos,
         kp_rot=cfg.kp_rot,
         max_gain_dt=cfg.max_gain_dt,
+        pelvis_slot_idx=pelvis_slot_idx,
+        root_z_weight_scale=cfg.root_z_weight_scale,
     )
 
     # Identify locked joints (frozen_joints + optional hand_locked_frax_joints).
@@ -857,11 +982,26 @@ def _build_mode_bundle(
         )
 
     # Joint position, velocity, AND acceleration limits (guaranteed non-empty feasible box!).
-    j_lo = np.asarray(robot.actuated_joint_lower_limits, dtype=np.float64)
-    j_hi = np.asarray(robot.actuated_joint_upper_limits, dtype=np.float64)
+    j_lo = np.asarray(robot.actuated_joint_lower_limits, dtype=np.float64).copy()
+    j_hi = np.asarray(robot.actuated_joint_upper_limits, dtype=np.float64).copy()
     j_lo = np.where(np.isfinite(j_lo), j_lo, -1e4)
     j_hi = np.where(np.isfinite(j_hi), j_hi, 1e4)
     j_hi = np.maximum(j_hi, j_lo)
+    if cfg.hip_gimbal_margin_deg is not None and float(cfg.hip_gimbal_margin_deg) > 0.0:
+        foot_j_idxs: list[int] = []
+        for foot_slot in ("left_ankle", "right_ankle", "left_foot", "right_foot"):
+            link_name = geom.slot_to_link.get(foot_slot)
+            if link_name and link_name in frax_model.link_frames:
+                foot_j_idxs.append(int(frax_model.link_frames[link_name][0]))
+        for k_mid, lo_mid, hi_mid in hip_gimbal_ranges(
+            robot, foot_j_idxs, math.radians(float(cfg.hip_gimbal_margin_deg))
+        ):
+            if 0 <= k_mid < n_act:
+                new_lo = max(float(j_lo[k_mid]), lo_mid)
+                new_hi = min(float(j_hi[k_mid]), hi_mid)
+                if new_lo <= new_hi:
+                    j_lo[k_mid] = new_lo
+                    j_hi[k_mid] = new_hi
     v_max_act = np.full(n_act, float(cfg.max_joint_velocity), dtype=np.float64)
     a_max_act = np.full(n_act, float(cfg.max_joint_accel), dtype=np.float64)
     for lk in locked_set:

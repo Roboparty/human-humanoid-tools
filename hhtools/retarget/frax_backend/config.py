@@ -93,6 +93,18 @@ class FraxConfig:
             rotations in source space before scaling (auto-disabled for R2R).
         stance_contact: Enable foot contact detection, C^2 stance target
             locking with leg-reach attenuation, and QP ``NoSlipTask``.
+        contact_speed_fade_mps: Push-off speed fade band (m/s) releasing foot
+            stance target lock and ``NoSlipTask`` weights as a grounded foot
+            accelerates into swing (``0.0`` disables push-off gating).
+        contact_speed_thresh_mps: Upper speed threshold (m/s) at which the
+            push-off speed gate reaches ``0.0`` (default ``0.25`` m/s, matching
+            hhtools' stance exit hysteresis threshold).
+        self_collision_correction_steps: Number of post-IK hold-in-place
+            correction steps executed when any capsule self-collision pair
+            remains overlapping past ``self_collision_correction_tol``
+            (``0`` disables).
+        self_collision_correction_tol: Capsule overlap threshold (metres) that
+            triggers a post-IK self-collision correction step (default 0.5 mm).
         no_slip_weight: Relative (when ``scale_normalize_weights`` is True) or
             absolute ``NoSlipTask`` contact-centroid XY weight.
         plant_weight: Relative or absolute soft floor-planting weight pulling
@@ -136,6 +148,10 @@ class FraxConfig:
     steps_per_frame: int = 1
     arm_frames: bool = False
     stance_contact: bool = False
+    contact_speed_fade_mps: float = 0.0
+    contact_speed_thresh_mps: float = 0.25
+    self_collision_correction_steps: int = 0
+    self_collision_correction_tol: float = 0.0005
     no_slip_weight: float = 0.0
     plant_weight: float = 0.0
     root_smooth_weight: float = 0.0
@@ -217,6 +233,9 @@ class FraxConfig:
             ("floor_margin", True),
             ("self_collision_margin", True),
             ("solver_tol", False),
+            ("contact_speed_fade_mps", True),
+            ("contact_speed_thresh_mps", False),
+            ("self_collision_correction_tol", True),
             ("no_slip_weight", True),
             ("plant_weight", True),
             ("root_smooth_weight", True),
@@ -256,6 +275,17 @@ class FraxConfig:
         ):
             raise ValueError("retarget.frax.sca_decay must lie in [0, 1)")
         object.__setattr__(self, "sca_decay", float(self.sca_decay))
+        if (
+            isinstance(self.self_collision_correction_steps, bool)
+            or not isinstance(self.self_collision_correction_steps, numbers.Integral)
+            or int(self.self_collision_correction_steps) < 0
+        ):
+            raise ValueError(
+                "retarget.frax.self_collision_correction_steps must be a non-negative integer"
+            )
+        object.__setattr__(
+            self, "self_collision_correction_steps", int(self.self_collision_correction_steps)
+        )
         if self.profile != "legacy":
             from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
 
@@ -331,6 +361,9 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "floor_margin": True,
         "self_collision_margin": True,
         "solver_tol": False,
+        "contact_speed_fade_mps": True,
+        "contact_speed_thresh_mps": False,
+        "self_collision_correction_tol": True,
         "no_slip_weight": True,
         "plant_weight": True,
         "root_smooth_weight": True,
@@ -388,6 +421,13 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
             if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
                 raise ValueError(f"retarget.frax.{key} must be a positive integer")
             values[key] = raw
+    if "self_collision_correction_steps" in block:
+        raw = block["self_collision_correction_steps"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise ValueError(
+                "retarget.frax.self_collision_correction_steps must be a non-negative integer"
+            )
+        values["self_collision_correction_steps"] = raw
     if "profile" in block:
         prof = str(block["profile"]).strip().lower()
         if prof not in _VALID_PROFILES:

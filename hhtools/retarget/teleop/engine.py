@@ -276,6 +276,27 @@ def _extract_motion_hand_kp_frame(
     return kp_t
 
 
+_FOOT_ROT_FILTER_SLOTS: tuple[str, ...] = (
+    "left_ankle",
+    "right_ankle",
+    "left_foot",
+    "right_foot",
+)
+
+
+def _resolve_foot_rot_cutoff(
+    configured: float | None,
+) -> dict[str, float] | None:
+    if configured is None:
+        return None
+    val = float(configured)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(
+            f"foot_rot_min_cutoff_hz must be None or a positive float, got {configured!r}"
+        )
+    return {slot: val for slot in _FOOT_ROT_FILTER_SLOTS}
+
+
 @dataclass(frozen=True)
 class TeleopConfig:
     """Unified configuration for :class:`TeleopEngine`."""
@@ -287,6 +308,9 @@ class TeleopConfig:
     hands: HandTeleopConfig | None = None
     filter: SE3FilterConfig = field(default_factory=SE3FilterConfig)
     gate: JumpGateConfig = field(default_factory=JumpGateConfig)
+    #: Opt-in independent causal One-Euro SO(3) min_cutoff (Hz) for foot/ankle trackers
+    #: (``None`` preserves the global ``filter.rot_min_cutoff`` on all trackers).
+    foot_rot_min_cutoff_hz: float | None = None
     freeze_gc: bool = False
     #: Record per-step latencies up to this rolling window for p50/p95/p99 summaries.
     latency_history_limit: int = 2000
@@ -378,6 +402,14 @@ class TeleopConfig:
                 raw.get("max_rot_jump_rad", 0.85), "max_rot_jump_rad"
             ),
         )
+        foot_rot_raw = raw.get("foot_rot_min_cutoff_hz")
+        foot_rot_val: float | None = None
+        if foot_rot_raw is not None:
+            foot_rot_val = _parse_wire_float(foot_rot_raw, "foot_rot_min_cutoff_hz")
+            if foot_rot_val <= 0.0:
+                raise ValueError(
+                    f"foot_rot_min_cutoff_hz must be positive, got {foot_rot_val!r}"
+                )
         return cls(
             mode=mode_raw,  # type: ignore[arg-type]
             nominal_fps=fps,
@@ -386,6 +418,7 @@ class TeleopConfig:
             hands=hands_cfg,
             filter=filt_cfg,
             gate=gate_cfg,
+            foot_rot_min_cutoff_hz=foot_rot_val,
             freeze_gc=False,
         )
 
@@ -701,9 +734,11 @@ class TeleopEngine:
     ) -> None:
         self.robot_model = robot_model
         self.config = config or TeleopConfig()
+        foot_rot_overrides = _resolve_foot_rot_cutoff(self.config.foot_rot_min_cutoff_hz)
         self.conditioner = PoseStreamConditioner(
             filter_config=self.config.filter,
             gate_config=self.config.gate,
+            per_tracker_rot_min_cutoff=foot_rot_overrides,
         )
         self.hands = StreamingHandRetargeter(
             robot_model,
