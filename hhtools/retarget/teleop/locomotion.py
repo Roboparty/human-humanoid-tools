@@ -1151,7 +1151,9 @@ def _build_mode_bundle(
             )
             ws_in = jax.tree.map(lambda a, z: jnp.where(ws_ok, a, z), ws, zero_ws)
 
-            res = elastiqp.jax.solve(
+            cold_max_iter = max(2 * int(cfg.qp_max_iter), 80)
+
+            res1 = elastiqp.jax.solve(
                 P_s,
                 c_s,
                 G_s,
@@ -1163,31 +1165,98 @@ def _build_mode_bundle(
                 max_iter=int(cfg.qp_max_iter),
                 warm_start=ws_in,
             )
-            v = res.x
-            sol_ok = (
+            sol1_ok = (
                 qp_ok
-                & jnp.all(jnp.isfinite(res.x))
-                & jnp.all(jnp.isfinite(res.y))
-                & jnp.all(jnp.isfinite(res.z))
+                & jnp.all(jnp.isfinite(res1.x))
+                & jnp.all(jnp.isfinite(res1.y))
+                & jnp.all(jnp.isfinite(res1.z))
+            )
+            conv1 = (res1.converged != 0) & sol1_ok
+
+            # If a warm-started solve stalls at max_iter (ADMM/active-set cycle), retry once from
+            # a clean cold start with a larger budget (skipped on converged steady-state steps).
+            def _keep_first(_):
+                return (
+                    res1.x,
+                    res1.y,
+                    res1.z,
+                    conv1,
+                    res1.iters.astype(jnp.int32),
+                    sol1_ok,
+                )
+
+            def _cold_retry(_):
+                res2 = elastiqp.jax.solve(
+                    P_s,
+                    c_s,
+                    G_s,
+                    h_s,
+                    penalty=self.penalty,
+                    A=A_s,
+                    b=b_s,
+                    eps_abs=self.solver_tol,
+                    max_iter=cold_max_iter,
+                    warm_start=zero_ws,
+                )
+                sol2_ok = (
+                    qp_ok
+                    & jnp.all(jnp.isfinite(res2.x))
+                    & jnp.all(jnp.isfinite(res2.y))
+                    & jnp.all(jnp.isfinite(res2.z))
+                )
+                conv2 = (res2.converged != 0) & sol2_ok
+                # Pick whichever finite iterate has smaller constraint violation if both stall.
+                sl1 = (
+                    jnp.where(sol1_ok, jnp.max(jnp.maximum(G_s @ res1.x - h_s, 0.0)), jnp.inf)
+                    if self.n_ineq > 0
+                    else jnp.asarray(0.0, dtype=q.dtype)
+                )
+                sl2 = (
+                    jnp.where(sol2_ok, jnp.max(jnp.maximum(G_s @ res2.x - h_s, 0.0)), jnp.inf)
+                    if self.n_ineq > 0
+                    else jnp.asarray(0.0, dtype=q.dtype)
+                )
+                use2 = conv2 | (sol2_ok & ((~sol1_ok) | (sl2 <= sl1)))
+                rx = jnp.where(use2, res2.x, res1.x)
+                ry = jnp.where(use2, res2.y, res1.y)
+                rz = jnp.where(use2, res2.z, res1.z)
+                sok = jnp.where(use2, sol2_ok, sol1_ok)
+                return (
+                    rx,
+                    ry,
+                    rz,
+                    conv2,
+                    (res1.iters + res2.iters).astype(jnp.int32),
+                    sok,
+                )
+
+            v, res_y, res_z, conv_ok, iters_used, sol_ok = jax.lax.cond(
+                conv1 | (~qp_ok),
+                _keep_first,
+                _cold_retry,
+                operand=None,
             )
             max_slack = (
                 jnp.where(sol_ok, jnp.max(jnp.maximum(G_s @ v - h_s, 0.0)), 0.0)
                 if self.n_ineq > 0
                 else jnp.asarray(0.0, dtype=q.dtype)
             )
-            v_out = jnp.where(sol_ok, v, jnp.zeros_like(v))
+            # Reject grossly infeasible unconverged iterates rather than integrating stalled vel.
+            step_safe = sol_ok & (conv_ok | (max_slack <= 0.25))
+            v_out = jnp.where(step_safe, v, jnp.zeros_like(v))
+            # NEVER carry a non-converged dual warm start into the next frame (prevents latch-up).
             ws_out = jax.tree.map(
-                lambda a, z: jnp.where(sol_ok, a, z),
-                (res.x, res.y, res.z),
+                lambda a, z: jnp.where(conv_ok, a, z),
+                (v, res_y, res_z),
                 zero_ws,
             )
             return (
                 v_out,
                 ws_out,
-                (res.converged != 0) & sol_ok,
-                res.iters.astype(jnp.int32),
+                conv_ok,
+                iters_used,
                 max_slack,
-                ~sol_ok,
+                ~step_safe,
             )
 
     solver = _TeleopDiffIKSolver()
@@ -1253,7 +1322,11 @@ def _build_mode_bundle(
             q_next = robot.integrate(q_work, v_k, dt)
             ok = (~fb_k) & jnp.all(jnp.isfinite(q_next))
             q_work = jnp.where(ok, q_next, q_work)
-            ws_work = jax.tree.map(lambda a, b: jnp.where(ok, a, b), ws_n, zero_ws_init)
+            ws_work = jax.tree.map(
+                lambda a, b, _keep=ok & conv_k: jnp.where(_keep, a, b),
+                ws_n,
+                zero_ws_init,
+            )
             v_sum = v_sum + jnp.where(ok, v_k, zero_v)
             conv_all = conv_all & conv_k & ok
             iters_tot = iters_tot + it_k

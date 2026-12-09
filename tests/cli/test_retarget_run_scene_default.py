@@ -118,3 +118,51 @@ def test_explicit_newton_on_scene_clip_warns_that_the_scene_is_ignored(
     assert "terrain/objects" in output
     assert "ignores" in output
     assert result.exit_code != 2
+
+
+def test_expand_inputs_scans_bvh_npz_glb_and_ignores_sidecars(
+    tmp_path: Path, monkeypatch, synthetic_terrain_motion
+) -> None:
+    """``hhtools retarget run <dir>`` expands .npz/.bvh/.glb and ignores non-motion sidecars."""
+    clip_dir = tmp_path / "mixed_clips"
+    clip_dir.mkdir()
+    for name in ("a.bvh", "b.BVH", "c.npz", "d.glb", "mesh.obj", "notes.yaml", "raw.pkl"):
+        (clip_dir / name).write_bytes(b"x")
+    nested = clip_dir / "nested"
+    nested.mkdir()
+    (nested / "ignored.bvh").write_bytes(b"x")
+
+    expanded = retarget._expand_inputs([clip_dir])
+    assert [p.name for p in expanded] == ["a.bvh", "b.BVH", "c.npz", "d.glb"]
+
+    # Empty directory fails cleanly with exit code 2 and updated generic message.
+    empty_dir = tmp_path / "empty_clips"
+    empty_dir.mkdir()
+    res_empty = CliRunner().invoke(
+        retarget.app,
+        ["run", str(empty_dir), "--robot", "toy", "-o", str(tmp_path / "out_empty")],
+        env={"COLUMNS": "200"},
+    )
+    assert res_empty.exit_code == 2
+    assert "No motion inputs to process." in unstyle(res_empty.output)
+
+    # Directory containing only a .bvh file is discovered and passed to the motion loader.
+    bvh_dir = tmp_path / "bvh_only"
+    bvh_dir.mkdir()
+    (bvh_dir / "walk.bvh").write_bytes(b"HIERARCHY\n")
+    plain = dataclasses.replace(synthetic_terrain_motion, name="walk", terrain=None)
+    loaded: list[str] = []
+    solver_runs: list[str] = []
+
+    def loader(path: Path):
+        loaded.append(Path(path).name)
+        return plain
+
+    _install_toy_robot(tmp_path, monkeypatch, loader, solver_runs)
+    CliRunner().invoke(
+        retarget.app,
+        ["run", str(bvh_dir), "--robot", "toy", "-o", str(tmp_path / "out_bvh")],
+        env={"COLUMNS": "200"},
+    )
+    assert loaded == ["walk.bvh"]
+    assert solver_runs == ["walk"]

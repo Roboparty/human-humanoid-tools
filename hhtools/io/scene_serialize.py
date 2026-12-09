@@ -731,10 +731,16 @@ def constant_playback_mesh_z_lift(
     Matches playback: yellow overlay foot when available, else terrain-absolute
     ankle→sole correction, else flat sole→``z=0`` at ``frame_index``.
     """
-    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, is_meta_flag_true
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        is_meta_flag_true,
+    )
 
     ret_meta = getattr(retargeted, "meta", None)
-    if is_meta_flag_true(ret_meta, FLIGHT_PRESERVED_META_KEY):
+    if is_meta_flag_true(ret_meta, FLIGHT_PRESERVED_META_KEY) or is_meta_flag_true(
+        ret_meta, SOLE_GROUNDED_META_KEY
+    ):
         return 0.0
     root = np.asarray(retargeted.root_trajectory, dtype=np.float32)
     dof = np.asarray(retargeted.dof_trajectory, dtype=np.float32)
@@ -866,9 +872,10 @@ def serialize_robot_trajectory(
     # played frame and reuse it for all frames (same helper as CSV/PKL bake).
     const_lift = 0.0
     # A result the solver already placed in the world frame (grounded on its
-    # terrain, around its objects, or sole-grounded on z=0 by R2R) is shown as
-    # solved, exactly as the export writes it: lifting it onto a yellow overlay
-    # joint would move it off the floor, the terrain, or the object it holds.
+    # terrain, around its objects, or sole-grounded on z=0 by R2R / mesh-exact
+    # EMR H2R) is shown as solved, exactly as the export writes it: lifting it
+    # onto a yellow overlay joint would move it off the floor, the terrain, or
+    # the object it holds.
     from hhtools.core.grounding import (
         FLIGHT_PRESERVED_META_KEY,
         SOLE_GROUNDED_META_KEY,

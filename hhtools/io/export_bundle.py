@@ -203,10 +203,11 @@ def _bake_export_joint_q(
 
     Not for a result the solver already placed in the scene's frame: grounded against its
     terrain (``meta["terrain_grounded"]``), solved around its interaction objects
-    (``meta["objects_grounded"]``), or sole-grounded onto ``z = 0`` by an R2R pipeline
-    (``meta["sole_grounded"]``).  Its root height is already absolute in the export frame,
-    and re-aligning against a yellow overlay joint would shift the robot off the floor,
-    above the exported terrain, or away from the object it holds.
+    (``meta["objects_grounded"]``), or sole-grounded onto ``z = 0`` by an R2R or
+    mesh-exact EMR H2R pipeline (``meta["sole_grounded"]``).  Its root height is already
+    absolute in the export frame, and re-aligning against a yellow overlay joint would
+    shift the robot off the floor, above the exported terrain, or away from the object
+    it holds.
     """
     from hhtools.core.grounding import (
         FLIGHT_PRESERVED_META_KEY,
