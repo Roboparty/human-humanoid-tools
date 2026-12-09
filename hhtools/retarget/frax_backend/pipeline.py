@@ -276,6 +276,39 @@ _SOLVER_CACHE: OrderedDict[tuple, _Solver] = OrderedDict()
 _MAX_CACHED_MODELS = 8
 _MAX_CACHED_SOLVERS = 16
 _MAX_COMPILED_PER_SOLVER = 8
+_TAPE_POOL_LOCK = threading.Lock()
+_TAPE_POOL: ThreadPoolExecutor | None = None
+_TAPE_POOL_WORKERS: int = 0
+
+
+def _tape_worker_limit() -> int:
+    """Upper bound on packed-tape worker lanes, respecting ``HHTOOLS_FRAX_CPU_DEVICES``."""
+    raw = os.environ.get("HHTOOLS_FRAX_CPU_DEVICES", "").strip()
+    cap = os.cpu_count() or 1
+    if raw:
+        try:
+            cap = min(cap, max(1, int(raw)))
+        except ValueError:
+            pass
+    try:
+        cap = min(cap, max(1, len(jax.devices())))
+    except Exception:  # noqa: BLE001
+        pass
+    return max(1, min(cap, 8))
+
+
+def _shared_tape_executor(workers: int) -> ThreadPoolExecutor:
+    """Process-wide bounded thread pool preventing CPU oversubscription across batches."""
+    global _TAPE_POOL, _TAPE_POOL_WORKERS  # noqa: PLW0603
+    target = max(1, int(workers))
+    with _TAPE_POOL_LOCK:
+        if _TAPE_POOL is None or target > _TAPE_POOL_WORKERS:
+            old = _TAPE_POOL
+            _TAPE_POOL = ThreadPoolExecutor(max_workers=target, thread_name_prefix="frax-tape")
+            _TAPE_POOL_WORKERS = target
+            if old is not None:
+                old.shutdown(wait=False)
+        return _TAPE_POOL
 
 
 def _release_evicted_executables() -> None:
@@ -636,9 +669,7 @@ class _Solver:
                 is_valid_spec = jax.ShapeDtypeStruct((tape_block,), jnp.bool_)
                 c_start = time.perf_counter()
                 block_exec = (
-                    jax.jit(
-                        lambda c, bf, st, vl, bi: ret.run_tape_block(c, bf, st, vl, bi, dt)
-                    )
+                    jax.jit(lambda c, bf, st, vl, bi: ret.run_tape_block(c, bf, st, vl, bi, dt))
                     .lower(
                         carry_spec,
                         block_frames_spec,
@@ -656,7 +687,11 @@ class _Solver:
             return init_exec, block_exec, state_aval, compile_s
 
     def run_packed_tape(
-        self, frames_list: list[dict[str, NDArray]], bucket: int
+        self,
+        frames_list: list[dict[str, NDArray]],
+        bucket: int,
+        *,
+        max_workers: int | None = None,
     ) -> tuple[list[NDArray], list[dict[str, object]], float, float]:
         """Solve 1 or more clips using one compiled fixed-block tape scan across lanes.
 
@@ -694,7 +729,7 @@ class _Solver:
         )
 
         # LPT bin-packing into balanced lanes; single clip runs inline on calling thread.
-        n_workers = max(1, min(os.cpu_count() or 1, 8))
+        n_workers = max(1, int(max_workers)) if max_workers is not None else _tape_worker_limit()
         n_lanes = 1 if len(nonempty) == 1 else min(len(nonempty), n_workers)
         lanes: list[list[int]] = [[] for _ in range(n_lanes)]
         lane_loads = [0] * n_lanes
@@ -825,9 +860,7 @@ class _Solver:
                     + (int(np.sum(lane_fb[st_a:st_b])) if real_steps > 0 else 0),
                     "solve_overflow_count": int(init_ov)
                     + (int(np.sum(lane_ov[st_a:st_b])) if real_steps > 0 else 0),
-                    "max_slack": (
-                        float(np.max(lane_slack[st_a:st_b])) if real_steps > 0 else 0.0
-                    ),
+                    "max_slack": (float(np.max(lane_slack[st_a:st_b])) if real_steps > 0 else 0.0),
                     "mean_active_rows": (
                         float(np.mean(lane_active[st_a:st_b])) if real_steps > 0 else 0.0
                     ),
@@ -843,8 +876,9 @@ class _Solver:
         if n_lanes == 1:
             lane_outputs = [_execute_lane(lanes[0])]
         else:
-            with ThreadPoolExecutor(max_workers=n_lanes) as pool:
-                lane_outputs = list(pool.map(_execute_lane, lanes))
+            pool = _shared_tape_executor(n_workers)
+            futures = [pool.submit(_execute_lane, lane) for lane in lanes]
+            lane_outputs = [fut.result() for fut in futures]
         for lane_res in lane_outputs:
             for clip_idx, q_clip, diag_clip in lane_res:
                 qs_out[clip_idx] = q_clip
@@ -1579,6 +1613,13 @@ def _build_solver(
             )
             names.append("self_collision")
 
+    eff_fast_qp = bool(config.fast_qp and config.packed_tape)
+    if config.fast_qp and not config.packed_tape:
+        _log.warning(
+            "robot %r: fast_qp=True with packed_tape=False would evaluate the ruiz=True "
+            "fallback unconditionally under device_vmap; disabling fast_qp when packed_tape=False",
+            pipeline.robot.preset.name,
+        )
     sc_corr_steps = int(config.self_collision_correction_steps)
     sc_corr_tol = float(config.self_collision_correction_tol)
     use_accel_solver = (
@@ -1588,7 +1629,7 @@ def _build_solver(
         or eff_accel > 0.0
         or has_no_slip_task
         or sc_corr_steps > 0
-        or bool(config.fast_qp)
+        or eff_fast_qp
         or bool(config.packed_tape)
     )
     if use_accel_solver:
@@ -1602,7 +1643,7 @@ def _build_solver(
             root_smooth_weight=eff_root_smooth,
             sca_smooth_weight=eff_sca_smooth,
             accel_weight=eff_accel,
-            fast_qp=bool(config.fast_qp),
+            fast_qp=eff_fast_qp,
         )
     else:
         solver = DiffIKSolver(

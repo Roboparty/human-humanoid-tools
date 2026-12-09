@@ -121,11 +121,12 @@ class FraxConfig:
         scale_normalize_weights: Normalize regularization, penalties, and Phase 2
             weights by active task weight RMS ``s_w / s_ref`` (Invariant 1).
         fast_qp: Use ``elastiqp`` without Ruiz equilibration
-            (``ruiz=False, target_kappa=0.0``) and a bounded ``ruiz=True`` cold
-            fallback when non-converged (``True`` on ``emr``).
+            (``ruiz=False, target_kappa=0.0``) and a conditional ``ruiz=True`` cold
+            fallback when non-converged (``True`` on ``emr``; requires ``packed_tape=True``
+            in offline pipelines to avoid unconditional vmap branch evaluation).
         packed_tape: Execute clips via single-compilation packed tape
-            ``lax.scan`` (``TAPE_BLOCK <= 256``) with multi-thread batch lanes
-            instead of per-bucket ``device_vmap`` compilation (``True`` on
+            ``lax.scan`` (``TAPE_BLOCK <= 64``) with bounded multi-thread batch
+            lanes instead of per-bucket ``device_vmap`` compilation (``True`` on
             ``emr``).
     """
 

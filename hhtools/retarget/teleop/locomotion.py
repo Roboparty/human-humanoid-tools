@@ -346,8 +346,7 @@ def extract_teleop_robot_geometry(
     # Shift all rest positions into standing world frame where soles sit on z = 0.
     z_lift = -urdf_sole_z
     slot_rest_pos: dict[str, NDArray[np.float64]] = {
-        k: p + np.array([0.0, 0.0, z_lift], dtype=np.float64)
-        for k, p in raw_pos.items()
+        k: p + np.array([0.0, 0.0, z_lift], dtype=np.float64) for k, p in raw_pos.items()
     }
 
     pelvis_p = slot_rest_pos.get("pelvis", np.array([0.0, 0.0, 0.85], dtype=np.float64))
@@ -363,8 +362,7 @@ def extract_teleop_robot_geometry(
             (
                 ln
                 for ln in sorted(tfs)
-                if any(tok in ln.lower() for tok in ("head", "neck"))
-                and "camera" not in ln.lower()
+                if any(tok in ln.lower() for tok in ("head", "neck")) and "camera" not in ln.lower()
             ),
             None,
         )
@@ -375,8 +373,10 @@ def extract_teleop_robot_geometry(
             slot_rest_pos["head"] = mat[:3, 3].copy() + np.array([0.0, 0.0, z_lift])
             slot_rest_rot_xyzw["head"] = rotmat_to_quat_xyzw(mat[:3, :3])
         else:
-            host_slot = "chest" if "chest" in slot_to_link else (
-                "spine" if "spine" in slot_to_link else "pelvis"
+            host_slot = (
+                "chest"
+                if "chest" in slot_to_link
+                else ("spine" if "spine" in slot_to_link else "pelvis")
             )
             if host_slot in slot_to_link:
                 host_link = slot_to_link[host_slot]
@@ -858,7 +858,9 @@ def _build_mode_bundle(
         local_off = geom.slot_local_offsets.get(slot, np.eye(4, dtype=np.float64))
         slots.append(slot)
         joint_idxs.append(int(j_idx))
-        offsets.append(np.asarray(T_j_link, dtype=np.float64) @ np.asarray(local_off, dtype=np.float64))
+        offsets.append(
+            np.asarray(T_j_link, dtype=np.float64) @ np.asarray(local_off, dtype=np.float64)
+        )
         base_pos_w.append(float(pw))
         base_rot_w.append(float(rw))
 
@@ -915,12 +917,8 @@ def _build_mode_bundle(
             Jv_j = Jv[self.joints]
             Jw_j = Jw[self.joints]
             if self.offsets is not None:
-                tfs_j, Jv_j, Jw_j = offset_transforms_and_jacobians(
-                    tfs_j, Jv_j, Jw_j, self.offsets
-                )
-            J, v_unit, _ = self._pose_rows(
-                tfs_j, jnp.concatenate([Jv_j, Jw_j], axis=1), ref
-            )
+                tfs_j, Jv_j, Jw_j = offset_transforms_and_jacobians(tfs_j, Jv_j, Jw_j, self.offsets)
+            J, v_unit, _ = self._pose_rows(tfs_j, jnp.concatenate([Jv_j, Jw_j], axis=1), ref)
             dt = ref["dt"]
             g_pos = jnp.minimum(self.kp_pos, self.max_gain_dt / dt)
             g_rot = jnp.minimum(self.kp_rot, self.max_gain_dt / dt)
@@ -957,7 +955,6 @@ def _build_mode_bundle(
     nv_float = int(robot.nv_floating)
     nq_float = int(robot.nq_floating)
     n_act = int(robot.nv) - nv_float
-    act_v_idxs = np.arange(nv_float, int(robot.nv), dtype=np.int32)
     act_q_idxs = np.arange(nq_float, int(robot.nq), dtype=np.int32)
     q_nom_act = np.asarray(robot.default_configuration[act_q_idxs], dtype=np.float64)
 
@@ -1125,8 +1122,16 @@ def _build_mode_bundle(
             use_acc = ref["use_acc"]
 
             q_act = q[self.nq_float :]
-            u_pos_act = jnp.clip((self.hi - q_act) / dt, -self.v_max_all[self.nv_float :], self.v_max_all[self.nv_float :])
-            l_pos_act = jnp.clip((self.lo - q_act) / dt, -self.v_max_all[self.nv_float :], self.v_max_all[self.nv_float :])
+            u_pos_act = jnp.clip(
+                (self.hi - q_act) / dt,
+                -self.v_max_all[self.nv_float :],
+                self.v_max_all[self.nv_float :],
+            )
+            l_pos_act = jnp.clip(
+                (self.lo - q_act) / dt,
+                -self.v_max_all[self.nv_float :],
+                self.v_max_all[self.nv_float :],
+            )
             u_pos = jnp.concatenate([self.v_max_all[: self.nv_float], u_pos_act])
             l_pos = jnp.concatenate([-self.v_max_all[: self.nv_float], l_pos_act])
 
@@ -1554,9 +1559,7 @@ def _build_mode_bundle(
 
         def _body(_i, carry):
             q_c, ws_c, conv_c, it_c, sl_c, fb_c, sr_c, rf_c = carry
-            v_s, ws_n, conv_n, it_n, sl_n, fb_n, sr_n, rf_n = solver.solve_safe(
-                q_c, ref_init, ws_c
-            )
+            v_s, ws_n, conv_n, it_n, sl_n, fb_n, sr_n, rf_n = solver.solve_safe(q_c, ref_init, ws_c)
             q_n = robot.integrate(q_c, v_s, ref_init["dt"])
             nf_n = fb_n | (~jnp.all(jnp.isfinite(q_n)))
             ok = (~nf_n) & (~sr_n)
@@ -1815,13 +1818,7 @@ class TeleopLocomotionSolver:
                 )
             }
             self._locked_frax_joints = tuple(
-                sorted(
-                    {
-                        name_to_idx[n]
-                        for n in self._locked_hand_joint_names
-                        if n in name_to_idx
-                    }
-                )
+                sorted({name_to_idx[n] for n in self._locked_hand_joint_names if n in name_to_idx})
             )
 
     def _get_bundle(
@@ -2126,11 +2123,7 @@ class TeleopLocomotionSolver:
 
         # Spine arc displacement (5pt pelvis synthesis & 4pt/full spine over-extension clamp).
         if cfg.enable_spine_arc and "head" in scaled_pos:
-            foot_xys = [
-                scaled_pos[k][:2]
-                for k in ("left_ankle", "right_ankle")
-                if k in scaled_pos
-            ]
+            foot_xys = [scaled_pos[k][:2] for k in ("left_ankle", "right_ankle") if k in scaled_pos]
             foot_mid = np.mean(foot_xys, axis=0) if foot_xys else None
             adj_head, syn_pelvis_p, syn_pelvis_q = apply_spine_arc_displacement(
                 scaled_pos["head"],
@@ -2155,9 +2148,7 @@ class TeleopLocomotionSolver:
             # Extract yaw-only pelvis heading for natural foot placement.
             fwd = quat_rotate_vec_xyzw(q_pel, np.array([1.0, 0.0, 0.0], dtype=np.float64))
             yaw = math.atan2(float(fwd[1]), float(fwd[0]))
-            yaw_q = np.array(
-                [0.0, 0.0, math.sin(0.5 * yaw), math.cos(0.5 * yaw)], dtype=np.float64
-            )
+            yaw_q = np.array([0.0, 0.0, math.sin(0.5 * yaw), math.cos(0.5 * yaw)], dtype=np.float64)
             for side in ("left", "right"):
                 a_slot = f"{side}_ankle"
                 if a_slot not in scaled_pos and a_slot in geom.slot_rest_pos:

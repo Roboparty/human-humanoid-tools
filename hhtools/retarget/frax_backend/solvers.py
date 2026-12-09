@@ -559,9 +559,9 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
         ``diag(_w_acc)`` to ``P`` and ``-_w_acc * _v_ref`` to ``c``.
 
         When ``fast_qp=True``, solves via ``elastiqp.jax.solve(..., ruiz=False,
-        target_kappa=0.0)`` with a bounded 1-iteration ``lax.while_loop``
-        fallback to ``ruiz=True, target_kappa=0.0, warm_start=None`` whenever
-        the primary solve fails to converge or returns non-finite values.
+        target_kappa=0.0)`` with a ``jax.lax.cond`` fallback to
+        ``ruiz=True, target_kappa=0.0, warm_start=None`` whenever the primary
+        solve fails to converge or returns non-finite values.
         """
 
         def __init__(
@@ -1068,9 +1068,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 raise ValueError(f"steps_per_frame must be >= 1, got {steps_per_frame!r}")
             c_steps = int(sc_correction_steps)
             if c_steps < 0:
-                raise ValueError(
-                    f"sc_correction_steps must be >= 0, got {sc_correction_steps!r}"
-                )
+                raise ValueError(f"sc_correction_steps must be >= 0, got {sc_correction_steps!r}")
             c_tol = float(sc_correction_tol)
             if not math.isfinite(c_tol) or c_tol < 0.0:
                 raise ValueError(
@@ -1141,13 +1139,18 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             ruiz_fb_total = jnp.asarray(0, dtype=jnp.int32)
             frame_ok = jnp.asarray(True)
 
-            for _ in range(self.steps_per_frame):
+            ov_start = jnp.asarray(0, dtype=jnp.int32)
+            for k_idx in range(self.steps_per_frame):
                 v_k, ws_k, info_k = self.solver.solve(q_cur, ref, ws_cur)
                 ov_k = (
                     jnp.asarray(info_k.overflow_count, dtype=jnp.int32)
                     if solver_tracks_ov
                     else _count_pose_overflow(robot, self._overflow_constraints, q_cur)
                 )
+                if k_idx == 0:
+                    # Frame t-1 already counted state.q as its committed end pose; keep
+                    # ov_start only for rollback frames where q_out restores state.q.
+                    ov_start = ov_k
                 fb_solve = getattr(info_k, "nonfinite_fallback", jnp.asarray(0, dtype=jnp.int32))
                 q_next = robot.integrate(q_cur, v_k, dt)
                 step_ok = (
@@ -1172,7 +1175,8 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                     ),
                     dtype=jnp.int32,
                 )
-                max_ov = jnp.maximum(max_ov, ov_k)
+                if k_idx > 0:
+                    max_ov = jnp.maximum(max_ov, ov_k)
                 ruiz_fb_total = ruiz_fb_total + jnp.asarray(
                     getattr(info_k, "qp_ruiz_fallback", 0), dtype=jnp.int32
                 )
@@ -1197,7 +1201,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 end_ov = jnp.where(
                     frame_ok,
                     _count_pose_overflow_from_tfs(self._overflow_constraints, tfs_end),
-                    jnp.asarray(0, dtype=jnp.int32),
+                    ov_start,
                 )
                 max_ov = jnp.maximum(max_ov, end_ov)
 
@@ -1333,9 +1337,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 )
             c_steps = int(sc_correction_steps)
             if c_steps < 0:
-                raise ValueError(
-                    f"sc_correction_steps must be >= 0, got {sc_correction_steps!r}"
-                )
+                raise ValueError(f"sc_correction_steps must be >= 0, got {sc_correction_steps!r}")
             c_tol = float(sc_correction_tol)
             if not math.isfinite(c_tol) or c_tol < 0.0:
                 raise ValueError(
@@ -1483,7 +1485,8 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             ruiz_fb_total = jnp.asarray(0, dtype=jnp.int32)
             frame_ok = jnp.asarray(True)
 
-            for _ in range(self.steps_per_frame):
+            ov_start = jnp.asarray(0, dtype=jnp.int32)
+            for k_idx in range(self.steps_per_frame):
                 v_ref = jnp.zeros((nv,), dtype=jnp.float64)
                 v_ref = v_ref.at[:3].set(root_vel_0 - v_sum[:3])
                 v_ref = v_ref.at[nv_f:].set(v_prev_safe[nv_f:] - v_sum[nv_f:])
@@ -1498,6 +1501,10 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                     if solver_tracks_ov
                     else _count_pose_overflow(robot, self._overflow_constraints, q_cur)
                 )
+                if k_idx == 0:
+                    # Frame t-1 already counted state.q as its committed end pose; keep
+                    # ov_start only for rollback frames where q_out restores state.q.
+                    ov_start = ov_k
                 fb_solve = getattr(info_k, "nonfinite_fallback", jnp.asarray(0, dtype=jnp.int32))
                 q_next = robot.integrate(q_cur, v_k, dt)
                 step_ok = (
@@ -1520,7 +1527,8 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                     getattr(info_k, "active_rows", jnp.sum(ws_cur[2] > 1e-6).astype(jnp.int32)),
                     dtype=jnp.int32,
                 )
-                max_ov = jnp.maximum(max_ov, ov_k)
+                if k_idx > 0:
+                    max_ov = jnp.maximum(max_ov, ov_k)
                 ruiz_fb_total = ruiz_fb_total + jnp.asarray(
                     getattr(info_k, "qp_ruiz_fallback", 0), dtype=jnp.int32
                 )
@@ -1562,7 +1570,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 end_ov = jnp.where(
                     frame_ok,
                     _count_pose_overflow_from_tfs(self._overflow_constraints, tfs_end),
-                    jnp.asarray(0, dtype=jnp.int32),
+                    ov_start,
                 )
                 max_ov = jnp.maximum(max_ov, end_ov)
             # Atomic whole-frame commit: on ANY substep failure, restore prior pose,

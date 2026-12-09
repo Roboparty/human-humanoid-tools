@@ -686,17 +686,36 @@ def _eval_model_cache_key(
 ) -> str:
     h = hashlib.blake2b(digest_size=16)
     h.update(
-        f"{mj_model.nbody}:{mj_model.ngeom}:{mj_model.nmesh}:{mj_model.nmeshvert}:{int(has_free)}:{urdf_path}".encode()
+        f"{mj_model.nbody}:{mj_model.ngeom}:{mj_model.njnt}:{mj_model.nmesh}:"
+        f"{mj_model.nmeshvert}:{mj_model.nmeshface}:{int(has_free)}:{urdf_path}".encode()
     )
-    h.update(np.asarray(mj_model.geom_type).tobytes())
-    h.update(np.asarray(mj_model.geom_bodyid).tobytes())
-    h.update(np.asarray(mj_model.geom_pos).tobytes())
-    h.update(np.asarray(mj_model.geom_quat).tobytes())
-    h.update(np.asarray(mj_model.geom_size).tobytes())
-    h.update(np.asarray(mj_model.geom_contype).tobytes())
-    h.update(np.asarray(mj_model.geom_conaffinity).tobytes())
-    h.update(np.asarray(mj_model.body_parentid).tobytes())
-    h.update(dof_qpos_adrs.tobytes())
+    if urdf_path is not None and urdf_path.is_file():
+        try:
+            h.update(urdf_path.read_bytes())
+        except OSError:
+            pass
+    for attr in (
+        "body_parentid",
+        "body_pos",
+        "body_quat",
+        "jnt_type",
+        "jnt_bodyid",
+        "jnt_pos",
+        "jnt_axis",
+        "geom_type",
+        "geom_bodyid",
+        "geom_pos",
+        "geom_quat",
+        "geom_size",
+        "geom_contype",
+        "geom_conaffinity",
+        "mesh_vert",
+        "mesh_face",
+    ):
+        arr = getattr(mj_model, attr, None)
+        if arr is not None:
+            h.update(np.ascontiguousarray(arr).tobytes())
+    h.update(np.ascontiguousarray(dof_qpos_adrs).tobytes())
     return h.hexdigest()
 
 
@@ -1286,9 +1305,7 @@ def evaluate_retargeted_motion(
                 p_b_all = body_world_pos[:, bid]
                 pts = body_hull_pts.get(bid)
                 if pts is not None and pts.shape[0] > 0:
-                    world_pts = (
-                        np.einsum("tab,pb->tpa", r_b_all, pts) + p_b_all[:, None, :]
-                    )
+                    world_pts = np.einsum("tab,pb->tpa", r_b_all, pts) + p_b_all[:, None, :]
                     side_chunks.append(world_pts)
                 for tag, c_b, r_b, sz in body_prims.get(bid, ()):
                     _, p_w_batch = _prim_lowest_world_points_batch(

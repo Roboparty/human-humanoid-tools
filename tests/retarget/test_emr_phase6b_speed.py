@@ -62,12 +62,19 @@ def test_shared_fk_qp_assembly_exact_parity_against_diffiksolver(tmp_path: Path)
     import jax.numpy as jnp
     from frax.ik import DiffIKSolver, FrameTask, JointLimits
 
+    from hhtools.retarget.frax_backend.collision import collision_spec_for_robot
     from hhtools.retarget.frax_backend.constraints import (
         CapsuleSelfCollision,
+        LinkPairSelfCollision,
         LinkPointFloorConstraint,
         PointFloorConstraint,
     )
     from hhtools.retarget.frax_backend.model import build_frax_robot_model
+    from hhtools.retarget.frax_backend.pipeline import (
+        _RootAngularSpeedLimit,
+        _SmoothJointFilterTask,
+        _WeightedFrameTask,
+    )
     from hhtools.retarget.frax_backend.solvers import (
         make_accel_smooth_solver,
         make_capped_gain_constraint,
@@ -76,12 +83,14 @@ def test_shared_fk_qp_assembly_exact_parity_against_diffiksolver(tmp_path: Path)
     from tests.retarget.frax_toy_robot import write_toy_robot
 
     toy = write_toy_robot(tmp_path)
-    model = build_frax_robot_model(toy)
+    coll = collision_spec_for_robot(toy)
+    model = build_frax_robot_model(toy, collision=coll)
     robot = model.robot
     dt = 1.0 / 30.0
     gain = 30.0
 
-    # Build a full stack of EMR tasks and capped constraints.
+    # Build a full stack covering FrameTask, _WeightedFrameTask, _SmoothJointFilterTask,
+    # NoSlipTask, _RootAngularSpeedLimit, PointFloor, LinkPointFloor, CapsuleSC, and LinkPairSC.
     j_pelvis = model.link_frame("pelvis")[0]
     j_lfoot = model.link_frame("left_foot_link")[0]
     j_rfoot = model.link_frame("right_foot_link")[0]
@@ -91,18 +100,39 @@ def test_shared_fk_qp_assembly_exact_parity_against_diffiksolver(tmp_path: Path)
     offsets = np.broadcast_to(np.eye(4, dtype=np.float64), (len(tracked), 4, 4)).copy()
     offsets[:, 2, 3] = 0.02
 
+    lo = np.asarray(robot.actuated_joint_lower_limits, dtype=np.float64)
+    hi = np.asarray(robot.actuated_joint_upper_limits, dtype=np.float64)
     tasks = [
-        FrameTask(
+        _WeightedFrameTask(
             robot,
             tracked,
+            gain=gain,
+            offsets=offsets,
+            pos_key="pos",
+            rot_key=None,
+            w_key="w_pos",
+        ),
+        _WeightedFrameTask(
+            robot,
+            tracked,
+            gain=gain,
+            offsets=offsets,
+            pos_key=None,
+            rot_key="rmat",
+            w_key="w_rot",
+        ),
+        FrameTask(
+            robot,
+            tracked[:2],
             gain_pos=gain,
             gain_rot=gain,
-            weight_pos=2.5,
-            weight_rot=1.5,
-            pos_key="pos",
-            rot_key="rmat",
-            offsets=offsets,
+            weight_pos=1.5,
+            weight_rot=1.0,
+            pos_key="pos_sub",
+            rot_key="rmat_sub",
+            offsets=offsets[:2],
         ),
+        _SmoothJointFilterTask(robot, lo, hi, np.ones(len(lo), dtype=np.float64), 0.2, gain),
         make_no_slip_task(
             robot,
             [
@@ -115,10 +145,9 @@ def test_shared_fk_qp_assembly_exact_parity_against_diffiksolver(tmp_path: Path)
             floor_z=0.0,
         ),
     ]
-    lo = np.asarray(robot.actuated_joint_lower_limits, dtype=np.float64)
-    hi = np.asarray(robot.actuated_joint_upper_limits, dtype=np.float64)
     constraints = [
         JointLimits(robot, q_min=lo, q_max=hi, gain=gain),
+        _RootAngularSpeedLimit(robot, gain, steps_per_frame=2),
         make_capped_gain_constraint(
             PointFloorConstraint(
                 robot,
@@ -159,6 +188,14 @@ def test_shared_fk_qp_assembly_exact_parity_against_diffiksolver(tmp_path: Path)
             max_gain_dt=0.8,
         ),
     ]
+    if model.has_self_collision:
+        constraints.append(
+            make_capped_gain_constraint(
+                LinkPairSelfCollision(robot, max_rows=8, gain=gain, margin=0.005),
+                dt=dt,
+                max_gain_dt=0.8,
+            )
+        )
 
     ref_solver = DiffIKSolver(
         robot, tasks, constraints=constraints, regularization=0.1, damping=0.02
@@ -174,9 +211,16 @@ def test_shared_fk_qp_assembly_exact_parity_against_diffiksolver(tmp_path: Path)
         q_np[2] += 0.9
         q_np[7:] = np.clip(rng.uniform(-0.5, 0.5, size=len(q_np) - 7), lo + 0.05, hi - 0.05)
         q = jnp.asarray(q_np)
+        pos_all = jnp.asarray(rng.uniform(-0.5, 0.5, size=(len(tracked), 3)))
+        rmat_all = jnp.broadcast_to(jnp.eye(3, dtype=jnp.float64), (len(tracked), 3, 3))
         ref = {
-            "pos": jnp.asarray(rng.uniform(-0.5, 0.5, size=(len(tracked), 3))),
-            "rmat": jnp.broadcast_to(jnp.eye(3, dtype=jnp.float64), (len(tracked), 3, 3)),
+            "pos": pos_all,
+            "rmat": rmat_all,
+            "pos_sub": pos_all[:2],
+            "rmat_sub": rmat_all[:2],
+            "w_pos": jnp.asarray([3.0, 2.5, 2.5, 2.0, 2.0], dtype=jnp.float64),
+            "w_rot": jnp.asarray([2.0, 1.5, 1.5, 1.0, 1.0], dtype=jnp.float64),
+            "root_cap": jnp.asarray(5.0, dtype=jnp.float64),
             "contact_w": jnp.asarray([0.8, 0.2], dtype=jnp.float64),
             "plant_w": jnp.asarray([0.5, 0.0], dtype=jnp.float64),
         }
@@ -396,19 +440,26 @@ def test_packed_tape_parity_compile_once_single_frame_and_nan_rollback(tmp_path:
     solver_tape = _solver_for(pipe_tape, pipe_tape.ik_mapping.entries, m_23.framerate)
     assert solver_tape.tape_compile_count == 1
 
-    # NaN frame rollback inside a 2-clip packed tape lane: rolls back frame 3 of clip A,
-    # recovers on frame 4, and never poisons clip B starting immediately after clip A.
+    # NaN frame rollback inside a SINGLE-LANE (max_workers=1) 2-clip packed tape: rolls back
+    # frame 3 of clip A, recovers on frame 4, and never poisons clip B immediately following it
+    # on the very same scan lane.
     prep_a = pipe_tape._prepare_solver_targets(m_23)
     job_a = pipe_tape._clip_job(m_23, prep_a, "bvh")
     frames_nan = {k: v[:10].copy() for k, v in job_a.frames.items()}
     frames_nan["pos"][3] = np.nan
     frames_clean = {k: v[:8].copy() for k, v in job_a.frames.items()}
-    qs_clean_solo, _, _, _ = solver_tape.run_packed_tape([frames_clean], 16)
-    qs_pair, diags_pair, _, _ = solver_tape.run_packed_tape([frames_nan, frames_clean], 16)
+    qs_clean_solo, _, _, _ = solver_tape.run_packed_tape([frames_clean], 16, max_workers=1)
+    qs_pair, diags_pair, _, _ = solver_tape.run_packed_tape(
+        [frames_nan, frames_clean], 16, max_workers=1
+    )
     assert np.all(np.isfinite(qs_pair[0]))
     assert np.allclose(qs_pair[0][3], qs_pair[0][2], atol=1e-12)
     assert int(diags_pair[0]["solver_fallback_frames"]) >= 1
     assert np.max(np.abs(qs_pair[1] - qs_clean_solo[0])) < 1e-12
+
+    # P2-2: fast_qp=True with packed_tape=False disables fast_qp under device_vmap cleanly.
+    solver_ref = _solver_for(pipe_ref, pipe_ref.ik_mapping.entries, m_23.framerate)
+    assert getattr(solver_ref.retargeter.solver, "fast_qp", False) is False
 
 
 def test_teleop_scalar_filters_exact_math_and_speed() -> None:
@@ -651,3 +702,139 @@ def test_emr_eval_broadphase_and_vectorized_floor_exact_parity(tmp_path: Path) -
             zs, ps = _prim_lowest_world_point(tag, c_b, r_b, sz, rots[i], poss[i])
             assert abs(float(zb[i]) - zs) < 1e-13
             assert np.max(np.abs(pb[i] - ps)) < 1e-13
+
+
+def test_emr_eval_cache_invalidates_on_body_kinematics_change(tmp_path: Path) -> None:
+    """Opus P1-2: mutating body kinematics at the same URDF path must invalidate emr_eval cache."""
+    pytest.importorskip("mujoco")
+    from hhtools.analysis.emr_eval import _EVAL_MODEL_CACHE, evaluate_retargeted_motion
+    from hhtools.retarget.retarget_result import RetargetedMotion
+    from hhtools.robot.loader import ensure_mujoco_model
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    toy = write_toy_robot(tmp_path)
+    mj_model = ensure_mujoco_model(toy)
+    dof_names = tuple(toy.dof_names())
+    q_traj = np.zeros((5, 7 + len(dof_names)), dtype=np.float32)
+    q_traj[:, 2] = 0.9
+    q_traj[:, 6] = 1.0
+    ret = RetargetedMotion(
+        name="cache_inv_clip",
+        joint_q=q_traj,
+        sample_rate=30.0,
+        dof_names=dof_names,
+        root_coord_count=7,
+        meta={},
+    )
+
+    _EVAL_MODEL_CACHE.clear()
+    _ = evaluate_retargeted_motion(toy, ret)
+    assert len(_EVAL_MODEL_CACHE) == 1
+
+    # Shift a non-root body's kinematic offset in place (same URDF path, same geom_pos/size).
+    saved_pos = mj_model.body_pos.copy()
+    try:
+        target_bid = min(2, int(mj_model.nbody) - 1)
+        mj_model.body_pos[target_bid, 1] -= 0.08
+        ev_mut = evaluate_retargeted_motion(toy, ret)
+        assert len(_EVAL_MODEL_CACHE) == 2
+
+        _EVAL_MODEL_CACHE.clear()
+        ev_fresh = evaluate_retargeted_motion(toy, ret)
+        assert abs(ev_mut.self_pen_rate_10mm - ev_fresh.self_pen_rate_10mm) < 1e-12
+        assert abs(ev_mut.self_pen_max_mm - ev_fresh.self_pen_max_mm) < 1e-12
+        assert abs(ev_mut.floor_pen_max_mm - ev_fresh.floor_pen_max_mm) < 1e-12
+    finally:
+        mj_model.body_pos[:] = saved_pos
+        _EVAL_MODEL_CACHE.clear()
+
+
+@pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
+def test_step_overflow_count_no_double_counting_and_teleop_ruiz_telemetry(
+    tmp_path: Path,
+) -> None:
+    """Opus P2-3 & P2-5: single overflowing pose counts once; engine surfaces qp_ruiz_fallback."""
+    from hhtools.retarget.frax_backend._jax_env import configure_jax
+
+    configure_jax()
+    import jax.numpy as jnp
+    from frax.ik import FrameTask
+
+    from hhtools.retarget.frax_backend.constraints import PointFloorConstraint
+    from hhtools.retarget.frax_backend.model import build_frax_robot_model
+    from hhtools.retarget.frax_backend.solvers import (
+        make_accel_smooth_retargeter,
+        make_accel_smooth_solver,
+    )
+    from hhtools.retarget.teleop import TeleopConfig, TeleopEngine, TeleopFrame
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    toy = write_toy_robot(tmp_path)
+    model = build_frax_robot_model(toy)
+    robot = model.robot
+    j_pelvis = model.link_frame("pelvis")[0]
+
+    # PointFloorConstraint with 3 points at z_local=0 and max_rows=1 -> any pose with
+    # pelvis z < 0 overflows by exactly (3 - 1) = 2 rows; z > 0 overflows by 0 rows.
+    pfloor = PointFloorConstraint(
+        robot,
+        joint_idx=[j_pelvis, j_pelvis, j_pelvis],
+        points=np.array([[0.0, 0.0, 0.0], [0.05, 0.0, 0.0], [-0.05, 0.0, 0.0]]),
+        max_rows=1,
+        gain=30.0,
+        margin=0.0,
+    )
+    task = FrameTask(robot, [j_pelvis], gain_pos=30.0, gain_rot=30.0, pos_key="pos", rot_key="rmat")
+    solver = make_accel_smooth_solver(
+        robot, [task], constraints=[pfloor], regularization=0.1, fast_qp=False
+    )
+    q0_def = np.asarray(robot.default_configuration, dtype=np.float64)
+    ret = make_accel_smooth_retargeter(
+        solver,
+        lambda f: f,
+        lambda f: jnp.asarray(q0_def).at[:3].set(f["pos"][0]),
+        steps_per_frame=1,
+        converge_max_iters=20,
+    )
+    # Place frame 0 above floor (0 overflow), frame 1 underground (-0.2 m, triggers 2 overflow),
+    # frame 2 high above floor (0 overflow). With no double-counting, total overflow must equal
+    # exact sum_t overflow_count(q[t]).
+    frames = {
+        "pos": jnp.asarray(
+            [[[0.0, 0.0, 1.0]], [[0.0, 0.0, -0.5]], [[0.0, 0.0, 1.0]]], dtype=jnp.float64
+        ),
+        "rmat": jnp.broadcast_to(jnp.eye(3, dtype=jnp.float64), (3, 1, 3, 3)),
+    }
+    q_all, infos, _it, _fb, init_ov = ret.retarget_clip_with_diagnostics(frames, 1.0 / 30.0)
+    reported_total = int(init_ov) + int(np.sum(np.asarray(infos.overflow_count)))
+    exact_post = sum(
+        int(pfloor.overflow_count(robot.joint_to_world_transforms(q_all[t])))
+        for t in range(q_all.shape[0])
+    )
+    assert reported_total == exact_post
+
+    # P2-5: TeleopEngine exposes qp_ruiz_fallback in TeleopStepResult, wire dict, LatencySummary.
+    eng = TeleopEngine(
+        toy, TeleopConfig(locomotion=TeleopLocomotionConfig(mode="four_point", fast_qp=True))
+    )
+    eng.warmup(modes=("four_point",))
+    geom = eng.locomotion.geometry
+    frame = TeleopFrame(
+        poses={
+            slot: (geom.slot_rest_pos[slot].copy(), geom.slot_rest_rot_xyzw[slot].copy())
+            for slot in ("pelvis", "head", "left_wrist", "right_wrist")
+            if slot in geom.slot_rest_pos
+        },
+        dt=1.0 / 60.0,
+    )
+    res0 = eng.step(frame)
+    res1 = eng.step(frame)
+    assert isinstance(res1.qp_ruiz_fallback, bool)
+    wire = res1.to_wire_dict()
+    assert "qp_ruiz_fallback" in wire["diagnostics"]
+    summary = eng.latency_summary()
+    assert hasattr(summary, "qp_ruiz_fallbacks")
+    assert hasattr(summary, "qp_ruiz_fallback_rate")
+    assert summary.qp_ruiz_fallbacks >= 0
+    assert 0.0 <= summary.qp_ruiz_fallback_rate <= 1.0
+    _ = res0

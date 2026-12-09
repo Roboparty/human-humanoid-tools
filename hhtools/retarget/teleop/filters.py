@@ -407,9 +407,7 @@ class OneEuroFilter:
         self._x3 = (x0, x1, x2)
         self._dx3 = (0.0, 0.0, 0.0)
 
-    def update_vec3(
-        self, x0: float, x1: float, x2: float, dt: float
-    ) -> tuple[float, float, float]:
+    def update_vec3(self, x0: float, x1: float, x2: float, dt: float) -> tuple[float, float, float]:
         """Zero-allocation 3D scalar One-Euro update for finite ``(x0, x1, x2)``."""
         x_prev = self._x3
         if x_prev is None:
@@ -982,8 +980,10 @@ class PoseStreamConditioner:
             # Cap elapsed time used for jump allowance so waking from a dropout or holding
             # pending frames during a relocation never inflates the gate into snapping
             # instantaneously instead of entering smooth slew-rate re-acquisition.
-            gate_elapsed = elapsed if elapsed < (dt_eff if dt_eff > 0.05 else 0.05) else (
-                dt_eff if dt_eff > 0.05 else 0.05
+            gate_elapsed = (
+                elapsed
+                if elapsed < (dt_eff if dt_eff > 0.05 else 0.05)
+                else (dt_eff if dt_eff > 0.05 else 0.05)
             )
             eff_pos_gate = gate.max_pos_jump_m + gate.max_linear_speed_mps * gate_elapsed
             eff_rot_raw = gate.max_rot_jump_rad + gate.max_angular_speed_rps * gate_elapsed
