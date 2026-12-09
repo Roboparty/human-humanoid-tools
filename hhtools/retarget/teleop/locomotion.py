@@ -161,16 +161,16 @@ _TRACKER_ALIASES: dict[str, str] = {
     "right_shin": "right_knee",
     "left_ankle": "left_ankle",
     "l_ankle": "left_ankle",
-    "left_foot": "left_ankle",
-    "l_foot": "left_ankle",
-    "leftfoot": "left_ankle",
+    "left_foot": "left_foot",
+    "l_foot": "left_foot",
+    "leftfoot": "left_foot",
     "left_toe": "left_foot",
     "left_toe_base": "left_foot",
     "right_ankle": "right_ankle",
     "r_ankle": "right_ankle",
-    "right_foot": "right_ankle",
-    "r_foot": "right_ankle",
-    "rightfoot": "right_ankle",
+    "right_foot": "right_foot",
+    "r_foot": "right_foot",
+    "rightfoot": "right_foot",
     "right_toe": "right_foot",
     "right_toe_base": "right_foot",
 }
@@ -671,6 +671,9 @@ class _CompiledModeBundle:
     compiled_init: Any
     compiled_step: Any
     compile_ms: float
+    floor_active: bool = False
+    self_collision_active: bool = False
+    primary_task: Any = None
 
 
 def _build_mode_bundle(
@@ -758,12 +761,12 @@ def _build_mode_bundle(
             dt = ref["dt"]
             g_pos = jnp.minimum(self.kp_pos, self.max_gain_dt / dt)
             g_rot = jnp.minimum(self.kp_rot, self.max_gain_dt / dt)
-            n3 = 3 * self._n_slots
-            v_des = jnp.concatenate([v_unit[:n3] * g_pos, v_unit[n3:] * g_rot], axis=0)
-            w_all = jnp.concatenate(
-                [jnp.repeat(ref["w_pos"], 3), jnp.repeat(ref["w_rot"], 3)],
-                axis=0,
-            )
+            # FRAX _PoseTask._pose_rows interleaves [pos(3), rot(3)] PER TRACKER!
+            g_slot = jnp.array([g_pos, g_pos, g_pos, g_rot, g_rot, g_rot], dtype=q.dtype)
+            v_des = v_unit * jnp.tile(g_slot, self._n_slots)
+            w_pos_3 = jnp.repeat(ref["w_pos"][:, None], 3, axis=1)
+            w_rot_3 = jnp.repeat(ref["w_rot"][:, None], 3, axis=1)
+            w_all = jnp.concatenate([w_pos_3, w_rot_3], axis=1).reshape(-1)
             return J, v_des, w_all
 
     primary_task = _DynamicDtFrameTask(
@@ -979,6 +982,8 @@ def _build_mode_bundle(
             return G, h * (eff_gain / self.base_gain)
 
     proxies = getattr(frax_model, "proxies", None)
+    floor_active = False
+    self_collision_active = False
     if cfg.enable_floor and proxies is not None:
         from hhtools.retarget.frax_backend.constraints import (
             LinkPointFloorConstraint,
@@ -1006,6 +1011,7 @@ def _build_mode_bundle(
                 margin=cfg.floor_margin,
             )
             constraints.append(_DynamicDtCappedGainConstraint(c_floor, cfg.cbf_gain_dt_cap))
+            floor_active = True
 
         body_j_list: list[int] = []
         body_p_list: list[NDArray[np.float64]] = []
@@ -1028,6 +1034,7 @@ def _build_mode_bundle(
                 margin=cfg.floor_margin,
             )
             constraints.append(_DynamicDtCappedGainConstraint(c_body, cfg.cbf_gain_dt_cap))
+            floor_active = True
 
     if cfg.enable_self_collision and proxies is not None:
         from hhtools.retarget.frax_backend.constraints import (
@@ -1082,6 +1089,7 @@ def _build_mode_bundle(
                 margin=sc_margin,
             )
             constraints.append(_DynamicDtCappedGainConstraint(c_self, cfg.cbf_gain_dt_cap))
+            self_collision_active = True
 
     @jax.tree_util.register_static
     class _TeleopDiffIKSolver(DiffIKSolver):
@@ -1281,6 +1289,9 @@ def _build_mode_bundle(
         compiled_init=compiled_init,
         compiled_step=compiled_step,
         compile_ms=compile_ms,
+        floor_active=floor_active,
+        self_collision_active=self_collision_active,
+        primary_task=primary_task,
     )
 
 
@@ -1316,6 +1327,9 @@ class TeleopLocomotionSolver:
         self._rest_rot_offsets: dict[str, NDArray[np.float64]] = {}
         self._stance_anchor_xy: dict[str, NDArray[np.float64]] = {}
         self._gc_frozen: bool = False
+        self._proxy_error: str | None = None
+        self._floor_active: bool = False
+        self._self_collision_active: bool = False
 
     @property
     def geometry(self) -> TeleopRobotGeometry:
@@ -1346,6 +1360,25 @@ class TeleopLocomotionSolver:
     def mode(self) -> TrackingMode:
         return self._active_mode
 
+    @property
+    def floor_active(self) -> bool:
+        return bool(self._floor_active)
+
+    @property
+    def self_collision_active(self) -> bool:
+        return bool(self._self_collision_active)
+
+    @property
+    def degraded_reasons(self) -> tuple[str, ...]:
+        reasons: list[str] = []
+        if self._proxy_error:
+            reasons.append(f"proxy_build_failed: {self._proxy_error}")
+        if self.config.enable_floor and not self._floor_active and self._bundles:
+            reasons.append("floor_constraint_unavailable")
+        if self.config.enable_self_collision and not self._self_collision_active and self._bundles:
+            reasons.append("self_collision_constraint_unavailable")
+        return tuple(reasons)
+
     def _ensure_model(self) -> None:
         if self._frax_model is None:
             from hhtools.retarget.frax_backend.model import build_frax_robot_model
@@ -1356,9 +1389,11 @@ class TeleopLocomotionSolver:
                     from hhtools.retarget.frax_backend.proxies import build_robot_geometry_proxies
 
                     proxies = build_robot_geometry_proxies(self.robot_model)
+                    self._proxy_error = None
                 except Exception as exc:  # noqa: BLE001
+                    self._proxy_error = str(exc)
                     _log.warning(
-                        "teleop proxy build failed for %r (%s); continuing without proxies",
+                        "teleop proxy build failed for %r (%s); continuing with degraded constraints",
                         self.robot_model.preset.name,
                         exc,
                     )
@@ -1398,6 +1433,8 @@ class TeleopLocomotionSolver:
             )
             self._bundles[mode] = bundle
             self._compile_count += 1
+        self._floor_active = bool(bundle.floor_active)
+        self._self_collision_active = bool(bundle.self_collision_active)
         return bundle
 
     def warmup(
@@ -1456,6 +1493,9 @@ class TeleopLocomotionSolver:
             "compile_ms": compiled_ms,
             "compile_count": self._compile_count,
             "gc_frozen": self._gc_frozen,
+            "floor_active": self._floor_active,
+            "self_collision_active": self._self_collision_active,
+            "degraded_reasons": list(self.degraded_reasons),
         }
 
     def set_mode(self, mode: TrackingMode, *, reset_state: bool = False) -> None:
@@ -1556,6 +1596,16 @@ class TeleopLocomotionSolver:
             scaled_pos[slot] = p_sc
             scaled_quat[slot] = q_in
             slot_wscale[slot] = float(st.weight_scale)
+
+        # If a VR stream supplies left_foot / right_foot without left_ankle / right_ankle,
+        # use it as the ankle tracker fallback (without overwriting an explicit ankle tracker).
+        for side in ("left", "right"):
+            a_slot = f"{side}_ankle"
+            f_slot = f"{side}_foot"
+            if a_slot not in scaled_pos and f_slot in scaled_pos:
+                scaled_pos[a_slot] = scaled_pos[f_slot]
+                scaled_quat[a_slot] = scaled_quat[f_slot]
+                slot_wscale[a_slot] = slot_wscale[f_slot]
 
         # Spine arc displacement (5pt pelvis synthesis & 4pt/full spine over-extension clamp).
         if cfg.enable_spine_arc and "head" in scaled_pos:

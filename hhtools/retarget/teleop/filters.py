@@ -70,16 +70,18 @@ def normalize_quat_xyzw(
 
 
 def quat_geodesic_angle(q1_xyzw: ArrayLike, q2_xyzw: ArrayLike) -> float:
-    """Exact geodesic angle in ``[0, pi]`` between two unit ``xyzw`` quaternions."""
+    """Exact physical geodesic rotation angle in ``[0, pi]`` between two unit ``xyzw`` quats."""
     a, ok_a = normalize_quat_xyzw(q1_xyzw)
     b, ok_b = normalize_quat_xyzw(q2_xyzw)
     if not (ok_a and ok_b):
         return 0.0
     if float(np.dot(a, b)) < 0.0:
         b = -b
+    # For unit quats at half-angle theta/2, ||a-b|| = 2*sin(theta/4) and ||a+b|| = 2*cos(theta/4),
+    # so 4 * atan2(||a-b||, ||a+b||) == theta in [0, pi].
     diff_norm = float(np.linalg.norm(a - b))
     sum_norm = float(np.linalg.norm(a + b))
-    return float(2.0 * math.atan2(diff_norm, max(sum_norm, 1e-12)))
+    return float(4.0 * math.atan2(diff_norm, max(sum_norm, 1e-12)))
 
 
 def quat_slerp_xyzw(q1_xyzw: ArrayLike, q2_xyzw: ArrayLike, alpha: float) -> NDArray[np.float64]:
@@ -462,14 +464,44 @@ class PoseStreamConditioner:
         *,
         filter_config: SE3FilterConfig | None = None,
         gate_config: JumpGateConfig | None = None,
+        max_slots: int = 64,
     ) -> None:
         self.filter_config = filter_config or SE3FilterConfig()
         self.gate_config = gate_config or JumpGateConfig()
+        self.max_slots = max(1, int(max_slots))
         self._slots: dict[str, _TrackerSlot] = {}
+        self._step_counter: int = 0
+        self._slot_last_seen_step: dict[str, int] = {}
 
     def reset(self) -> None:
         """Clear all tracker filter and gate histories."""
         self._slots.clear()
+        self._slot_last_seen_step.clear()
+        self._step_counter = 0
+
+    def _prune_stale_slots(self, protected: set[str]) -> None:
+        """Evict decayed unobserved tracker slots so memory & per-frame work stay bounded."""
+        expire_age = self.gate_config.dropout_hold_s + self.gate_config.dropout_decay_s + 1.0
+        for name in list(self._slots):
+            if name in protected:
+                continue
+            slot = self._slots[name]
+            if slot.weight_scale <= 1e-9 and slot.dropout_age_s >= expire_age:
+                self._slots.pop(name, None)
+                self._slot_last_seen_step.pop(name, None)
+
+        if len(self._slots) > self.max_slots:
+            candidates = sorted(
+                (n for n in self._slots if n not in protected),
+                key=lambda n: (
+                    self._slots[n].weight_scale > 1e-9,
+                    self._slot_last_seen_step.get(n, -1),
+                ),
+            )
+            excess = len(self._slots) - self.max_slots
+            for name in candidates[:excess]:
+                self._slots.pop(name, None)
+                self._slot_last_seen_step.pop(name, None)
 
     def _slot(self, name: str) -> _TrackerSlot:
         slot = self._slots.get(name)
@@ -497,12 +529,17 @@ class PoseStreamConditioner:
         """Advance all tracker slots by one causal step ``dt`` (seconds)."""
         dt_eff = _clamp_dt(dt, self.filter_config.dt_min, self.filter_config.dt_max)
         gate = self.gate_config
+        self._step_counter += 1
+        active_input_names = set(expected_trackers) | set(observed_poses.keys())
+        self._prune_stale_slots(active_input_names)
         all_names = list(dict.fromkeys([*expected_trackers, *observed_poses.keys(), *self._slots]))
         out: dict[str, ConditionedTrackerState] = {}
 
         for name in all_names:
             slot = self._slot(name)
             raw = observed_poses.get(name)
+            if raw is not None:
+                self._slot_last_seen_step[name] = self._step_counter
 
             # Parse & sanitize raw observation.
             valid_obs = False
@@ -707,4 +744,5 @@ class PoseStreamConditioner:
                 observed=True,
             )
 
+        self._prune_stale_slots(active_input_names)
         return out

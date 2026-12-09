@@ -84,11 +84,22 @@ def test_canonicalize_tracker_aliases_and_kinematic_conditioners() -> None:
     )
     assert float(np.linalg.norm(adj_h - np.array([0.0, 0.0, 0.95]))) <= 1.08 * 0.65 + 1e-6
 
+    # Canonicalization must be strictly idempotent and keep left_ankle vs left_foot distinct!
+    from hhtools.retarget.teleop.locomotion import _CANONICAL_SLOTS, _TRACKER_ALIASES
+
+    for raw in (*_TRACKER_ALIASES.keys(), *_CANONICAL_SLOTS):
+        once = canonicalize_tracker_name(raw)
+        twice = canonicalize_tracker_name(once)
+        assert once == twice, f"non-idempotent alias {raw!r} -> {once!r} -> {twice!r}"
+    assert canonicalize_tracker_name("left_ankle") == "left_ankle"
+    assert canonicalize_tracker_name("left_toe") == "left_foot"
+    assert canonicalize_tracker_name("left_foot") == "left_foot"
+
 
 @pytest.mark.skipif(not _frax_available(), reason="JAX/FRAX not installed")
 def test_three_mode_warmup_zero_recompile_variable_dt_and_strict_causality(tmp_path) -> None:
     """All 3 modes AOT-compile once, stay 0-recompile on 30..120 Hz dt, and are strictly causal."""
-    from tests.retarget.frax_toy_robot import write_toy_robot
+    from frax_toy_robot import write_toy_robot
 
     robot = write_toy_robot(tmp_path)
     cfg = TeleopLocomotionConfig(
@@ -185,3 +196,95 @@ def test_three_mode_warmup_zero_recompile_variable_dt_and_strict_causality(tmp_p
 
     for i in range(5):
         assert np.array_equal(seq_a[i], seq_b[i]), f"causality broken at frame {i}"
+
+
+@pytest.mark.skipif(not _frax_available(), reason="JAX/FRAX not installed")
+def test_dynamic_dt_frame_task_interleaved_row_weights_and_gains(tmp_path) -> None:
+    """Dropping tracker k must zero ONLY tracker k's interleaved [pos(3), rot(3)] rows."""
+    import jax.numpy as jnp
+
+    from hhtools.retarget.frax_backend._jax_env import import_frax
+    from frax_toy_robot import write_toy_robot
+
+    import_frax()
+    robot = write_toy_robot(tmp_path)
+    cfg = TeleopLocomotionConfig(
+        mode="four_point",
+        kp_pos=18.0,
+        kp_rot=9.0,
+        max_gain_dt=0.9,
+        scale_to_robot=False,
+    )
+    solver = TeleopLocomotionSolver(robot, cfg)
+    solver.warmup("four_point", warmup_steps=1)
+    bundle = solver._bundles["four_point"]
+    primary_task = bundle.primary_task
+    n_slots = len(bundle.slots)
+    assert n_slots >= 3
+
+    drop_idx = 1
+    w_pos = np.ones((n_slots,), dtype=np.float64) * 2.0
+    w_rot = np.ones((n_slots,), dtype=np.float64) * 1.5
+    w_pos[drop_idx] = 0.0
+    w_rot[drop_idx] = 0.0
+
+    geom = solver.geometry
+    frame_pos = np.stack([geom.slot_rest_pos[s] + 0.05 for s in bundle.slots], axis=0)
+    frame_rmat = np.broadcast_to(np.eye(3, dtype=np.float64), (n_slots, 3, 3)).copy()
+    q0 = jnp.asarray(solver.frax_model.robot.default_configuration, dtype=jnp.float64)
+    ref = {
+        "frame_pos": jnp.asarray(frame_pos, dtype=jnp.float64),
+        "frame_rmat": jnp.asarray(frame_rmat, dtype=jnp.float64),
+        "w_pos": jnp.asarray(w_pos, dtype=jnp.float64),
+        "w_rot": jnp.asarray(w_rot, dtype=jnp.float64),
+        "dt": jnp.asarray(1.0 / 60.0, dtype=jnp.float64),
+    }
+    _, v_des, w_all = primary_task.linearize(q0, ref)
+    w_np = np.asarray(w_all, dtype=np.float64)
+    assert w_np.shape == (6 * n_slots,)
+    for k in range(n_slots):
+        sl = w_np[6 * k : 6 * (k + 1)]
+        if k == drop_idx:
+            assert np.all(sl == 0.0), f"dropped slot {k} retained non-zero weights {sl}"
+        else:
+            assert np.allclose(sl[:3], 2.0)
+            assert np.allclose(sl[3:], 1.5)
+
+    # Gains also apply per-slot [g_pos*3, g_rot*3] rather than [all_pos, all_rot].
+    _, v_unit, _ = super(type(primary_task), primary_task).linearize(q0, ref)
+    v_np = np.asarray(v_des, dtype=np.float64)
+    vu_np = np.asarray(v_unit, dtype=np.float64)
+    g_pos = min(cfg.kp_pos, cfg.max_gain_dt * 60.0)
+    g_rot = min(cfg.kp_rot, cfg.max_gain_dt * 60.0)
+    expected_gains = np.tile(np.array([g_pos, g_pos, g_pos, g_rot, g_rot, g_rot]), n_slots)
+    assert np.allclose(v_np, vu_np * expected_gains, atol=1e-12)
+
+
+@pytest.mark.skipif(not _frax_available(), reason="JAX/FRAX not installed")
+def test_proxy_build_failure_reports_degraded_constraints_truthfully(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When proxy construction fails, warmup & replay must disclose degraded floor/collision."""
+    import hhtools.retarget.frax_backend.proxies as proxies_mod
+    from hhtools.retarget.teleop import TeleopConfig, TeleopEngine
+    from dexterous_fixtures import make_humanoid_with_hands_motion
+    from frax_toy_robot import write_toy_robot
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("synthetic proxy failure")
+
+    monkeypatch.setattr(proxies_mod, "build_robot_geometry_proxies", _boom)
+    robot = write_toy_robot(tmp_path)
+    engine = TeleopEngine(robot, TeleopConfig(mode="four_point", hands_mode="off"))
+    warm = engine.warmup("four_point", warmup_steps=1)
+
+    assert warm["floor_active"] is False
+    assert warm["self_collision_active"] is False
+    assert any("proxy_build_failed" in r for r in warm["degraded_reasons"])
+    assert "floor_constraint_unavailable" in warm["degraded_reasons"]
+
+    motion = make_humanoid_with_hands_motion(num_frames=4, with_object=False)
+    ret, _ = engine.replay_motion(motion, mode="four_point")
+    assert ret.meta["sole_grounded"] is False
+    assert ret.meta["teleop_floor_active"] is False
+    assert any("proxy_build_failed" in r for r in ret.meta["teleop_degraded_reasons"])

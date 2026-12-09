@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,6 +13,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+
+_RETARGET_TESTS = str(Path(__file__).resolve().parents[1] / "retarget")
+if _RETARGET_TESTS not in sys.path:
+    sys.path.insert(0, _RETARGET_TESTS)
 
 from hhtools.retarget.frax_backend import missing_frax_dependencies
 from hhtools.web.server.routes.teleop import register_teleop_routes
@@ -92,9 +98,23 @@ def test_teleop_capabilities_and_ws_security_boundaries() -> None:
             pass
     assert exc_bad_tok.value.code == 1008
 
+    # Query-string session token MUST be rejected (never accept secrets in URL/logs).
+    with pytest.raises(WebSocketDisconnect) as exc_query_tok:
+        with desk_client.websocket_connect(
+            "/ws/teleop?session=top-secret-token",
+            headers={"Host": "127.0.0.1", "Origin": "http://127.0.0.1"},
+        ):
+            pass
+    assert exc_query_tok.value.code == 1008
+
+    # Header-based desktop session authentication succeeds.
     with desk_client.websocket_connect(
-        "/ws/teleop?session=top-secret-token",
-        headers={"Host": "127.0.0.1", "Origin": "http://127.0.0.1"},
+        "/ws/teleop",
+        headers={
+            "Host": "127.0.0.1",
+            "Origin": "http://127.0.0.1",
+            "x-hhtools-session": "top-secret-token",
+        },
     ) as ws:
         ws.send_json({"type": "ping", "ts": 123})
         assert ws.receive_json() == {"type": "pong", "ts": 123}
@@ -103,7 +123,7 @@ def test_teleop_capabilities_and_ws_security_boundaries() -> None:
 @pytest.mark.skipif(not _frax_available(), reason="JAX/FRAX not installed")
 def test_teleop_ws_end_to_end_stream_hands_errors_and_reconnect_cache(tmp_path) -> None:
     """User scenario: warmup -> WS configure -> stream body+hands -> malformed frames -> reconnect."""
-    from tests.retarget.dexterous_fixtures import write_humanoid_with_hands_urdf
+    from dexterous_fixtures import write_humanoid_with_hands_urdf
 
     robot = write_humanoid_with_hands_urdf(tmp_path, name="ws_dex_bot", coupled=True)
     app = _make_teleop_app(robot, max_sessions=2, max_message_bytes=16 * 1024)
@@ -204,3 +224,127 @@ def test_teleop_ws_end_to_end_stream_hands_errors_and_reconnect_cache(tmp_path) 
 
     # Active sessions counter returns cleanly to 0 after disconnect.
     assert client.get("/api/teleop/capabilities").json()["active_sessions"] == 0
+
+
+def test_robot_cache_fingerprint_detects_dof_ik_map_and_mesh_edits(tmp_path) -> None:
+    """Changing preset dof_order, ik_map, or referenced mesh bytes must invalidate cache key."""
+    from dataclasses import replace
+
+    from hhtools.robot.base import RobotPreset
+    from hhtools.web.server.routes.teleop import _compute_robot_cache_fingerprint
+
+    mesh_file = tmp_path / "foot.stl"
+    mesh_file.write_bytes(b"solid v1\nendsolid v1\n")
+    urdf_file = tmp_path / "bot.urdf"
+    urdf_file.write_text(
+        '<robot name="b"><link name="base">'
+        '<collision><geometry><mesh filename="foot.stl"/></geometry></collision>'
+        "</link></robot>",
+        encoding="utf-8",
+    )
+
+    preset_a = RobotPreset(
+        name="fp_bot",
+        display_name="fp_bot",
+        root_dir=tmp_path,
+        urdf_path=urdf_file,
+        ik_map={"pelvis": "base"},
+        dof_order=("j1", "j2"),
+    )
+    model_a = SimpleNamespace(preset=preset_a, dof_names=lambda: list(preset_a.dof_order))
+    fp_base = _compute_robot_cache_fingerprint(model_a)
+
+    # 1. Reordered dof_order -> different fingerprint.
+    preset_dof = replace(preset_a, dof_order=("j2", "j1"))
+    model_dof = SimpleNamespace(preset=preset_dof, dof_names=lambda: list(preset_dof.dof_order))
+    assert _compute_robot_cache_fingerprint(model_dof) != fp_base
+
+    # 2. Changed ik_map -> different fingerprint.
+    preset_ik = replace(preset_a, ik_map={"pelvis": "base", "head": "base"})
+    model_ik = SimpleNamespace(preset=preset_ik, dof_names=lambda: list(preset_ik.dof_order))
+    assert _compute_robot_cache_fingerprint(model_ik) != fp_base
+
+    # 3. Modified mesh bytes with identical URDF bytes -> different fingerprint!
+    mesh_file.write_bytes(b"solid v2_modified_mesh\nendsolid v2\n")
+    assert _compute_robot_cache_fingerprint(model_a) != fp_base
+
+
+@pytest.mark.skipif(not _frax_available(), reason="JAX/FRAX not installed")
+def test_concurrent_rest_warmups_coalesce_single_compile_and_cap_overflow(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent cold warmups coalesce onto 1 XLA compile; excess concurrency returns HTTP 429."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    import hhtools.retarget.teleop.locomotion as loco_mod
+    from frax_toy_robot import write_toy_robot
+
+    robot = write_toy_robot(tmp_path)
+    app = _make_teleop_app(robot, max_sessions=3)
+    client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+
+    compile_calls = 0
+    compile_lock = threading.Lock()
+    orig_build = loco_mod._build_mode_bundle
+
+    def _counting_build(*args, **kwargs):
+        nonlocal compile_calls
+        with compile_lock:
+            compile_calls += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(loco_mod, "_build_mode_bundle", _counting_build)
+
+    def _do_warmup(_idx: int):
+        return client.post(
+            "/api/teleop/warmup",
+            json={"robot": robot.preset.name, "modes": ["four_point"], "hands": "off"},
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        responses = list(pool.map(_do_warmup, range(3)))
+
+    assert all(r.status_code == 200 for r in responses)
+    assert all(r.json()["ready"] is True for r in responses)
+    assert compile_calls == 1, f"expected single coalesced compile, got {compile_calls}"
+
+    # Admission cap: when max_warmups slots are busy, an extra warmup returns HTTP 429.
+    gate_started = threading.Event()
+    gate_release = threading.Event()
+    app_cap = _make_teleop_app(robot, max_sessions=2)
+    cap_client = TestClient(app_cap, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+
+    def _blocking_build(*args, **kwargs):
+        gate_started.set()
+        gate_release.wait(timeout=10.0)
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(loco_mod, "_build_mode_bundle", _blocking_build)
+
+    def _cap_req(fps: float):
+        return cap_client.post(
+            "/api/teleop/warmup",
+            json={
+                "robot": robot.preset.name,
+                "modes": ["four_point"],
+                "hands": "off",
+                "nominal_fps": fps,
+            },
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f1 = pool.submit(_cap_req, 60.0)
+        assert gate_started.wait(timeout=5.0)
+        f2 = pool.submit(_cap_req, 60.0)
+        # Wait briefly so f2 enters active_warmups and queues on key_lock.
+        import time
+
+        time.sleep(0.15)
+        r3 = _cap_req(90.0)
+        gate_release.set()
+        r1 = f1.result(timeout=30.0)
+        r2 = f2.result(timeout=30.0)
+
+    assert r3.status_code == 429
+    assert r1.status_code == 200 and r2.status_code == 200

@@ -68,6 +68,14 @@ def test_quaternion_helpers_roundtrip_and_sanitization() -> None:
         assert not ok
         assert np.allclose(qn, [0, 0, 0, 1])
 
+    # Exact full geodesic angle: 90 deg -> pi/2, 180 deg -> pi (and double-cover -q -> pi).
+    id_q = np.array([0.0, 0.0, 0.0, 1.0])
+    q_90 = _axis_angle_quat_xyzw(np.array([0.0, 0.0, 1.0]), math.pi / 2.0)
+    q_180 = _axis_angle_quat_xyzw(np.array([0.0, 1.0, 0.0]), math.pi)
+    assert quat_geodesic_angle(id_q, q_90) == pytest.approx(math.pi / 2.0, abs=1e-12)
+    assert quat_geodesic_angle(id_q, q_180) == pytest.approx(math.pi, abs=1e-12)
+    assert quat_geodesic_angle(id_q, -q_180) == pytest.approx(math.pi, abs=1e-12)
+
 
 def test_one_euro_reduces_jitter_tracks_fast_motion_and_is_strictly_causal() -> None:
     """User scenario: stationary hand jitter is damped while fast reach stays responsive."""
@@ -197,3 +205,29 @@ def test_conditioner_gates_single_spike_reacquires_relocation_and_decays_dropout
     st_bad = cond.update({"head": ([np.nan, 0.0, 1.6], id_q)}, dt)["head"]
     assert st_bad.nonfinite_rejected is True
     assert np.all(np.isfinite(st_bad.pos))
+
+
+def test_conditioner_rotational_jump_gate_and_bounded_slot_pruning() -> None:
+    """Rotational spike gates at physical angle (not half-angle) and rotating IDs stay bounded."""
+    dt = 1.0 / 60.0
+    id_q = np.array([0.0, 0.0, 0.0, 1.0])
+    q_90 = _axis_angle_quat_xyzw(np.array([0.0, 0.0, 1.0]), math.pi / 2.0)
+
+    cond = PoseStreamConditioner(
+        gate_config=JumpGateConfig(
+            max_rot_jump_rad=1.0,  # pi/2 (~1.57 rad) MUST be gated; pi/4 (~0.785) would pass
+            max_angular_speed_rps=15.0,
+            dropout_hold_s=0.05,
+            dropout_decay_s=0.05,
+        ),
+        max_slots=32,
+    )
+    cond.update({"head": ([0.0, 0.0, 1.6], id_q)}, dt)
+    st_rot_spike = cond.update({"head": ([0.0, 0.0, 1.6], q_90)}, dt)["head"]
+    assert st_rot_spike.gated is True
+    assert quat_geodesic_angle(st_rot_spike.quat_xyzw, id_q) < 0.05
+
+    # Stream 150 rotating tracker IDs -> stale decayed slots evicted; table stays <= max_slots.
+    for i in range(150):
+        cond.update({f"rot_tracker_{i}": ([0.0, 0.0, 1.0], id_q)}, dt)
+        assert len(cond._slots) <= 32

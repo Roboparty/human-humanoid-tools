@@ -189,6 +189,7 @@ class _CompiledHandSide:
     kp_filter: OneEuroFilter
     state: Any | None = None
     scale_est: float | None = None
+    last_output: HandStepOutput | None = None
 
 
 def _compile_hand_side(
@@ -418,6 +419,7 @@ class StreamingHandRetargeter:
         if cs is not None:
             cs.state = None
             cs.scale_est = None
+            cs.last_output = None
             cs.kp_filter.reset()
 
     def reset(self) -> None:
@@ -430,9 +432,19 @@ class StreamingHandRetargeter:
         dt: float,
         *,
         in_palm_frame: bool = False,
+        hold_missing: bool = True,
     ) -> dict[Side, HandStepOutput]:
-        """Execute one strict-causal hand retargeting step for each provided side."""
-        if self.config.mode == "off" or not hand_keypoints:
+        """Execute one strict-causal hand retargeting step for each provided side.
+
+        When ``hold_missing=True`` and a previously active side is omitted on a frame,
+        holds its last solved pose smoothly instead of dropping it from splicing (which
+        would snap fingers instantaneously to the body solver's locked zero angle).
+        """
+        if self.config.mode == "off":
+            return {}
+        if not hand_keypoints and not (
+            hold_missing and any(cs.last_output is not None for cs in self._sides.values())
+        ):
             return {}
 
         dt_val = float(dt)
@@ -472,11 +484,12 @@ class StreamingHandRetargeter:
             if not kp_valid:
                 # Hold last valid state cleanly on malformed / NaN hand frame.
                 q_act_cur = np.asarray(cs.state[0], dtype=np.float64)
+                cs.state = (cs.state[0], jnp.zeros_like(cs.state[1]))
                 x_cur = jnp.concatenate(
                     [jnp.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]), cs.state[0]]
                 )
                 q_mov_cur = np.asarray(cs.dhm.coupled.expand(x_cur)[7:], dtype=np.float64)
-                outputs[side] = HandStepOutput(
+                out_fb = HandStepOutput(
                     side=side,
                     q_actuated=q_act_cur,
                     q_moving=q_mov_cur,
@@ -485,6 +498,8 @@ class StreamingHandRetargeter:
                     solve_ms=(time.perf_counter() - t0) * 1000.0,
                     nonfinite_fallback=True,
                 )
+                cs.last_output = out_fb
+                outputs[side] = out_fb
                 continue
 
             if in_palm_frame:
@@ -503,7 +518,7 @@ class StreamingHandRetargeter:
                 jnp.asarray(dt_eff, dtype=jnp.float64),
             )
             solve_ms = (time.perf_counter() - t0) * 1000.0
-            outputs[side] = HandStepOutput(
+            out_ok = HandStepOutput(
                 side=side,
                 q_actuated=np.asarray(cs.state[0], dtype=np.float64),
                 q_moving=np.asarray(q_mov_j, dtype=np.float64),
@@ -512,6 +527,25 @@ class StreamingHandRetargeter:
                 solve_ms=solve_ms,
                 nonfinite_fallback=bool(fb_j),
             )
+            cs.last_output = out_ok
+            outputs[side] = out_ok
+
+        # Hold any previously initialized side that was omitted on this frame.
+        if hold_missing:
+            for side, cs in self._sides.items():
+                if side not in outputs and cs.last_output is not None:
+                    if cs.state is not None:
+                        cs.state = (cs.state[0], jnp.zeros_like(cs.state[1]))
+                    prev = cs.last_output
+                    outputs[side] = HandStepOutput(
+                        side=side,
+                        q_actuated=prev.q_actuated.copy(),
+                        q_moving=prev.q_moving.copy(),
+                        actuated_joint_names=prev.actuated_joint_names,
+                        moving_joint_names=prev.moving_joint_names,
+                        solve_ms=0.0,
+                        nonfinite_fallback=False,
+                    )
         return outputs
 
     @staticmethod

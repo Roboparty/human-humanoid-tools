@@ -61,7 +61,7 @@ def test_align_human_keypoints_invariant_to_world_rigid_transform() -> None:
 @pytest.mark.skipif(not _frax_available(), reason="JAX/FRAX not installed")
 def test_streaming_coupled_hands_curl_mimic_causality_and_splice(tmp_path) -> None:
     """User scenario: bilateral coupled dexterous hands track open->curl->open at 30..120 Hz."""
-    from tests.retarget.dexterous_fixtures import write_humanoid_with_hands_urdf
+    from dexterous_fixtures import write_humanoid_with_hands_urdf
 
     robot = write_humanoid_with_hands_urdf(tmp_path, name="teleop_hands_bot", coupled=True)
     retargeter = StreamingHandRetargeter(
@@ -151,7 +151,7 @@ def test_streaming_coupled_hands_curl_mimic_causality_and_splice(tmp_path) -> No
 
 def test_streaming_hands_graceful_degradation_on_handless_robot(tmp_path) -> None:
     """Handless robots (like toy humanoid or rp1) degrade cleanly with zero overhead."""
-    from tests.retarget.frax_toy_robot import write_toy_robot
+    from frax_toy_robot import write_toy_robot
 
     robot = write_toy_robot(tmp_path)
     ret = StreamingHandRetargeter(robot, HandTeleopConfig(mode="auto"))

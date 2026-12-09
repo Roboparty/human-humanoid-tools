@@ -15,7 +15,12 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from hhtools.core.motion import Motion
-from hhtools.retarget.dexterous.human_hand import N_HAND_KEYPOINTS, Side
+from hhtools.retarget.dexterous.human_hand import (
+    FINGER_NAMES,
+    HAND_FINGERTIP_INDICES,
+    N_HAND_KEYPOINTS,
+    Side,
+)
 from hhtools.retarget.ik_pipeline import RetargetedMotion
 from hhtools.retarget.teleop.filters import (
     JumpGateConfig,
@@ -49,6 +54,157 @@ __all__ = [
 
 _MAX_WIRE_TRACKERS = 64
 _DEFAULT_QUAT_XYZW = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+_MIN_VALID_HAND_SPAN_M = 0.015
+_DISTAL_TIP_RATIO = 0.65
+
+
+@dataclass(frozen=True)
+class _MotionHandSource:
+    """Static (frame-independent) hand keypoint lookup metadata for strict-causal replay."""
+
+    side: Side
+    explicit_arr: Any | None = None
+    wrist_idx: int | None = None
+    finger_indices: tuple[tuple[int, int, int], ...] = ()
+    tips_arr: Any | None = None
+
+
+def _hand_frame_span_is_valid(kp_t: NDArray[np.float64]) -> bool:
+    """Validate a single ``(21, 3)`` hand frame without inspecting any other frames."""
+    if kp_t.shape != (N_HAND_KEYPOINTS, 3) or not bool(np.all(np.isfinite(kp_t))):
+        return False
+    wrist = kp_t[0:1, :]
+    knuckles = kp_t[(5, 9, 13, 17), :]
+    tips = kp_t[list(HAND_FINGERTIP_INDICES), :]
+    knuckle_span = float(np.median(np.linalg.norm(knuckles - wrist, axis=-1)))
+    tip_span = float(np.median(np.linalg.norm(tips - wrist, axis=-1)))
+    return knuckle_span >= _MIN_VALID_HAND_SPAN_M and tip_span >= 1.2 * _MIN_VALID_HAND_SPAN_M
+
+
+def _prepare_motion_hand_source(motion: Motion, side: Side) -> _MotionHandSource | None:
+    """Inspect static skeleton/meta shape only (zero frame reads) for causal hand extraction."""
+    meta = getattr(motion, "meta", None) or {}
+    explicit = meta.get(f"hand_keypoints_{side}")
+    explicit_arr = None
+    if explicit is not None:
+        arr_shape = getattr(explicit, "shape", None)
+        if arr_shape is None:
+            explicit = np.asarray(explicit, dtype=np.float64)
+            arr_shape = explicit.shape
+        if len(arr_shape) == 3 and tuple(arr_shape[1:]) == (N_HAND_KEYPOINTS, 3):
+            explicit_arr = explicit
+
+    hierarchy = getattr(motion, "hierarchy", None)
+    raw_names = (
+        getattr(hierarchy, "bone_names", None) or getattr(hierarchy, "joint_names", None) or ()
+    )
+    name_map = {str(n).lower(): i for i, n in enumerate(raw_names)}
+
+    prefix = "left" if side == "left" else "right"
+    short = "l" if side == "left" else "r"
+    wrist_idx = None
+    for cand in (f"{prefix}_wrist", f"{short}_wrist", f"{prefix}hand", f"{prefix}_hand"):
+        if cand in name_map:
+            wrist_idx = name_map[cand]
+            break
+
+    finger_indices: list[tuple[int, int, int]] = []
+    if wrist_idx is not None:
+        all_found = True
+        for finger in FINGER_NAMES:
+            f_alias = ("pinky", "little") if finger == "pinky" else (finger,)
+            triple: list[int] = []
+            for seg in (1, 2, 3):
+                j_idx = None
+                for fa in f_alias:
+                    for cand in (
+                        f"{prefix}_{fa}{seg}",
+                        f"{short}_{fa}{seg}",
+                        f"{prefix}{fa}{seg}",
+                        f"{prefix}_hand_{fa}{seg}",
+                    ):
+                        if cand in name_map:
+                            j_idx = name_map[cand]
+                            break
+                    if j_idx is not None:
+                        break
+                if j_idx is None:
+                    all_found = False
+                    break
+                triple.append(j_idx)
+            if not all_found:
+                break
+            finger_indices.append((triple[0], triple[1], triple[2]))
+        if not all_found:
+            wrist_idx = None
+            finger_indices = []
+
+    tips_raw = meta.get(f"hand_tips_{side}")
+    tips_arr = None
+    if tips_raw is not None:
+        t_shape = getattr(tips_raw, "shape", None)
+        if t_shape is None:
+            tips_raw = np.asarray(tips_raw, dtype=np.float64)
+            t_shape = tips_raw.shape
+        if len(t_shape) == 3 and tuple(t_shape[1:]) == (5, 3):
+            tips_arr = tips_raw
+
+    if explicit_arr is None and wrist_idx is None:
+        return None
+    return _MotionHandSource(
+        side=side,
+        explicit_arr=explicit_arr,
+        wrist_idx=wrist_idx,
+        finger_indices=tuple(finger_indices),
+        tips_arr=tips_arr,
+    )
+
+
+def _extract_motion_hand_kp_frame(
+    motion: Motion,
+    src: _MotionHandSource | None,
+    frame_index: int,
+) -> NDArray[np.float64] | None:
+    """Strictly causal single-frame hand keypoint extractor (reads ONLY ``frame_index``)."""
+    if src is None:
+        return None
+
+    if src.explicit_arr is not None and frame_index < len(src.explicit_arr):
+        kp_t = np.asarray(src.explicit_arr[frame_index], dtype=np.float64)
+        if _hand_frame_span_is_valid(kp_t):
+            return kp_t
+
+    if src.wrist_idx is None or not src.finger_indices:
+        return None
+
+    pos_t = np.asarray(motion.positions[frame_index], dtype=np.float64)
+    tips_t: NDArray[np.float64] | None = None
+    if src.tips_arr is not None and frame_index < len(src.tips_arr):
+        cand_tips = np.asarray(src.tips_arr[frame_index], dtype=np.float64)
+        if cand_tips.shape == (5, 3) and bool(np.all(np.isfinite(cand_tips))):
+            tips_t = cand_tips
+
+    kp_t = np.empty((N_HAND_KEYPOINTS, 3), dtype=np.float64)
+    kp_t[0] = pos_t[src.wrist_idx]
+    for fi, (j1, j2, j3) in enumerate(src.finger_indices):
+        base = 1 + 4 * fi
+        p1 = pos_t[j1]
+        p2 = pos_t[j2]
+        p3 = pos_t[j3]
+        kp_t[base] = p1
+        kp_t[base + 1] = p2
+        kp_t[base + 2] = p3
+        if tips_t is not None:
+            kp_t[base + 3] = tips_t[fi]
+        else:
+            d23 = p3 - p2
+            d12 = p2 - p1
+            ext = d23 if float(np.linalg.norm(d23)) > 1e-5 else d12
+            kp_t[base + 3] = p3 + _DISTAL_TIP_RATIO * ext
+
+    if not _hand_frame_span_is_valid(kp_t):
+        return None
+    return kp_t
 
 
 @dataclass(frozen=True)
@@ -386,7 +542,9 @@ def extract_motion_teleop_frame(
     if mode == "four_point":
         allowed = {"head", "pelvis", "left_wrist", "right_wrist"}
     elif mode == "five_point":
-        allowed = {"head", "left_wrist", "right_wrist", "left_ankle", "right_ankle"}
+        allowed = {"head", "left_wrist", "right_wrist"}
+        allowed.add("left_ankle" if "left_ankle" in slot_map else "left_foot")
+        allowed.add("right_ankle" if "right_ankle" in slot_map else "right_foot")
     else:
         allowed = set(slot_map.keys())
 
@@ -489,6 +647,9 @@ class TeleopEngine:
             "locomotion": loco_info,
             "hands": hand_info,
             "total_compile_count": self.total_compile_count,
+            "floor_active": self.locomotion.floor_active,
+            "self_collision_active": self.locomotion.self_collision_active,
+            "degraded_reasons": list(self.locomotion.degraded_reasons),
         }
 
     def reset(self) -> None:
@@ -551,16 +712,13 @@ class TeleopEngine:
             hand_inputs["right"] = frame.right_hand_kp
 
         t_h0 = time.perf_counter()
-        hand_outputs = (
-            self.hands.step(
-                hand_inputs,
-                body_out.dt,
-                in_palm_frame=frame.hands_in_palm_frame,
-            )
-            if hand_inputs
-            else {}
+        hand_outputs = self.hands.step(
+            hand_inputs,
+            body_out.dt,
+            in_palm_frame=frame.hands_in_palm_frame,
+            hold_missing=True,
         )
-        hand_ms = (time.perf_counter() - t_h0) * 1000.0 if hand_outputs else 0.0
+        hand_ms = (time.perf_counter() - t_h0) * 1000.0 if hand_inputs and hand_outputs else 0.0
 
         joint_q = self.hands.splice_into_joint_q(
             body_out.joint_q,
@@ -659,30 +817,38 @@ class TeleopEngine:
         eff_fps = float(fps) if fps is not None and fps > 0 else float(motion.framerate or 30.0)
         base_dt = 1.0 / max(eff_fps, 1.0)
 
-        # Optionally extract human 21-keypoint hand trajectories when robot has dexterous hands.
-        hand_kps: dict[Side, NDArray[np.float64]] = {}
+        # Prepare strictly frame-local hand extractors (zero lookahead past frame i).
+        hand_sources: dict[Side, _MotionHandSource | None] = {}
         if self.available_hand_sides:
-            from hhtools.retarget.dexterous.human_hand import extract_human_hand_keypoints
-
             for side in self.available_hand_sides:
-                hdata = extract_human_hand_keypoints(motion, side=side)
-                if hdata is not None and len(hdata.keypoints) >= n_frames:
-                    hand_kps[side] = np.asarray(hdata.keypoints, dtype=np.float64)
+                hand_sources[side] = _prepare_motion_hand_source(motion, side)
 
         jq_list: list[NDArray[np.float32]] = []
+        hand_sides_seen: set[Side] = set()
         for i in range(n_frames):
             dt_i = float(vary_dts[i % len(vary_dts)]) if vary_dts else base_dt
+            l_kp_i = (
+                _extract_motion_hand_kp_frame(motion, hand_sources.get("left"), i)
+                if "left" in hand_sources
+                else None
+            )
+            r_kp_i = (
+                _extract_motion_hand_kp_frame(motion, hand_sources.get("right"), i)
+                if "right" in hand_sources
+                else None
+            )
             frame = extract_motion_teleop_frame(
                 motion,
                 i,
                 slot_map,
                 mode=use_mode,
                 dt=dt_i,
-                left_hand_kp=hand_kps["left"][i] if "left" in hand_kps else None,
-                right_hand_kp=hand_kps["right"][i] if "right" in hand_kps else None,
+                left_hand_kp=l_kp_i,
+                right_hand_kp=r_kp_i,
                 seq=i,
             )
             res = self.step(frame, dt=dt_i)
+            hand_sides_seen.update(res.hand_sides_active)
             jq_list.append(res.joint_q)
 
         summary = self.latency_summary()
@@ -701,9 +867,12 @@ class TeleopEngine:
                 "robot": str(self.robot_model.preset.name),
                 "retarget_backend": "teleop",
                 "teleop_mode": use_mode,
-                "teleop_hands_sides": list(hand_kps.keys()),
+                "teleop_hands_sides": sorted(hand_sides_seen),
                 "teleop_latency": summary.to_dict(),
-                "sole_grounded": bool(self.locomotion.config.enable_floor),
+                "sole_grounded": bool(self.locomotion.floor_active),
+                "teleop_floor_active": bool(self.locomotion.floor_active),
+                "teleop_self_collision_active": bool(self.locomotion.self_collision_active),
+                "teleop_degraded_reasons": list(self.locomotion.degraded_reasons),
             },
         )
         return ret, summary

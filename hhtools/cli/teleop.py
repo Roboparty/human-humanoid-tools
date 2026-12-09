@@ -95,11 +95,11 @@ def _save_teleop_trajectory(
 
         save_robot_csv(
             out_path,
-            retargeted.joint_q,
-            dof_names=list(retargeted.dof_names),
+            robot=robot_model,
+            joint_q=retargeted.joint_q,
             sample_rate=float(retargeted.sample_rate),
-            robot_name=str(robot_model.preset.name),
             meta=dict(retargeted.meta or {}),
+            include_header=True,
         )
         return out_path
     import pickle
@@ -117,6 +117,41 @@ def _save_teleop_trajectory(
     with out_path.open("wb") as fp:
         pickle.dump(payload, fp)
     return out_path
+
+
+def _collect_robot_protected_paths(robot_arg: str, robot_model: Any) -> list[Path]:
+    """Collect target robot URDF, preset YAML, and asset directory paths to guard from overwrite."""
+    paths: list[Path] = []
+    cand = Path(robot_arg).expanduser()
+    if cand.exists():
+        paths.append(cand)
+    preset = getattr(robot_model, "preset", None)
+    if preset is not None:
+        urdf_path = getattr(preset, "urdf_path", None)
+        if urdf_path is not None:
+            up = Path(urdf_path)
+            if up.exists():
+                paths.append(up)
+            if up.parent.is_dir():
+                paths.append(up.parent)
+        root_dir = getattr(preset, "root_dir", None)
+        if root_dir is not None:
+            rd = Path(root_dir)
+            if rd.is_dir():
+                paths.append(rd)
+    return paths
+
+
+def _check_distinct_outputs(first: Path, second: Path, first_flag: str, second_flag: str) -> None:
+    """Reject distinct CLI output flags that resolve or symlink to the same file."""
+    from hhtools.cli.retarget import _path_aliases_any
+    from hhtools.io.export_bundle import _export_path_key
+
+    ref_keys = {_export_path_key(first), _export_path_key(first.resolve())}
+    if _path_aliases_any(second, [first, first.resolve()], ref_keys):
+        raise typer.BadParameter(
+            f"{second_flag} ({second}) aliases {first_flag} ({first}); choose distinct paths"
+        )
 
 
 @app.command("replay")
@@ -175,26 +210,40 @@ def replay_cmd(
         _validate_cli_output_against_inputs,
     )
 
-    if output is not None:
-        eff_fmt = (fmt or output.suffix.lstrip(".") or "npz").lower()
-        out_is_file = bool(output.suffix)
-        _validate_cli_output_against_inputs(
-            [motion_path],
-            output,
-            eff_fmt,
-            output_is_file=out_is_file,
+    out_is_existing_dir = output is not None and output.exists() and output.is_dir()
+    inferred_ext = "" if (output is None or out_is_existing_dir) else output.suffix.lstrip(".")
+    eff_fmt = (fmt or inferred_ext or "npz").lower()
+    if eff_fmt not in ("csv", "npz", "pkl"):
+        raise typer.BadParameter(
+            f"unsupported export format {eff_fmt!r}; expected csv, npz, or pkl"
         )
-    else:
-        eff_fmt = (fmt or "npz").lower()
+
+    robot_model = _load_robot_arg(robot)
+    protected_inputs = [motion_path, *_collect_robot_protected_paths(robot, robot_model)]
+
+    dest: Path | None = None
+    if output is not None:
+        dest = (
+            (output / f"{motion_path.stem}_teleop.{eff_fmt}")
+            if (out_is_existing_dir or not output.suffix)
+            else output
+        )
+        _validate_cli_output_against_inputs(
+            protected_inputs,
+            dest,
+            eff_fmt,
+            output_is_file=True,
+        )
     if report_json is not None:
         _validate_cli_output_against_inputs(
-            [motion_path],
+            protected_inputs,
             report_json,
             "json",
             output_is_file=True,
         )
+    if dest is not None and report_json is not None:
+        _check_distinct_outputs(dest, report_json, "--output", "--report-json")
 
-    robot_model = _load_robot_arg(robot)
     motion = _load_motion_any(motion_path)
     nom_fps = float(fps) if fps is not None and fps > 0 else float(motion.framerate or 60.0)
     cfg = TeleopConfig(
@@ -216,9 +265,7 @@ def replay_cmd(
     )
 
     saved_to: str | None = None
-    if output is not None:
-        dest = output if output.suffix else (output / f"{motion_path.stem}_teleop.{eff_fmt}")
-        _validate_cli_output_against_inputs([motion_path], dest, eff_fmt, output_is_file=True)
+    if dest is not None:
         saved_path = _save_teleop_trajectory(ret, robot_model, dest, eff_fmt)
         saved_to = str(saved_path)
 
@@ -229,6 +276,9 @@ def replay_cmd(
         "frames": int(ret.joint_q.shape[0]),
         "sample_rate": float(ret.sample_rate),
         "hand_sides": list(engine.available_hand_sides),
+        "floor_active": bool(engine.locomotion.floor_active),
+        "self_collision_active": bool(engine.locomotion.self_collision_active),
+        "degraded_reasons": list(engine.locomotion.degraded_reasons),
         "output": saved_to,
         "latency": summary.to_dict(),
     }
@@ -277,6 +327,15 @@ def bench_cmd(
         raise typer.BadParameter(f"unsupported hands mode {hands!r}")
 
     robot_model = _load_robot_arg(robot)
+    if json_out is not None:
+        from hhtools.cli.retarget import _validate_cli_output_against_inputs
+
+        _validate_cli_output_against_inputs(
+            _collect_robot_protected_paths(robot, robot_model),
+            json_out,
+            "json",
+            output_is_file=True,
+        )
     cfg = TeleopConfig(
         mode=target_modes[0],
         nominal_fps=fps,
