@@ -229,6 +229,9 @@ def _run_batch_entries_sequential(
     done_offset: int = 0,
     total_override: int | None = None,
     solver_log: list[dict] | None = None,
+    frax_profile: str | None = None,
+    use_refined_object_poses: bool = False,
+    hand_retarget_mode: str | None = None,
 ) -> BatchFailureLog | None:
     """Run ``entries`` one after another through the single-clip path.
 
@@ -250,15 +253,18 @@ def _run_batch_entries_sequential(
             batch_t0,
             clip_progress=0.0,
         )
+        # Clear any stale route flag from a replayed entry before resolution/loading so
+        # any path-resolution or decode failure records "unknown" instead of a stale route.
+        entry_dict.pop("has_scene", None)
         ref = _entry_reference(entry_dict, reference)
-        entry = library_entry_for_load(
-            dataset=entry_dict["dataset"],
-            folder_label=entry_dict["folder_label"],
-            sequence_id=entry_dict["sequence_id"],
-            source_path=entry_dict["source_path"],
-            upload_drop=entry_dict.get("upload_drop"),
-        )
         try:
+            entry = library_entry_for_load(
+                dataset=entry_dict["dataset"],
+                folder_label=entry_dict["folder_label"],
+                sequence_id=entry_dict["sequence_id"],
+                source_path=entry_dict["source_path"],
+                upload_drop=entry_dict.get("upload_drop"),
+            )
             motion = _load_batch_motion(
                 entry_dict,
                 entry,
@@ -287,7 +293,9 @@ def _run_batch_entries_sequential(
                 clip_progress=1.0,
             )
             continue
-        entry_backend = backend or default_backend_for_motion(motion_has_scene(motion))
+        entry_has_scene = motion_has_scene(motion)
+        entry_dict["has_scene"] = entry_has_scene
+        entry_backend = backend or default_backend_for_motion(entry_has_scene)
         try:
             ret = _retarget_single(
                 model,
@@ -301,6 +309,8 @@ def _run_batch_entries_sequential(
                 job,
                 state=state,
                 foot_clamp_anti_penetration=foot_clamp_anti_penetration,
+                frax_profile=frax_profile if entry_backend == "frax" else None,
+                hand_retarget_mode=hand_retarget_mode if entry_backend == "frax" else None,
             )
         except Exception as err:  # noqa: BLE001
             failure_log = _record_batch_failure(
@@ -328,6 +338,7 @@ def _run_batch_entries_sequential(
                 {
                     "stem": str(entry_dict.get("stem", "?")),
                     "backend": entry_backend,
+                    "has_scene": entry_has_scene,
                     "gpu_parallel": False,
                 }
             )
@@ -347,6 +358,7 @@ def _run_batch_entries_sequential(
                 source_path=entry_dict.get("source_path"),
                 t_start=t_start,
                 t_end=t_end,
+                use_refined_object_poses=(use_refined_object_poses and entry_backend == "frax"),
             )
             written.append(str(out_path.relative_to(out_dir)))
             _set_batch_job_progress(

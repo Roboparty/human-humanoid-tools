@@ -236,6 +236,13 @@ def register_job_routes(
         *,
         parent_job_id: str | None,
     ) -> Job:
+        try:
+            spec = normalize_job_spec(spec)
+        except JobSpecError as err:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_job_spec", "msg": str(err)},
+            ) from err
         capability = replay_capability(spec, ephemeral_root=state.upload_root)
         if not capability["available"]:
             raise HTTPException(

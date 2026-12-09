@@ -75,10 +75,61 @@ def normalize_job_spec(payload: Any) -> dict[str, Any]:
     kind = candidate.get("kind")
     if not isinstance(kind, str) or not kind.strip():
         raise JobSpecError("配置缺少非空的 kind。")
+    kind = kind.strip()
     request = candidate.get("request")
     if not isinstance(request, dict):
         raise JobSpecError("配置缺少 request JSON 对象。")
-    return build_job_spec(kind, request)
+    norm_request = dict(request)
+    if "frax_profile" in norm_request and norm_request["frax_profile"] is not None:
+        from .execution import normalize_frax_profile
+
+        try:
+            norm_prof = normalize_frax_profile(norm_request["frax_profile"])
+        except ValueError as err:
+            raise JobSpecError(str(err)) from err
+        if norm_prof is not None:
+            norm_request["frax_profile"] = norm_prof
+        else:
+            norm_request.pop("frax_profile", None)
+    if "use_refined_object_poses" in norm_request:
+        if kind in ("r2r", "r2r_retarget", "r2r_batch"):
+            raise JobSpecError("use_refined_object_poses 仅适用于 H2R 重定向。")
+        from .execution import parse_strict_bool
+
+        try:
+            use_refined = parse_strict_bool(
+                norm_request["use_refined_object_poses"], name="use_refined_object_poses"
+            )
+        except ValueError as err:
+            raise JobSpecError(str(err)) from err
+        norm_request["use_refined_object_poses"] = use_refined
+    if "hand_retarget_mode" in norm_request and norm_request["hand_retarget_mode"] is not None:
+        if kind in ("r2r", "r2r_retarget", "r2r_batch"):
+            raise JobSpecError("hand_retarget_mode 仅适用于 H2R 重定向。")
+        from .execution import normalize_hand_retarget_mode
+
+        try:
+            norm_hand = normalize_hand_retarget_mode(
+                norm_request["hand_retarget_mode"], allow_empty_as_none=False
+            )
+        except ValueError as err:
+            raise JobSpecError(str(err)) from err
+        if norm_hand is not None:
+            norm_request["hand_retarget_mode"] = norm_hand
+        else:
+            norm_request.pop("hand_retarget_mode", None)
+    raw_backend = norm_request.get("backend")
+    if isinstance(raw_backend, str) and raw_backend.strip():
+        eff_backend = raw_backend.strip().lower()
+        norm_request["backend"] = eff_backend
+        if eff_backend != "frax":
+            if norm_request.get("frax_profile") is not None:
+                raise JobSpecError("frax_profile 仅适用于 FRAX 后端。")
+            if norm_request.get("use_refined_object_poses") is True:
+                raise JobSpecError("use_refined_object_poses 仅适用于 FRAX 后端。")
+            if norm_request.get("hand_retarget_mode") is not None:
+                raise JobSpecError("hand_retarget_mode 仅适用于 FRAX 后端。")
+    return build_job_spec(kind, norm_request)
 
 
 def _source_paths(  # noqa: PLR0911 - each invalid source shape has a specific reason

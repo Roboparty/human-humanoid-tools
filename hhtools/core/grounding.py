@@ -15,6 +15,8 @@ See :func:`use_split_terrain_grounding`.
 from __future__ import annotations
 
 import logging
+import math
+import numbers
 import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -43,9 +45,65 @@ _FOOT_NAME_RE = re.compile(
 #: reveal it.  Such producers measure their own contact plane and declare it here.
 SOURCE_FLOOR_META_KEY = "source_floor_z_world"
 
-#: ``RetargetedMotion.meta`` flag marking flat-ground R2R outputs whose target
-#: mesh soles were already planted on ``z = 0`` by the solver's clip-floor snap.
+#: ``RetargetedMotion.meta`` flag marking flat-ground solver outputs (R2R or
+#: mesh-exact EMR H2R) whose target mesh soles were already planted on ``z = 0``
+#: by the solver's clip-floor snap.
 SOLE_GROUNDED_META_KEY = "sole_grounded"
+
+#: ``RetargetedMotion.meta`` flag marking outputs where stance detection
+#: explicitly verified no credible foot stance (genuine airborne/flight clips)
+#: so the solver intentionally preserved absolute world Z rather than snapping
+#: feet to ``z = 0``.  Export and playback paths honor this flag by skipping
+#: downward sole-grounding lifts.
+FLIGHT_PRESERVED_META_KEY = "flight_preserved"
+
+
+def is_meta_flag_true(meta: Mapping[str, Any] | None, key: str) -> bool:
+    """Return True when ``meta[key]`` represents an enabled boolean flag.
+
+    Handles both native booleans (in-memory / pickle metadata) and stringified
+    CSV header values (``"True"`` / ``"true"`` / ``"1"`` / ``"yes"``) without
+    treating ``"False"``, ``"0"``, or non-finite floats as truthy.
+    """
+    if not isinstance(meta, Mapping):
+        return False
+    raw = meta.get(key)
+    if isinstance(raw, (bool, np.bool_)):
+        return bool(raw)
+    if isinstance(raw, numbers.Real):
+        val = float(raw)
+        return math.isfinite(val) and val != 0.0
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("true", "1", "yes")
+    return False
+
+
+_GROUNDING_BOOL_META_KEYS = (
+    "terrain_grounded",
+    "objects_grounded",
+    SOLE_GROUNDED_META_KEY,
+    FLIGHT_PRESERVED_META_KEY,
+)
+
+
+def serialize_meta_strings(meta: Mapping[str, Any] | None) -> dict[str, str]:
+    """Stringify metadata while canonicalizing grounding boolean flags.
+
+    Ensures any truthy grounding flag accepted by :func:`is_meta_flag_true`
+    (such as ``True``, ``1``, or ``1.0``) serializes as canonical ``"True"``
+    and falsy values serialize as ``"False"``, so CSV/PKL reload round-trips
+    preserve exact flag semantics.
+    """
+    if not isinstance(meta, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in meta.items():
+        key_str = str(key)
+        if key_str in _GROUNDING_BOOL_META_KEYS:
+            out[key_str] = "True" if is_meta_flag_true(meta, key_str) else "False"
+        else:
+            out[key_str] = str(value)
+    return out
 
 #: ``Motion.meta`` key storing the source robot's rest sole depth below its
 #: ankle link origin (metres) so R2R solvers share one consistent ``d_src``.
@@ -421,6 +479,7 @@ def resolve_r2r_scene_scale(
 
 
 __all__ = [
+    "FLIGHT_PRESERVED_META_KEY",
     "R2R_SOURCE_REST_LEG_HEIGHT_META_KEY",
     "R2R_SOURCE_SOLE_THICKNESS_META_KEY",
     "SOLE_GROUNDED_META_KEY",
@@ -430,12 +489,14 @@ __all__ = [
     "foot_contact_bone_indices",
     "foot_floor_z_in_positions",
     "human_source_floor_z_world",
+    "is_meta_flag_true",
     "motion_has_upright_stance",
     "parc_ms_shares_human_terrain_z",
     "preferred_floor_contact_bone_indices",
     "resolve_r2r_scene_scale",
     "resolve_r2r_scene_z_offsets",
     "retarget_source_floor_z_world",
+    "serialize_meta_strings",
     "terrain_heightfield_z_offset_world",
     "use_split_terrain_grounding",
 ]

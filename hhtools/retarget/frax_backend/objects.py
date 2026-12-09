@@ -30,9 +30,12 @@ from frax.ik.constraints import _SphereConstraint  # noqa: E402
 from frax.utils.spatial_utils import offset_transforms_and_jacobians  # noqa: E402
 
 __all__ = [
+    "ConvexPartObjectConstraint",
     "ObjectConstraint",
     "ObjectSDF",
+    "build_object_convex_parts",
     "build_object_sdf",
+    "convex_parts_distance_rows",
     "object_grid_pad",
     "object_distance_rows",
 ]
@@ -83,6 +86,9 @@ class ObjectSDF:
     lo: NDArray[np.float64] | None = None  # (3,) lower corner of the object's local bounding box
     hi: NDArray[np.float64] | None = None  # (3,) upper corner (both default to the grid's)
     valid_shape: tuple[int, int, int] | None = None  # unpadded shape when shape-bucketed
+    cavity_applied: bool = False  # True when open-container cavity_fill modified occupancy
+    cavity_ratio: float = 0.0  # open cavity volume / raw solid volume
+    pocket_carved_voxels: int = 0  # cavity voxels carved by hand_free_solid
 
     def __post_init__(self) -> None:
         vshape = (
@@ -179,6 +185,22 @@ def _file_identity(path: str) -> tuple:
     return (st.st_mtime_ns, st.st_ino, st.st_size, st.st_ctime_ns)
 
 
+def _hand_points_digest(hand_local_points: NDArray | None) -> str:
+    if hand_local_points is None:
+        return ""
+    pts = np.asarray(hand_local_points, dtype=np.float64).reshape(-1, 3)
+    if pts.size == 0:
+        return ""
+    import hashlib
+
+    h = hashlib.sha256()
+    # Canonicalize -0.0 to +0.0 and hash exact float64 bytes (no precision loss).
+    canon = np.ascontiguousarray(pts + 0.0, dtype=np.float64)
+    h.update(str(canon.shape).encode("ascii"))
+    h.update(canon.tobytes())
+    return h.hexdigest()[:24]
+
+
 def build_object_sdf(
     obj,
     smpl_scale: float,
@@ -187,6 +209,11 @@ def build_object_sdf(
     pad: float = _MIN_PAD,
     voxel: float = 0.004,
     shape_bucket: int = 16,
+    cavity_fill: bool = False,
+    cavity_ratio_threshold: float = 1.0,
+    hand_local_points: NDArray | None = None,
+    hand_clearance: float = 0.02,
+    cavity_cache_dir: Path | None = None,
 ) -> ObjectSDF:
     """Signed distance field of ``obj`` in its scaled local frame.
 
@@ -198,7 +225,10 @@ def build_object_sdf(
     ray-parity containment per connected component, weighted by nesting (a component inside an
     odd number of others is a cavity, -1; else a solid, +1) and summed, so cavities, nested
     cavities, overlapping closed parts (a union) and disjoint parts of any winding are right;
-    otherwise (the bundled chairs and the like) from the filled voxelisation.  The grid covers
+    otherwise (the bundled chairs and the like) from the filled voxelisation.  When
+    ``cavity_fill=True``, open thin-walled containers (``cavity_ratio >= cavity_ratio_threshold``)
+    have their one-sided hollow interior filled (preserving 2-ray handle/ring holes) with optional
+    ``hand_free_solid`` grasp pocket carving around ``hand_local_points``.  The grid covers
     the mesh bounds plus ``pad`` (see :func:`object_grid_pad`); outside it the lookup returns the
     distance to the bounding box (see :class:`ObjectSDF`).  Grid dimensions are rounded up to
     multiples of ``shape_bucket`` (``<= 1`` disables bucketing) so compiled solvers are reused
@@ -213,6 +243,8 @@ def build_object_sdf(
     identity = _file_identity(path)
     ext = tuple(float(x) for x in np.ravel(obj.extents))
     bucket = int(shape_bucket)
+    use_cavity = bool(cavity_fill)
+    hand_digest = _hand_points_digest(hand_local_points) if use_cavity else ""
     key = (
         path,
         identity,
@@ -223,6 +255,11 @@ def build_object_sdf(
         pad,
         voxel,
         bucket,
+        use_cavity,
+        round(float(cavity_ratio_threshold), 6) if use_cavity else 0.0,
+        round(float(hand_clearance), 6) if (use_cavity and hand_digest) else 0.0,
+        hand_digest,
+        str(cavity_cache_dir) if (use_cavity and cavity_cache_dir is not None) else "",
     )
     while True:
         with _CACHE_LOCK:
@@ -242,7 +279,19 @@ def build_object_sdf(
         if mesh_data is None:
             sdf = _build_box(np.asarray(ext) * float(smpl_scale) / 2.0, dx, pad, bucket)
         else:
-            sdf = _build_mesh(mesh_data, scale, dx, pad, voxel, bucket)
+            sdf = _build_mesh(
+                mesh_data,
+                scale,
+                dx,
+                pad,
+                voxel,
+                bucket,
+                cavity_fill=use_cavity,
+                cavity_ratio_threshold=float(cavity_ratio_threshold),
+                hand_local_points=hand_local_points,
+                hand_clearance=float(hand_clearance),
+                cavity_cache_dir=cavity_cache_dir,
+            )
         with _CACHE_LOCK:
             _CACHE[key] = sdf
             while len(_CACHE) > _MAX_CACHED_SDFS:
@@ -270,7 +319,7 @@ def _build_box(half: NDArray, dx: float, pad: float, shape_bucket: int = 16) -> 
     )
 
 
-def _component_weights(parts) -> list[int]:
+def _component_weights(parts, intersectors) -> list[int]:
     """``+1`` for every solid component, ``-1`` for a cavity (nested in an odd number of others).
 
     A component is nested in another only if its bounding box and (a sample of) all of its
@@ -283,7 +332,7 @@ def _component_weights(parts) -> list[int]:
         for j, other in enumerate(parts):
             if j == i or not _in_bounds(part.bounds, other.bounds).all():
                 continue
-            depth += int(bool(other.contains(verts).all()))
+            depth += int(bool(intersectors[j].contains_points(verts).all()))
         weights.append(1 if depth % 2 == 0 else -1)
     return weights
 
@@ -299,20 +348,39 @@ def _solid_mask(mesh, pts: NDArray, chunk: int = 20000) -> NDArray:
     Per connected component, weighted by nesting (a cavity counts -1, a solid +1), summed over
     the components that contain the point: nested cavities, overlapping closed parts (a union)
     and disjoint parts of any winding all come out right.
+
+    Uses ``trimesh.ray.ray_triangle.RayMeshIntersector`` directly rather than ``part.contains``
+    so x86_64 environments with ``embreex`` installed do not hit ``trimesh.ray.ray_pyembree``'s
+    world-space ray-offset bug (``1e-4 * (100 / mesh.scale)``) that skips thin walls on small
+    objects and inverts cavity parity.
     """
+    from trimesh.ray.ray_triangle import RayMeshIntersector
+
     parts = mesh.split(only_watertight=False)
-    weights = _component_weights(parts)
+    intersectors = [RayMeshIntersector(part) for part in parts]
+    weights = _component_weights(parts, intersectors)
     total = np.zeros(len(pts), dtype=np.int64)
-    for part, weight in zip(parts, weights, strict=True):
+    for part, intersector, weight in zip(parts, intersectors, weights, strict=True):
         idx = np.flatnonzero(_in_bounds(pts, part.bounds))
         for start in range(0, len(idx), chunk):
             sel = idx[start : start + chunk]
-            total[sel] += weight * part.contains(pts[sel]).astype(np.int64)
+            total[sel] += weight * np.asarray(intersector.contains_points(pts[sel]), dtype=np.int64)
     return total > 0
 
 
 def _build_mesh(
-    mesh_data, scale: float, dx: float, pad: float, voxel: float, shape_bucket: int = 16
+    mesh_data,
+    scale: float,
+    dx: float,
+    pad: float,
+    voxel: float,
+    shape_bucket: int = 16,
+    *,
+    cavity_fill: bool = False,
+    cavity_ratio_threshold: float = 1.0,
+    hand_local_points: NDArray | None = None,
+    hand_clearance: float = 0.02,
+    cavity_cache_dir: Path | None = None,
 ) -> ObjectSDF:
     import trimesh
     from scipy.ndimage import binary_fill_holes, distance_transform_edt, map_coordinates
@@ -322,6 +390,67 @@ def _build_mesh(
     mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
     lo, hi = mesh.bounds
     origin, raw_shape, axes = _grid_for(lo, hi, dx, pad)
+    grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+
+    cavity_applied = False
+    cavity_ratio = 0.0
+    pocket_carved = 0
+    if cavity_fill:
+        from hhtools.retarget.frax_backend.cavity import cavity_fill_mesh, hand_free_solid
+
+        cf = cavity_fill_mesh(
+            np.asarray(mesh.vertices, dtype=np.float64),
+            np.asarray(mesh.faces, dtype=np.int64),
+            voxel=float(voxel),
+            pad=float(pad),
+            cavity_ratio_threshold=float(cavity_ratio_threshold),
+            cache_dir=cavity_cache_dir,
+        )
+        if hand_local_points is not None:
+            cf = hand_free_solid(cf, hand_local_points, hand_clearance=float(hand_clearance))
+        cavity_applied = cf.applied
+        cavity_ratio = cf.cavity_ratio
+        pocket_carved = cf.pocket_carved_voxels
+        if cf.applied:
+            v_eff = cf.voxel
+            occ = cf.filled_solid
+            filled = np.where(
+                occ,
+                -(distance_transform_edt(occ) * v_eff - 0.5 * v_eff),
+                distance_transform_edt(~occ) * v_eff - 0.5 * v_eff,
+            )
+            coords = ((grid - cf.origin) / v_eff).T
+            sdf_at = map_coordinates(filled, coords, order=1, mode="nearest")
+            # Refine exterior nodes near the physical mesh (away from the filled cavity cap)
+            # with exact triangle distance so outside wall accuracy matches legacy SDFs.
+            active_cap = cf.cavity_mask & occ
+            if active_cap.any():
+                cap_dist_vox = distance_transform_edt(~active_cap) * v_eff
+                cap_dist = map_coordinates(cap_dist_vox, coords, order=1, mode="nearest")
+                away_from_cap = cap_dist > sdf_at + 1.5 * v_eff
+            else:
+                away_from_cap = np.ones(len(grid), dtype=bool)
+            refine = (sdf_at >= 0.0) & (sdf_at < _EXACT_BAND + 2.0 * v_eff) & away_from_cap
+            if refine.any():
+                _, dist, _ = trimesh.proximity.closest_point(mesh, grid[refine])
+                exact = dist < _EXACT_BAND
+                sdf_at[refine] = np.where(exact, dist, sdf_at[refine])
+            values = sdf_at.reshape(tuple(raw_shape)).astype(np.float32)
+            shape = _bucketed_shape(raw_shape, shape_bucket)
+            if tuple(shape) != tuple(raw_shape):
+                pad_width = [(0, int(shape[a] - raw_shape[a])) for a in range(3)]
+                values = np.pad(values, pad_width, mode="edge")
+            return ObjectSDF(
+                values=np.ascontiguousarray(values),
+                origin=origin,
+                dx=float(dx),
+                lo=np.asarray(lo, dtype=np.float64),
+                hi=np.asarray(hi, dtype=np.float64),
+                valid_shape=tuple(int(x) for x in raw_shape),
+                cavity_applied=True,
+                cavity_ratio=float(cavity_ratio),
+                pocket_carved_voxels=int(pocket_carved),
+            )
 
     # Surface voxels on the voxel grid of the voxelisation, padded by ``pad``.
     surface = mesh.voxelized(voxel)
@@ -337,7 +466,6 @@ def _build_mesh(
     )
     to_surface = distance_transform_edt(~shell) * voxel
 
-    grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
     coords = ((grid - vo) / voxel).T
     filled_at = map_coordinates(filled, coords, order=1, mode="nearest")
     surface_dist = map_coordinates(to_surface, coords, order=1, mode="nearest")
@@ -366,6 +494,9 @@ def _build_mesh(
         lo=np.asarray(lo, dtype=np.float64),
         hi=np.asarray(hi, dtype=np.float64),
         valid_shape=tuple(int(x) for x in raw_shape),
+        cavity_applied=cavity_applied,
+        cavity_ratio=float(cavity_ratio),
+        pocket_carved_voxels=int(pocket_carved),
     )
 
 
@@ -585,4 +716,365 @@ class ObjectConstraint(_SphereConstraint):
         J_p = Jv_p[jnp.clip(keep - n_s, 0, n_p - 1)]  # (k, 3, nv)
         J = jnp.where(is_sphere[:, None, None], J_s, J_p)
         dh = jnp.einsum("ki,kij->kj", normals[keep], J)
+        return -dh, self.gain * h[keep]
+
+
+def build_object_convex_parts(
+    obj,
+    smpl_scale: float,
+    *,
+    max_parts: int = 16,
+    max_planes: int = 32,
+    threshold: float = 0.05,
+    seed: int = 0,
+    contact_tolerance: float = 0.002,
+    use_coacd: bool = True,
+    cache_dir: Path | None = None,
+):
+    """Build a plane-reduced :class:`ConvexPartDecomposition` for ``obj`` in scaled frame."""
+    from hhtools.retarget.frax_backend.convex_parts import decompose_convex_parts
+
+    scale = float(obj.scale) * float(smpl_scale)
+    path = str(obj.mesh_path or "")
+    identity = _file_identity(path)
+    mesh_data = _load_mesh(path) if identity != (-1,) else None
+    if mesh_data is None:
+        ext = np.asarray(obj.extents, dtype=np.float64).reshape(3) * float(smpl_scale) / 2.0
+        return decompose_convex_parts(
+            None,
+            box_half_extents=ext,
+            max_parts=max_parts,
+            max_planes=max_planes,
+            contact_tolerance=contact_tolerance,
+            use_coacd=False,
+            use_cache=False,
+        )
+    raw, faces = mesh_data
+    verts = (raw - raw.mean(axis=0)) * scale
+    return decompose_convex_parts(
+        verts,
+        faces,
+        max_parts=max_parts,
+        max_planes=max_planes,
+        threshold=threshold,
+        seed=seed,
+        contact_tolerance=contact_tolerance,
+        use_coacd=use_coacd,
+        cache_dir=cache_dir,
+    )
+
+
+def convex_parts_distance_rows(parts_ref: dict, centers, pos, rot):
+    """JAX signed distance ``(S,)`` and exact world spatial gradient ``(S, 3)`` for convex parts.
+
+    Matches :meth:`ConvexPartDecomposition.signed_distance_and_normal` distances:
+    conservative supporting-plane distance ``S / ||w||`` outside each part (returning
+    its exact analytical spatial gradient ``2w/||w|| - (d/||w||^2) sum_{r_p>0}(w.n_p) n_p``
+    so CBF QP rows match finite differences on oblique edges and corners), and exposed
+    exterior-face exit distance/normal inside (skipping fully-covered internal cut seams
+    and partially-covered neighbor strips).
+    """
+    centers = jnp.asarray(centers, dtype=jnp.float64)
+    pos = jnp.asarray(pos, dtype=jnp.float64)
+    rot = jnp.asarray(rot, dtype=jnp.float64)
+    local = (centers - pos) @ rot  # (S, 3)
+
+    normals = jnp.asarray(parts_ref["normals"], dtype=jnp.float64)  # (K, P, 3)
+    offsets = jnp.asarray(parts_ref["offsets"], dtype=jnp.float64)  # (K, P)
+    exterior = jnp.asarray(parts_ref["exterior"], dtype=jnp.bool_)  # (K, P)
+    part_active = jnp.asarray(parts_ref["part_active"], dtype=jnp.bool_)  # (K,)
+    K = int(normals.shape[0])
+
+    r = jnp.einsum("ni,kpi->nkp", local, normals) - offsets[None, :, :]  # (S, K, P)
+    max_r = jnp.max(r, axis=-1)  # (S, K)
+    outside_part = max_r > 0.0
+
+    pos_r = jnp.maximum(r, 0.0)
+    w = jnp.einsum("nkp,kpi->nki", pos_r, normals)  # (S, K, 3)
+    w_norm2 = jnp.sum(w * w, axis=-1)  # (S, K)
+    w_ok = w_norm2 > _TINY
+    w_norm2_safe = jnp.where(w_ok, w_norm2, 1.0)
+    w_norm = jnp.sqrt(w_norm2_safe)
+    sup_d = jnp.where(w_ok, jnp.sum(pos_r * pos_r, axis=-1) / w_norm, max_r)
+    argmax_r = jnp.argmax(r, axis=-1)  # (S, K)
+    k_idx = jnp.arange(K)[None, :]
+    fallback_n = normals[k_idx, argmax_r]  # (S, K, 3)
+    # Exact analytical gradient of sup_d = sum(pos_r^2) / ||w||:
+    #   grad(sup_d) = (2 w / ||w||) - (sup_d / ||w||^2) * sum_{r_p > 0} (w . n_p) n_p
+    nw = jnp.einsum("nki,kpi->nkp", w, normals)  # (S, K, P)
+    dn_vec = jnp.einsum("nkp,kpi->nki", jnp.where(r > 0.0, nw, 0.0), normals)  # (S, K, 3)
+    sup_grad = jnp.where(
+        w_ok[:, :, None],
+        (2.0 * w / w_norm[:, :, None]) - (sup_d / w_norm2_safe)[:, :, None] * dn_vec,
+        fallback_n,
+    )
+
+    has_ext = jnp.any(exterior, axis=-1)  # (K,)
+    use_ext = jnp.where(has_ext[:, None], exterior, True)  # (K, P)
+    use_ext_n = jnp.broadcast_to(use_ext[None, :, :], r.shape)
+    if K > 1 and int(local.shape[0]) > 0:
+        n_active = jnp.sum(part_active.astype(jnp.int32))
+        any_inside_multi = jnp.any((~outside_part) & part_active[None, :]) & (n_active > 1)
+
+        def _refine_exposed(_):
+            ks = jnp.arange(K, dtype=jnp.int32)
+            ss = jnp.arange(local.shape[0], dtype=jnp.int32)
+            ray_len = jnp.asarray(1.0e-3, dtype=normals.dtype)
+            ray_tol = jnp.asarray(1.0e-5, dtype=normals.dtype)
+            # Any point on the 7 rays x_face + u_s + t * nk (||u_s|| <= 2e-4, t <= 1e-3)
+            # can change a unit-normal half-space residual by at most 1.2e-3 m.
+            reach_bound = ray_len + jnp.asarray(2.0e-4, dtype=normals.dtype) + ray_tol
+            P = int(normals.shape[1])
+            empty_lo = jnp.full((7, P), jnp.inf, dtype=normals.dtype)
+            empty_hi = jnp.full((7, P), -jnp.inf, dtype=normals.dtype)
+
+            def _scan_k(_, k):
+                base_k_all = jnp.broadcast_to(use_ext[k][None, :], (local.shape[0], P))
+                k_needed = part_active[k] & jnp.any(~outside_part[:, k])
+
+                def _check_k(__):
+                    nk = normals[k]  # (P, 3)
+                    ref_ax = jnp.where(
+                        jnp.abs(nk[:, 0:1]) < 0.9,
+                        jnp.array([[1.0, 0.0, 0.0]], dtype=nk.dtype),
+                        jnp.array([[0.0, 1.0, 0.0]], dtype=nk.dtype),
+                    )
+                    e1_k = jnp.cross(nk, ref_ax)
+                    e1_k = e1_k / jnp.maximum(jnp.linalg.norm(e1_k, axis=-1, keepdims=True), 1e-12)
+                    e2_k = jnp.cross(nk, e1_k)
+                    hex_ang = jnp.arange(6, dtype=nk.dtype) * (jnp.pi / 3.0)
+                    hex_cos = jnp.concatenate([jnp.zeros((1,), dtype=nk.dtype), jnp.cos(hex_ang)])
+                    hex_sin = jnp.concatenate([jnp.zeros((1,), dtype=nk.dtype), jnp.sin(hex_ang)])
+                    u7_k = (2.0e-4 * hex_cos[:, None, None]) * e1_k[None, :, :] + (
+                        2.0e-4 * hex_sin[:, None, None]
+                    ) * e2_k[None, :, :]  # (7, P, 3)
+
+                    def _scan_point(_carry_s, s):
+                        s_needed = ~outside_part[s, k]
+
+                        def _check_point(___):
+                            step_face_s = jnp.maximum(-r[s, k, :], 0.0)  # (P,)
+                            x_face_s = local[s][None, :] + step_face_s[:, None] * nk  # (P, 3)
+
+                            def _scan_m(_carry_m, m):
+                                m_needed = part_active[m] & (m != k)
+
+                                def _check_m(____):
+                                    nm = normals[m]  # (P, 3)
+                                    r_face_km = (
+                                        jnp.einsum("pi,qi->pq", x_face_s, nm)
+                                        - offsets[m][None, :]
+                                    )  # (P, P)
+                                    near_m = jnp.any(jnp.max(r_face_km, axis=-1) <= reach_bound)
+
+                                    def _eval_rays(_____):
+                                        g_km = jnp.einsum("pi,qi->pq", nk, nm)  # (P, P)
+                                        pos_g = g_km > 1e-12
+                                        neg_g = g_km < -1e-12
+                                        safe_g = jnp.where(pos_g | neg_g, g_km, 1.0)
+                                        shifts_km = jnp.einsum("spi,qi->spq", u7_k, nm)  # (7, P, P)
+
+                                        def _scan_ray(_c, sh_s):
+                                            r_s = r_face_km + sh_s
+                                            t_b = (ray_tol - r_s) / safe_g
+                                            par_bad = (~pos_g) & (~neg_g) & (r_s > ray_tol)
+                                            lo_q = jnp.where(
+                                                neg_g, t_b, jnp.where(par_bad, jnp.inf, 0.0)
+                                            )
+                                            hi_q = jnp.where(
+                                                pos_g, t_b, jnp.where(par_bad, -jnp.inf, ray_len)
+                                            )
+                                            lo_s = jnp.maximum(jnp.max(lo_q, axis=-1), 0.0)
+                                            hi_s = jnp.minimum(jnp.min(hi_q, axis=-1), ray_len)
+                                            return None, (lo_s, hi_s)
+
+                                        _, (lo_m, hi_m) = jax.lax.scan(_scan_ray, None, shifts_km)
+                                        return lo_m, hi_m
+
+                                    return jax.lax.cond(
+                                        near_m,
+                                        _eval_rays,
+                                        lambda _____: (empty_lo, empty_hi),
+                                        None,
+                                    )
+
+                                return None, jax.lax.cond(
+                                    m_needed,
+                                    _check_m,
+                                    lambda ____: (empty_lo, empty_hi),
+                                    None,
+                                )
+
+                            _, (los, his) = jax.lax.scan(_scan_m, None, ks)  # (K, 7, P) each
+
+                            def _cond_sweep(state):
+                                _reach, changed, it = state
+                                return changed & (it < K)
+
+                            def _body_sweep(state):
+                                reach, _changed, it = state
+
+                                def _absorb_m(r_acc, lohi):
+                                    lo_i, hi_i = lohi
+                                    valid = (lo_i <= hi_i) & (lo_i <= r_acc)
+                                    return jnp.where(valid, jnp.maximum(r_acc, hi_i), r_acc), None
+
+                                r_next, _ = jax.lax.scan(_absorb_m, reach, (los, his))
+                                return r_next, jnp.any(r_next > reach), it + 1
+
+                            init_reach = jnp.zeros((7, P), dtype=nk.dtype)
+                            reach, _, _ = jax.lax.while_loop(
+                                _cond_sweep,
+                                _body_sweep,
+                                (init_reach, jnp.asarray(True), jnp.asarray(0, dtype=jnp.int32)),
+                            )
+                            inside_other_s = jnp.all(reach >= ray_len, axis=0)  # (P,)
+                            exposed_s = use_ext[k] & (~inside_other_s)
+                            return jnp.where(jnp.any(exposed_s), exposed_s, use_ext[k])
+
+                        return None, jax.lax.cond(
+                            s_needed, _check_point, lambda ___: use_ext[k], None
+                        )
+
+                    _, per_s = jax.lax.scan(_scan_point, None, ss)  # (S, P)
+                    return per_s
+
+                return None, jax.lax.cond(k_needed, _check_k, lambda __: base_k_all, None)
+
+            _, per_k = jax.lax.scan(_scan_k, None, ks)  # (K, S, P)
+            return jnp.swapaxes(per_k, 0, 1)  # (S, K, P)
+
+        use_ext_n = jax.lax.cond(any_inside_multi, _refine_exposed, lambda _: use_ext_n, None)
+
+    r_exit = jnp.where(use_ext_n, r, -1e30)
+    exit_idx = jnp.argmax(r_exit, axis=-1)  # (S, K)
+    in_d = jnp.take_along_axis(r_exit, exit_idx[:, :, None], axis=-1)[..., 0]
+    in_n = normals[k_idx, exit_idx]  # (S, K, 3)
+
+    part_d = jnp.where(outside_part, sup_d, in_d)
+    part_g = jnp.where(outside_part[:, :, None], sup_grad, in_n)
+    part_d = jnp.where(part_active[None, :], part_d, 1e30)
+
+    best_k = jnp.argmin(part_d, axis=-1)  # (S,)
+    n_idx = jnp.arange(local.shape[0])
+    d_out = part_d[n_idx, best_k]
+    g_local = part_g[n_idx, best_k]
+    return d_out, g_local @ rot.T
+
+
+@jax.tree_util.register_static
+class ConvexPartObjectConstraint(_SphereConstraint):
+    """Keep collision spheres and hand points out of a plane-reduced convex-part object.
+
+    Reads the packed convex parts pytree from ``ref[f"object_parts_{index}"]`` and pose
+    from ``ref["object_pos"][index]`` / ``ref["object_rot"][index]``.  Uses ``float32``
+    top-k row selection (Invariant 2) and supports an explicit grasp ``contact_tolerance``
+    (or per-point ``point_contact_tolerance`` array so head points stay at ``0.0``
+    tolerance while hand points can close snugly onto contact faces).
+    """
+
+    def __init__(
+        self,
+        robot,
+        index: int = 0,
+        sphere_idxs=None,
+        max_rows: int | None = None,
+        gain: float = 10.0,
+        penalty: float = DEFAULT_PENALTY,
+        margin: float = 0.0,
+        sphere_margins=None,
+        point_joints=None,
+        point_offsets=None,
+        point_margin: float = 0.0,
+        contact_tolerance: float = 0.0,
+        point_contact_tolerance=None,
+    ):
+        assert robot.has_collision_data
+        super().__init__(robot, gain, penalty)
+        self.index = int(index)
+        self.margin = float(margin)
+        self.contact_tolerance = float(contact_tolerance)
+        self.sphere_idxs = (
+            np.arange(len(self.radii))
+            if sphere_idxs is None
+            else np.asarray(sphere_idxs, dtype=int)
+        )
+        n_s = len(self.sphere_idxs)
+        self.sphere_margins = (
+            None
+            if sphere_margins is None
+            else np.broadcast_to(np.asarray(sphere_margins, dtype=float), (n_s,)).copy()
+        )
+        self.point_joints = np.asarray([] if point_joints is None else point_joints, dtype=int)
+        n_p = len(self.point_joints)
+        self.point_offsets = (
+            np.zeros((0, 4, 4))
+            if n_p == 0
+            else np.broadcast_to(np.asarray(point_offsets, dtype=float), (n_p, 4, 4)).copy()
+        )
+        self.point_margin = float(point_margin)
+        if point_contact_tolerance is None:
+            self.point_contact_tolerance = np.full((n_p,), self.contact_tolerance, dtype=float)
+        else:
+            self.point_contact_tolerance = np.broadcast_to(
+                np.asarray(point_contact_tolerance, dtype=float), (n_p,)
+            ).copy()
+        self._set_num_rows(n_s + n_p, max_rows)
+
+    def _keep_f32(self, h):
+        if self.max_rows is None or int(self.max_rows) >= int(h.shape[0]):
+            return jnp.arange(h.shape[0])
+        return jax.lax.top_k(-h.astype(jnp.float32), int(self.max_rows))[1]
+
+    def rows(self, q, ref):
+        robot = self.robot
+        joint_tfs = robot.joint_to_world_transforms(q)
+        k = self.index
+        n_s, n_p = len(self.sphere_idxs), len(self.point_joints)
+        parts_ref = ref[f"object_parts_{k}"]
+        if n_p == 0:
+            pos = robot._link_collision_positions(joint_tfs)[self.sphere_idxs]
+            radii = self.radii[self.sphere_idxs]
+            sphere_margin = self.margin if self.sphere_margins is None else self.sphere_margins
+            d, grads = convex_parts_distance_rows(
+                parts_ref, pos, ref["object_pos"][k], ref["object_rot"][k]
+            )
+            h = d - radii - sphere_margin
+            keep = self._keep_f32(h)
+            spheres = jnp.asarray(self.sphere_idxs)[keep]
+            Jv, Jw = robot._joint_jacobians(joint_tfs)
+            J = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)
+            dh = jnp.einsum("ki,kij->kj", grads[keep], J)
+            return -dh, self.gain * h[keep]
+
+        Jv, Jw = robot._joint_jacobians(joint_tfs)
+        pj = self.point_joints
+        tfs_p, Jv_p, _ = offset_transforms_and_jacobians(
+            joint_tfs[pj], Jv[pj], Jw[pj], self.point_offsets
+        )
+        eff_point_margin = self.point_margin - self.point_contact_tolerance
+        if n_s == 0:
+            d, grads = convex_parts_distance_rows(
+                parts_ref, tfs_p[:, :3, 3], ref["object_pos"][k], ref["object_rot"][k]
+            )
+            h = d - eff_point_margin
+            keep = self._keep_f32(h)
+            dh = jnp.einsum("ki,kij->kj", grads[keep], Jv_p[keep])
+            return -dh, self.gain * h[keep]
+
+        pos = robot._link_collision_positions(joint_tfs)[self.sphere_idxs]
+        radii = self.radii[self.sphere_idxs]
+        sphere_margin = self.margin if self.sphere_margins is None else self.sphere_margins
+        centres = jnp.concatenate([pos, tfs_p[:, :3, 3]], axis=0)
+        d, grads = convex_parts_distance_rows(
+            parts_ref, centres, ref["object_pos"][k], ref["object_rot"][k]
+        )
+        h = jnp.concatenate([d[:n_s] - radii - sphere_margin, d[n_s:] - eff_point_margin])
+        keep = self._keep_f32(h)
+        is_sphere = keep < n_s
+        spheres = jnp.asarray(self.sphere_idxs)[jnp.minimum(keep, n_s - 1)]
+        J_s = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)
+        J_p = Jv_p[jnp.clip(keep - n_s, 0, n_p - 1)]
+        J = jnp.where(is_sphere[:, None, None], J_s, J_p)
+        dh = jnp.einsum("ki,kij->kj", grads[keep], J)
         return -dh, self.gain * h[keep]

@@ -25,7 +25,6 @@ from numpy.typing import NDArray
 from hhtools.robot.base import RobotModel
 from hhtools.robot.dof_schema import header_columns
 
-
 __all__ = ["RobotCSV", "load_robot_csv", "save_robot_csv"]
 
 
@@ -75,8 +74,20 @@ def save_robot_csv(
 
     Returns the resolved path.
     """
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        is_meta_flag_true,
+        serialize_meta_strings,
+    )
+
+    if not include_header and is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY):
+        raise ValueError(
+            "cannot save a flight_preserved trajectory with include_header=False "
+            "(headerless CSV drops '# flight_preserved: True', causing reload "
+            "playback to ground the clip); save with include_header=True"
+        )
+
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
 
     header = header_columns(robot)
     expected_cols = len(header) - 1  # minus "time"
@@ -97,17 +108,35 @@ def save_robot_csv(
             f"count {num_frames}"
         )
 
-    meta = dict(meta or {})
+    meta_str = serialize_meta_strings(meta)
+    header_lines: list[str] = []
     if include_header:
-        meta.setdefault("robot", robot.preset.name)
-        meta.setdefault("sample_rate", f"{sample_rate:.6f}")
-        meta.setdefault("num_dofs", str(len(robot.dof_names())))
+        meta_str.setdefault("robot", robot.preset.name)
+        meta_str.setdefault("sample_rate", f"{sample_rate:.6f}")
+        meta_str.setdefault("num_dofs", str(len(robot.dof_names())))
+        # Validate and materialize the complete header BEFORE opening the destination so
+        # an invalid metadata key can never truncate or corrupt an existing CSV on disk.
+        for key in sorted(meta_str):
+            raw_key = str(key)
+            if (
+                not raw_key.strip()
+                or any(ch in raw_key for ch in ("\r", "\n", ":"))
+                or raw_key.lstrip().startswith("#")
+            ):
+                raise ValueError(
+                    f"invalid CSV metadata key {key!r}: keys must be non-empty single-line "
+                    "strings without ':' or leading '#'"
+                )
+            safe_key = raw_key.strip()
+            # Collapse embedded CR/LF on values so every metadata entry stays one `#` line.
+            safe_val = " ".join(str(meta_str[key]).replace("\r", "\n").splitlines()).strip()
+            header_lines.append(f"# {safe_key}: {safe_val}\n")
+        header_lines.append(",".join(header) + "\n")
 
+    target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("w", newline="", encoding="utf-8") as fp:
-        if include_header:
-            for key in sorted(meta):
-                fp.write(f"# {key}: {meta[key]}\n")
-            fp.write(",".join(header) + "\n")
+        if header_lines:
+            fp.writelines(header_lines)
         body = np.column_stack(
             [times.reshape(-1, 1), np.asarray(joint_q, dtype=np.float64)],
         )
@@ -134,22 +163,29 @@ def load_robot_csv(path: str | Path) -> RobotCSV:
     header: list[str] | None = None
     meta: dict = {}
     rows: list[list[str]] = []
-    with path.open("r", encoding="utf-8") as fp:
-        reader = csv.reader(fp)
-        for raw in reader:
-            if not raw:
+    # Parse physical `#` comment lines before passing trajectory rows to csv.reader
+    # so arbitrary quotes or commas inside metadata values never swallow data lines.
+    data_lines: list[str] = []
+    with path.open("r", encoding="utf-8", newline="") as fp:
+        for line in fp:
+            stripped = line.lstrip()
+            if not stripped:
                 continue
-            first = raw[0]
-            if first.startswith("#"):
-                body = ",".join(raw).lstrip("#").strip()
+            if stripped.startswith("#"):
+                body = stripped.lstrip("#").strip()
                 if ":" in body:
                     k, _, v = body.partition(":")
                     meta[k.strip()] = v.strip()
                 continue
-            if header is None:
-                header = list(raw)
-                continue
-            rows.append(list(raw))
+            data_lines.append(line)
+
+    for raw in csv.reader(data_lines):
+        if not raw:
+            continue
+        if header is None:
+            header = list(raw)
+            continue
+        rows.append(list(raw))
 
     if header is None:
         raise ValueError(f"{path}: no header row found")

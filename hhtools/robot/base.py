@@ -63,6 +63,14 @@ class JointInfo:
     limit_upper: float | None = None
     velocity_limit: float | None = None
     effort_limit: float | None = None
+    mimic_joint: str | None = None
+    mimic_multiplier: float = 1.0
+    mimic_offset: float = 0.0
+
+    @property
+    def is_mimic(self) -> bool:
+        """Whether this joint is a URDF ``<mimic>`` follower of another joint."""
+        return self.mimic_joint is not None
 
     @property
     def is_actuated(self) -> bool:
@@ -72,6 +80,11 @@ class JointInfo:
         they must not appear in ``dof_order`` or ``robot_dof_names``.
         """
         return self.joint_type not in ("fixed", "floating", "planar")
+
+    @property
+    def is_independent_actuated(self) -> bool:
+        """Whether this joint is independently actuated (scalar DOF and not ``<mimic>``)."""
+        return self.is_actuated and not self.is_mimic
 
 
 # --------------------------------------------------------------------------- preset payload

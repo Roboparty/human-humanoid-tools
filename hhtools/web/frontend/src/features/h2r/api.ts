@@ -81,6 +81,9 @@ export interface ScaledPreviewResult {
   readonly scaled_scene: H2rScenePayload | null;
 }
 
+export type FraxProfile = "legacy" | "emr";
+export type HandRetargetMode = "off" | "auto" | "kp" | "hm" | "two_stage";
+
 /** Live result retained by FastAPI until its export token expires. */
 export interface RetargetResult {
   readonly trajectory: StageRobotTrajectoryPayload;
@@ -93,6 +96,9 @@ export interface RetargetResult {
   readonly retarget_fps?: number;
   readonly source_fps?: number;
   readonly has_scene?: boolean;
+  readonly has_refined_object_poses?: boolean;
+  readonly use_refined_object_poses?: boolean;
+  readonly hand_retarget_mode?: HandRetargetMode;
   readonly num_frames: number;
   readonly execution_provenance: ExecutionProvenance;
 }
@@ -103,6 +109,9 @@ export interface RetargetRequest {
   readonly reference: string;
   readonly backend: "newton" | "interaction_mesh" | "frax";
   readonly retarget_fps?: number;
+  readonly frax_profile?: FraxProfile;
+  readonly use_refined_object_poses?: boolean;
+  readonly hand_retarget_mode?: HandRetargetMode;
 }
 
 interface RequestOptions {
@@ -244,13 +253,26 @@ export async function retarget(
     readonly onUpdate?: (job: JobSnapshot<RetargetResult>) => void;
   } = {},
 ): Promise<RetargetResult> {
+  const payload: Record<string, unknown> = {
+    robot: body.robot,
+    motion_token: body.motion_token,
+    reference: body.reference,
+    backend: body.backend,
+    foot_clamp_anti_penetration: false,
+  };
+  if (body.retarget_fps !== undefined) payload.retarget_fps = body.retarget_fps;
+  if (body.backend === "frax" && body.frax_profile !== undefined) {
+    payload.frax_profile = body.frax_profile;
+  }
+  if (body.backend === "frax" && body.use_refined_object_poses) {
+    payload.use_refined_object_poses = true;
+  }
+  if (body.backend === "frax" && body.hand_retarget_mode !== undefined) {
+    payload.hand_retarget_mode = body.hand_retarget_mode;
+  }
   const started = await jsonPost<{ job_id?: unknown }>(
     "/api/retarget",
-    {
-      ...body,
-      backend: body.backend,
-      foot_clamp_anti_penetration: false,
-    },
+    payload,
     options,
   );
   if (typeof started.job_id !== "string" || !started.job_id) {
@@ -274,5 +296,11 @@ export function retargetExportUrl(
   if (options.csvHeader === false) query.set("csv_header", "0");
   if (options.start !== undefined) query.set("t_start", String(options.start));
   if (options.end !== undefined) query.set("t_end", String(options.end));
+  if (options.useRefinedObjectPoses !== undefined) {
+    query.set(
+      "use_refined_object_poses",
+      options.useRefinedObjectPoses ? "1" : "0",
+    );
+  }
   return `/api/export/${encodeURIComponent(token)}?${query.toString()}`;
 }

@@ -45,7 +45,7 @@ from hhtools.contracts import (
     PreflightStatus,
     RetargetPreflightRequest,
 )
-from hhtools.contracts.legacy_jobs import JobSpecError, build_job_spec, normalize_job_spec
+from hhtools.contracts.legacy_jobs import JobSpecError, normalize_job_spec
 from hhtools.retarget.calibration.calibration import normalize_calibration_reference
 
 from .assets import AssetServiceError
@@ -80,11 +80,15 @@ _REQUEST_FIELDS = frozenset(
         "robot",
         "reference",
         "backend",
+        "has_scene",
         "ik_iterations",
         "human_height",
         "limit_frames",
         "retarget_fps",
         "foot_clamp_anti_penetration",
+        "frax_profile",
+        "use_refined_object_poses",
+        "hand_retarget_mode",
     }
 )
 _SOURCE_ENTRY_FIELDS = frozenset(
@@ -619,7 +623,17 @@ def _strict_canonical_v1(payload: Any) -> tuple[dict[str, Any], bytes]:
                     "The downloaded envelope kind and request are invalid.",
                     field="request",
                 )
-            if build_job_spec(outer_kind, outer_request) != normalized:
+            try:
+                outer_normalized = normalize_job_spec(
+                    {
+                        "schema_version": 1,
+                        "kind": outer_kind,
+                        "request": outer_request,
+                    }
+                )
+            except JobSpecError as exc:
+                raise _invalid(str(exc), field="request") from exc
+            if outer_normalized != normalized:
                 raise _invalid(
                     "The downloaded envelope conflicts with its nested JobSpec.",
                     field="spec",
@@ -697,7 +711,12 @@ def _strict_positive_int(value: Any, *, field: str) -> int:
     return value
 
 
-def _parameters(request: Mapping[str, Any], backend: str) -> dict[str, Any]:
+def _parameters(
+    request: Mapping[str, Any],
+    backend: str,
+    *,
+    enforce_backend_options: bool = True,
+) -> dict[str, Any]:
     parameters: dict[str, Any] = {}
     limit = request.get("limit_frames")
     if limit is not None and (type(limit) is not int or limit < 0):
@@ -737,6 +756,54 @@ def _parameters(request: Mapping[str, Any], backend: str) -> dict[str, Any]:
             field="foot_clamp_anti_penetration",
         )
     parameters["foot_clamp_anti_penetration"] = foot_clamp
+    if "has_scene" in request and not isinstance(request["has_scene"], bool):
+        raise _invalid("has_scene must be a boolean.", field="has_scene")
+    if "frax_profile" in request and request["frax_profile"] is not None:
+        from hhtools.contracts.execution import normalize_frax_profile
+
+        try:
+            norm_profile = normalize_frax_profile(
+                request["frax_profile"], allow_empty_as_none=False
+            )
+        except ValueError as err:
+            raise _invalid(str(err), field="frax_profile") from err
+        if enforce_backend_options and backend != "frax":
+            raise _invalid(
+                "frax_profile is only supported by the FRAX backend.",
+                field="frax_profile",
+            )
+        if norm_profile is not None:
+            parameters["frax_profile"] = norm_profile
+    if "use_refined_object_poses" in request:
+        use_refined = request["use_refined_object_poses"]
+        if not isinstance(use_refined, bool):
+            raise _invalid(
+                "use_refined_object_poses must be a boolean.",
+                field="use_refined_object_poses",
+            )
+        if enforce_backend_options and use_refined and backend != "frax":
+            raise _invalid(
+                "use_refined_object_poses is only supported by the FRAX backend.",
+                field="use_refined_object_poses",
+            )
+        if use_refined:
+            parameters["use_refined_object_poses"] = True
+    if "hand_retarget_mode" in request and request["hand_retarget_mode"] is not None:
+        from hhtools.contracts.execution import normalize_hand_retarget_mode
+
+        try:
+            norm_hand = normalize_hand_retarget_mode(
+                request["hand_retarget_mode"], allow_empty_as_none=False
+            )
+        except ValueError as err:
+            raise _invalid(str(err), field="hand_retarget_mode") from err
+        if enforce_backend_options and backend != "frax":
+            raise _invalid(
+                "hand_retarget_mode is only supported by the FRAX backend.",
+                field="hand_retarget_mode",
+            )
+        if norm_hand is not None:
+            parameters["hand_retarget_mode"] = norm_hand
     return parameters
 
 
@@ -823,6 +890,15 @@ def _validate_source_inspection_claims(
     backend: str,
     backend_persisted: bool = True,
 ) -> None:
+    inspected_scene = bool(inspection.has_object or inspection.has_terrain)
+    top_has_scene = request.get("has_scene")
+    if isinstance(top_has_scene, bool) and top_has_scene != inspected_scene:
+        raise _upgrade_error(
+            "LEGACY_METADATA_MISMATCH",
+            "Legacy request has_scene conflicts with safe asset inspection.",
+            stage=ErrorStage.PREFLIGHT,
+            details={"field": "has_scene", "asset_id": inspection.asset_id},
+        )
     raw = request.get("source_entry")
     if not isinstance(raw, dict):
         return
@@ -1098,7 +1174,7 @@ class LegacyJobUpgradeService:
         backend = _optional_string(request, "backend", "newton")
         if backend not in _BACKENDS:
             raise _invalid("backend is not a supported H2R backend.", field="backend")
-        parameters = _parameters(request, backend)
+        parameters = _parameters(request, backend, enforce_backend_options=backend_persisted)
 
         motion_match = self._root_locator.locate_motion_file(source_path)
         _validate_source_entry(

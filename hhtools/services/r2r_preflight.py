@@ -59,6 +59,7 @@ _PARAMETERS = frozenset(
         "ik_iterations",
         "source_fps",
         "retarget_fps",
+        "frax_profile",
     }
 )
 _DEFAULT_MAX_IK_ITERATIONS = 200
@@ -261,6 +262,28 @@ def _normalize_parameters(
             details={"parameter": "source_fps"},
         )
     retarget_fps = _positive_float(parameters, "retarget_fps", maximum=maximum_fps)
+    frax_profile: str | None = None
+    if "frax_profile" in parameters and parameters["frax_profile"] is not None:
+        from hhtools.contracts.execution import normalize_frax_profile
+
+        try:
+            norm_profile = normalize_frax_profile(
+                parameters["frax_profile"], allow_empty_as_none=False
+            )
+        except ValueError:
+            _fail(
+                "INVALID_PARAMETER",
+                "frax_profile must be either legacy or emr.",
+                details={"parameter": "frax_profile"},
+            )
+        if backend_id != "frax":
+            _fail(
+                "INVALID_PARAMETER",
+                "frax_profile is only supported by the FRAX backend.",
+                details={"parameter": "frax_profile", "backend": backend_id},
+            )
+        frax_profile = norm_profile
+
     normalized = {
         "run_mode": run_mode,
         "limit_frames": limit_frames,
@@ -271,6 +294,8 @@ def _normalize_parameters(
     }
     if ik_iterations is None:
         del normalized["ik_iterations"]
+    if frax_profile is not None:
+        normalized["frax_profile"] = frax_profile
     return normalized
 
 

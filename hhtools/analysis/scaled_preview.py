@@ -256,6 +256,8 @@ def _uniform_scaled_joint_positions(
     ik_canons: frozenset[str],
     z_correction: float = 0.0,
     robot_model=None,
+    scale_override: float | None = None,
+    z_min_override: float | None = None,
 ) -> np.ndarray:
     """Uniform ``robot_height / human_height`` positions for yellow overlay joints.
 
@@ -274,15 +276,20 @@ def _uniform_scaled_joint_positions(
     """
     from hhtools.retarget.calibration.calibration import uniform_overlay_scale_for_motion
 
-    ratio = float(
-        uniform_overlay_scale_for_motion(
-            scaler_cfg, human_height, motion, ik_map_keys=ik_canons,
+    if scale_override is not None and np.isfinite(scale_override) and float(scale_override) > 0.0:
+        ratio = float(scale_override)
+    else:
+        ratio = float(
+            uniform_overlay_scale_for_motion(
+                scaler_cfg, human_height, motion, ik_map_keys=ik_canons,
+            )
         )
-    )
     # Flat ground: match Newton ``_floor_normalize_motion`` (foot floor when
     # upright stance exists).  Terrain/object clips keep the all-joint floor
     # so the yellow overlay stays co-aligned with scaled scene geometry.
-    if motion_has_interaction_scene(motion):
+    if z_min_override is not None and np.isfinite(z_min_override):
+        z_min = float(z_min_override)
+    elif motion_has_interaction_scene(motion):
         z_min = float(human_source_floor_z_world(motion))
     else:
         z_min = float(retarget_source_floor_z_world(motion))
@@ -318,6 +325,9 @@ def _uniform_scaled_preview_fallback(
     max_frames: int = 0,
     z_correction: float = 0.0,
     robot_model=None,
+    scale_override: float | None = None,
+    z_min_override: float | None = None,
+    frame_indices: list[int] | tuple[int, ...] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Numpy-only scaled overlay when ``newton`` is not installed."""
     from hhtools.io.scene_serialize import _downsample_indices
@@ -327,8 +337,13 @@ def _uniform_scaled_preview_fallback(
         motion, scaler_cfg, human_height, jn,
         ik_canons=ik_canons, z_correction=z_correction,
         robot_model=robot_model,
+        scale_override=scale_override,
+        z_min_override=z_min_override,
     )
-    idx = _downsample_indices(int(pos.shape[0]), max_frames, motion=motion)
+    if frame_indices is not None and len(frame_indices) > 0 and int(pos.shape[0]) > 0:
+        idx = np.clip(np.asarray(frame_indices, dtype=np.int64), 0, int(pos.shape[0]) - 1)
+    else:
+        idx = _downsample_indices(int(pos.shape[0]), max_frames, motion=motion)
     pos = pos[idx]
     parents = motion.hierarchy.parent_indices.tolist()
     return {
@@ -356,13 +371,23 @@ def compute_web_scaled_preview(
     human_height: float,
     *,
     max_frames: int = 0,
+    scale_override: float | None = None,
+    z_min_override: float | None = None,
+    frame_indices: list[int] | tuple[int, ...] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Build scaled skeleton payload for the browser (dense topology when possible)."""
     scaler_cfg = resolve_web_scaler_config(
         model, motion, reference, float(human_height),
     )
     payload = _web_scaled_preview_payload(
-        model, motion, scaler_cfg, human_height, max_frames=max_frames,
+        model,
+        motion,
+        scaler_cfg,
+        human_height,
+        max_frames=max_frames,
+        scale_override=scale_override,
+        z_min_override=z_min_override,
+        frame_indices=frame_indices,
     )
     payload["robot_height_m"] = _robot_height_m(scaler_cfg)
     return payload
@@ -375,6 +400,9 @@ def _web_scaled_preview_payload(
     human_height: float,
     *,
     max_frames: int,
+    scale_override: float | None = None,
+    z_min_override: float | None = None,
+    frame_indices: list[int] | tuple[int, ...] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     from hhtools.io.scene_serialize import _downsample_indices, serialize_scaled_preview
     from hhtools.retarget.newton_basic.scaler import HumanToRobotScaler
@@ -383,8 +411,26 @@ def _web_scaled_preview_payload(
     ik_canons = ik_map_canonicals_for_motion(
         model.preset.name, model.preset.ik_map, motion,
     )
+    has_solver_scale = (
+        scale_override is not None
+        and np.isfinite(scale_override)
+        and float(scale_override) > 0.0
+    )
 
-    if int(motion.num_bones) < 10:
+    def _compact_or_uniform(*, z_correction: float = 0.0) -> dict[str, Any]:
+        if has_solver_scale:
+            return _uniform_scaled_preview_fallback(
+                motion,
+                scaler_cfg,
+                float(human_height),
+                ik_canons,
+                max_frames=max_frames,
+                z_correction=z_correction,
+                robot_model=model,
+                scale_override=float(scale_override),
+                z_min_override=z_min_override,
+                frame_indices=frame_indices,
+            )
         try:
             from hhtools.retarget.newton_basic import NewtonBasicPipeline, PipelineConfig
 
@@ -399,50 +445,46 @@ def _web_scaled_preview_payload(
                 pipeline.scale_only(motion),
                 max_frames=max_frames,
                 ik_map_canonicals=ik_canons,
+                frame_indices=frame_indices,
+                framerate=float(motion.framerate),
             )
         except ModuleNotFoundError:
             return _uniform_scaled_preview_fallback(
-                motion, scaler_cfg, float(human_height), ik_canons,
-                max_frames=max_frames, robot_model=model,
+                motion,
+                scaler_cfg,
+                float(human_height),
+                ik_canons,
+                max_frames=max_frames,
+                z_correction=z_correction,
+                robot_model=model,
+                frame_indices=frame_indices,
             )
+
+    if int(motion.num_bones) < 10:
+        return _compact_or_uniform()
 
     from hhtools.retarget.calibration.calibration import uniform_overlay_scale_for_motion
 
     scaler = HumanToRobotScaler(
         motion.hierarchy, scaler_cfg, human_height=float(human_height),
     )
-    overlay_ratio = float(
-        uniform_overlay_scale_for_motion(
-            scaler_cfg, float(human_height), motion, ik_map_keys=ik_canons,
+    overlay_ratio = (
+        float(scale_override)
+        if has_solver_scale
+        else float(
+            uniform_overlay_scale_for_motion(
+                scaler_cfg, float(human_height), motion, ik_map_keys=ik_canons,
+            )
         )
     )
     jn = list(scaler.joint_names)
-    seg_s, seg_d = _scaler_skeleton_segment_indices(jn, motion.hierarchy, ik_map_canonicals=ik_canons)
+    seg_s, seg_d = _scaler_skeleton_segment_indices(
+        jn, motion.hierarchy, ik_map_canonicals=ik_canons
+    )
     if int(seg_s.size) == 0:
-        try:
-            from hhtools.retarget.newton_basic import NewtonBasicPipeline, PipelineConfig
-
-            pipeline = NewtonBasicPipeline(
-                model,
-                scaler_config=scaler_cfg,
-                pipeline_config=PipelineConfig(ik_iterations=1),
-                human_height=float(human_height),
-                configure_warp=False,
-            )
-            return serialize_scaled_preview(
-                pipeline.scale_only(motion),
-                max_frames=max_frames,
-                ik_map_canonicals=ik_canons,
-            )
-        except ModuleNotFoundError:
-            return _uniform_scaled_preview_fallback(
-                motion, scaler_cfg, float(human_height), ik_canons,
-                max_frames=max_frames,
-                z_correction=resolve_scaled_overlay_z_correction(
-                    motion, scaler, overlay_ratio,
-                ),
-                robot_model=model,
-            )
+        return _compact_or_uniform(
+            z_correction=resolve_scaled_overlay_z_correction(motion, scaler, overlay_ratio)
+        )
 
     # Dense source topology always uses uniform ``robot_height / human_height``
     # scaling on raw source positions.  Per-joint soma-style scaler targets are
@@ -456,8 +498,11 @@ def _web_scaled_preview_payload(
         motion, scaler_cfg, float(human_height), jn,
         ik_canons=ik_canons, z_correction=z_correction,
         robot_model=model,
+        scale_override=overlay_ratio if has_solver_scale else None,
+        z_min_override=z_min_override,
     )
-    pos_m = _snap_scaled_overlay_positions_to_foot_floor(pos_m, jn)
+    if not (has_solver_scale and motion_has_interaction_scene(motion)):
+        pos_m = _snap_scaled_overlay_positions_to_foot_floor(pos_m, jn)
     include_head_neck = False
 
     vis_idx = _visible_joint_indices(
@@ -494,7 +539,10 @@ def _web_scaled_preview_payload(
         parent_indices[int(d)] = int(s)
 
     positions = pos_m[:, vis_idx, :]
-    idx = _downsample_indices(int(positions.shape[0]), max_frames, motion=motion)
+    if frame_indices is not None and len(frame_indices) > 0 and int(positions.shape[0]) > 0:
+        idx = np.clip(np.asarray(frame_indices, dtype=np.int64), 0, int(positions.shape[0]) - 1)
+    else:
+        idx = _downsample_indices(int(positions.shape[0]), max_frames, motion=motion)
     positions = positions[idx]
 
     return {

@@ -20,7 +20,7 @@ frax = import_frax()
 
 import jax  # noqa: E402  (configured by import_frax)
 import jax.numpy as jnp  # noqa: E402
-from frax.ik import DEFAULT_PENALTY, InequalityConstraint  # noqa: E402
+from frax.ik import DEFAULT_PENALTY, InequalityConstraint, Task  # noqa: E402
 from frax.ik.constraints import _SphereConstraint  # noqa: E402
 from frax.utils.spatial_utils import offset_transforms_and_jacobians  # noqa: E402
 from jax import Array  # noqa: E402
@@ -29,10 +29,12 @@ __all__ = [
     "OBSTACLE_ROWS",
     "ROWS_PER_SPHERE",
     "FootStickConstraint",
+    "SoleTerrainNormalTask",
     "TerrainConstraint",
     "TerrainGrid",
     "build_terrain_grid",
     "column_distance_rows",
+    "terrain_support_normal_at",
 ]
 
 #: Distance reported by an inactive obstacle row; large enough to never be among the kept rows.
@@ -387,6 +389,11 @@ class TerrainConstraint(_SphereConstraint):
         point_offsets=None,
         point_margin: float = 0.0,
         point_max_rows: int | None = None,
+        sole_point_joints=None,
+        sole_point_offsets=None,
+        sole_point_radius: float = 0.002,
+        sole_point_margin: float = 0.0,
+        sole_point_max_rows: int | None = None,
     ):
         assert robot.has_collision_data
         super().__init__(robot, gain, penalty)
@@ -414,6 +421,41 @@ class TerrainConstraint(_SphereConstraint):
             raise ValueError(f"point_max_rows must be >= 1, got {point_max_rows}")
         self.point_max_rows = None if point_max_rows is None else int(point_max_rows)
 
+        self.sole_point_joints = np.asarray(
+            [] if sole_point_joints is None else sole_point_joints, dtype=int
+        )
+        n_sole = len(self.sole_point_joints)
+        if n_sole > 0 and sole_point_offsets is None:
+            raise ValueError("sole_point_offsets is required when sole_point_joints is non-empty")
+        self.sole_point_offsets = (
+            np.zeros((0, 4, 4))
+            if n_sole == 0
+            else np.broadcast_to(
+                np.asarray(sole_point_offsets, dtype=float), (n_sole, 4, 4)
+            ).copy()
+        )
+        self.sole_point_radius = max(0.0, float(sole_point_radius))
+        self.sole_point_margin = float(sole_point_margin)
+        if sole_point_max_rows is not None and int(sole_point_max_rows) < 1:
+            raise ValueError(f"sole_point_max_rows must be >= 1, got {sole_point_max_rows}")
+        self.sole_point_max_rows = (
+            None if sole_point_max_rows is None else int(sole_point_max_rows)
+        )
+
+        # Sole points always get their own independent row budget (defaulting to all sole rows)
+        # so dense stair-edge sole samples never evict or get evicted by body spheres / hand points.
+        sole_total = ROWS_PER_SPHERE * n_sole
+        if n_sole > 0:
+            self._sole_keep = (
+                None
+                if (self.sole_point_max_rows is None or self.sole_point_max_rows >= sole_total)
+                else self.sole_point_max_rows
+            )
+            sole_rows = sole_total if self._sole_keep is None else self._sole_keep
+        else:
+            self._sole_keep = None
+            sole_rows = 0
+
         if n_p > 0 and self.point_max_rows is not None:
             sphere_total = ROWS_PER_SPHERE * n_s
             point_total = ROWS_PER_SPHERE * n_p
@@ -424,85 +466,125 @@ class TerrainConstraint(_SphereConstraint):
             s_rows = sphere_total if self._sphere_keep is None else self._sphere_keep
             p_rows = point_total if self._point_keep is None else self._point_keep
             self.max_rows = None
-            self.num_rows = s_rows + p_rows
+            self.num_rows = s_rows + p_rows + sole_rows
+        elif n_s + n_p == 0:
+            self._sphere_keep = None
+            self._point_keep = None
+            self.max_rows = None
+            self.num_rows = sole_rows
+            assert self.num_rows > 0
         else:
             self._sphere_keep = None
             self._point_keep = None
             self._set_num_rows(ROWS_PER_SPHERE * (n_s + n_p), max_rows)
+            self.num_rows += sole_rows
 
     @staticmethod
     def _select_rows(h: Array, limit: int | None) -> Array:
-        if limit is None:
+        if limit is None or int(limit) >= int(h.shape[0]):
             return jnp.arange(h.shape[0])
-        return jax.lax.top_k(-h, limit)[1]
+        # Invariant 2: float32 top_k key avoids ~100x slower float64 full-sort on XLA CPU.
+        return jax.lax.top_k(-h.astype(jnp.float32), int(limit))[1]
 
     def rows(self, q, ref):
         robot = self.robot
         joint_tfs = robot.joint_to_world_transforms(q)
-        n_s, n_p = len(self.sphere_idxs), len(self.point_joints)
-        if n_p == 0:
-            pos = robot._link_collision_positions(joint_tfs)[self.sphere_idxs]
-            radii = self.radii[self.sphere_idxs]
-            d, normals = column_distance_rows(ref[self.terrain_key], pos, self.window)
-            # Sphere-major: row k belongs to sphere k // ROWS_PER_SPHERE.
-            h = (d - radii[:, None]).reshape(-1) - self.margin
-            normals = normals.reshape(-1, 3)
-            keep = self._select_rows(h, self.max_rows)
-            spheres = jnp.asarray(self.sphere_idxs)[keep // ROWS_PER_SPHERE]
-            Jv, Jw = robot._joint_jacobians(joint_tfs)
-            J = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)  # (k, 3, nv)
-            dh = jnp.einsum("ki,kij->kj", normals[keep], J)
-            return -dh, self.gain * h[keep]
-
+        n_s = len(self.sphere_idxs)
+        n_p = len(self.point_joints)
+        n_sole = len(self.sole_point_joints)
         Jv, Jw = robot._joint_jacobians(joint_tfs)
-        pj = self.point_joints
-        tfs_p, Jv_p, _ = offset_transforms_and_jacobians(
-            joint_tfs[pj], Jv[pj], Jw[pj], self.point_offsets
-        )  # (n_p, 4, 4), (n_p, 3, nv)
-        if n_s == 0:
-            d, normals = column_distance_rows(ref[self.terrain_key], tfs_p[:, :3, 3], self.window)
-            h = (d - self.point_margin).reshape(-1)
-            normals = normals.reshape(-1, 3)
-            limit = self._point_keep if self.point_max_rows is not None else self.max_rows
-            keep = self._select_rows(h, limit)
-            J = Jv_p[keep // ROWS_PER_SPHERE]
-            dh = jnp.einsum("ki,kij->kj", normals[keep], J)
-            return -dh, self.gain * h[keep]
 
-        pos = robot._link_collision_positions(joint_tfs)[self.sphere_idxs]
-        radii = self.radii[self.sphere_idxs]
-        centres = jnp.concatenate([pos, tfs_p[:, :3, 3]], axis=0)
+        centres_parts = []
+        if n_s > 0:
+            centres_parts.append(robot._link_collision_positions(joint_tfs)[self.sphere_idxs])
+        tfs_p = Jv_p = None
+        if n_p > 0:
+            pj = self.point_joints
+            tfs_p, Jv_p, _ = offset_transforms_and_jacobians(
+                joint_tfs[pj], Jv[pj], Jw[pj], self.point_offsets
+            )
+            centres_parts.append(tfs_p[:, :3, 3])
+        tfs_sole = Jv_sole = None
+        if n_sole > 0:
+            sj = self.sole_point_joints
+            tfs_sole, Jv_sole, _ = offset_transforms_and_jacobians(
+                joint_tfs[sj], Jv[sj], Jw[sj], self.sole_point_offsets
+            )
+            centres_parts.append(tfs_sole[:, :3, 3])
+
+        centres = (
+            centres_parts[0]
+            if len(centres_parts) == 1
+            else jnp.concatenate(centres_parts, axis=0)
+        )
         d, normals = column_distance_rows(ref[self.terrain_key], centres, self.window)
-        h_s = (d[:n_s] - radii[:, None]).reshape(-1) - self.margin
-        h_p = (d[n_s:] - self.point_margin).reshape(-1)
-        n_s_flat = normals[:n_s].reshape(-1, 3)
-        n_p_flat = normals[n_s:].reshape(-1, 3)
 
-        if self.point_max_rows is not None:
-            # Separate budgets: hand points never evict body/sole sphere rows, and
-            # each Jacobian is computed only for its own kept rows.
-            keep_s = self._select_rows(h_s, self._sphere_keep)
-            keep_p = self._select_rows(h_p, self._point_keep)
+        dh_parts = []
+        h_parts = []
+        off = 0
+        if n_s > 0 and n_p == 0:
+            radii = self.radii[self.sphere_idxs]
+            h_s = (d[off : off + n_s] - radii[:, None]).reshape(-1) - self.margin
+            n_s_flat = normals[off : off + n_s].reshape(-1, 3)
+            keep_s = self._select_rows(h_s, self.max_rows)
             spheres = jnp.asarray(self.sphere_idxs)[keep_s // ROWS_PER_SPHERE]
             J_s = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)
+            dh_parts.append(jnp.einsum("ki,kij->kj", n_s_flat[keep_s], J_s))
+            h_parts.append(h_s[keep_s])
+            off += n_s
+        elif n_s == 0 and n_p > 0:
+            h_p = (d[off : off + n_p] - self.point_margin).reshape(-1)
+            n_p_flat = normals[off : off + n_p].reshape(-1, 3)
+            limit = self._point_keep if self.point_max_rows is not None else self.max_rows
+            keep_p = self._select_rows(h_p, limit)
             J_p = Jv_p[keep_p // ROWS_PER_SPHERE]
-            dh_s = jnp.einsum("ki,kij->kj", n_s_flat[keep_s], J_s)
-            dh_p = jnp.einsum("ki,kij->kj", n_p_flat[keep_p], J_p)
-            dh = jnp.concatenate([dh_s, dh_p], axis=0)
-            h_kept = jnp.concatenate([h_s[keep_s], h_p[keep_p]], axis=0)
-            return -dh, self.gain * h_kept
+            dh_parts.append(jnp.einsum("ki,kij->kj", n_p_flat[keep_p], J_p))
+            h_parts.append(h_p[keep_p])
+            off += n_p
+        elif n_s > 0 and n_p > 0:
+            radii = self.radii[self.sphere_idxs]
+            h_s = (d[off : off + n_s] - radii[:, None]).reshape(-1) - self.margin
+            n_s_flat = normals[off : off + n_s].reshape(-1, 3)
+            off += n_s
+            h_p = (d[off : off + n_p] - self.point_margin).reshape(-1)
+            n_p_flat = normals[off : off + n_p].reshape(-1, 3)
+            off += n_p
+            if self.point_max_rows is not None:
+                keep_s = self._select_rows(h_s, self._sphere_keep)
+                keep_p = self._select_rows(h_p, self._point_keep)
+                spheres = jnp.asarray(self.sphere_idxs)[keep_s // ROWS_PER_SPHERE]
+                J_s = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)
+                J_p = Jv_p[keep_p // ROWS_PER_SPHERE]
+                dh_parts.append(jnp.einsum("ki,kij->kj", n_s_flat[keep_s], J_s))
+                h_parts.append(h_s[keep_s])
+                dh_parts.append(jnp.einsum("ki,kij->kj", n_p_flat[keep_p], J_p))
+                h_parts.append(h_p[keep_p])
+            else:
+                h_sp = jnp.concatenate([h_s, h_p], axis=0)
+                n_sp = jnp.concatenate([n_s_flat, n_p_flat], axis=0)
+                keep = self._select_rows(h_sp, self.max_rows)
+                item = keep // ROWS_PER_SPHERE
+                is_sphere = item < n_s
+                spheres = jnp.asarray(self.sphere_idxs)[jnp.minimum(item, n_s - 1)]
+                J_s = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)
+                J_p = Jv_p[jnp.clip(item - n_s, 0, n_p - 1)]
+                J_sp = jnp.where(is_sphere[:, None, None], J_s, J_p)
+                dh_parts.append(jnp.einsum("ki,kij->kj", n_sp[keep], J_sp))
+                h_parts.append(h_sp[keep])
 
-        h = jnp.concatenate([h_s, h_p], axis=0)
-        normals_all = jnp.concatenate([n_s_flat, n_p_flat], axis=0)
-        keep = self._select_rows(h, self.max_rows)
-        item = keep // ROWS_PER_SPHERE
-        is_sphere = item < n_s
-        spheres = jnp.asarray(self.sphere_idxs)[jnp.minimum(item, n_s - 1)]
-        J_s = robot._link_collision_jacobians(joint_tfs, Jv, Jw, spheres)  # (k, 3, nv)
-        J_p = Jv_p[jnp.clip(item - n_s, 0, n_p - 1)]  # (k, 3, nv)
-        J = jnp.where(is_sphere[:, None, None], J_s, J_p)
-        dh = jnp.einsum("ki,kij->kj", normals_all[keep], J)
-        return -dh, self.gain * h[keep]
+        if n_sole > 0:
+            h_sole = (
+                d[off : off + n_sole] - self.sole_point_radius - self.sole_point_margin
+            ).reshape(-1)
+            n_sole_flat = normals[off : off + n_sole].reshape(-1, 3)
+            keep_sole = self._select_rows(h_sole, self._sole_keep)
+            J_sole = Jv_sole[keep_sole // ROWS_PER_SPHERE]
+            dh_parts.append(jnp.einsum("ki,kij->kj", n_sole_flat[keep_sole], J_sole))
+            h_parts.append(h_sole[keep_sole])
+
+        dh = dh_parts[0] if len(dh_parts) == 1 else jnp.concatenate(dh_parts, axis=0)
+        h_out = h_parts[0] if len(h_parts) == 1 else jnp.concatenate(h_parts, axis=0)
+        return -dh, self.gain * h_out
 
 
 @jax.tree_util.register_static
@@ -548,3 +630,146 @@ class FootStickConstraint(InequalityConstraint):
         cap = jnp.asarray(ref[self.stick_key])
         h = jnp.broadcast_to(cap[:, None], (cap.shape[0], 4))
         return G.reshape(self.num_rows, -1), h.reshape(self.num_rows)
+
+
+def terrain_support_normal_at(
+    grid: TerrainGrid,
+    xy: NDArray[np.float64],
+    *,
+    radius_m: float = 0.08,
+    height_band_m: float = 0.035,
+    max_tilt_deg: float = 35.0,
+) -> NDArray[np.float64]:
+    """Estimate local upward terrain support normal ``(..., 3)`` at world XY positions.
+
+    Fits a local plane strictly over grid cells within ``radius_m`` horizontally
+    whose column height lies within ``height_band_m`` of the standing column
+    height ``H(x, y)``.  This height-band filter excludes adjacent vertical stair
+    risers/cliffs so flat stair treads always yield exact ``(0, 0, 1)``, while
+    sloped ramps yield their true surface normal (clamped to ``max_tilt_deg``).
+    """
+    pts = np.asarray(xy, dtype=np.float64)
+    batch = pts.shape[:-1]
+    flat = pts.reshape(-1, 2)
+    out = np.tile(np.array([0.0, 0.0, 1.0], dtype=np.float64), (len(flat), 1))
+    if len(flat) == 0:
+        return out.reshape(*batch, 3)
+
+    nx, ny = grid.heights.shape
+    dx = float(grid.dx)
+    reach = max(1, int(np.ceil(float(radius_m) / dx)))
+    rad2 = float(radius_m) ** 2 + 1e-12
+    band = max(1e-4, float(height_band_m))
+    max_slope = float(np.tan(np.deg2rad(float(max_tilt_deg))))
+
+    i0, j0, on_grid = grid._nodes(flat)
+    for k in range(len(flat)):
+        if not on_grid[k]:
+            continue
+        ci, cj = int(i0[k]), int(j0[k])
+        h0 = float(grid.heights[ci, cj])
+        i_lo, i_hi = max(0, ci - reach), min(nx - 1, ci + reach)
+        j_lo, j_hi = max(0, cj - reach), min(ny - 1, cj + reach)
+        ii = np.arange(i_lo, i_hi + 1)
+        jj = np.arange(j_lo, j_hi + 1)
+        gx = grid.origin[0] + dx * ii[:, None]
+        gy = grid.origin[1] + dx * jj[None, :]
+        gz = grid.heights[i_lo : i_hi + 1, j_lo : j_hi + 1]
+        ox_2d, oy_2d = np.broadcast_arrays(gx - flat[k, 0], gy - flat[k, 1])
+        keep = (ox_2d * ox_2d + oy_2d * oy_2d <= rad2) & (np.abs(gz - h0) <= band)
+        n_keep = int(keep.sum())
+        if n_keep < 4:
+            continue
+        A = np.column_stack([ox_2d[keep], oy_2d[keep], np.ones(n_keep, dtype=np.float64)])
+        b = gz[keep] - h0
+        # Require non-collinear support cells in XY before trusting plane slope.
+        if np.linalg.matrix_rank(A[:, :2], tol=1e-4) < 2:
+            continue
+        coef, *_ = np.linalg.lstsq(A, b, rcond=None)
+        ax, ay = float(coef[0]), float(coef[1])
+        if not (np.isfinite(ax) and np.isfinite(ay)):
+            continue
+        slope = float(np.hypot(ax, ay))
+        if slope > max_slope and slope > 1e-12:
+            scale = max_slope / slope
+            ax *= scale
+            ay *= scale
+        n = np.array([-ax, -ay, 1.0], dtype=np.float64)
+        out[k] = n / float(np.linalg.norm(n))
+
+    return out.reshape(*batch, 3)
+
+
+def _skew_batch(u: Array) -> Array:
+    """Batch skew-symmetric matrices ``(F, 3, 3)`` for ``u (F, 3)``."""
+    z = jnp.zeros_like(u[:, 0])
+    r0 = jnp.stack([z, -u[:, 2], u[:, 1]], axis=-1)
+    r1 = jnp.stack([u[:, 2], z, -u[:, 0]], axis=-1)
+    r2 = jnp.stack([-u[:, 1], u[:, 0], z], axis=-1)
+    return jnp.stack([r0, r1, r2], axis=-2)
+
+
+@jax.tree_util.register_static
+class SoleTerrainNormalTask(Task):
+    """Soft stance-phase sole-normal alignment to the local terrain normal.
+
+    Aligns each foot's rest-upward unit axis ``u_f = R_foot @ local_up_f`` with
+    the target terrain normal ``ref[normal_key][f]`` (unit vector) during stance,
+    weighted by ``weight * sqrt(max(ref[weight_key][f], 0))``.
+
+    The velocity Jacobian ``du_f/dt = -[u_f]_x J_w v`` has strictly zero torque
+    about the normal axis ``u_f``, so foot yaw heading is left completely free.
+    """
+
+    def __init__(
+        self,
+        robot,
+        foot_joints,
+        local_ups,
+        *,
+        gain: float = 10.0,
+        weight: float = 0.5,
+        normal_key: str = "sole_target_normal",
+        weight_key: str = "sole_normal_w",
+    ):
+        self.robot = robot
+        self.foot_joints = np.asarray(foot_joints, dtype=int).reshape(-1)
+        self.n_feet = int(len(self.foot_joints))
+        if self.n_feet == 0:
+            raise ValueError("SoleTerrainNormalTask requires at least one foot joint")
+        ups = np.asarray(local_ups, dtype=np.float64).reshape(self.n_feet, 3)
+        norms = np.linalg.norm(ups, axis=-1, keepdims=True)
+        self.local_ups = np.where(norms > 1e-12, ups / np.maximum(norms, 1e-12), [0.0, 0.0, 1.0])
+        self.gain = float(gain)
+        self.weight = float(weight)
+        self.normal_key = str(normal_key)
+        self.weight_key = str(weight_key)
+        self.num_rows = 3 * self.n_feet
+
+    def linearize(self, q, ref):
+        tfs = self.robot.joint_to_world_transforms(q)
+        _, Jw = self.robot._joint_jacobians(tfs)
+        tfs_f = tfs[self.foot_joints]
+        Jw_f = Jw[self.foot_joints]  # (F, 3, nv)
+        ups = jnp.asarray(self.local_ups, dtype=q.dtype)
+        u = jnp.einsum("fij,fj->fi", tfs_f[:, :3, :3], ups)  # (F, 3)
+
+        n_des = jnp.asarray(ref[self.normal_key], dtype=q.dtype)
+        n_norm = _safe_norm(jnp.sum(n_des * n_des, axis=-1))[:, None]
+        n_des = jnp.where(n_norm > 1e-12, n_des / jnp.where(n_norm > 1e-12, n_norm, 1.0), u)
+
+        # du/dt = -(u x J_w) v = -skew(u) @ J_w v
+        J_u = -jnp.einsum("fab,fbv->fav", _skew_batch(u), Jw_f)  # (F, 3, nv)
+
+        # Geodesic tangent rate on S^2 from u toward n_des (gain*(n_des - u) for small angles).
+        dot = jnp.clip(jnp.sum(u * n_des, axis=-1), -1.0, 1.0)
+        proj = n_des - dot[:, None] * u
+        p_norm = _safe_norm(jnp.sum(proj * proj, axis=-1))
+        theta = jnp.arccos(jnp.clip(dot, -1.0 + 1e-12, 1.0 - 1e-12))
+        scale = jnp.where(p_norm > 1e-7, theta / jnp.where(p_norm > 1e-7, p_norm, 1.0), 1.0)
+        v_des = self.gain * scale[:, None] * proj  # (F, 3)
+
+        w_in = jnp.asarray(ref[self.weight_key], dtype=q.dtype).reshape(self.n_feet)
+        w_f = self.weight * jnp.sqrt(jnp.maximum(w_in, 0.0))
+        ws = jnp.repeat(w_f, 3)
+        return J_u.reshape(self.num_rows, -1), v_des.reshape(self.num_rows), ws

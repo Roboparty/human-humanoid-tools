@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -12,6 +13,297 @@ import typer
 app = typer.Typer(no_args_is_help=True, help="Retarget an NPZ motion to a humanoid robot.")
 
 _log = logging.getLogger(__name__)
+
+
+def _path_aliases_any(cand: Path, refs: list[Path], ref_keys: set[str]) -> bool:
+    """Return True if ``cand`` matches any path in ``refs`` by canonical key or ``samefile``."""
+    from hhtools.io.export_bundle import _export_path_key
+
+    if _export_path_key(cand) in ref_keys:
+        return True
+    if cand.exists():
+        for ref in refs:
+            try:
+                if ref.exists() and os.path.samefile(cand, ref):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _collect_protected_input_files(files: list[Path]) -> tuple[list[Path], set[str]]:
+    """Collect every file consumed by ``files``, expanding capture directories."""
+    import json
+
+    from hhtools.io.export_bundle import _export_path_key
+    from hhtools.io.mimic_detect import is_omnicontact_capture
+
+    protected: list[Path] = []
+    keys: set[str] = set()
+
+    def _add(p: Path) -> None:
+        rp = p.resolve()
+        for cand in (p, rp):
+            k = _export_path_key(cand)
+            if k not in keys:
+                keys.add(k)
+        protected.append(p)
+        if rp != p:
+            protected.append(rp)
+
+    visited_caps: set[tuple[int, int] | str] = set()
+    visited_sidecar_dirs: set[tuple[tuple[int, int] | str, str, str]] = set()
+
+    def _dir_identity(d: Path) -> tuple[int, int] | str:
+        try:
+            st = d.stat()
+            if st.st_ino:
+                return (int(st.st_dev), int(st.st_ino))
+        except OSError:
+            pass
+        return str(d.resolve())
+
+    def _add_if_file(p: Path) -> None:
+        try:
+            if p.is_file():
+                _add(p)
+        except OSError:
+            pass
+
+    def _add_adapter_sidecars(file_path: Path) -> None:
+        """Protect terrain/object/manifest sidecars consumed by dataset adapters for ``file_path``."""
+        parent = file_path.parent
+        if not parent.is_dir():
+            return
+        suf = file_path.suffix.lower()
+        stem = file_path.stem
+        visit_key = (_dir_identity(parent), stem, suf)
+        if visit_key in visited_sidecar_dirs:
+            return
+        visited_sidecar_dirs.add(visit_key)
+
+        if is_omnicontact_capture(parent):
+            _add_omnicontact_dir(parent)
+
+        if suf == ".npy":
+            # Holosoma / MeshMimic: <clip_dir.name>.pkl, <stem>.pkl, source.yaml, terrain_file.
+            _add_if_file(parent / f"{parent.name}.pkl")
+            _add_if_file(parent / f"{stem}.pkl")
+            terrain_name = "terrain.obj"
+            cur = parent
+            for _ in range(4):
+                manifest_p = cur / "source.yaml"
+                if manifest_p.is_file():
+                    _add(manifest_p)
+                    try:
+                        import yaml
+
+                        mdata = yaml.safe_load(manifest_p.read_text(encoding="utf-8"))
+                        if isinstance(mdata, dict):
+                            cl = mdata.get("clip_layout") or {}
+                            if isinstance(cl, dict) and str(cl.get("terrain_file") or "").strip():
+                                terrain_name = str(cl["terrain_file"]).strip()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+            _add_if_file(parent / terrain_name)
+            _add_if_file(parent / "terrain.obj")
+            _add_if_file(parent / f"{stem}_terrain.obj")
+        elif suf == ".pkl":
+            # PARC MS & OMOMO: legacy <stem>.npz, terrain OBJ, and *_cleaned_simplified.obj.
+            _add_if_file(parent / f"{stem}.npz")
+            _add_if_file(parent / f"{stem}_terrain.obj")
+            _add_if_file(parent / "terrain.obj")
+            for obj_p in sorted(parent.glob("*_cleaned_simplified.obj")):
+                _add_if_file(obj_p)
+        elif suf == ".npz":
+            # Unified NPZ: <stem>.pkl, <npz_name>.pkl, terrain OBJ, and referenced object meshes.
+            _add_if_file(parent / f"{stem}.pkl")
+            _add_if_file(parent / f"{parent.name}.pkl")
+            _add_if_file(parent / f"{stem}_terrain.obj")
+            _add_if_file(parent / "terrain.obj")
+            _add_if_file(parent / "terrain.pkl")
+            try:
+                import numpy as np
+
+                from hhtools.io.npz import resolve_npz_mesh_paths
+
+                with np.load(file_path, allow_pickle=False) as arc:
+                    arc_keys = set(arc.files)
+                    if "name" in arc_keys:
+                        npz_name = str(arc["name"].item()).strip()
+                        if npz_name:
+                            _add_if_file(parent / f"{npz_name}.pkl")
+                    if "objects_mesh_paths" in arc_keys:
+                        raw_mp = [str(x) for x in arc["objects_mesh_paths"].tolist()]
+                        for mp in resolve_npz_mesh_paths(raw_mp, parent):
+                            if mp:
+                                _add_if_file(Path(mp))
+                        for raw in raw_mp:
+                            if raw and not Path(raw).is_absolute():
+                                _add_if_file(parent / raw)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _add_omnicontact_dir(cap_dir: Path) -> None:
+        if not cap_dir.is_dir():
+            return
+        cap_id = _dir_identity(cap_dir)
+        if cap_id in visited_caps:
+            return
+        visited_caps.add(cap_id)
+        for child in cap_dir.rglob("*"):
+            if child.is_file():
+                _add(child)
+        meta_path = cap_dir / "capture_meta.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                meta = None
+            if isinstance(meta, dict):
+                # Protect external timestamps/timestamp_file/object_files read by the adapter.
+                raw_refs: list[str] = []
+                for k in ("timestamps", "timestamp_file"):
+                    v = meta.get(k)
+                    if isinstance(v, str) and v.strip():
+                        raw_refs.append(v.strip())
+                obj_files = meta.get("object_files")
+                if isinstance(obj_files, str) and obj_files.strip():
+                    raw_refs.append(obj_files.strip())
+                elif isinstance(obj_files, (list, tuple)):
+                    raw_refs.extend(str(x).strip() for x in obj_files if str(x).strip())
+                for ref in raw_refs:
+                    cand = cap_dir / ref
+                    if cand.is_file():
+                        _add(cand)
+        # OmniContactAdapter resolves motion_actor.bvh symlinks and reads capture_meta.json
+        # and timestamps beside the resolved BVH target, so protect that directory too!
+        actor_bvh = cap_dir / "motion_actor.bvh"
+        if actor_bvh.is_file():
+            resolved_parent = actor_bvh.resolve().parent
+            if _dir_identity(resolved_parent) not in visited_caps:
+                _add_omnicontact_dir(resolved_parent)
+
+    for src in files:
+        _add(src)
+        if src.is_dir():
+            if is_omnicontact_capture(src):
+                _add_omnicontact_dir(src)
+            else:
+                for child in src.rglob("*"):
+                    if child.is_file():
+                        _add(child)
+        elif src.is_file():
+            _add_adapter_sidecars(src)
+            resolved_src = src.resolve()
+            if resolved_src.is_file():
+                _add_adapter_sidecars(resolved_src)
+    return protected, keys
+
+
+def _validate_cli_output_against_inputs(
+    files: list[Path],
+    output: Path,
+    fmt: str,
+    *,
+    output_is_file: bool,
+) -> tuple[list[Path], set[str]]:
+    """Pre-validate CLI destinations against ALL input paths before touching disk."""
+    from hhtools.io.export_bundle import sanitize_export_stem
+
+    input_paths, input_keys = _collect_protected_input_files(files)
+    if output_is_file:
+        if _path_aliases_any(output, input_paths, input_keys):
+            raise typer.BadParameter(
+                f"output path {output} aliases an input motion file; choose a different destination"
+            )
+    else:
+        for src in files:
+            cand = output / f"{sanitize_export_stem(src.stem)}.{fmt}"
+            if _path_aliases_any(cand, input_paths, input_keys):
+                raise typer.BadParameter(
+                    f"output destination {cand} would overwrite input file {src}; "
+                    "choose a different --output directory"
+                )
+    return input_paths, input_keys
+
+
+def _resolve_cli_output_path(
+    output: Path,
+    src: Path,
+    motion_name: str | None,
+    fmt: str,
+    *,
+    output_is_file: bool,
+    input_paths: list[Path],
+    input_keys: set[str],
+    used_destinations: set[str],
+    used_paths: list[Path],
+    check_sidecar_dir: bool = False,
+) -> Path:
+    """Resolve a collision-free CLI output path, rejecting any alias of an input file."""
+    from hhtools.io.export_bundle import _export_path_key, sanitize_export_stem
+
+    if output_is_file:
+        if _path_aliases_any(output, input_paths, input_keys):
+            raise typer.BadParameter(
+                f"output path {output} aliases an input motion file; choose a different destination"
+            )
+        if output.exists() and output.is_dir():
+            raise IsADirectoryError(
+                f"robot output destination {output} exists and is a directory"
+            )
+        used_destinations.add(_export_path_key(output))
+        used_paths.append(output)
+        return output
+
+    base_stem = sanitize_export_stem(motion_name or src.stem)
+    base_primary = output / f"{base_stem}.{fmt}"
+    if _path_aliases_any(base_primary, input_paths, input_keys):
+        raise typer.BadParameter(
+            f"output destination {base_primary} would overwrite an input motion file; "
+            "choose a different --output directory"
+        )
+    if check_sidecar_dir:
+        base_dir = output / f"{base_stem}_objects"
+        if _path_aliases_any(base_dir, input_paths, input_keys):
+            raise typer.BadParameter(
+                f"object sidecar destination {base_dir} aliases an input motion file"
+            )
+
+    def _dest_taken(s: str) -> bool:
+        cands = [output / f"{s}.{fmt}"]
+        if check_sidecar_dir:
+            cands.append(output / f"{s}_objects")
+        for cand in cands:
+            if _path_aliases_any(cand, input_paths, input_keys):
+                return True
+            if _path_aliases_any(cand, used_paths, used_destinations):
+                return True
+        return False
+
+    cand_stem = base_stem
+    if _dest_taken(cand_stem):
+        parent_tag = sanitize_export_stem(src.parent.name) if src.parent.name else ""
+        if parent_tag and not _dest_taken(f"{base_stem}_{parent_tag}"):
+            cand_stem = f"{base_stem}_{parent_tag}"
+        else:
+            n_dup = 2
+            while _dest_taken(f"{base_stem}_{n_dup}"):
+                n_dup += 1
+            cand_stem = f"{base_stem}_{n_dup}"
+    out_path = output / f"{cand_stem}.{fmt}"
+    if out_path.exists() and out_path.is_dir():
+        raise IsADirectoryError(
+            f"robot output destination {out_path} exists and is a directory"
+        )
+    used_destinations.add(_export_path_key(out_path))
+    used_paths.append(out_path)
+    return out_path
 
 
 def _load_input_motion(path: Path):
@@ -175,15 +467,25 @@ def _expand_interaction_inputs(inputs: list[Path]) -> list[Path]:
     return out
 
 
+_RUN_DIR_MOTION_EXTS: tuple[str, ...] = (".npz", ".bvh", ".glb", ".gltf")
+
+
 def _expand_inputs(inputs: list[Path]) -> list[Path]:
-    """Expand directories into their NPZ children (non-recursive)."""
+    """Expand directories into supported motion children (.npz, .bvh, .glb, .gltf; non-recursive)."""
     out: list[Path] = []
     for raw in inputs:
         if raw.is_dir():
-            npzs = sorted(raw.glob("*.npz"))
-            if not npzs:
-                _log.warning("no *.npz in directory %s", raw)
-            out.extend(npzs)
+            found = sorted(
+                p
+                for p in raw.iterdir()
+                if p.is_file() and p.suffix.lower() in _RUN_DIR_MOTION_EXTS
+            )
+            if not found:
+                _log.warning(
+                    "no supported motion files (*.npz, *.bvh, *.glb, *.gltf) in directory %s",
+                    raw,
+                )
+            out.extend(found)
         else:
             out.append(raw)
     return out
@@ -191,7 +493,9 @@ def _expand_inputs(inputs: list[Path]) -> list[Path]:
 
 @app.command("run")
 def retarget(
-    inputs: list[Path] = typer.Argument(..., help="NPZ files or directories to retarget."),
+    inputs: list[Path] = typer.Argument(
+        ..., help="Motion files (.npz, .bvh, .glb, .gltf) or directories to retarget."
+    ),
     robot: str = typer.Option(
         ...,
         "--robot",
@@ -199,7 +503,7 @@ def retarget(
     ),
     output: Path = typer.Option(
         ..., "--output", "-o",
-        help="Output directory or single .csv path (when a single input is given).",
+        help="Output directory or single .csv/.npz path (when a single input is given).",
     ),
     ik_iterations: int = typer.Option(
         24,
@@ -262,9 +566,30 @@ def retarget(
         "--frax-self-collision/--no-frax-self-collision",
         help="FRAX only: avoid self-collision between limb spheres (default: robot.yaml).",
     ),
+    frax_profile: str | None = typer.Option(
+        None,
+        "--frax-profile",
+        help=(
+            "Flat FRAX only: solver profile ('legacy' or 'emr'; default: robot.yaml / legacy). "
+            "Scene clips use FraxScenePipeline."
+        ),
+    ),
+    hand_retarget_mode: str | None = typer.Option(
+        None,
+        "--hand-retarget-mode",
+        help=(
+            "FRAX only: dexterous hand retargeting mode "
+            "('off', 'auto', 'kp', 'hm', or 'two_stage'; default: robot.yaml / off)."
+        ),
+    ),
+    output_format: str | None = typer.Option(
+        None,
+        "--format",
+        help="Output format: 'csv' or 'npz' (inferred from --output suffix when omitted).",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Retarget one or more NPZ motion clips to ``robot`` and save CSVs."""
+    """Retarget one or more NPZ motion clips to ``robot`` and save CSVs or NPZs."""
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -279,6 +604,34 @@ def retarget(
     backend = backend.strip().lower()
     if backend not in ("newton", "frax"):
         raise typer.BadParameter("--backend must be 'newton' or 'frax'")
+    if frax_profile is not None:
+        from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
+
+        norm_prof = frax_profile.strip().lower()
+        if norm_prof not in PROFILE_EXPANSIONS:
+            raise typer.BadParameter(
+                f"--frax-profile must be one of {sorted(PROFILE_EXPANSIONS)}, got {frax_profile!r}"
+            )
+        frax_profile = norm_prof
+    if hand_retarget_mode is not None:
+        from hhtools.contracts.execution import normalize_hand_retarget_mode
+
+        try:
+            hand_retarget_mode = normalize_hand_retarget_mode(
+                hand_retarget_mode, allow_empty_as_none=False
+            )
+        except ValueError as err:
+            raise typer.BadParameter(str(err)) from err
+        if backend != "frax":
+            raise typer.BadParameter("--hand-retarget-mode requires --backend frax")
+    if output_format is not None:
+        fmt = output_format.strip().lower()
+        if fmt not in ("csv", "npz"):
+            raise typer.BadParameter(f"--format must be 'csv' or 'npz', got {output_format!r}")
+    elif output.suffix.lower() == ".npz":
+        fmt = "npz"
+    else:
+        fmt = "csv"
     if backend == "frax":
         from hhtools.retarget.frax_backend import missing_frax_dependencies
 
@@ -314,7 +667,7 @@ def retarget(
 
     files = _expand_inputs(inputs)
     if not files:
-        typer.echo("No NPZ inputs to process.", err=True)
+        typer.echo("No motion inputs to process.", err=True)
         raise typer.Exit(code=2)
 
     # Robot loading.
@@ -347,14 +700,17 @@ def retarget(
     calibration = load_calibration(cal_path)
 
     output_is_file = (
-        output.suffix.lower() == ".csv"
+        output.suffix.lower() in (".csv", ".npz")
         or (len(files) == 1 and not output.is_dir())
     )
     if output_is_file and len(files) != 1:
         raise typer.BadParameter(
-            "--output is a .csv path but multiple inputs were given; "
+            "--output is a file path but multiple inputs were given; "
             "pass a directory instead."
         )
+    input_paths, input_keys = _validate_cli_output_against_inputs(
+        files, output, fmt, output_is_file=output_is_file
+    )
     if not output_is_file:
         output.mkdir(parents=True, exist_ok=True)
 
@@ -391,10 +747,14 @@ def retarget(
         from hhtools.retarget.frax_backend import frax_config_for_preset
 
         overrides = {}
+        if frax_profile is not None:
+            overrides["profile"] = frax_profile
         if frax_floor is not None:
             overrides["floor"] = frax_floor
         if frax_self_collision is not None:
             overrides["self_collision"] = frax_self_collision
+        if hand_retarget_mode is not None:
+            overrides["hand_retarget_mode"] = hand_retarget_mode
         try:
             frax_config = frax_config_for_preset(preset, **overrides)
         except ValueError as err:
@@ -403,7 +763,10 @@ def retarget(
     pipeline = None
     errors: list[tuple[Path, str]] = []
     written: list[Path] = []
+    used_destinations: set[str] = set()
+    used_paths: list[Path] = []
 
+    warned_bvh_cal_ref = False
     for src in files:
         typer.echo(f"[retarget] {src}")
         try:
@@ -411,9 +774,34 @@ def retarget(
         except Exception as err:  # noqa: BLE001
             errors.append((src, f"load: {err}"))
             continue
+        if (
+            not warned_bvh_cal_ref
+            and calibration_reference == "smpl"
+            and src.suffix.lower() == ".bvh"
+        ):
+            suggested_ref = _bvh_dialect_reference(motion)
+            typer.echo(
+                f"warning: {src.name} is a BVH motion but --calibration-reference='smpl' is "
+                f"active; pass --calibration-reference {suggested_ref} if the robot has a "
+                "matching BVH calibration.",
+                err=True,
+            )
+            warned_bvh_cal_ref = True
         if limit_frames is not None and motion.num_frames > limit_frames:
+            orig_n = motion.num_frames
             motion.positions = motion.positions[:limit_frames]
             motion.quaternions = motion.quaternions[:limit_frames]
+            if motion.objects:
+                for o in motion.objects:
+                    o.positions = o.positions[:limit_frames]
+                    o.quaternions = o.quaternions[:limit_frames]
+            from hhtools.core.hand_meta import slice_motion_hand_meta
+
+            motion.meta = slice_motion_hand_meta(
+                getattr(motion, "meta", None),
+                slice(None, limit_frames),
+                expected_frames=orig_n,
+            )
 
         retargeted = None
         if backend == "newton" and motion_has_scene(motion) and not backend_explicit:
@@ -503,30 +891,80 @@ def retarget(
                 errors.append((src, f"solve: {err}"))
                 continue
 
-        if output_is_file:
-            out_path = output
-        else:
-            out_path = output / f"{motion.name or src.stem}.csv"
+        out_path = _resolve_cli_output_path(
+            output,
+            src,
+            motion.name,
+            fmt,
+            output_is_file=output_is_file,
+            input_paths=input_paths,
+            input_keys=input_keys,
+            used_destinations=used_destinations,
+            used_paths=used_paths,
+            check_sidecar_dir=False,
+        )
 
-        from hhtools.io.export_bundle import bake_export_root_z
+        from hhtools.io.export_bundle import (
+            _object_track_blobs,
+            _resolve_export_scene_params,
+            _scaled_terrain,
+            _select_csv_scalar_meta,
+            bake_export_root_z,
+            save_robot_npz,
+        )
 
         joint_q, lift = bake_export_root_z(robot_model, retargeted, source_motion=motion)
-        meta_out = {
-            "source": str(src.resolve()),
-            "source_format": motion.meta.get("source_format", ""),
-            "retarget_backend": backend,
-            **({"ik_iterations": str(ik_iterations)} if backend == "newton" else {}),
-            **{k: str(v) for k, v in retargeted.meta.items()},
-        }
+        raw_ret_meta = dict(retargeted.meta or {})
         if abs(lift) > 1e-12:
-            meta_out["playback_mesh_z_lift"] = f"{lift:.6f}"
-        save_robot_csv(
-            out_path,
-            robot=robot_model,
-            joint_q=joint_q,
-            sample_rate=retargeted.sample_rate,
-            meta=meta_out,
-        )
+            raw_ret_meta["playback_mesh_z_lift"] = f"{lift:.6f}"
+        if fmt == "npz":
+            smpl_scale, z_off, z_terr = _resolve_export_scene_params(raw_ret_meta, motion)
+            obj_blobs = (
+                _object_track_blobs(
+                    retargeted,
+                    motion,
+                    smpl_scale=smpl_scale,
+                    z_offset=z_off,
+                    source_rate=float(retargeted.sample_rate),
+                )
+                if getattr(motion, "objects", None)
+                else []
+            )
+            terr_robot = _scaled_terrain(motion, smpl_scale, z_terr)
+            npz_meta = {
+                "source": str(src.resolve()),
+                "source_format": motion.meta.get("source_format", ""),
+                **({"ik_iterations": int(ik_iterations)} if backend == "newton" else {}),
+                **raw_ret_meta,
+            }
+            save_robot_npz(
+                out_path,
+                retargeted,
+                joint_q,
+                retargeted.sample_rate,
+                npz_meta,
+                backend=backend,
+                robot_name=robot_model.preset.name,
+                object_blobs=obj_blobs,
+                terrain_robot=terr_robot,
+            )
+        else:
+            meta_out = _select_csv_scalar_meta(
+                raw_ret_meta,
+                backend=backend,
+                extra_scalars={
+                    "source": str(src.resolve()),
+                    "source_format": motion.meta.get("source_format", ""),
+                    **({"ik_iterations": int(ik_iterations)} if backend == "newton" else {}),
+                },
+            )
+            save_robot_csv(
+                out_path,
+                robot=robot_model,
+                joint_q=joint_q,
+                sample_rate=retargeted.sample_rate,
+                meta=meta_out,
+            )
         typer.echo(f"  → {out_path}  ({retargeted.num_frames} frames)")
         written.append(out_path)
 
@@ -539,7 +977,10 @@ def retarget(
     if not written:
         raise typer.Exit(code=1)
 
-    typer.echo(f"Done. {len(written)} CSV(s) written to {output}.", file=sys.stderr)
+    typer.echo(
+        f"Done. {len(written)} {fmt.upper()} file(s) written to {output}.",
+        file=sys.stderr,
+    )
 
 
 _im = typer.Typer(
@@ -641,7 +1082,7 @@ def interaction_mesh_run(
         ...,
         "--output",
         "-o",
-        help="Output directory or single .csv path.",
+        help="Output directory or single .csv/.npz path.",
     ),
     human_height: float = typer.Option(1.7, "--human-height"),
     calibration_reference: str = typer.Option(
@@ -662,6 +1103,32 @@ def interaction_mesh_run(
             "IK with terrain and object non-penetration) or 'osqp' (MuJoCo "
             "interaction-mesh SQP)."
         ),
+    ),
+    frax_profile: str | None = typer.Option(
+        None,
+        "--frax-profile",
+        help="Optional FRAX scene profile ('legacy' or 'emr') when --solver frax is active.",
+    ),
+    hand_retarget_mode: str | None = typer.Option(
+        None,
+        "--hand-retarget-mode",
+        help=(
+            "Optional dexterous hand retargeting mode "
+            "('off', 'auto', 'kp', 'hm', or 'two_stage'; requires --solver frax)."
+        ),
+    ),
+    use_refined_object_poses: bool = typer.Option(
+        False,
+        "--use-refined-object-poses",
+        help=(
+            "Write refined object pose sidecar tracks from EMR object_feedback instead of "
+            "raw scaled object tracks (requires --solver frax)."
+        ),
+    ),
+    output_format: str | None = typer.Option(
+        None,
+        "--format",
+        help="Output format: 'csv' or 'npz' (inferred from --output suffix when omitted).",
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
@@ -686,6 +1153,34 @@ def interaction_mesh_run(
             raise typer.BadParameter(
                 f"--solver frax needs {', '.join(missing)}; install the retarget-frax extra"
             )
+    if frax_profile is not None:
+        if solver != "frax":
+            raise typer.BadParameter("--frax-profile requires --solver frax")
+        if frax_profile.strip().lower() not in ("legacy", "emr"):
+            raise typer.BadParameter(
+                f"--frax-profile must be 'legacy' or 'emr', got {frax_profile!r}"
+            )
+    if use_refined_object_poses and solver != "frax":
+        raise typer.BadParameter("--use-refined-object-poses requires --solver frax")
+    if hand_retarget_mode is not None:
+        from hhtools.contracts.execution import normalize_hand_retarget_mode
+
+        try:
+            hand_retarget_mode = normalize_hand_retarget_mode(
+                hand_retarget_mode, allow_empty_as_none=False
+            )
+        except ValueError as err:
+            raise typer.BadParameter(str(err)) from err
+        if solver != "frax":
+            raise typer.BadParameter("--hand-retarget-mode requires --solver frax")
+    if output_format is not None:
+        fmt = output_format.strip().lower()
+        if fmt not in ("csv", "npz"):
+            raise typer.BadParameter(f"--format must be 'csv' or 'npz', got {output_format!r}")
+    elif output.suffix.lower() == ".npz":
+        fmt = "npz"
+    else:
+        fmt = "csv"
 
     from hhtools.io.robot_csv import save_robot_csv
     from hhtools.retarget.calibration import resolve_preset_calibration_file
@@ -701,12 +1196,19 @@ def interaction_mesh_run(
     if preset.urdf_path is None:
         raise typer.BadParameter(f"preset {robot!r} has no URDF")
 
-    output_is_file = output.suffix.lower() == ".csv" or (len(files) == 1 and not output.is_dir())
+    output_is_file = output.suffix.lower() in (".csv", ".npz") or (
+        len(files) == 1 and not output.is_dir()
+    )
     if output_is_file and len(files) != 1:
-        raise typer.BadParameter("single .csv output requires exactly one input")
+        raise typer.BadParameter("single output file path requires exactly one input")
+    input_paths, input_keys = _validate_cli_output_against_inputs(
+        files, output, fmt, output_is_file=output_is_file
+    )
     if not output_is_file:
         output.mkdir(parents=True, exist_ok=True)
 
+    used_destinations: set[str] = set()
+    used_paths: list[Path] = []
     for src in files:
         motion = _load_motion_any(src)
         ref = _calibration_reference_for_motion(motion, calibration_reference)
@@ -714,42 +1216,185 @@ def interaction_mesh_run(
         if cal_path is None:
             raise typer.BadParameter(f"no calibration for {robot!r} ref={ref!r}")
         if limit_frames is not None and motion.num_frames > limit_frames:
+            orig_n = motion.num_frames
             motion.positions = motion.positions[:limit_frames]
             motion.quaternions = motion.quaternions[:limit_frames]
             if motion.objects:
                 for o in motion.objects:
                     o.positions = o.positions[:limit_frames]
                     o.quaternions = o.quaternions[:limit_frames]
-        if solver == "frax":
-            from hhtools.retarget.frax_backend import FraxScenePipeline
+            from hhtools.core.hand_meta import slice_motion_hand_meta
 
+            motion.meta = slice_motion_hand_meta(
+                getattr(motion, "meta", None),
+                slice(None, limit_frames),
+                expected_frames=orig_n,
+            )
+        if solver == "frax":
+            from hhtools.retarget.frax_backend import (
+                FraxSceneConfig,
+                FraxScenePipeline,
+            )
+            from hhtools.retarget.frax_backend.config import frax_config_for_preset
+
+            frax_cfg = None
+            scene_cfg = None
+            frax_overrides: dict[str, object] = {}
+            if frax_profile is not None:
+                prof = frax_profile.strip().lower()
+                frax_overrides["profile"] = prof
+                scene_cfg = FraxSceneConfig.from_profile(prof)  # type: ignore[arg-type]
+            if hand_retarget_mode is not None:
+                frax_overrides["hand_retarget_mode"] = hand_retarget_mode
+            if frax_overrides:
+                frax_cfg = frax_config_for_preset(robot_model.preset, **frax_overrides)
             pipe = FraxScenePipeline.from_calibration(
-                robot_model, motion, str(cal_path), human_height=human_height,
+                robot_model,
+                motion,
+                str(cal_path),
+                human_height=human_height,
+                frax_config=frax_cfg,
+                scene_config=scene_cfg,
             )
         else:
             pipe = InteractionMeshPipeline.from_calibration(
                 robot_model, motion, str(cal_path), human_height=human_height,
             )
         ret = pipe.run(motion, progress_callback=_scene_progress_echo(f"interaction-mesh/{solver}"))
-        out_path = output if output_is_file else output / f"{motion.name or src.stem}.csv"
-        from hhtools.io.export_bundle import bake_export_root_z
+        from hhtools.io.export_bundle import (
+            _export_path_key,
+            _object_track_blobs,
+            _plan_object_tracks,
+            _resolve_export_scene_params,
+            _scaled_terrain,
+            _select_csv_scalar_meta,
+            _write_planned_object_tracks,
+            bake_export_root_z,
+            save_robot_npz,
+        )
+
+        for ob in getattr(motion, "objects", None) or ():
+            raw_mp = str(getattr(ob, "mesh_path", "") or "").strip()
+            if raw_mp:
+                mp = Path(raw_mp).resolve()
+                if mp.is_file():
+                    input_paths.append(mp)
+                    input_keys.add(_export_path_key(mp))
+
+        out_path = _resolve_cli_output_path(
+            output,
+            src,
+            motion.name,
+            fmt,
+            output_is_file=output_is_file,
+            input_paths=input_paths,
+            input_keys=input_keys,
+            used_destinations=used_destinations,
+            used_paths=used_paths,
+            check_sidecar_dir=True,
+        )
 
         joint_q, lift = bake_export_root_z(robot_model, ret, source_motion=motion)
-        meta_out = {
-            "source": str(src),
-            # The solver that ran: "frax" for the FRAX scene solver.
-            "retarget_backend": "frax" if solver == "frax" else "interaction_mesh",
-            **{k: str(v) for k, v in ret.meta.items()},
-        }
+        # Keep only scalar feedback summaries in the robot CSV header; pose arrays
+        # are written through the object-track exporter so `#` comment lines stay valid.
+        raw_ret_meta = dict(ret.meta or {})
+        fb_meta = raw_ret_meta.get("object_feedback")
+        sidecar_dir: Path | None = None
+        extra_csv_scalars: dict[str, object] = {"source": str(src)}
         if abs(lift) > 1e-12:
-            meta_out["playback_mesh_z_lift"] = f"{lift:.6f}"
-        save_robot_csv(
-            out_path,
-            robot=robot_model,
-            joint_q=joint_q,
-            sample_rate=ret.sample_rate,
-            meta=meta_out,
+            extra_csv_scalars["playback_mesh_z_lift"] = f"{lift:.6f}"
+        object_poses_src_label: str | None = None
+        if getattr(motion, "objects", None) and use_refined_object_poses:
+            has_ref = isinstance(fb_meta, dict) and isinstance(
+                fb_meta.get("refined_object_poses"), dict
+            )
+            object_poses_src_label = "refined" if has_ref else "raw"
+            extra_csv_scalars["object_poses_source"] = object_poses_src_label
+            sidecar_dir = out_path.parent / f"{out_path.stem}_objects"
+            if sidecar_dir.exists() and not sidecar_dir.is_dir():
+                raise typer.BadParameter(
+                    f"object sidecar destination {sidecar_dir} exists and is not a directory"
+                )
+            if _path_aliases_any(sidecar_dir, input_paths, input_keys):
+                raise typer.BadParameter(
+                    f"object sidecar directory {sidecar_dir} aliases an input path; "
+                    "choose a different destination"
+                )
+            used_destinations.add(_export_path_key(sidecar_dir))
+            used_paths.append(sidecar_dir)
+            extra_csv_scalars["object_tracks_dir"] = sidecar_dir.name
+        backend_label = "frax" if solver == "frax" else "interaction_mesh"
+        meta_out = _select_csv_scalar_meta(
+            raw_ret_meta,
+            backend=backend_label,
+            extra_scalars=extra_csv_scalars,
         )
+        planned_tracks: list[tuple[Path, dict]] = []
+        smpl_scale, z_off, z_terr = _resolve_export_scene_params(dict(ret.meta or {}), motion)
+        protected_all = tuple(used_paths) + tuple(input_paths)
+        if sidecar_dir is not None:
+            planned_tracks = _plan_object_tracks(
+                sidecar_dir,
+                ret,
+                motion,
+                smpl_scale=smpl_scale,
+                z_offset=z_off,
+                fmt=fmt,
+                source_rate=float(ret.sample_rate),
+                use_refined_object_poses=True,
+                protected_paths=protected_all,
+            )
+        if fmt == "npz":
+            obj_blobs = (
+                _object_track_blobs(
+                    ret,
+                    motion,
+                    smpl_scale=smpl_scale,
+                    z_offset=z_off,
+                    source_rate=float(ret.sample_rate),
+                    use_refined_object_poses=use_refined_object_poses,
+                )
+                if getattr(motion, "objects", None)
+                else []
+            )
+            terr_robot = _scaled_terrain(motion, smpl_scale, z_terr)
+            npz_meta = dict(ret.meta or {})
+            npz_meta["source"] = str(src)
+            if abs(lift) > 1e-12:
+                npz_meta["playback_mesh_z_lift"] = f"{lift:.6f}"
+            save_robot_npz(
+                out_path,
+                ret,
+                joint_q,
+                ret.sample_rate,
+                npz_meta,
+                backend=backend_label,
+                robot_name=robot_model.preset.name,
+                object_blobs=obj_blobs,
+                terrain_robot=terr_robot,
+                object_poses_source=(
+                    object_poses_src_label or "raw"
+                    if getattr(motion, "objects", None)
+                    else None
+                ),
+            )
+        else:
+            save_robot_csv(
+                out_path,
+                robot=robot_model,
+                joint_q=joint_q,
+                sample_rate=ret.sample_rate,
+                meta=meta_out,
+            )
+        if sidecar_dir is not None:
+            written_tracks = _write_planned_object_tracks(
+                sidecar_dir,
+                planned_tracks,
+                fmt=fmt,
+                csv_header=True,
+                protected_paths=protected_all,
+            )
+            used_paths.extend(sidecar_dir / name for name in written_tracks)
         typer.echo(f"[interaction-mesh] → {out_path} ({ret.num_frames} frames)", file=sys.stderr)
 
 

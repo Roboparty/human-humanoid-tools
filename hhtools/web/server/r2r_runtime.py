@@ -67,24 +67,29 @@ def _build_r2r_calibration_session(target_model, source_model) -> dict:
                 if name in joint_q:
                     joint_q[name] = float(value)
 
-    ref = r2r.build_source_reference_pose(source_model)
-    target_model.apply_configuration(joint_q)
-    ground_z = _robot_ground_offset_z(target_model, joint_q)
-    try:
-        heading = _reference_heading_rad(
-            target_model,
-            ref,
-            None,
-            ref.name,
-            current_q=joint_q,
-        )
-    except Exception:  # noqa: BLE001
-        heading = 0.0
+    from hhtools.io.scene_serialize import _model_pose_lock
+
+    with _model_pose_lock(source_model):
+        ref = r2r.build_source_reference_pose(source_model)
+    with _model_pose_lock(target_model):
+        target_model.apply_configuration(joint_q)
+        ground_z = _robot_ground_offset_z(target_model, joint_q)
+        try:
+            heading = _reference_heading_rad(
+                target_model,
+                ref,
+                None,
+                ref.name,
+                current_q=joint_q,
+            )
+        except Exception:  # noqa: BLE001
+            heading = 0.0
+        joint_world = joint_world_payload(target_model)
     ref_payload = serialize_reference_skeleton(ref, heading_rad=heading)
     return {
         "joint_q": joint_q,
         "joint_limits": _joint_limits_payload(target_model),
-        "joint_world": joint_world_payload(target_model),
+        "joint_world": joint_world,
         "reference": ref_payload,
         "reference_name": ref.name,
         "ground_offset_z": ground_z,
@@ -390,6 +395,7 @@ def _r2r_retarget_from_path(
     has_scene: bool = False,
     source_fps: float | None = None,
     job: Job | None = None,
+    frax_profile: str | None = None,
 ):
     from hhtools.retarget import robot_to_robot as r2r
 
@@ -427,6 +433,7 @@ def _r2r_retarget_from_path(
         backend=backend,
         ik_iterations=ik_iters,
         progress_callback=_cb if job is not None else None,
+        frax_profile=frax_profile,
     )
     return ret, motion
 
@@ -447,6 +454,9 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
         fmt = (body.get("format") or "csv").lower()
         csv_header = _parse_csv_header(body.get("csv_header", True))
         out_name = body.get("out_dir") or "r2r_batch_export"
+        from hhtools.application.retarget import _normalize_frax_profile
+
+        frax_profile = _normalize_frax_profile(body.get("frax_profile"))
         backend = (
             (
                 body.get("backend")
@@ -455,23 +465,28 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
             .strip()
             .lower()
         )
+        if frax_profile is not None and backend != "frax":
+            raise ValueError(
+                f"frax_profile={frax_profile!r} requires backend='frax', got {backend!r}"
+            )
 
-        job.request = _snapshot_job_request(
-            {
-                **job.request,
-                "target": target,
-                "source": source,
-                "entries": entries,
-                "backend": backend,
-                "ik_iterations": ik_iters,
-                "retarget_fps": retarget_fps,
-                "source_fps": source_fps,
-                "export_fps": export_fps,
-                "format": fmt,
-                "csv_header": csv_header,
-                "out_dir": out_name,
-            }
-        )
+        r2r_batch_req = {
+            **job.request,
+            "target": target,
+            "source": source,
+            "entries": entries,
+            "backend": backend,
+            "ik_iterations": ik_iters,
+            "retarget_fps": retarget_fps,
+            "source_fps": source_fps,
+            "export_fps": export_fps,
+            "format": fmt,
+            "csv_header": csv_header,
+            "out_dir": out_name,
+        }
+        if frax_profile is not None:
+            r2r_batch_req["frax_profile"] = frax_profile
+        job.request = _snapshot_job_request(r2r_batch_req)
 
         from hhtools.retarget import robot_to_robot as r2r
 
@@ -539,6 +554,7 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
                     has_scene=bool(entry.get("has_scene")),
                     source_fps=source_fps,
                     job=job,
+                    frax_profile=frax_profile,
                 )
             except Exception as err:  # noqa: BLE001
                 errors.append(f"{stem}: {err}")

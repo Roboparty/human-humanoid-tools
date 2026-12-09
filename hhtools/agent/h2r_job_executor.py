@@ -93,6 +93,8 @@ class RunRetarget(Protocol):
         progress_job: Any,
         *,
         foot_clamp_anti_penetration: bool,
+        frax_profile: str | None = None,
+        hand_retarget_mode: str | None = None,
     ) -> Any: ...
 
 
@@ -114,6 +116,8 @@ class BuildPreview(Protocol):
         reference: str,
         human_height: float,
         retargeted: Any,
+        *,
+        use_refined_object_poses: bool = False,
     ) -> H2RPreview: ...
 
 
@@ -130,6 +134,7 @@ class WriteExport(Protocol):
         backend: str,
         source_path: Path,
         yellow_foot_z: float | None,
+        use_refined_object_poses: bool = False,
     ) -> Path: ...
 
 
@@ -476,6 +481,11 @@ class H2RJobExecutor:
 
             stage = "solve"
             progress = _LegacyProgressBridge(context)
+            retarget_extra: dict[str, Any] = {}
+            if parameters.frax_profile is not None:
+                retarget_extra["frax_profile"] = parameters.frax_profile
+            if parameters.hand_retarget_mode is not None:
+                retarget_extra["hand_retarget_mode"] = parameters.hand_retarget_mode
             retargeted = self._bindings.run_retarget(
                 model,
                 spec.robot.robot_id,
@@ -487,6 +497,7 @@ class H2RJobExecutor:
                 parameters.limit_frames,
                 progress,
                 foot_clamp_anti_penetration=(parameters.foot_clamp_anti_penetration),
+                **retarget_extra,
             )
             context.raise_if_cancelled()
             num_frames = int(retargeted.num_frames)
@@ -510,6 +521,9 @@ class H2RJobExecutor:
                 message="Building the existing Web preview and diagnostics.",
                 poll_after_ms=1_000,
             )
+            preview_extra: dict[str, Any] = {}
+            if parameters.use_refined_object_poses:
+                preview_extra["use_refined_object_poses"] = True
             preview = self._bindings.build_preview(
                 model,
                 spec.robot.robot_id,
@@ -517,8 +531,16 @@ class H2RJobExecutor:
                 parameters.reference,
                 parameters.human_height,
                 retargeted,
+                **preview_extra,
             )
             context.raise_if_cancelled()
+            emr_meta: dict[str, Any] = {}
+            if parameters.frax_profile is not None:
+                emr_meta["frax_profile"] = parameters.frax_profile
+            if parameters.use_refined_object_poses:
+                emr_meta["use_refined_object_poses"] = True
+            if parameters.hand_retarget_mode is not None:
+                emr_meta["hand_retarget_mode"] = parameters.hand_retarget_mode
             context.publish_json(
                 kind="preview",
                 document=dict(preview.document),
@@ -532,6 +554,7 @@ class H2RJobExecutor:
                     "backend": spec.backend,
                     "num_frames": num_frames,
                     "sample_rate_hz": sample_rate,
+                    **emr_meta,
                 },
             )
             context.raise_if_cancelled()
@@ -544,6 +567,9 @@ class H2RJobExecutor:
                 dir=self._temporary_root,
             ) as temporary:
                 temporary_path = Path(temporary).resolve(strict=True)
+                export_extra: dict[str, Any] = {}
+                if parameters.use_refined_object_poses:
+                    export_extra["use_refined_object_poses"] = True
                 exported = self._bindings.write_export(
                     retargeted,
                     model,
@@ -554,6 +580,7 @@ class H2RJobExecutor:
                     backend=spec.backend,
                     source_path=source_path,
                     yellow_foot_z=preview.yellow_foot_z,
+                    **export_extra,
                 )
                 context.raise_if_cancelled()
                 try:
@@ -577,6 +604,7 @@ class H2RJobExecutor:
                 media_type = {
                     "csv": "text/csv",
                     "pkl": "application/octet-stream",
+                    "npz": "application/octet-stream",
                     "zip": "application/zip",
                 }.get(suffix or "", "application/octet-stream")
                 context.publish_file(
@@ -596,6 +624,7 @@ class H2RJobExecutor:
                         "backend": spec.backend,
                         "num_frames": num_frames,
                         "sample_rate_hz": sample_rate,
+                        **emr_meta,
                     },
                 )
             context.raise_if_cancelled()
@@ -615,6 +644,7 @@ class H2RJobExecutor:
                     "source_fps": sample_rate,
                     "output_format": parameters.output_format,
                     "has_scene": has_scene,
+                    **emr_meta,
                 },
                 evaluation_summary=evaluation_summary,
                 evaluation_metrics=metrics,

@@ -116,6 +116,17 @@ def _align_scaled_preview_to_robot_playback(
     """Shift yellow overlay Z to the grounded robot sole at playback frame 0."""
     import numpy as np
 
+    ret_meta = getattr(retargeted, "meta", None)
+    if isinstance(ret_meta, dict) and (
+        ret_meta.get("scene_solver")
+        or ret_meta.get("terrain_grounded")
+        or ret_meta.get("objects_grounded")
+        or _extract_solver_scene_overrides(retargeted)[0] is not None
+    ):
+        # Solved interaction scenes share the solver's Z frame with terrain/props;
+        # shifting only the skeleton overlay would separate contacts vertically.
+        return scaled_preview
+
     from hhtools.io.scene_serialize import _scaled_overlay_foot_z
     from hhtools.robot.foot_geometry import quat_xyzw_to_rotmat, scene_min_mesh_z
 
@@ -133,10 +144,13 @@ def _align_scaled_preview_to_robot_playback(
     mesh_lift = float(frames[0].get("mesh_z_lift") or 0.0)
     ret_dof_names = list(retargeted.dof_names)
     dof0 = np.asarray(retargeted.dof_trajectory[f0], dtype=np.float64)
+    from hhtools.io.scene_serialize import _model_pose_lock
+
     cfg0 = {ret_dof_names[i]: float(dof0[i]) for i in range(len(ret_dof_names))}
-    target_model.apply_configuration(cfg0)
     root_rot = quat_xyzw_to_rotmat(root[3:7])
-    min_mesh_z = scene_min_mesh_z(target_model.trimesh_scene(), root_rot)
+    with _model_pose_lock(target_model):
+        target_model.apply_configuration(cfg0)
+        min_mesh_z = scene_min_mesh_z(target_model.trimesh_scene(), root_rot)
     robot_ref_z = float(root[2] + mesh_lift + min_mesh_z) if min_mesh_z is not None else 0.0
 
     dz = robot_ref_z - float(yellow_z)
@@ -175,6 +189,9 @@ def _compute_scaled_scene(
     human_height: float,
     *,
     max_frames: int | None = None,
+    retargeted=None,
+    use_refined_object_poses: bool = False,
+    frame_indices=None,
 ) -> dict | None:
     """Scale terrain and objects into the robot retarget frame."""
     import numpy as np
@@ -220,35 +237,115 @@ def _compute_scaled_scene(
         model.preset.ik_map,
         motion,
     )
-    ratio = float(
-        uniform_overlay_scale_for_motion(
-            scaler_cfg,
-            float(human_height),
-            motion,
-            ik_map_keys=ik_canons,
+    ret_meta = (getattr(retargeted, "meta", None) or {}) if retargeted is not None else {}
+    solver_scale, solver_z_min = _extract_solver_scene_overrides(retargeted)
+    if solver_scale is not None:
+        ratio = solver_scale
+    else:
+        ratio = float(
+            uniform_overlay_scale_for_motion(
+                scaler_cfg,
+                float(human_height),
+                motion,
+                ik_map_keys=ik_canons,
+            )
         )
-    )
 
-    z_min = float(human_source_floor_z_world(motion))
-    z_terrain = float(terrain_heightfield_z_offset_world(motion, z_min))
+    z_min = solver_z_min if solver_z_min is not None else float(human_source_floor_z_world(motion))
+    solver_z_terrain = (
+        ret_meta.get("source_terrain_z_offset") if isinstance(ret_meta, dict) else None
+    )
+    if (
+        isinstance(solver_z_terrain, (int, float))
+        and not isinstance(solver_z_terrain, bool)
+        and np.isfinite(float(solver_z_terrain))
+    ):
+        z_terrain = float(solver_z_terrain)
+    else:
+        z_terrain = float(terrain_heightfield_z_offset_world(motion, z_min))
     z_correction = float(resolve_scaled_overlay_z_correction(motion, scaler, ratio))
-    idx = _downsample_indices(
-        motion.num_frames,
-        _MAX_PLAYBACK_FRAMES if max_frames is None else max_frames,
-        motion=motion,
-    )
+    ret_frames = int(getattr(retargeted, "num_frames", 0) or 0) if retargeted is not None else 0
+    scene_frames = ret_frames if ret_frames > 0 else int(motion.num_frames)
+    if frame_indices is not None and len(frame_indices) > 0 and scene_frames > 0:
+        idx = np.clip(np.asarray(frame_indices, dtype=np.int64), 0, scene_frames - 1)
+    else:
+        idx = _downsample_indices(
+            scene_frames,
+            _MAX_PLAYBACK_FRAMES if max_frames is None else max_frames,
+            motion=motion,
+        )
 
-    payload: dict = {"scale_ratio": round(ratio, 5), "objects": [], "terrain": None}
+    fb_meta = ret_meta.get("object_feedback") if isinstance(ret_meta, dict) else None
+    pose_track_pos = None
+    pose_track_quat = None
+    pose_track_source = "raw"
+    if isinstance(fb_meta, dict):
+        selected_d = None
+        if use_refined_object_poses and isinstance(fb_meta.get("refined_object_poses"), dict):
+            selected_d = fb_meta["refined_object_poses"]
+            pose_track_source = "refined"
+        elif isinstance(fb_meta.get("raw_object_poses"), dict):
+            selected_d = fb_meta["raw_object_poses"]
+            pose_track_source = "raw"
+        if isinstance(selected_d, dict) and "positions" in selected_d:
+            pose_track_pos = np.asarray(selected_d["positions"], dtype=np.float32)
+            if "quaternions_xyzw" in selected_d:
+                pose_track_quat = np.asarray(selected_d["quaternions_xyzw"], dtype=np.float32)
+
+    payload: dict = {
+        "scale_ratio": round(ratio, 5),
+        "objects": [],
+        "terrain": None,
+        "object_poses_source": "raw",
+    }
     for i, ob in enumerate(motion.objects):
         op = ob.positions.astype(np.float32, copy=True)
         op[:, 2] -= z_min
         op *= ratio
         if abs(z_correction) > 1e-6:
             op[:, 2] += np.float32(z_correction)
+        oq = ob.quaternions.astype(np.float32, copy=True)
+        # Hold-extend any nonempty short / single-pose track onto ``scene_frames``
+        # before selecting raw or refined poses so ``_serialize_object_meta``
+        # never raises IndexError on static props.
+        if scene_frames > 0 and op.shape[0] > 0 and op.shape[0] != scene_frames:
+            align_i = np.minimum(np.arange(scene_frames), op.shape[0] - 1)
+            op = op[align_i].copy()
+        if scene_frames > 0 and oq.shape[0] > 0 and oq.shape[0] != scene_frames:
+            align_q = np.minimum(np.arange(scene_frames), oq.shape[0] - 1)
+            oq = oq[align_q].copy()
+        obj_source = "raw"
+        if (
+            pose_track_pos is not None
+            and pose_track_pos.ndim == 3
+            and i < pose_track_pos.shape[1]
+            and pose_track_pos.shape[0] > 0
+            and scene_frames > 0
+        ):
+            src_pos = pose_track_pos[:, i]
+            if src_pos.shape[0] >= scene_frames:
+                op = src_pos[:scene_frames].astype(np.float32, copy=True)
+            else:
+                align_p = np.minimum(np.arange(scene_frames), src_pos.shape[0] - 1)
+                op = src_pos[align_p].astype(np.float32, copy=True)
+            if (
+                pose_track_quat is not None
+                and pose_track_quat.ndim == 3
+                and pose_track_quat.shape[:2] == pose_track_pos.shape[:2]
+            ):
+                src_q = pose_track_quat[:, i]
+                if src_q.shape[0] >= scene_frames:
+                    oq = src_q[:scene_frames].astype(np.float32, copy=True)
+                else:
+                    align_q = np.minimum(np.arange(scene_frames), src_q.shape[0] - 1)
+                    oq = src_q[align_q].astype(np.float32, copy=True)
+            obj_source = pose_track_source
+            if obj_source == "refined":
+                payload["object_poses_source"] = "refined"
         scaled_ob = SceneObject(
             name=f"scaled_{ob.name}",
             positions=op,
-            quaternions=ob.quaternions.copy(),
+            quaternions=oq,
             extents=ob.extents * ratio,
             mesh_path=ob.mesh_path,
             scale=ob.scale * ratio,
@@ -258,13 +355,18 @@ def _compute_scaled_scene(
         meta = _serialize_object_meta(scaled_ob, idx)
         meta["source_index"] = i
         meta["source_scale"] = float(ob.scale)
+        meta["object_poses_source"] = obj_source
         payload["objects"].append(meta)
 
     if motion.terrain is not None:
         hf_robot = motion.terrain.scaled(ratio, z_offset=z_terrain)
         if abs(z_correction) > 1e-6:
             hf_robot = hf_robot.shifted(dz=z_correction)
-        if isinstance(motion.meta, dict) and motion.meta.get("dataset") == "parc_ms":
+        if (
+            retargeted is None
+            and isinstance(motion.meta, dict)
+            and motion.meta.get("dataset") == "parc_ms"
+        ):
             from hhtools.io.parc_ms_skeleton import PARC_MS_FOOT_CONTACT_OFFSET_M
 
             hf_robot = hf_robot.shifted(
@@ -272,6 +374,33 @@ def _compute_scaled_scene(
             )
         payload["terrain"] = _serialize_terrain(hf_robot)
     return payload
+
+
+def _extract_solver_scene_overrides(retargeted: Any) -> tuple[float | None, float | None]:
+    """Return ``(smpl_scale, source_z_min)`` from ``retargeted.meta`` when valid."""
+    import numpy as np
+
+    ret_meta = (getattr(retargeted, "meta", None) or {}) if retargeted is not None else {}
+    if not isinstance(ret_meta, dict):
+        return None, None
+    raw_scale = ret_meta.get("smpl_scale")
+    scale: float | None = None
+    if (
+        isinstance(raw_scale, (int, float))
+        and not isinstance(raw_scale, bool)
+        and np.isfinite(float(raw_scale))
+        and float(raw_scale) > 0.0
+    ):
+        scale = float(raw_scale)
+    raw_z = ret_meta.get("source_z_min")
+    z_min: float | None = None
+    if (
+        isinstance(raw_z, (int, float))
+        and not isinstance(raw_z, bool)
+        and np.isfinite(float(raw_z))
+    ):
+        z_min = float(raw_z)
+    return scale, z_min
 
 
 def _compute_scaled_preview(
@@ -282,22 +411,109 @@ def _compute_scaled_preview(
     human_height: float,
     *,
     max_frames: int = 0,
+    retargeted: Any = None,
+    frame_indices: Any = None,
 ) -> dict:
     """Dense uniform scaled skeleton for the browser."""
     from hhtools.analysis.scaled_preview import compute_web_scaled_preview
 
+    scale_override, z_min_override = _extract_solver_scene_overrides(retargeted)
     return compute_web_scaled_preview(
         model,
         motion,
         reference,
         human_height,
         max_frames=max_frames,
+        scale_override=scale_override,
+        z_min_override=z_min_override,
+        frame_indices=frame_indices,
     )
+
+
+def _build_h2r_result_preview_bundle(
+    model: Any,
+    robot_id: str,
+    motion: Any,
+    reference: str,
+    human_height: float,
+    retargeted: Any,
+    *,
+    max_frames: int | None = None,
+    use_refined_object_poses: bool = False,
+) -> tuple[dict, dict, dict, dict | None]:
+    """Build synchronized ``(trajectory, scaled_preview, diagnostics, scaled_scene)``."""
+    from hhtools.analysis.result_diagnostics import build_result_diagnostics
+    from hhtools.io.scene_serialize import (
+        _MAX_PLAYBACK_FRAMES,
+        _downsample_indices,
+        serialize_robot_trajectory,
+    )
+    from hhtools.robot.kinematics import effective_ik_map
+
+    cap = _MAX_PLAYBACK_FRAMES if max_frames is None else int(max_frames)
+    ret_n = int(
+        getattr(retargeted, "num_frames", 0) or len(getattr(retargeted, "root_trajectory", ()))
+    )
+    shared_indices = _downsample_indices(ret_n, cap).tolist() if ret_n > 0 else None
+    scaled = _anchor_scaled_preview_to_ik_root(
+        _compute_scaled_preview(
+            model,
+            robot_id,
+            motion,
+            reference,
+            human_height,
+            max_frames=cap,
+            retargeted=retargeted,
+            frame_indices=shared_indices,
+        ),
+        retargeted,
+        motion,
+    )
+    trajectory = serialize_robot_trajectory(
+        model,
+        retargeted,
+        scaled_preview=scaled,
+        max_frames=cap,
+    )
+    scaled = _align_scaled_preview_to_robot_playback(
+        model,
+        retargeted,
+        scaled,
+        trajectory,
+    )
+    if "duration" in trajectory:
+        scaled = {
+            **scaled,
+            "duration": trajectory["duration"],
+            "framerate": trajectory.get("framerate", scaled.get("framerate")),
+        }
+        if "playback_duration" in trajectory:
+            scaled["playback_duration"] = trajectory["playback_duration"]
+    diagnostics = build_result_diagnostics(
+        trajectory,
+        scaled,
+        ik_map=effective_ik_map(model.preset),
+        feet=model.preset.feet,
+        ik_targets=getattr(retargeted, "ik_targets", None),
+    )
+    scaled_scene = _compute_scaled_scene(
+        model,
+        robot_id,
+        motion,
+        reference,
+        human_height,
+        max_frames=cap,
+        retargeted=retargeted,
+        use_refined_object_poses=use_refined_object_poses,
+        frame_indices=trajectory.get("frame_indices"),
+    )
+    return trajectory, scaled, diagnostics, scaled_scene
 
 
 __all__ = [
     "_align_scaled_preview_to_robot_playback",
     "_anchor_scaled_preview_to_ik_root",
+    "_build_h2r_result_preview_bundle",
     "_compute_r2r_scaled_preview",
     "_compute_scaled_preview",
     "_compute_scaled_scene",

@@ -1,4 +1,4 @@
-export type ExportFormat = "csv" | "pkl";
+export type ExportFormat = "csv" | "pkl" | "npz";
 
 export interface TrackingDiagnosticPoint {
   readonly frame: number;
@@ -76,6 +76,7 @@ export interface ExportOptions {
   readonly csvHeader?: boolean;
   readonly start?: number;
   readonly end?: number;
+  readonly useRefinedObjectPoses?: boolean;
 }
 
 export interface ExportFormValues {
@@ -84,6 +85,7 @@ export interface ExportFormValues {
   readonly start: string;
   readonly end: string;
   readonly csvHeader: boolean;
+  readonly useRefinedObjectPoses?: boolean;
 }
 
 export type ExportValidation =
@@ -136,6 +138,9 @@ export function validateExportOptions(values: ExportFormValues): ExportValidatio
       csvHeader: values.csvHeader,
       start,
       end,
+      ...(values.useRefinedObjectPoses !== undefined
+        ? { useRefinedObjectPoses: values.useRefinedObjectPoses }
+        : {}),
     },
   };
 }

@@ -58,6 +58,8 @@ import {
   type CalibrationPose,
   type CalibrationProposal,
   type CalibrationStatus,
+  type FraxProfile,
+  type HandRetargetMode,
   type RetargetResult,
   type ScaledPreviewResult,
 } from "./api";
@@ -251,7 +253,11 @@ export function HumanToRobotView({
   const [retargetFps, setRetargetFps] = useState("");
   const [backend, setBackend] = useState<Backend>("newton");
   const [backendTouched, setBackendTouched] = useState(false);
-  const hasScene = Boolean(motion?.terrain || motion?.objects?.length);
+  const [fraxProfile, setFraxProfile] = useState<"" | FraxProfile>("");
+  const [handRetargetMode, setHandRetargetMode] = useState<"" | HandRetargetMode>("");
+  const [useRefinedObjectPoses, setUseRefinedObjectPoses] = useState(false);
+  const hasObjects = Boolean(motion?.objects?.length);
+  const hasScene = Boolean(motion?.terrain || hasObjects);
   const fraxAvailable = useFraxAvailable();
   useDefaultIkBackend(backend, setBackend, fraxAvailable, backendTouched);
   const actionRequest = useRef<AbortController | null>(null);
@@ -724,6 +730,15 @@ export function HumanToRobotView({
           reference,
           backend,
           retarget_fps: positiveNumber(retargetFps),
+          ...(backend === "frax"
+            ? {
+                ...(fraxProfile ? { frax_profile: fraxProfile } : {}),
+                ...(handRetargetMode ? { hand_retarget_mode: handRetargetMode } : {}),
+                ...(fraxProfile !== "legacy" && hasObjects && useRefinedObjectPoses
+                  ? { use_refined_object_poses: true }
+                  : {}),
+              }
+            : {}),
         },
         {
           signal,
@@ -997,6 +1012,77 @@ export function HumanToRobotView({
                 />
               </Field>
             </div>
+            {backend === "frax" && (
+              <div className="grid gap-2">
+                <Field label={text("FRAX profile", "FRAX 配置")}>
+                  <select
+                    className={fieldClass}
+                    value={fraxProfile}
+                    disabled={Boolean(busy || session)}
+                    onChange={(event) => {
+                      setFraxProfile(event.currentTarget.value as "" | FraxProfile);
+                      clearResult();
+                    }}
+                  >
+                    <option value="">
+                      {text("Auto (robot preset)", "自动（机器人预设）")}
+                    </option>
+                    <option value="legacy">
+                      {text("Legacy", "Legacy")}
+                    </option>
+                    <option value="emr">
+                      {text("EMR (contacts & smoothing)", "EMR（接触与平滑优化）")}
+                    </option>
+                  </select>
+                </Field>
+                <Field label={text("Dexterous hands", "灵巧手重定向")}>
+                  <select
+                    className={fieldClass}
+                    value={handRetargetMode}
+                    disabled={Boolean(busy || session)}
+                    onChange={(event) => {
+                      setHandRetargetMode(
+                        event.currentTarget.value as "" | HandRetargetMode,
+                      );
+                      clearResult();
+                    }}
+                  >
+                    <option value="">
+                      {text("Auto (robot preset)", "自动（机器人预设）")}
+                    </option>
+                    <option value="off">{text("Off", "关闭")}</option>
+                    <option value="auto">
+                      {text("Auto (KP / two-stage)", "自动（KP / 两阶段）")}
+                    </option>
+                    <option value="kp">{text("Keypoints (KP)", "关键点（KP）")}</option>
+                    <option value="hm">
+                      {text("Contact-anchored (HM)", "接触锚定（HM）")}
+                    </option>
+                    <option value="two_stage">
+                      {text("Two-stage HOI", "两阶段 HOI")}
+                    </option>
+                  </select>
+                </Field>
+                {fraxProfile !== "legacy" && hasObjects && (
+                  <label className="flex min-h-7 items-center gap-2 text-xs text-foreground">
+                    <input
+                      className="size-3.5 accent-primary"
+                      type="checkbox"
+                      checked={useRefinedObjectPoses}
+                      disabled={Boolean(busy || session)}
+                      onChange={(event) => {
+                        setUseRefinedObjectPoses(event.currentTarget.checked);
+                        clearResult();
+                      }}
+                    />
+                    {text(
+                      "Use refined object poses (EMR)",
+                      "使用精修物体位姿（EMR）",
+                    )}
+                  </label>
+                )}
+              </div>
+            )}
             <Button
               variant="primary"
               size="sm"
@@ -1036,6 +1122,8 @@ export function HumanToRobotView({
                   token={result.export_token}
                   resultFps={result.retarget_fps ?? result.source_fps}
                   hasScene={result.has_scene}
+                  hasRefinedObjectPoses={result.has_refined_object_poses}
+                  defaultUseRefinedObjectPoses={result.use_refined_object_poses}
                   buildUrl={retargetExportUrl}
                 />
               </>

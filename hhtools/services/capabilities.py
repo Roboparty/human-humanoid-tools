@@ -43,7 +43,7 @@ _INPUT_FORMATS = (
     "pt",
     "pth",
 )
-_OUTPUT_FORMATS = ("csv", "pkl")
+_OUTPUT_FORMATS = ("csv", "pkl", "npz")
 _CALIBRATION_REFERENCES = (
     "smpl",
     "smplx",
@@ -349,6 +349,9 @@ def _backend_capabilities(
                 "experimental": False,
                 "floor_constraint": True,
                 "self_collision": True,
+                "emr_profile": True,
+                "object_feedback": True,
+                "dexterous_hands": True,
             },
             {
                 "requires_cuda": False,

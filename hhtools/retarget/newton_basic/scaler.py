@@ -134,6 +134,7 @@ def adapt_scaler_config_for_hierarchy(
         robot_pelvis_height=config.robot_pelvis_height,
         source_body_quat=config.source_body_quat,
         lafan_foot_mod_use_toe_orientation=config.lafan_foot_mod_use_toe_orientation,
+        source_rest_pose=config.source_rest_pose,
     )
 
 

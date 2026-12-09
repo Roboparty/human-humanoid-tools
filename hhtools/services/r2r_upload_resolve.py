@@ -32,19 +32,46 @@ def _has_terrain_obj(folder: Path, stem: str) -> bool:
     return any(folder.glob("*_terrain.obj"))
 
 
-def _has_intermimic_obj(folder: Path, stem: str = "") -> bool:
-    """True when the folder carries interaction meshes or object tracks.
+def _is_object_track_file(path: Path) -> bool:
+    """True iff ``path`` is an object sidecar track (CSV or NPZ), never a robot trajectory."""
+    from hhtools.io.r2r_scene import (
+        _is_object_track_stem,
+        _load_object_track_csv,
+        _load_object_track_npz,
+    )
 
-    Accepts Web robot-export layout (``object_*.csv`` + any non-terrain
-    ``.obj``) as well as OMOMO ``*_cleaned_simplified.obj``.
+    p = Path(path)
+    if not p.is_file() or not _is_object_track_stem(p.stem):
+        return False
+    suf = p.suffix.lower()
+    if suf == ".npz":
+        return not _is_robot_export_trajectory(p) and _load_object_track_npz(p) is not None
+    if suf == ".csv":
+        if _is_robot_export_trajectory(p):
+            return False
+        try:
+            return _load_object_track_csv(p) is not None
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
+def _has_intermimic_obj(folder: Path, stem: str = "") -> bool:
+    """True when the folder carries interaction meshes or object tracks (CSV or NPZ).
+
+    Accepts Web robot-export layout (``object_*.{csv|npz}`` / ``track_*object_*.{csv|npz}``
+    + any non-terrain ``.obj``) as well as OMOMO ``*_cleaned_simplified.obj``.
     """
+    from hhtools.io.r2r_scene import _iter_object_track_paths
+
     folder = Path(folder)
     if stem and (folder / f"{stem}_cleaned_simplified.obj").is_file():
         return True
     if any(folder.glob("*_cleaned_simplified.obj")):
         return True
-    if any(folder.glob("object_*.csv")):
-        return True
+    for op in _iter_object_track_paths(folder):
+        if _is_object_track_file(op):
+            return True
     for obj in folder.glob("*.obj"):
         name = obj.name.lower()
         if name.endswith("_terrain.obj") or name.endswith("_terrain"):
@@ -56,12 +83,14 @@ def _has_intermimic_obj(folder: Path, stem: str = "") -> bool:
 
 
 def _interaction_clip_dirs(drop_dir: Path) -> set[Path]:
-    """Parents of interaction sidecars (object tracks / object meshes)."""
+    """Parents of interaction sidecars (object tracks in CSV/NPZ or object meshes)."""
     dirs: set[Path] = set()
     for p in drop_dir.rglob("*_cleaned_simplified.obj"):
         dirs.add(p.parent)
-    for p in drop_dir.rglob("object_*.csv"):
-        dirs.add(p.parent)
+    for pat in ("object_*.csv", "track_*object_*.csv", "object_*.npz", "track_*object_*.npz"):
+        for p in drop_dir.rglob(pat):
+            if p.parent not in dirs and _is_object_track_file(p):
+                dirs.add(p.parent)
     return dirs
 
 

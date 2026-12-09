@@ -45,6 +45,7 @@ import {
   type RobotPayload,
   type RobotSummary,
   type R2rBackend,
+  type R2rFraxProfile,
   type R2rCalibrationReference,
   type R2rCalibrationSession,
   type R2rCalibrationPose,
@@ -221,6 +222,7 @@ export function RobotToRobotView({
     suggestedBackend(currentSourceResult),
   );
   const [backendTouched, setBackendTouched] = useState(false);
+  const [fraxProfile, setFraxProfile] = useState<"" | R2rFraxProfile>("");
   const fraxAvailable = useFraxAvailable();
   useDefaultIkBackend(backend, setBackend, fraxAvailable, backendTouched);
   const [calibrated, setCalibrated] = useState(false);
@@ -790,6 +792,7 @@ export function RobotToRobotView({
           sourceToken: sourceResult.token,
           backend,
           retargetFps: positiveNumber(retargetFps),
+          ...(backend === "frax" && fraxProfile ? { fraxProfile } : {}),
         },
         {
           signal: request.signal,
@@ -1110,6 +1113,29 @@ export function RobotToRobotView({
                 />
               </Field>
             </div>
+            {backend === "frax" && (
+              <Field label={text("FRAX profile", "FRAX 配置")}>
+                <select
+                  className={fieldClass}
+                  value={fraxProfile}
+                  disabled={busy !== null || calibration !== null}
+                  onChange={(event) => {
+                    setFraxProfile(event.currentTarget.value as "" | R2rFraxProfile);
+                    clearRetargetResult();
+                  }}
+                >
+                  <option value="">
+                    {text("Auto (robot preset)", "自动（机器人预设）")}
+                  </option>
+                  <option value="legacy">
+                    {text("Legacy", "Legacy")}
+                  </option>
+                  <option value="emr">
+                    {text("EMR (contacts & smoothing)", "EMR（接触与平滑优化）")}
+                  </option>
+                </select>
+              </Field>
+            )}
             <Button variant="primary" size="sm" disabled={Boolean(blockedReason) || busy !== null} onClick={() => void retarget()}>
               {busy === "retarget"
                 ? text("Retargeting…", "重定向中…")

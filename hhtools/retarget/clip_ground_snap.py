@@ -210,46 +210,49 @@ def _collect_clip_foot_world_zs(
         )
         return [], []
 
+    from hhtools.robot.foot_geometry import model_pose_lock
+
     dof_names = robot.dof_names()
     n_dof = min(len(dof_names), q.shape[1] - root_coord_count)
-    saved = snapshot_configuration(robot)
-    zero_cfg = robot.zero_configuration()
     all_zs: list[float] = []
     upright_zs: list[float] = []
-    try:
-        # Robots rooted at foot level measure uprightness from the hips instead
-        # of the root origin; ``None`` keeps the root origin (pelvis-rooted).
-        pelvis_offset = (
-            pelvis_offset_in_link_frame(robot)
-            if upright_only and root_coord_count >= 7
-            else None
-        )
-        for f in range(q.shape[0]):
-            if n_dof > 0:
-                cfg = {
-                    dof_names[i]: float(q[f, root_coord_count + i])
-                    for i in range(n_dof)
-                }
-                robot.apply_configuration(cfg)
-            else:
-                robot.apply_configuration(zero_cfg)
-            z = frame_min_foot_world_z(
-                robot, q[f, :root_coord_count], foot_parts=foot_parts,
+    with model_pose_lock(robot):
+        saved = snapshot_configuration(robot)
+        zero_cfg = robot.zero_configuration()
+        try:
+            # Robots rooted at foot level measure uprightness from the hips instead
+            # of the root origin; ``None`` keeps the root origin (pelvis-rooted).
+            pelvis_offset = (
+                pelvis_offset_in_link_frame(robot)
+                if upright_only and root_coord_count >= 7
+                else None
             )
-            if z is None or not np.isfinite(z):
-                continue
-            zf = float(z)
-            all_zs.append(zf)
-            if upright_only:
-                upright_ref_z = float(q[f, 2])
-                if pelvis_offset is not None:
-                    upright_ref_z += float(
-                        (quat_xyzw_to_rotmat(q[f, 3:7]) @ pelvis_offset)[2]
-                    )
-                if upright_ref_z - zf >= float(upright_root_above_sole_m):
-                    upright_zs.append(zf)
-    finally:
-        robot.apply_configuration(saved)
+            for f in range(q.shape[0]):
+                if n_dof > 0:
+                    cfg = {
+                        dof_names[i]: float(q[f, root_coord_count + i])
+                        for i in range(n_dof)
+                    }
+                    robot.apply_configuration(cfg)
+                else:
+                    robot.apply_configuration(zero_cfg)
+                z = frame_min_foot_world_z(
+                    robot, q[f, :root_coord_count], foot_parts=foot_parts,
+                )
+                if z is None or not np.isfinite(z):
+                    continue
+                zf = float(z)
+                all_zs.append(zf)
+                if upright_only:
+                    upright_ref_z = float(q[f, 2])
+                    if pelvis_offset is not None:
+                        upright_ref_z += float(
+                            (quat_xyzw_to_rotmat(q[f, 3:7]) @ pelvis_offset)[2]
+                        )
+                    if upright_ref_z - zf >= float(upright_root_above_sole_m):
+                        upright_zs.append(zf)
+        finally:
+            robot.apply_configuration(saved)
 
     return all_zs, upright_zs
 

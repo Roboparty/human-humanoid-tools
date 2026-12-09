@@ -39,6 +39,7 @@ import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -222,35 +223,36 @@ def build_source_reference_pose(source_model: URDFRobotModel) -> HumanReferenceP
     the calibration math indexes directly by canonical name.  Positions are
     hips-relative, matching the human reference convention.
     """
-    from hhtools.robot.foot_geometry import snapshot_configuration
+    from hhtools.robot.foot_geometry import model_pose_lock, snapshot_configuration
 
     ik_pairs = _ik_map_pairs(source_model)
-    saved = snapshot_configuration(source_model)
-    zero_cfg = source_model.zero_configuration()
-    try:
-        link_tx = _collect_link_transforms_at_q(source_model, zero_cfg)
-    finally:
-        source_model.apply_configuration(saved)
-    kp = _canonical_keypoints(link_tx, ik_pairs)
-    _augment_upper_chain(kp)
-    hier = _build_canonical_hierarchy(list(kp.keys()))
-    names = list(hier.bone_names)
+    with model_pose_lock(source_model):
+        saved = snapshot_configuration(source_model)
+        zero_cfg = source_model.zero_configuration()
+        try:
+            link_tx = _collect_link_transforms_at_q(source_model, zero_cfg)
+            kp = _canonical_keypoints(link_tx, ik_pairs)
+            _augment_upper_chain(kp)
+            hier = _build_canonical_hierarchy(list(kp.keys()))
+            names = list(hier.bone_names)
 
-    hips_world = kp["hips"][0]
-    pos = np.stack([kp[n][0] - hips_world for n in names], axis=0).astype(np.float32)
-    quat = np.stack([kp[n][1] for n in names], axis=0).astype(np.float32)
+            hips_world = kp["hips"][0]
+            pos = np.stack([kp[n][0] - hips_world for n in names], axis=0).astype(np.float32)
+            quat = np.stack([kp[n][1] for n in names], axis=0).astype(np.float32)
 
-    # Use the mesh-based standing height so it sits on the *same measurement
-    # basis* as the target robot's ``model_height`` inside the scaler — this
-    # keeps the root-trajectory scale ≈ 1.0 when source and target are similar
-    # in size (and a true robot-size ratio otherwise), instead of mixing a
-    # joint-extent source height with a mesh-extent target height.
-    from hhtools.robot.standing_height import estimate_robot_standing_height
+            # Use the mesh-based standing height so it sits on the *same measurement
+            # basis* as the target robot's ``model_height`` inside the scaler — this
+            # keeps the root-trajectory scale ≈ 1.0 when source and target are similar
+            # in size (and a true robot-size ratio otherwise), instead of mixing a
+            # joint-extent source height with a mesh-extent target height.
+            from hhtools.robot.standing_height import estimate_robot_standing_height
 
-    try:
-        height = float(estimate_robot_standing_height(source_model, zero_cfg))
-    except Exception:
-        height = 0.0
+            try:
+                height = float(estimate_robot_standing_height(source_model, zero_cfg))
+            except Exception:
+                height = 0.0
+        finally:
+            source_model.apply_configuration(saved)
     if not np.isfinite(height) or height < 0.5:
         height = max(float(pos[:, 2].max() - pos[:, 2].min()), 0.5)
     return HumanReferencePose(
@@ -298,6 +300,7 @@ def source_trajectory_to_motion(
         robust_floor_z_from_samples,
     )
     from hhtools.robot.foot_geometry import (
+        model_pose_lock,
         pelvis_offset_in_link_frame,
         robot_rest_hip_above_ankle_m,
         robot_rest_sole_depth_m,
@@ -316,93 +319,98 @@ def source_trajectory_to_motion(
 
     # Determine the canonical joint set / hierarchy from frame 0 (stable across
     # frames since the ik_map is fixed).
-    saved = snapshot_configuration(source_model)
-    try:
-        cfg0 = {n: float(joint_q[0, 7 + i]) for i, n in enumerate(dof_names) if n in model_dof}
-        link_tx0 = _collect_link_transforms_at_q(source_model, cfg0)
-        kp0 = _canonical_keypoints(link_tx0, ik_pairs, t_root=_root_matrix(joint_q[0]))
-        _augment_upper_chain(kp0)
-        hier = _build_canonical_hierarchy(list(kp0.keys()))
-        names = list(hier.bone_names)
+    with model_pose_lock(source_model):
+        saved = snapshot_configuration(source_model)
+        try:
+            cfg0 = {n: float(joint_q[0, 7 + i]) for i, n in enumerate(dof_names) if n in model_dof}
+            link_tx0 = _collect_link_transforms_at_q(source_model, cfg0)
+            kp0 = _canonical_keypoints(link_tx0, ik_pairs, t_root=_root_matrix(joint_q[0]))
+            _augment_upper_chain(kp0)
+            hier = _build_canonical_hierarchy(list(kp0.keys()))
+            names = list(hier.bone_names)
 
-        n_bones = len(names)
-        positions = np.zeros((num_frames, n_bones, 3), dtype=np.float32)
-        quaternions = np.zeros((num_frames, n_bones, 4), dtype=np.float32)
-        quaternions[..., 3] = 1.0
+            n_bones = len(names)
+            positions = np.zeros((num_frames, n_bones, 3), dtype=np.float32)
+            quaternions = np.zeros((num_frames, n_bones, 4), dtype=np.float32)
+            quaternions[..., 3] = 1.0
 
-        # The canonical skeleton stops at the ankles, so the downstream floor
-        # heuristics would read the ankle joints as the contact plane and bury
-        # the source robot's soles by one foot thickness.  ``ik_map``-driven FK
-        # already poses the model here, so measure the real sole plane in the
-        # same pass and declare it on the Motion.  Filter to upright frames and
-        # reject sparse shallow penetration outliers so brief prone/toe dips do
-        # not elevate the entire scaled skeleton and scene objects.
-        foot_parts = foot_link_parts(source_model)
-        pelvis_offset = pelvis_offset_in_link_frame(source_model) if foot_parts else None
-        sole_samples_all: list[tuple[int, float]] = []
-        sole_samples_upright: list[tuple[int, float]] = []
+            # The canonical skeleton stops at the ankles, so the downstream floor
+            # heuristics would read the ankle joints as the contact plane and bury
+            # the source robot's soles by one foot thickness.  ``ik_map``-driven FK
+            # already poses the model here, so measure the real sole plane in the
+            # same pass and declare it on the Motion.  Filter to upright frames and
+            # reject sparse shallow penetration outliers so brief prone/toe dips do
+            # not elevate the entire scaled skeleton and scene objects.
+            foot_parts = foot_link_parts(source_model)
+            pelvis_offset = pelvis_offset_in_link_frame(source_model) if foot_parts else None
+            sole_samples_all: list[tuple[int, float]] = []
+            sole_samples_upright: list[tuple[int, float]] = []
 
-        for f in range(num_frames):
-            cfg = {n: float(joint_q[f, 7 + i]) for i, n in enumerate(dof_names) if n in model_dof}
-            link_tx = _collect_link_transforms_at_q(source_model, cfg)
-            t_root = _root_matrix(joint_q[f])
-            kp = _canonical_keypoints(link_tx, ik_pairs, t_root=t_root)
-            _augment_upper_chain(kp)
-            for j, nm in enumerate(names):
-                p, q = kp.get(nm, (positions[f, j], quaternions[f, j]))
-                positions[f, j] = p
-                quaternions[f, j] = q
-            if foot_parts:
-                sole_z = frame_min_foot_world_z(
-                    source_model,
-                    joint_q[f, :7],
-                    foot_parts=foot_parts,
+            for f in range(num_frames):
+                cfg = {
+                    n: float(joint_q[f, 7 + i]) for i, n in enumerate(dof_names) if n in model_dof
+                }
+                link_tx = _collect_link_transforms_at_q(source_model, cfg)
+                t_root = _root_matrix(joint_q[f])
+                kp = _canonical_keypoints(link_tx, ik_pairs, t_root=t_root)
+                _augment_upper_chain(kp)
+                for j, nm in enumerate(names):
+                    p, q = kp.get(nm, (positions[f, j], quaternions[f, j]))
+                    positions[f, j] = p
+                    quaternions[f, j] = q
+                if foot_parts:
+                    sole_z = frame_min_foot_world_z(
+                        source_model,
+                        joint_q[f, :7],
+                        foot_parts=foot_parts,
+                    )
+                    if sole_z is not None and np.isfinite(sole_z):
+                        zf = float(sole_z)
+                        sole_samples_all.append((f, zf))
+                        upright_ref_z = float(joint_q[f, 2])
+                        if pelvis_offset is not None:
+                            upright_ref_z += float((t_root[:3, :3] @ pelvis_offset)[2])
+                        if upright_ref_z - zf >= float(UPRIGHT_ROOT_ABOVE_SOLE_M):
+                            sole_samples_upright.append((f, zf))
+                if progress_callback is not None and (
+                    f == 0 or f == num_frames - 1 or f % 20 == 0
+                ):
+                    progress_callback(f + 1, num_frames)
+        finally:
+            source_model.apply_configuration(saved)
+
+        meta: dict[str, object] = {"robot_to_robot_source": source_model.preset.name}
+        rest_leg_h = robot_rest_hip_above_ankle_m(source_model)
+        if rest_leg_h is not None:
+            meta[R2R_SOURCE_REST_LEG_HEIGHT_META_KEY] = float(rest_leg_h)
+        ref_samples = sole_samples_upright if sole_samples_upright else sole_samples_all
+        sole_floor = (
+            robust_floor_z_from_samples([z for _, z in ref_samples])
+            if ref_samples
+            else None
+        )
+        if sole_floor is not None:
+            # A sole can only ever sit below the ankles that carry it, so a reading
+            # above the matching ankle reference means the foot-mesh lookup produced
+            # garbage (corrupt geometry, unresolved scene node).  Evaluate the ankle
+            # reference on the exact same frames with the same translation-equivariant
+            # robust estimator so sparse dips cannot invalidate a valid sole plane.
+            foot_i = preferred_floor_contact_bone_indices(tuple(names))
+            ref_frames = np.asarray([f for f, _ in ref_samples], dtype=np.int64)
+            if foot_i.size >= 2:
+                ref_ankle_zs = positions[ref_frames][:, foot_i, 2].min(axis=1)
+            else:
+                ref_ankle_zs = positions[ref_frames, :, 2].min(axis=1)
+            ankle_floor = robust_floor_z_from_samples(ref_ankle_zs.tolist())
+            if ankle_floor is None:
+                ankle_floor = float(foot_floor_z_in_positions(positions, tuple(names)))
+            if sole_floor <= ankle_floor + 1e-6:
+                meta[SOURCE_FLOOR_META_KEY] = float(sole_floor)
+                # Zero-pose sole depth matches ``build_source_reference_pose`` (also
+                # zero-pose) and preserves intentional tiptoe/ankle-pitch elevation.
+                meta[R2R_SOURCE_SOLE_THICKNESS_META_KEY] = float(
+                    robot_rest_sole_depth_m(source_model)
                 )
-                if sole_z is not None and np.isfinite(sole_z):
-                    zf = float(sole_z)
-                    sole_samples_all.append((f, zf))
-                    upright_ref_z = float(joint_q[f, 2])
-                    if pelvis_offset is not None:
-                        upright_ref_z += float((t_root[:3, :3] @ pelvis_offset)[2])
-                    if upright_ref_z - zf >= float(UPRIGHT_ROOT_ABOVE_SOLE_M):
-                        sole_samples_upright.append((f, zf))
-            if progress_callback is not None and (f == 0 or f == num_frames - 1 or f % 20 == 0):
-                progress_callback(f + 1, num_frames)
-    finally:
-        source_model.apply_configuration(saved)
-
-    meta: dict[str, object] = {"robot_to_robot_source": source_model.preset.name}
-    rest_leg_h = robot_rest_hip_above_ankle_m(source_model)
-    if rest_leg_h is not None:
-        meta[R2R_SOURCE_REST_LEG_HEIGHT_META_KEY] = float(rest_leg_h)
-    ref_samples = sole_samples_upright if sole_samples_upright else sole_samples_all
-    sole_floor = (
-        robust_floor_z_from_samples([z for _, z in ref_samples])
-        if ref_samples
-        else None
-    )
-    if sole_floor is not None:
-        # A sole can only ever sit below the ankles that carry it, so a reading
-        # above the matching ankle reference means the foot-mesh lookup produced
-        # garbage (corrupt geometry, unresolved scene node).  Evaluate the ankle
-        # reference on the exact same frames with the same translation-equivariant
-        # robust estimator so sparse dips cannot invalidate a valid sole plane.
-        foot_i = preferred_floor_contact_bone_indices(tuple(names))
-        ref_frames = np.asarray([f for f, _ in ref_samples], dtype=np.int64)
-        if foot_i.size >= 2:
-            ref_ankle_zs = positions[ref_frames][:, foot_i, 2].min(axis=1)
-        else:
-            ref_ankle_zs = positions[ref_frames, :, 2].min(axis=1)
-        ankle_floor = robust_floor_z_from_samples(ref_ankle_zs.tolist())
-        if ankle_floor is None:
-            ankle_floor = float(foot_floor_z_in_positions(positions, tuple(names)))
-        if sole_floor <= ankle_floor + 1e-6:
-            meta[SOURCE_FLOOR_META_KEY] = float(sole_floor)
-            # Zero-pose sole depth matches ``build_source_reference_pose`` (also
-            # zero-pose) and preserves intentional tiptoe/ankle-pitch elevation.
-            meta[R2R_SOURCE_SOLE_THICKNESS_META_KEY] = float(
-                robot_rest_sole_depth_m(source_model)
-            )
 
     return Motion(
         name=name,
@@ -743,6 +751,123 @@ def _load_pkl_trajectory(
     )
 
 
+def _decode_bounded_npy_scalar(
+    raw_bytes: bytes,
+    *,
+    allowed_kinds: tuple[str, ...],
+    max_payload_bytes: int,
+    allow_raw_utf8: bool = False,
+) -> Any | None:
+    """Decode a scalar ``()`` or singleton ``(1,)`` NPY value with strict pre-allocation checks."""
+    import io
+
+    if not raw_bytes.startswith(b"\x93NUMPY"):
+        if allow_raw_utf8 and len(raw_bytes) <= int(max_payload_bytes):
+            return raw_bytes.decode("utf-8", errors="ignore")
+        return None
+    bio = io.BytesIO(raw_bytes)
+    try:
+        version = np.lib.format.read_magic(bio)
+        if version == (1, 0):
+            shape, _fortran, dtype = np.lib.format.read_array_header_1_0(bio)
+        elif version in {(2, 0), (3, 0)}:
+            shape, _fortran, dtype = np.lib.format.read_array_header_2_0(bio)
+        else:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    if dtype.hasobject or dtype.kind not in allowed_kinds:
+        return None
+    # Strictly scalar () or 1-element 1D (1,); reject (0,), multi-element, or higher-rank shapes.
+    if shape not in ((), (1,)):
+        return None
+    nbytes = int(dtype.itemsize)
+    avail = len(raw_bytes) - bio.tell()
+    if nbytes < 0 or nbytes > avail or nbytes > int(max_payload_bytes):
+        return None
+    if nbytes == 0:
+        return "" if dtype.kind in ("U", "S") else None
+    payload = raw_bytes[bio.tell() : bio.tell() + nbytes]
+    return np.frombuffer(payload, dtype=dtype, count=1)[0]
+
+
+def _decode_bounded_npy_scalar_str(raw_bytes: bytes, *, max_utf8_bytes: int) -> str | None:
+    """Decode a scalar/singleton NPY string array with strict pre-allocation header validation."""
+    val = _decode_bounded_npy_scalar(
+        raw_bytes,
+        allowed_kinds=("U", "S"),
+        max_payload_bytes=int(max_utf8_bytes) * 4,
+        allow_raw_utf8=True,
+    )
+    if val is None:
+        return None
+    if isinstance(val, (bytes, np.bytes_)):
+        return bytes(val).decode("utf-8", errors="ignore")
+    return str(val)
+
+
+def _read_bounded_npz_scalar(
+    zip_obj: Any,
+    zip_names: set[str],
+    key: str,
+    *,
+    allowed_kinds: tuple[str, ...],
+    max_payload_bytes: int,
+    allow_raw_utf8: bool = False,
+) -> Any | None:
+    """Read a scalar/singleton NPZ member using NpzFile precedence without oversized allocation."""
+    if zip_obj is None:
+        return None
+    member_name = key if key in zip_names else (f"{key}.npy" if f"{key}.npy" in zip_names else None)
+    if member_name is None:
+        return None
+    info = zip_obj.getinfo(member_name)
+    max_raw_bytes = int(max_payload_bytes) + 4096
+    if int(info.file_size) > max_raw_bytes:
+        return None
+    try:
+        with zip_obj.open(info, "r") as zfp:
+            raw_bytes = zfp.read(max_raw_bytes + 1)
+    except Exception:  # noqa: BLE001
+        return None
+    if len(raw_bytes) > max_raw_bytes:
+        return None
+    return _decode_bounded_npy_scalar(
+        raw_bytes,
+        allowed_kinds=allowed_kinds,
+        max_payload_bytes=max_payload_bytes,
+        allow_raw_utf8=allow_raw_utf8,
+    )
+
+
+def _parse_npz_bool_scalar(val: Any) -> bool | None:
+    """Strictly parse a scalar NPZ boolean value (rejects ``"False"`` / ``"0"`` as False)."""
+    if val is None:
+        return None
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (int, float, np.integer, np.floating)):
+        return bool(val != 0) if np.isfinite(val) else None
+    if isinstance(val, (bytes, np.bytes_)):
+        text = bytes(val).decode("utf-8", errors="ignore").strip().lower()
+    elif isinstance(val, (str, np.str_)):
+        text = str(val).strip().lower()
+    else:
+        return None
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return None
+
+
+def _parse_npz_bool_flag(arr: np.ndarray) -> bool | None:
+    """Strictly parse a scalar NPZ boolean flag array (rejects ``"False"`` / ``"0"`` as False)."""
+    if arr.size < 1:
+        return None
+    return _parse_npz_bool_scalar(arr.reshape(-1)[0])
+
+
 def _load_npz_trajectory(
     path: Path,
     *,
@@ -751,6 +876,8 @@ def _load_npz_trajectory(
 ) -> SourceTrajectory:
     with np.load(path, allow_pickle=False) as data:
         keys = set(data.files)
+        zip_obj = getattr(data, "zip", None)
+        zip_names = set(zip_obj.namelist()) if zip_obj is not None else set()
         jq_key = next((k for k in ("joint_q", "qpos", "q") if k in keys), None)
         meta = {}
         if jq_key is None:
@@ -770,15 +897,125 @@ def _load_npz_trajectory(
                     joint_q.shape[1] - 7,
                     fallback_dof_names,
                 )
+            if "hhtools_export" in keys and "meta_json" in keys:
+                import json
+
+                mj_raw = _read_bounded_npz_scalar(
+                    zip_obj,
+                    zip_names,
+                    "meta_json",
+                    allowed_kinds=("U", "S"),
+                    max_payload_bytes=_MAX_R2R_CALIBRATION_BYTES * 4,
+                    allow_raw_utf8=True,
+                )
+                mj_str: str | None = None
+                if mj_raw is not None:
+                    mj_str = (
+                        bytes(mj_raw).decode("utf-8", errors="ignore")
+                        if isinstance(mj_raw, (bytes, np.bytes_))
+                        else str(mj_raw)
+                    )
+                if (
+                    mj_str is not None
+                    and len(mj_str.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES
+                ):
+                    try:
+                        parsed_meta = json.loads(mj_str)
+                    except json.JSONDecodeError:
+                        parsed_meta = None
+                    if isinstance(parsed_meta, dict):
+                        for mk, mv in parsed_meta.items():
+                            if isinstance(mv, (bool, int, float, str)):
+                                meta[str(mk)] = mv
+            # Dedicated top-level grounding flags are authoritative even if meta_json is large;
+            # decode them with pre-allocation NPY header validation too.
+            for flag_k in (
+                "flight_preserved",
+                "sole_grounded",
+                "terrain_grounded",
+                "objects_grounded",
+            ):
+                if flag_k in keys:
+                    raw_flag = _read_bounded_npz_scalar(
+                        zip_obj,
+                        zip_names,
+                        flag_k,
+                        allowed_kinds=("b", "i", "u", "f", "U", "S"),
+                        max_payload_bytes=256,
+                    )
+                    flag_val = _parse_npz_bool_scalar(raw_flag)
+                    if flag_val is True:
+                        meta[flag_k] = True
+                    elif flag_val is False and flag_k in meta:
+                        meta[flag_k] = False
+            if "robot_name" in keys:
+                rn_raw = _read_bounded_npz_scalar(
+                    zip_obj,
+                    zip_names,
+                    "robot_name",
+                    allowed_kinds=("U", "S"),
+                    max_payload_bytes=_MAX_R2R_CALIBRATION_BYTES * 4,
+                )
+                if rn_raw is not None:
+                    rn = (
+                        bytes(rn_raw).decode("utf-8", errors="ignore")
+                        if isinstance(rn_raw, (bytes, np.bytes_))
+                        else str(rn_raw)
+                    ).strip()
+                    if rn and len(rn.encode("utf-8")) <= _MAX_R2R_CALIBRATION_BYTES:
+                        meta["robot"] = rn
+            if "retarget_backend" in keys and "retarget_backend" not in meta:
+                rb_raw = _read_bounded_npz_scalar(
+                    zip_obj,
+                    zip_names,
+                    "retarget_backend",
+                    allowed_kinds=("U", "S"),
+                    max_payload_bytes=1024,
+                )
+                if rb_raw is not None:
+                    rb = (
+                        bytes(rb_raw).decode("utf-8", errors="ignore")
+                        if isinstance(rb_raw, (bytes, np.bytes_))
+                        else str(rb_raw)
+                    ).strip()
+                    if rb:
+                        meta["retarget_backend"] = rb
         declared = None
         for k in ("sample_rate", "fps", "framerate"):
             if k in keys:
-                declared = float(np.asarray(data[k]).reshape(-1)[0])
+                sr_raw = _read_bounded_npz_scalar(
+                    zip_obj,
+                    zip_names,
+                    k,
+                    allowed_kinds=("i", "u", "f", "U", "S"),
+                    max_payload_bytes=256,
+                )
+                if sr_raw is not None:
+                    try:
+                        declared = float(
+                            bytes(sr_raw).decode("utf-8", errors="ignore")
+                            if isinstance(sr_raw, (bytes, np.bytes_))
+                            else sr_raw
+                        )
+                    except (TypeError, ValueError):
+                        declared = None
                 break
         fps = _resolve_source_framerate(declared, source_fps)
         quat_fmt = "xyzw"
         if jq_key is not None and "root_quat_format" in keys:
-            quat_fmt = str(data["root_quat_format"]).lower()
+            qf_raw = _read_bounded_npz_scalar(
+                zip_obj,
+                zip_names,
+                "root_quat_format",
+                allowed_kinds=("U", "S"),
+                max_payload_bytes=256,
+            )
+            if qf_raw is not None:
+                quat_fmt = (
+                    bytes(qf_raw).decode("utf-8", errors="ignore")
+                    if isinstance(qf_raw, (bytes, np.bytes_))
+                    else str(qf_raw)
+                ).lower()
     if quat_fmt == "wxyz":
         joint_q = _wxyz_to_xyzw(joint_q)
     return SourceTrajectory(joint_q=joint_q, dof_names=dof_names, framerate=fps, meta=meta)
@@ -842,13 +1079,29 @@ def trajectory_to_retargeted_motion(
     Used purely to *visualise / play back* the uploaded source clip through the
     existing ``serialize_robot_trajectory`` path (no retarget involved).
     """
+    from hhtools.core.grounding import (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        is_meta_flag_true,
+    )
+
+    traj_meta = getattr(traj, "meta", None)
+    meta_out: dict[str, object] = {"robot": source_model.preset.name}
+    for flag_key in (
+        FLIGHT_PRESERVED_META_KEY,
+        SOLE_GROUNDED_META_KEY,
+        "terrain_grounded",
+        "objects_grounded",
+    ):
+        if is_meta_flag_true(traj_meta, flag_key):
+            meta_out[flag_key] = True
     return RetargetedMotion(
         name=name,
         joint_q=np.asarray(traj.joint_q, dtype=np.float32),
         sample_rate=float(traj.framerate),
         dof_names=tuple(traj.dof_names),
         root_coord_count=7,
-        meta={"robot": source_model.preset.name},
+        meta=meta_out,
     )
 
 
@@ -1413,30 +1666,31 @@ def _build_scaler_config(
         build_scaler_config_soma_style,
     )
     from hhtools.retarget.newton_basic.rest_pose import rest_pose_from_reference
-    from hhtools.robot.foot_geometry import snapshot_configuration
+    from hhtools.robot.foot_geometry import model_pose_locks, snapshot_configuration
 
-    saved_src = snapshot_configuration(source_model)
-    saved_tgt = snapshot_configuration(target_model)
-    try:
-        ref = build_source_reference_pose(source_model)
-        rest_pose = rest_pose_from_reference(ref)
-        identity_map = {n: n for n in ref.joint_names}
-        cal = RobotRetargetCalibration(
-            robot=target_model.preset.name,
-            reference=f"robot_{source_model.preset.name}",  # type: ignore[arg-type]
-            calibrated_joint_q={str(k): float(v) for k, v in calibrated_joint_q.items()},
-            notes="robot-to-robot calibration",
-        )
-        cfg = build_scaler_config_soma_style(
-            cal,
-            target_model,
-            rest_pose,
-            src_to_canonical=identity_map,
-            reference_pose=ref,
-        )
-    finally:
-        source_model.apply_configuration(saved_src)
-        target_model.apply_configuration(saved_tgt)
+    with model_pose_locks(source_model, target_model):
+        saved_src = snapshot_configuration(source_model)
+        saved_tgt = snapshot_configuration(target_model)
+        try:
+            ref = build_source_reference_pose(source_model)
+            rest_pose = rest_pose_from_reference(ref)
+            identity_map = {n: n for n in ref.joint_names}
+            cal = RobotRetargetCalibration(
+                robot=target_model.preset.name,
+                reference=f"robot_{source_model.preset.name}",  # type: ignore[arg-type]
+                calibrated_joint_q={str(k): float(v) for k, v in calibrated_joint_q.items()},
+                notes="robot-to-robot calibration",
+            )
+            cfg = build_scaler_config_soma_style(
+                cal,
+                target_model,
+                rest_pose,
+                src_to_canonical=identity_map,
+                reference_pose=ref,
+            )
+        finally:
+            source_model.apply_configuration(saved_src)
+            target_model.apply_configuration(saved_tgt)
     return cfg, ref
 
 
@@ -1452,6 +1706,7 @@ def _ensure_r2r_source_geometry_meta(
     outside :func:`source_trajectory_to_motion`.
     """
     from hhtools.robot.foot_geometry import (
+        model_pose_lock,
         robot_rest_hip_above_ankle_m,
         robot_rest_sole_depth_m,
     )
@@ -1460,32 +1715,33 @@ def _ensure_r2r_source_geometry_meta(
     meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
     changed = False
 
-    if declared_source_floor_z_world(source_motion) is not None:
-        has_sole = False
-        if R2R_SOURCE_SOLE_THICKNESS_META_KEY in meta:
-            try:
-                val = float(meta[R2R_SOURCE_SOLE_THICKNESS_META_KEY])
-                has_sole = np.isfinite(val) and val >= 0.0
-            except (TypeError, ValueError):
-                has_sole = False
-        if not has_sole:
-            meta[R2R_SOURCE_SOLE_THICKNESS_META_KEY] = float(
-                robot_rest_sole_depth_m(source_model)
-            )
-            changed = True
+    with model_pose_lock(source_model):
+        if declared_source_floor_z_world(source_motion) is not None:
+            has_sole = False
+            if R2R_SOURCE_SOLE_THICKNESS_META_KEY in meta:
+                try:
+                    val = float(meta[R2R_SOURCE_SOLE_THICKNESS_META_KEY])
+                    has_sole = np.isfinite(val) and val >= 0.0
+                except (TypeError, ValueError):
+                    has_sole = False
+            if not has_sole:
+                meta[R2R_SOURCE_SOLE_THICKNESS_META_KEY] = float(
+                    robot_rest_sole_depth_m(source_model)
+                )
+                changed = True
 
-    has_leg_h = False
-    if R2R_SOURCE_REST_LEG_HEIGHT_META_KEY in meta:
-        try:
-            val = float(meta[R2R_SOURCE_REST_LEG_HEIGHT_META_KEY])
-            has_leg_h = np.isfinite(val) and val > 0.05
-        except (TypeError, ValueError):
-            has_leg_h = False
-    if not has_leg_h:
-        rest_leg_h = robot_rest_hip_above_ankle_m(source_model)
-        if rest_leg_h is not None:
-            meta[R2R_SOURCE_REST_LEG_HEIGHT_META_KEY] = float(rest_leg_h)
-            changed = True
+        has_leg_h = False
+        if R2R_SOURCE_REST_LEG_HEIGHT_META_KEY in meta:
+            try:
+                val = float(meta[R2R_SOURCE_REST_LEG_HEIGHT_META_KEY])
+                has_leg_h = np.isfinite(val) and val > 0.05
+            except (TypeError, ValueError):
+                has_leg_h = False
+        if not has_leg_h:
+            rest_leg_h = robot_rest_hip_above_ankle_m(source_model)
+            if rest_leg_h is not None:
+                meta[R2R_SOURCE_REST_LEG_HEIGHT_META_KEY] = float(rest_leg_h)
+                changed = True
 
     return replace(source_motion, meta=meta) if changed else source_motion
 
@@ -1615,19 +1871,26 @@ def align_retargeted_ankles_to_scaled_source(
     from hhtools.robot.foot_geometry import (
         apply_retarget_dof,
         lowest_ankle_z,
+        model_pose_lock,
         quat_xyzw_to_rotmat,
+        snapshot_configuration,
     )
 
     f_ret = int(np.clip(f0, 0, q.shape[0] - 1))
     root = np.asarray(retargeted.root_trajectory[f_ret], dtype=np.float64)
     dof = np.asarray(retargeted.dof_trajectory[f_ret], dtype=np.float64)
-    apply_retarget_dof(target_model, list(retargeted.dof_names), dof)
     ik_map = dict(target_model.preset.ik_map) if target_model.preset.ik_map else {}
-    ankle_local = lowest_ankle_z(
-        target_model,
-        ik_map,
-        quat_xyzw_to_rotmat(root[3:7]),
-    )
+    with model_pose_lock(target_model):
+        saved = snapshot_configuration(target_model)
+        try:
+            apply_retarget_dof(target_model, list(retargeted.dof_names), dof)
+            ankle_local = lowest_ankle_z(
+                target_model,
+                ik_map,
+                quat_xyzw_to_rotmat(root[3:7]),
+            )
+        finally:
+            target_model.apply_configuration(saved)
     if ankle_local is None:
         return retargeted
 
@@ -1665,11 +1928,14 @@ def _mark_r2r_sole_grounded(
     ):
         return retargeted
     q_arr = np.asarray(q)
+    from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, is_meta_flag_true
+
     if (
         q_arr.ndim != 2
         or q_arr.shape[0] == 0
-        or meta.get("terrain_grounded")
-        or meta.get("objects_grounded")
+        or is_meta_flag_true(meta, "terrain_grounded")
+        or is_meta_flag_true(meta, "objects_grounded")
+        or is_meta_flag_true(meta, FLIGHT_PRESERVED_META_KEY)
         or meta.get("clip_floor_snap_applied") is not True
     ):
         return retargeted
@@ -1726,6 +1992,8 @@ def retarget_robot_to_robot(
     backend: str | None = None,
     ik_iterations: int = 24,
     progress_callback=None,
+    frax_config=None,
+    frax_profile: str | None = None,
 ) -> RetargetedMotion:
     """Retarget a canonical ``source_motion`` (from source FK) onto the target.
 
@@ -1739,21 +2007,45 @@ def retarget_robot_to_robot(
     :func:`~hhtools.io.r2r_scene.attach_r2r_clip_scene_to_motion`) make
     ``"frax"`` run the FRAX scene solver and ``"interaction_mesh"`` the MPC.
     """
-    effective_motion = _ensure_r2r_source_geometry_meta(source_model, source_motion)
-    cfg, ref = _build_scaler_config(source_model, target_model, calibrated_joint_q)
-    cfg = _adjust_scaler_config_for_declared_sole_floor(cfg, source_model, effective_motion)
-    reference_key = f"robot_{source_model.preset.name}"
-    identity_map = {n: n for n in ref.joint_names}
+    norm_profile: str | None = None
+    if frax_profile is not None:
+        if not isinstance(frax_profile, str):
+            raise ValueError(f"frax_profile must be a string, got {type(frax_profile).__name__}")
+        cleaned = frax_profile.strip().lower()
+        if cleaned:
+            from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
+
+            if cleaned not in PROFILE_EXPANSIONS:
+                raise ValueError(
+                    f"frax_profile must be one of {sorted(PROFILE_EXPANSIONS)}, "
+                    f"got {frax_profile!r}"
+                )
+            norm_profile = cleaned
+    if frax_config is not None and norm_profile is not None:
+        raise ValueError("pass either frax_config or frax_profile, not both")
     if not backend:
         from hhtools.retarget.frax_backend import default_ik_backend
 
         backend = default_ik_backend()
     backend = backend.strip().lower()
+    if backend != "frax" and (norm_profile is not None or frax_config is not None):
+        raise ValueError(
+            f"frax_profile / frax_config requires backend='frax', got {backend!r}"
+        )
+    effective_motion = _ensure_r2r_source_geometry_meta(source_model, source_motion)
+    cfg, ref = _build_scaler_config(source_model, target_model, calibrated_joint_q)
+    cfg = _adjust_scaler_config_for_declared_sole_floor(cfg, source_model, effective_motion)
+    reference_key = f"robot_{source_model.preset.name}"
+    identity_map = {n: n for n in ref.joint_names}
 
     if backend == "frax" and (
         effective_motion.terrain is not None or bool(effective_motion.objects)
     ):
-        from hhtools.retarget.frax_backend import FraxScenePipeline
+        from hhtools.retarget.frax_backend import (
+            FraxSceneConfig,
+            FraxScenePipeline,
+            frax_config_for_preset,
+        )
         from hhtools.retarget.interaction_mesh.config import InteractionMeshPipelineConfig
         from hhtools.retarget.newton_basic.scaler import HumanToRobotScaler
 
@@ -1762,6 +2054,21 @@ def retarget_robot_to_robot(
             cfg,
             human_height=float(ref.height_m),
         )
+        eff_frax_cfg = frax_config
+        eff_scene_cfg = None
+        if eff_frax_cfg is not None:
+            hmode = getattr(eff_frax_cfg, "hand_retarget_mode", "off")
+            if hmode != "off":
+                raise ValueError(
+                    "hand_retarget_mode is only supported for H2R retargeting, not R2R "
+                    f"(got {hmode!r})"
+                )
+        elif norm_profile is not None:
+            eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_profile)
+            if getattr(eff_frax_cfg, "hand_retarget_mode", "off") != "off":
+                eff_frax_cfg = eff_frax_cfg.with_overrides(hand_retarget_mode="off")
+        if norm_profile is not None:
+            eff_scene_cfg = FraxSceneConfig.from_profile(norm_profile)
 
         def _scene_cb(stage: str, cur: int, tot: int) -> None:
             if progress_callback is None:
@@ -1783,6 +2090,9 @@ def retarget_robot_to_robot(
             target_model,
             scaler,
             front_config=InteractionMeshPipelineConfig(clip_floor_snap_robust=True),
+            frax_config=eff_frax_cfg,
+            scene_config=eff_scene_cfg,
+            is_r2r=True,
         ).run(effective_motion, progress_callback=_scene_cb)
         return _mark_r2r_sole_grounded(ret, effective_motion)
 
@@ -1847,7 +2157,20 @@ def retarget_robot_to_robot(
         clip_floor_snap_robust=True,
     )
     if backend == "frax":
-        from hhtools.retarget.frax_backend import FraxPipeline
+        from hhtools.retarget.frax_backend import FraxPipeline, frax_config_for_preset
+
+        eff_frax_cfg = frax_config
+        if eff_frax_cfg is not None:
+            hmode = getattr(eff_frax_cfg, "hand_retarget_mode", "off")
+            if hmode != "off":
+                raise ValueError(
+                    "hand_retarget_mode is only supported for H2R retargeting, not R2R "
+                    f"(got {hmode!r})"
+                )
+        elif norm_profile is not None:
+            eff_frax_cfg = frax_config_for_preset(target_model.preset, profile=norm_profile)
+            if getattr(eff_frax_cfg, "hand_retarget_mode", "off") != "off":
+                eff_frax_cfg = eff_frax_cfg.with_overrides(hand_retarget_mode="off")
 
         pipeline = FraxPipeline(
             target_model,
@@ -1856,6 +2179,8 @@ def retarget_robot_to_robot(
             feet_stabilizer_config=feet_cfg,
             human_height=float(ref.height_m),
             source_to_canonical=identity_map,
+            frax_config=eff_frax_cfg,
+            is_r2r=True,
         )
     else:
         from hhtools.retarget.newton_basic import NewtonBasicPipeline
