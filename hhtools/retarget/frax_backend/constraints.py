@@ -382,11 +382,17 @@ def compute_capsule_zero_pose_margins(
     pairs: Any,
     *,
     margin: float = 0.002,
+    verify_sphere_overlap: bool = True,
 ) -> np.ndarray:
-    """Compute per-pair ``min(margin, d0)`` at the robot's default zero pose.
+    """Compute per-pair zero-pose capsule margins with sphere-overlap verification.
 
     Prevents permanent rest-pose capsule overlaps from exerting artificial forces
-    while keeping full ``margin`` on all clear pairs.
+    while keeping full ``margin`` on all clear pairs.  When ``verify_sphere_overlap``
+    is True and ``robot`` carries underlying collision spheres (EMR v0.2.0 rule),
+    a negative zero-pose capsule distance (``d0 < 0``) is retained ONLY when the
+    two links' collision spheres also overlap at the zero pose; otherwise the
+    overlap comes from capsule bulge and is clamped to ``min(margin, 0.0)`` so
+    capsules may touch without permitting real link penetration.
     """
     tmp = CapsuleSelfCollision(
         robot, joint_idx, p0, p1, radius, pairs, max_rows=None, gain=1.0, margin=0.0
@@ -394,6 +400,63 @@ def compute_capsule_zero_pose_margins(
     q0 = jnp.asarray(robot.default_configuration, dtype=jnp.float64)
     tfs0 = robot.joint_to_world_transforms(q0)
     d0 = np.asarray(tmp.distances(tfs0)[0], dtype=np.float64)
+
+    if (
+        verify_sphere_overlap
+        and np.any(d0 < 0.0)
+        and bool(getattr(robot, "has_collision_data", False))
+    ):
+        try:
+            d0_eff = d0.copy()
+            j_arr = tmp.joint_idx
+            if hasattr(robot, "_link_collision_positions") and hasattr(
+                robot, "flat_collision_parent_idxs"
+            ):
+                pos_sph = np.asarray(robot._link_collision_positions(tfs0), dtype=np.float64)
+                rad_sph = np.asarray(robot.flat_collision_radii, dtype=np.float64)
+                own_sph = np.asarray(robot.flat_collision_parent_idxs, dtype=np.int64)
+                for idx, (ia, ib) in enumerate(tmp.pairs):
+                    if d0_eff[idx] >= 0.0:
+                        continue
+                    ja_c, jb_c = int(j_arr[ia]), int(j_arr[ib])
+                    sa = own_sph == ja_c
+                    sb = own_sph == jb_c
+                    if np.any(sa) and np.any(sb):
+                        diff = pos_sph[sa][:, None, :] - pos_sph[sb][None, :, :]
+                        d_sph = (
+                            np.linalg.norm(diff, axis=-1)
+                            - rad_sph[sa][:, None]
+                            - rad_sph[sb][None, :]
+                        )
+                        if float(np.min(d_sph)) >= 0.0:
+                            d0_eff[idx] = 0.0
+            elif bool(getattr(robot, "has_sc_data", False)):
+                sc_pairs = np.asarray(robot.sc_pairs)
+                k_sph = int(np.asarray(robot.padded_collision_positions).shape[1])
+                frame = np.asarray(robot.collision_slice_indices) // k_sph
+                d_sph0 = np.asarray(robot.self_collision_distances(q0), dtype=np.float64)
+                if len(sc_pairs) == len(d_sph0) and len(sc_pairs) > 0:
+                    sphere_min_d0: dict[tuple[int, int], float] = {}
+                    fa = frame[sc_pairs[:, 0]]
+                    fb = frame[sc_pairs[:, 1]]
+                    for ja_s, jb_s, ds in zip(fa, fb, d_sph0, strict=True):
+                        key = (int(ja_s), int(jb_s)) if ja_s <= jb_s else (int(jb_s), int(ja_s))
+                        prev = sphere_min_d0.get(key)
+                        val = float(ds)
+                        if prev is None or val < prev:
+                            sphere_min_d0[key] = val
+                    for idx, (ia, ib) in enumerate(tmp.pairs):
+                        if d0_eff[idx] >= 0.0:
+                            continue
+                        ja_c, jb_c = int(j_arr[ia]), int(j_arr[ib])
+                        key = (ja_c, jb_c) if ja_c <= jb_c else (jb_c, ja_c)
+                        sph_d = sphere_min_d0.get(key)
+                        if sph_d is not None and sph_d >= 0.0:
+                            d0_eff[idx] = 0.0
+            d0 = d0_eff
+        except Exception:  # noqa: BLE001 — fall back safely if custom robot mock lacks fields
+            pass
+
     return np.minimum(float(margin), d0)
 
 

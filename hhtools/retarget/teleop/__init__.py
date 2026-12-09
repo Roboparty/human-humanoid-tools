@@ -47,6 +47,7 @@ from hhtools.retarget.teleop.locomotion import (
     apply_spine_arc_displacement,
     canonicalize_tracker_name,
     extract_teleop_robot_geometry,
+    hip_gimbal_ranges,
     project_hand_to_reach_sphere,
 )
 
@@ -79,6 +80,7 @@ __all__ = [
     "canonicalize_tracker_name",
     "extract_motion_teleop_frame",
     "extract_teleop_robot_geometry",
+    "hip_gimbal_ranges",
     "normalize_quat_xyzw",
     "project_hand_to_reach_sphere",
     "quat_geodesic_angle",

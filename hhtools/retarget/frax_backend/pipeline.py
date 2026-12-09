@@ -104,6 +104,7 @@ from hhtools.retarget.frax_backend.stance import (  # noqa: E402
     extract_source_foot_positions,
     lock_stance_targets,
     make_no_slip_task,
+    pushoff_speed_gate,
 )
 from hhtools.retarget.ik_mapping import IKMapping, IKMappingEntry, resolve_ik_map  # noqa: E402
 from hhtools.retarget.ik_pipeline import (  # noqa: E402
@@ -1250,12 +1251,15 @@ def _build_solver(
             )
             names.append("self_collision")
 
+    sc_corr_steps = int(config.self_collision_correction_steps)
+    sc_corr_tol = float(config.self_collision_correction_tol)
     use_accel_solver = (
         k_steps > 1
         or eff_root_smooth > 0.0
         or eff_sca_smooth > 0.0
         or eff_accel > 0.0
         or has_no_slip_task
+        or sc_corr_steps > 0
     )
     if use_accel_solver:
         solver = make_accel_smooth_solver(
@@ -1309,6 +1313,8 @@ def _build_solver(
             initial_q,
             steps_per_frame=k_steps,
             sca_decay=float(config.sca_decay),
+            sc_correction_steps=sc_corr_steps,
+            sc_correction_tol=sc_corr_tol,
             converge_max_iters=int(config.converge_max_iters),
             global_ik_init=global_ik,
         )
@@ -1318,6 +1324,8 @@ def _build_solver(
             lambda frame: frame,
             initial_q,
             steps_per_frame=k_steps,
+            sc_correction_steps=sc_corr_steps,
+            sc_correction_tol=sc_corr_tol,
             converge_max_iters=int(config.converge_max_iters),
             global_ik_init=global_ik,
         )
@@ -1825,6 +1833,9 @@ class FraxPipeline(IKPipelineBase):
             "steps_per_frame": cfg.steps_per_frame,
             "arm_frames": cfg.arm_frames,
             "stance_contact": cfg.stance_contact,
+            "contact_speed_fade_mps": cfg.contact_speed_fade_mps,
+            "self_collision_correction_steps": cfg.self_collision_correction_steps,
+            "self_collision_correction_tol": cfg.self_collision_correction_tol,
             "no_slip_weight": cfg.no_slip_weight,
             "plant_weight": cfg.plant_weight,
             "root_smooth_weight": cfg.root_smooth_weight,
@@ -1965,7 +1976,21 @@ class FraxPipeline(IKPipelineBase):
                 )
                 any_contacts_real = modes.any_contact
                 ankle_contacts_real = modes.ankle_contact
-                cw_real = contact_weights(any_contacts_real, fps=float(motion.framerate))
+                pushoff_gate = (
+                    pushoff_speed_gate(
+                        ankle_pos,
+                        fps=float(motion.framerate),
+                        toe_pos=toe_pos,
+                        speed_fade=float(cfg.contact_speed_fade_mps),
+                    )
+                    if float(cfg.contact_speed_fade_mps) > 0.0
+                    else None
+                )
+                cw_real = contact_weights(
+                    any_contacts_real,
+                    fps=float(motion.framerate),
+                    gate=pushoff_gate,
+                )
 
                 if pre is not None and pre.enable_stance_target_lock:
                     locked_real, reach_w_real = lock_stance_targets(

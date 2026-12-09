@@ -71,6 +71,7 @@ class ContactSolverSettings:
     w_theta: float = 4.0  # actuated joint smoothness (per rad)
     smooth_follow: float = 0.5  # fraction of q_init step followed in smoothness reference
     # Free vs contact tracking priors toward q_init
+    prior_first: bool = True  # apply wrist & joint tracking priors on frame 0 too (EMR v0.1.9.2)
     free_wt: float = 0.45  # per mm
     free_wr: float = 18.0  # per rad
     free_wj: float = 8.0  # per rad
@@ -82,6 +83,7 @@ class ContactSolverSettings:
     delta_max_mm: float = 1.0  # allowed object penetration tolerance (mm)
     palm_margin_mm: float = 2.0  # finger-to-palm hull clearance margin (mm)
     self_margin_mm: float = 3.0  # cross-finger capsule clearance margin (mm)
+    all_self_capsule_rows: bool = True  # one row per unique cross-finger capsule pair (no hopping)
     hh_margin_mm: float = 4.0  # bimanual inter-hand clearance margin (mm)
     k_near: int = 48  # closest/deepest hand surface points per frame passed to ElastiQP
     row_penalty: float = 1e5
@@ -498,16 +500,24 @@ class ContactAnchoredRetargeter:
         cap_p1 = jnp.asarray(hand.geometry.capsule_p1, dtype=jnp.float64)
         cap_r = jnp.asarray(hand.geometry.capsule_radius, dtype=jnp.float64)
         has_self = len(hand.self_pairs) > 0 and hand.n_finger_pairs > 0
-        ci = (
-            jnp.asarray(hand.self_pairs[:, 0], dtype=jnp.int32)
-            if has_self
-            else jnp.zeros(0, jnp.int32)
-        )
-        cj = (
-            jnp.asarray(hand.self_pairs[:, 1], dtype=jnp.int32)
-            if has_self
-            else jnp.zeros(0, jnp.int32)
-        )
+        all_cap_rows = bool(st.all_self_capsule_rows) and has_self
+        if all_cap_rows:
+            uniq_pairs = np.unique(np.asarray(hand.self_pairs, dtype=np.int32), axis=0)
+            ci = jnp.asarray(uniq_pairs[:, 0], dtype=jnp.int32)
+            cj = jnp.asarray(uniq_pairs[:, 1], dtype=jnp.int32)
+            n_self_rows = int(len(uniq_pairs))
+        else:
+            ci = (
+                jnp.asarray(hand.self_pairs[:, 0], dtype=jnp.int32)
+                if has_self
+                else jnp.zeros(0, jnp.int32)
+            )
+            cj = (
+                jnp.asarray(hand.self_pairs[:, 1], dtype=jnp.int32)
+                if has_self
+                else jnp.zeros(0, jnp.int32)
+            )
+            n_self_rows = hand.n_finger_pairs if has_self else 0
         n_fp = hand.n_finger_pairs if has_self else 0
         per_fp = hand.pairs_per_finger_pair if has_self else 1
         n_caps = int(cap_lidx.shape[0])
@@ -534,7 +544,7 @@ class ContactAnchoredRetargeter:
             dtype=jnp.float64,
         )
 
-        n_hard = K_pen + n_palm_rows + n_fp + n_hh
+        n_hard = K_pen + n_palm_rows + n_self_rows + n_hh
         qp_pen = jnp.concatenate(
             [
                 jnp.full(n_hard, float(st.row_penalty), dtype=jnp.float64),
@@ -689,12 +699,13 @@ class ContactAnchoredRetargeter:
                     J_list.append(J_bone)
 
                 # 4. Free / contact tracking prior toward q_init.
+                prior_gate = 1.0 if bool(st.prior_first) else has_prev
                 R_cur = _quat_to_rotmat(x[3:7])
                 rot_err_init = _body_rot_err(R_cur, R_init)
-                r_pt = prior_wt * _MM * (x[:3] - q_init[:3])
-                r_pr = -prior_wr * rot_err_init
-                r_pj = prior_wj * (x[7:] - q_init[6:])
-                J_prior = jnp.diag(
+                r_pt = prior_gate * prior_wt * _MM * (x[:3] - q_init[:3])
+                r_pr = -prior_gate * prior_wr * rot_err_init
+                r_pj = prior_gate * prior_wj * (x[7:] - q_init[6:])
+                J_prior = prior_gate * jnp.diag(
                     jnp.concatenate(
                         [
                             jnp.full(3, prior_wt * _MM),
@@ -798,16 +809,25 @@ class ContactAnchoredRetargeter:
                     pb = cp0[cj] + tb[:, None] * (cp1[cj] - cp0[cj])
                     dist = jnp.sqrt(jnp.sum((pa - pb) ** 2, axis=-1) + 1e-24)
                     gap = dist - cap_r[ci] - cap_r[cj]
-                    k_min = jnp.argmin(gap.reshape(n_fp, per_fp), axis=-1) + per_fp * jnp.arange(
-                        n_fp
-                    )
-                    nrm_s = (pa[k_min] - pb[k_min]) / jnp.maximum(dist[k_min, None], 1e-12)
-                    G_self = -jnp.einsum(
-                        "pi,pij->pj",
-                        nrm_s,
-                        jpt(cap_lidx[ci[k_min]], pa[k_min]) - jpt(cap_lidx[cj[k_min]], pb[k_min]),
-                    )
-                    h_self = gap[k_min] - float(st.self_margin_mm) / _MM
+                    if all_cap_rows:
+                        nrm_s = (pa - pb) / jnp.maximum(dist[:, None], 1e-12)
+                        G_self = -jnp.einsum(
+                            "pi,pij->pj",
+                            nrm_s,
+                            jpt(cap_lidx[ci], pa) - jpt(cap_lidx[cj], pb),
+                        )
+                        h_self = gap - float(st.self_margin_mm) / _MM
+                    else:
+                        k_min = jnp.argmin(gap.reshape(n_fp, per_fp), axis=-1)
+                        k_min = k_min + per_fp * jnp.arange(n_fp)
+                        nrm_s = (pa[k_min] - pb[k_min]) / jnp.maximum(dist[k_min, None], 1e-12)
+                        G_self = -jnp.einsum(
+                            "pi,pij->pj",
+                            nrm_s,
+                            jpt(cap_lidx[ci[k_min]], pa[k_min])
+                            - jpt(cap_lidx[cj[k_min]], pb[k_min]),
+                        )
+                        h_self = gap[k_min] - float(st.self_margin_mm) / _MM
                     G_rows.append(G_self)
                     h_rows.append(h_self)
 

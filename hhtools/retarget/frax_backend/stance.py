@@ -34,6 +34,7 @@ __all__ = [
     "extract_source_foot_positions",
     "lock_stance_targets",
     "make_no_slip_task",
+    "pushoff_speed_gate",
 ]
 
 
@@ -365,18 +366,91 @@ def _contiguous_runs(mask: NDArray[np.bool_]) -> list[tuple[int, int]]:
     return runs
 
 
+def pushoff_speed_gate(
+    ankle_pos: ArrayLike,
+    *,
+    fps: float,
+    toe_pos: ArrayLike | None = None,
+    speed_thresh: float = 0.30,
+    speed_fade: float = 0.30,
+    height_margin: float = 0.03,
+    floor_percentile: float = 5.0,
+) -> NDArray[np.float64]:
+    """Smooth push-off speed gate ``(F, N_feet)`` in ``[0, 1]`` for stance weights.
+
+    Adapted from EMR v0.1.9.2 / v0.2.0: for each foot, evaluates the slower
+    point among ankle and (optional) toe within ``height_margin`` of its
+    clip floor percentile. Returns ``1.0`` while speed ``<= speed_thresh - speed_fade``
+    and falls smoothly via cubic smoothstep to ``0.0`` at ``speed_thresh``.
+    """
+    safe_fps = float(fps)
+    if not math.isfinite(safe_fps) or safe_fps <= 0.0:
+        raise ValueError(f"fps must be positive and finite, got {fps!r}")
+    ank = np.asarray(ankle_pos, dtype=np.float64)
+    if ank.ndim != 3 or ank.shape[2] != 3 or ank.shape[1] < 1:
+        raise ValueError(f"ankle_pos must have shape (F, N_feet, 3), got {ank.shape}")
+    n_frames, n_feet, _ = ank.shape
+    fade = float(speed_fade)
+    if n_frames == 0:
+        return np.zeros((0, n_feet), dtype=np.float64)
+    if fade <= 0.0 or n_frames <= 1:
+        return np.ones((n_frames, n_feet), dtype=np.float64)
+
+    speed = np.full((n_frames, n_feet), np.inf, dtype=np.float64)
+    point_sets: list[NDArray[np.float64]] = [ank]
+    if toe_pos is not None:
+        toe = np.asarray(toe_pos, dtype=np.float64)
+        if toe.shape == ank.shape:
+            point_sets.append(toe)
+
+    pct = float(np.clip(floor_percentile, 0.0, 100.0))
+    hm = float(height_margin)
+    for pts in point_sets:
+        finite = np.all(np.isfinite(pts), axis=-1)
+        any_finite = np.any(finite, axis=0)
+        if not np.any(any_finite):
+            continue
+        floor_z = np.full(n_feet, -np.inf, dtype=np.float64)
+        for s in range(n_feet):
+            if any_finite[s]:
+                floor_z[s] = float(np.percentile(pts[finite[:, s], s, 2], pct))
+        diffs = np.linalg.norm(np.diff(pts, axis=0), axis=-1) * safe_fps
+        vel = np.full((n_frames, n_feet), np.inf, dtype=np.float64)
+        vel[0] = diffs[0]
+        vel[-1] = diffs[-1]
+        if n_frames > 2:
+            d_prev = diffs[:-1]
+            d_next = diffs[1:]
+            ok_prev = np.isfinite(d_prev)
+            ok_next = np.isfinite(d_next)
+            vel[1:-1] = np.where(
+                ok_prev & ok_next,
+                0.5 * (d_prev + d_next),
+                np.where(ok_prev, d_prev, np.where(ok_next, d_next, np.inf)),
+            )
+        near_floor = finite & (pts[..., 2] < floor_z[None, :] + hm) & np.isfinite(vel)
+        speed = np.minimum(speed, np.where(near_floor, vel, np.inf))
+
+    x = np.clip((float(speed_thresh) - speed) / fade, 0.0, 1.0)
+    return (x * x * (3.0 - 2.0 * x)).astype(np.float64, copy=False)
+
+
 def contact_weights(
     contacts: ArrayLike,
     *,
     fps: float,
     fade_s: float = 0.05,
+    gate: ArrayLike | None = None,
 ) -> NDArray[np.float64]:
     """Smooth cosine fade-in / fade-out weights in ``[0, 1]`` for stance masks.
 
     Frames outside stance have weight strictly ``0.0``; interior stance frames
     (and clip boundaries that start/end already in stance) have weight ``1.0``;
     internal swing ↔ stance transitions ramp smoothly via
-    ``0.5 * (1 - cos(pi * u))``.
+    ``0.5 * (1 - cos(pi * u))``.  When ``gate`` ``(F, N_feet)`` in ``[0, 1]``
+    is supplied (e.g. from :func:`pushoff_speed_gate`), each stance interval
+    multiplies weights from its peak-gate (slowest) frame onward by ``gate`` so
+    a foot accelerating into push-off releases smoothly before lift-off.
     """
     safe_fps = float(fps)
     if not math.isfinite(safe_fps) or safe_fps <= 0.0:
@@ -389,10 +463,21 @@ def contact_weights(
     if n == 0:
         return weights
 
+    gate_arr: NDArray[np.float64] | None = None
+    if gate is not None:
+        gate_raw = np.asarray(gate, dtype=np.float64)
+        if gate_raw.shape != (n, n_feet):
+            raise ValueError(f"gate must have shape {(n, n_feet)}, got {gate_raw.shape}")
+        gate_arr = np.where(np.isfinite(gate_raw), np.clip(gate_raw, 0.0, 1.0), 1.0)
+
     ramp = max(1, int(round(max(0.0, float(fade_s)) * safe_fps))) if fade_s > 0.0 else 0
     for side in range(n_feet):
         for a, b in _contiguous_runs(mask[:, side]):
             weights[a : b + 1, side] = 1.0
+            if gate_arr is not None:
+                run_gate = gate_arr[a : b + 1, side]
+                k_peak = int(np.argmax(run_gate))
+                weights[a + k_peak : b + 1, side] *= run_gate[k_peak:]
             if ramp <= 0:
                 continue
             if a > 0:

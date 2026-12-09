@@ -276,6 +276,36 @@ def _extract_motion_hand_kp_frame(
     return kp_t
 
 
+_FOOT_ROT_FILTER_SLOTS: tuple[str, ...] = (
+    "left_ankle",
+    "right_ankle",
+    "left_foot",
+    "right_foot",
+)
+# Per EMR v0.1.9.2 (LOCOMOTION_FOOT_ROT_CUTOFF_HZ): default 4 Hz foot SO(3) filter
+# on all humanoids except RoboParty RP1, whose ankle tracking prefers unfiltered foot rot.
+_FOOT_ROT_FILTER_EXCLUDED_ROBOTS: frozenset[str] = frozenset({"rp1", "roboparty_rp1"})
+
+
+def _resolve_foot_rot_cutoff(
+    configured: float | None | str, robot_name: str
+) -> dict[str, float] | None:
+    if configured is None:
+        return None
+    if configured == "auto":
+        if str(robot_name).strip().lower() in _FOOT_ROT_FILTER_EXCLUDED_ROBOTS:
+            return None
+        val = 4.0
+    else:
+        val = float(configured)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(
+                "foot_rot_min_cutoff_hz must be 'auto', None, or positive float, "
+                f"got {configured!r}"
+            )
+    return {slot: val for slot in _FOOT_ROT_FILTER_SLOTS}
+
+
 @dataclass(frozen=True)
 class TeleopConfig:
     """Unified configuration for :class:`TeleopEngine`."""
@@ -287,6 +317,9 @@ class TeleopConfig:
     hands: HandTeleopConfig | None = None
     filter: SE3FilterConfig = field(default_factory=SE3FilterConfig)
     gate: JumpGateConfig = field(default_factory=JumpGateConfig)
+    #: Independent causal One-Euro SO(3) min_cutoff (Hz) for foot/ankle trackers:
+    #: ``"auto"`` uses 4.0 Hz for humanoids except RP1; ``None`` disables; float overrides.
+    foot_rot_min_cutoff_hz: float | None | Literal["auto"] = "auto"
     freeze_gc: bool = False
     #: Record per-step latencies up to this rolling window for p50/p95/p99 summaries.
     latency_history_limit: int = 2000
@@ -701,9 +734,14 @@ class TeleopEngine:
     ) -> None:
         self.robot_model = robot_model
         self.config = config or TeleopConfig()
+        robot_name = str(getattr(getattr(robot_model, "preset", None), "name", "") or "")
+        foot_rot_overrides = _resolve_foot_rot_cutoff(
+            self.config.foot_rot_min_cutoff_hz, robot_name
+        )
         self.conditioner = PoseStreamConditioner(
             filter_config=self.config.filter,
             gate_config=self.config.gate,
+            per_tracker_rot_min_cutoff=foot_rot_overrides,
         )
         self.hands = StreamingHandRetargeter(
             robot_model,

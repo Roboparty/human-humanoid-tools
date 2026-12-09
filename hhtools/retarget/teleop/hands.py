@@ -143,6 +143,10 @@ class HandTeleopConfig:
     max_joint_accel: float = 120.0
     kp_filter_min_cutoff: float = 4.0
     kp_filter_beta: float = 0.2
+    #: Weight for per-capsule-pair cross-finger self-collision hinge barrier (0 disables).
+    self_collision_weight: float = 200.0
+    #: Desired minimum clearance (m) between non-adjacent cross-finger capsules.
+    self_margin_m: float = 0.002
     dt_min: float = 1.0 / 240.0
     dt_max: float = 1.0 / 10.0
 
@@ -162,6 +166,13 @@ class HandTeleopConfig:
             fv = float(val)
             if not math.isfinite(fv) or fv <= 0.0:
                 raise ValueError(f"{name} must be positive and finite, got {val!r}")
+        for name, val in (
+            ("self_collision_weight", self.self_collision_weight),
+            ("self_margin_m", self.self_margin_m),
+        ):
+            fv = float(val)
+            if not math.isfinite(fv) or fv < 0.0:
+                raise ValueError(f"{name} must be finite and >= 0, got {val!r}")
 
 
 @dataclass(frozen=True)
@@ -226,6 +237,81 @@ def _compile_hand_side(
     w_vel = float(cfg.velocity_smooth)
     v_max = float(cfg.max_joint_velocity)
     a_max = float(cfg.max_joint_accel)
+    w_sc = float(cfg.self_collision_weight)
+    sc_margin_base = float(cfg.self_margin_m)
+
+    # Precompute all cross-finger capsule pairs (one smooth row per capsule pair, avoiding
+    # finger-pair argmin switching jitter as fingers curl — EMR v0.1.9.2).
+    geom = getattr(dhm, "geometry", None)
+    link_to_idx = {str(lk): idx for idx, lk in enumerate(spec.all_links)}
+    has_cap_sc = False
+    cap_lidx = jnp.zeros((0,), dtype=jnp.int32)
+    cap_p0 = jnp.zeros((0, 3), dtype=jnp.float64)
+    cap_p1 = jnp.zeros((0, 3), dtype=jnp.float64)
+    cap_r = jnp.zeros((0,), dtype=jnp.float64)
+    pair_a = jnp.zeros((0,), dtype=jnp.int32)
+    pair_b = jnp.zeros((0,), dtype=jnp.int32)
+    pair_margin = jnp.zeros((0,), dtype=jnp.float64)
+
+    def _seg_closest(a0, a1, b0, b1):
+        d1 = a1 - a0
+        d2 = b1 - b0
+        r = a0 - b0
+        a = jnp.sum(d1 * d1, axis=-1)
+        e = jnp.sum(d2 * d2, axis=-1)
+        f = jnp.sum(d2 * r, axis=-1)
+        c_dot = jnp.sum(d1 * r, axis=-1)
+        b_dot = jnp.sum(d1 * d2, axis=-1)
+        denom = a * e - b_dot * b_dot
+        safe_d = jnp.where(denom > 1e-12, denom, 1.0)
+        s = jnp.where(denom > 1e-12, jnp.clip((b_dot * f - c_dot * e) / safe_d, 0.0, 1.0), 0.0)
+        safe_a = jnp.where(a > 1e-12, a, 1.0)
+        s = jnp.where(
+            a > 1e-12,
+            jnp.where(e > 1e-12, s, jnp.clip(-c_dot / safe_a, 0.0, 1.0)),
+            0.0,
+        )
+        safe_e = jnp.where(e > 1e-12, e, 1.0)
+        t = jnp.where(e > 1e-12, (b_dot * s + f) / safe_e, 0.0)
+        tc = jnp.clip(t, 0.0, 1.0)
+        s = jnp.where((t != tc) & (a > 1e-12), jnp.clip((tc * b_dot - c_dot) / safe_a, 0.0, 1.0), s)
+        return a0 + s[:, None] * d1, b0 + tc[:, None] * d2
+
+    if w_sc > 0.0 and geom is not None and len(getattr(geom, "capsule_links", ())) >= 2:
+        c_links = list(geom.capsule_links)
+        c_fingers = np.asarray(geom.capsule_finger, dtype=np.int64)
+        valid_c = [i for i, lk in enumerate(c_links) if str(lk) in link_to_idx]
+        if len(valid_c) >= 2:
+            c_lidx_np = np.array([link_to_idx[str(c_links[i])] for i in valid_c], dtype=np.int32)
+            c_p0_np = np.asarray(geom.capsule_p0, dtype=np.float64)[valid_c]
+            c_p1_np = np.asarray(geom.capsule_p1, dtype=np.float64)[valid_c]
+            c_r_np = np.asarray(geom.capsule_radius, dtype=np.float64)[valid_c]
+            c_f_np = c_fingers[valid_c]
+            pairs_list = [
+                (i, j)
+                for i in range(len(valid_c))
+                for j in range(i + 1, len(valid_c))
+                if c_f_np[i] != c_f_np[j] and c_lidx_np[i] != c_lidx_np[j]
+            ]
+            if pairs_list:
+                cap_lidx = jnp.asarray(c_lidx_np, dtype=jnp.int32)
+                cap_p0 = jnp.asarray(c_p0_np, dtype=jnp.float64)
+                cap_p1 = jnp.asarray(c_p1_np, dtype=jnp.float64)
+                cap_r = jnp.asarray(c_r_np, dtype=jnp.float64)
+                pair_a = jnp.asarray([p[0] for p in pairs_list], dtype=jnp.int32)
+                pair_b = jnp.asarray([p[1] for p in pairs_list], dtype=jnp.int32)
+                # Respect zero-pose clearance so rest-touching capsules do not push apart at rest.
+                P0, _, _, _ = coupled.link_poses_and_jacobians(
+                    jnp.concatenate([palm_id, q_rest], axis=0)
+                )
+                Tc0 = P0[cap_lidx]
+                w0_0 = jnp.einsum("cij,cj->ci", Tc0[:, :3, :3], cap_p0) + Tc0[:, :3, 3]
+                w1_0 = jnp.einsum("cij,cj->ci", Tc0[:, :3, :3], cap_p1) + Tc0[:, :3, 3]
+                pa0, pb0 = _seg_closest(w0_0[pair_a], w1_0[pair_a], w0_0[pair_b], w1_0[pair_b])
+                d0 = jnp.sqrt(jnp.sum((pa0 - pb0) ** 2, axis=-1) + 1e-24)
+                gap0 = d0 - cap_r[pair_a] - cap_r[pair_b]
+                pair_margin = jnp.minimum(sc_margin_base, gap0)
+                has_cap_sc = True
 
     def _kp_pos_and_jac(q_act):
         x = jnp.concatenate([palm_id, q_act], axis=0)
@@ -241,7 +327,7 @@ def _compile_hand_side(
         # r[:, :, None] x Jwk along axis 1:
         rx_jw = jnp.cross(r[:, :, None], Jwk, axisa=1, axisb=1, axisc=1)
         J_pts = Jvk - rx_jw  # (21, 3, n_act)
-        return pts, J_pts
+        return pts, J_pts, P, Jv, Jw, orig
 
     def _step_fn(state, kp_tgt, dt):
         q_prev, v_prev = state
@@ -250,7 +336,7 @@ def _compile_hand_side(
 
         q_cur = q_prev
         for _ in range(n_iters):
-            pts, J_pts = _kp_pos_and_jac(q_cur)
+            pts, J_pts, P, Jv, Jw, orig = _kp_pos_and_jac(q_cur)
             # Keypoint residual (21, 3) -> (63,)
             res_kp = ((kp_safe - pts) * kp_w[:, None]).reshape(-1)
             J_kp = (J_pts * kp_w[:, None, None]).reshape(-1, n_act)
@@ -263,6 +349,33 @@ def _compile_hand_side(
 
             H = (J_kp.T @ J_kp) + (J_p.T @ J_p)
             g = (J_kp.T @ res_kp) + (J_p.T @ res_p)
+
+            # Per-capsule-pair cross-finger self-collision hinge (no discrete finger-pair hopping).
+            if has_cap_sc:
+                Tc = P[cap_lidx]
+                w0 = jnp.einsum("cij,cj->ci", Tc[:, :3, :3], cap_p0) + Tc[:, :3, 3]
+                w1 = jnp.einsum("cij,cj->ci", Tc[:, :3, :3], cap_p1) + Tc[:, :3, 3]
+                pa, pb = _seg_closest(w0[pair_a], w1[pair_a], w0[pair_b], w1[pair_b])
+                diff = pa - pb
+                dist = jnp.sqrt(jnp.sum(diff * diff, axis=-1) + 1e-24)
+                nrm = diff / jnp.maximum(dist[:, None], 1e-12)
+                gap = dist - cap_r[pair_a] - cap_r[pair_b]
+                viol = jnp.maximum(pair_margin - gap, 0.0)
+                active = viol > 0.0
+                la = cap_lidx[pair_a]
+                lb = cap_lidx[pair_b]
+                ra = pa - orig[la]
+                rb = pb - orig[lb]
+                Jpa = Jv[la, :, 6:] - jnp.cross(ra[:, :, None], Jw[la, :, 6:], axisa=1, axisb=1, axisc=1)
+                Jpb = Jv[lb, :, 6:] - jnp.cross(rb[:, :, None], Jw[lb, :, 6:], axisa=1, axisb=1, axisc=1)
+                J_sc = jnp.where(
+                    active[:, None],
+                    w_sc * jnp.einsum("mi,mij->mj", nrm, Jpa - Jpb),
+                    0.0,
+                )
+                res_sc = jnp.where(active, w_sc * viol, 0.0)
+                H = H + (J_sc.T @ J_sc)
+                g = g + (J_sc.T @ res_sc)
 
             # Rest regularization + viscous damping toward q_prev (fps-scaled, zero momentum overshoot).
             w_v_eff = w_vel / jnp.maximum(60.0 * dt, 0.25)

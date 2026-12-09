@@ -470,10 +470,20 @@ class PoseStreamConditioner:
         filter_config: SE3FilterConfig | None = None,
         gate_config: JumpGateConfig | None = None,
         max_slots: int = 64,
+        per_tracker_rot_min_cutoff: Mapping[str, float] | None = None,
     ) -> None:
         self.filter_config = filter_config or SE3FilterConfig()
         self.gate_config = gate_config or JumpGateConfig()
         self.max_slots = max(1, int(max_slots))
+        self.per_tracker_rot_min_cutoff: dict[str, float] = {}
+        if per_tracker_rot_min_cutoff:
+            for k, v in per_tracker_rot_min_cutoff.items():
+                fv = float(v)
+                if not math.isfinite(fv) or fv <= 0.0:
+                    raise ValueError(
+                        f"per_tracker_rot_min_cutoff[{k!r}] must be positive and finite, got {v!r}"
+                    )
+                self.per_tracker_rot_min_cutoff[str(k)] = fv
         self._slots: dict[str, _TrackerSlot] = {}
         self._step_counter: int = 0
         self._slot_last_seen_step: dict[str, int] = {}
@@ -523,7 +533,20 @@ class PoseStreamConditioner:
     def _slot(self, name: str) -> _TrackerSlot:
         slot = self._slots.get(name)
         if slot is None:
-            slot = _TrackerSlot(filt=SE3Filter(self.filter_config))
+            rot_cut = self.per_tracker_rot_min_cutoff.get(name)
+            fcfg = (
+                SE3FilterConfig(
+                    pos=self.filter_config.pos,
+                    rot_min_cutoff=rot_cut,
+                    rot_beta=self.filter_config.rot_beta,
+                    rot_d_cutoff=self.filter_config.rot_d_cutoff,
+                    dt_min=self.filter_config.dt_min,
+                    dt_max=self.filter_config.dt_max,
+                )
+                if rot_cut is not None
+                else self.filter_config
+            )
+            slot = _TrackerSlot(filt=SE3Filter(fcfg))
             self._slots[name] = slot
         return slot
 
