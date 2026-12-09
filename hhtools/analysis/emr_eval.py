@@ -33,9 +33,11 @@ validation):
 
 from __future__ import annotations
 
+import hashlib
 import math
+import threading
 import xml.etree.ElementTree as ET
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -559,6 +561,164 @@ def _prim_lowest_world_point(
     return z_min, p_w
 
 
+def _prim_lowest_world_points_batch(
+    gtype_tag: str,
+    center_b: NDArray[np.float64],
+    rot_b: NDArray[np.float64],
+    size: NDArray[np.float64],
+    rot_w: NDArray[np.float64],
+    pos_w: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Vectorized analytic minimum world Z ``(T,)`` and contact point ``(T, 3)`` for primitives."""
+    c_w = np.einsum("tab,b->ta", rot_w, center_b) + pos_w
+    r_g = np.einsum("tab,bc->tac", rot_w, rot_b)
+    rz = r_g[:, 2, :]
+    if gtype_tag == "sphere":
+        rad = float(size[0])
+        p_w = c_w.copy()
+        p_w[:, 2] -= rad
+        return c_w[:, 2] - rad, p_w
+    if gtype_tag == "capsule":
+        rad, half_len = float(size[0]), float(size[1])
+        rz2 = rz[:, 2]
+        z_min = c_w[:, 2] - half_len * np.abs(rz2) - rad
+        u2 = r_g[:, :, 2]
+        sgn = np.where(np.abs(rz2) > 1e-6, np.where(rz2 > 0.0, 1.0, -1.0), 0.0)
+        p_w = c_w - (sgn * half_len)[:, None] * u2
+        p_w[:, 2] -= rad
+        return z_min, p_w
+    if gtype_tag == "cylinder":
+        rad, half_len = float(size[0]), float(size[1])
+        rz2 = rz[:, 2]
+        rho = np.hypot(rz[:, 0], rz[:, 1])
+        z_min = c_w[:, 2] - half_len * np.abs(rz2) - rad * rho
+        pz_loc = np.where(rz2 > 1e-6, -half_len, np.where(rz2 < -1e-6, half_len, 0.0))
+        safe_rho = np.where(rho > 1e-9, rho, 1.0)
+        px_loc = np.where(rho > 1e-9, -rad * rz[:, 0] / safe_rho, 0.0)
+        py_loc = np.where(rho > 1e-9, -rad * rz[:, 1] / safe_rho, 0.0)
+        p_loc = np.stack([px_loc, py_loc, pz_loc], axis=-1)
+        p_w = c_w + np.einsum("tab,tb->ta", r_g, p_loc)
+        return z_min, p_w
+    # Ellipsoid
+    sx, sy, sz = float(size[0]), float(size[1]), float(size[2])
+    denom = np.sqrt((sx * rz[:, 0]) ** 2 + (sy * rz[:, 1]) ** 2 + (sz * rz[:, 2]) ** 2)
+    z_min = c_w[:, 2] - denom
+    safe_d = np.where(denom > 1e-12, denom, 1.0)
+    p_loc = np.where(
+        (denom > 1e-12)[:, None],
+        np.stack(
+            [
+                -(sx * sx * rz[:, 0]) / safe_d,
+                -(sy * sy * rz[:, 1]) / safe_d,
+                -(sz * sz * rz[:, 2]) / safe_d,
+            ],
+            axis=-1,
+        ),
+        0.0,
+    )
+    p_w = c_w + np.einsum("tab,tb->ta", r_g, p_loc)
+    return z_min, p_w
+
+
+def _geom_bounds_in_body(
+    mj_model: Any,
+    gid: int,
+    surf_pts: NDArray[np.float64] | None = None,
+) -> tuple[NDArray[np.float64], float, NDArray[np.float64]]:
+    """Exact enclosing ``(center_b, sphere_radius, half_extents_b)`` in owning body frame."""
+    import mujoco
+
+    gtype = int(mj_model.geom_type[gid])
+    c_b = np.asarray(mj_model.geom_pos[gid], dtype=np.float64).copy()
+    sz = np.asarray(mj_model.geom_size[gid], dtype=np.float64)
+    if gtype == int(mujoco.mjtGeom.mjGEOM_SPHERE):
+        r = float(sz[0])
+        return c_b, r, np.array([r, r, r], dtype=np.float64)
+    if gtype in (
+        int(mujoco.mjtGeom.mjGEOM_CAPSULE),
+        int(mujoco.mjtGeom.mjGEOM_CYLINDER),
+        int(mujoco.mjtGeom.mjGEOM_ELLIPSOID),
+        int(mujoco.mjtGeom.mjGEOM_BOX),
+    ):
+        qw, qx, qy, qz = (float(v) for v in mj_model.geom_quat[gid])
+        r_g = _quat_xyzw_to_rotmat(np.array([qx, qy, qz, qw], dtype=np.float64))
+        if gtype == int(mujoco.mjtGeom.mjGEOM_CAPSULE):
+            rad, half_len = float(sz[0]), float(sz[1])
+            half_b = np.abs(r_g[:, 2]) * half_len + rad
+            return c_b, rad + half_len, half_b
+        if gtype == int(mujoco.mjtGeom.mjGEOM_CYLINDER):
+            rad, half_len = float(sz[0]), float(sz[1])
+            u = r_g[:, 2]
+            half_b = np.abs(u) * half_len + rad * np.sqrt(np.maximum(0.0, 1.0 - u * u))
+            return c_b, float(math.hypot(rad, half_len)), half_b
+        if gtype == int(mujoco.mjtGeom.mjGEOM_ELLIPSOID):
+            sx, sy, sz_e = float(sz[0]), float(sz[1]), float(sz[2])
+            half_b = np.sqrt(
+                (r_g[:, 0] * sx) ** 2 + (r_g[:, 1] * sy) ** 2 + (r_g[:, 2] * sz_e) ** 2
+            )
+            return c_b, max(sx, sy, sz_e), half_b
+        # BOX
+        half_b = np.abs(r_g) @ np.abs(sz[:3])
+        box_r = float(math.sqrt(float(sz[0]) ** 2 + float(sz[1]) ** 2 + float(sz[2]) ** 2))
+        return c_b, box_r, half_b
+
+    pts = surf_pts if surf_pts is not None else _mj_geom_surface_points(mj_model, gid)
+    if pts.shape[0] > 0:
+        p_min = np.min(pts, axis=0)
+        p_max = np.max(pts, axis=0)
+        center = 0.5 * (p_min + p_max)
+        half_b = 0.5 * (p_max - p_min)
+        rad = float(np.max(np.linalg.norm(pts - center, axis=1)))
+        return center, rad, half_b
+    return c_b, 1e6, np.array([1e6, 1e6, 1e6], dtype=np.float64)
+
+
+_EVAL_MODEL_CACHE_LOCK = threading.Lock()
+_EVAL_MODEL_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_MAX_EVAL_MODEL_CACHE = 8
+
+
+def _eval_model_cache_key(
+    mj_model: Any,
+    urdf_path: Path | None,
+    has_free: bool,
+    dof_qpos_adrs: NDArray[np.int64],
+) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    h.update(
+        f"{mj_model.nbody}:{mj_model.ngeom}:{mj_model.njnt}:{mj_model.nmesh}:"
+        f"{mj_model.nmeshvert}:{mj_model.nmeshface}:{int(has_free)}:{urdf_path}".encode()
+    )
+    if urdf_path is not None and urdf_path.is_file():
+        try:
+            h.update(urdf_path.read_bytes())
+        except OSError:
+            pass
+    for attr in (
+        "body_parentid",
+        "body_pos",
+        "body_quat",
+        "jnt_type",
+        "jnt_bodyid",
+        "jnt_pos",
+        "jnt_axis",
+        "geom_type",
+        "geom_bodyid",
+        "geom_pos",
+        "geom_quat",
+        "geom_size",
+        "geom_contype",
+        "geom_conaffinity",
+        "mesh_vert",
+        "mesh_face",
+    ):
+        arr = getattr(mj_model, attr, None)
+        if arr is not None:
+            h.update(np.ascontiguousarray(arr).tobytes())
+    h.update(np.ascontiguousarray(dof_qpos_adrs).tobytes())
+    return h.hexdigest()
+
+
 def _set_mj_pose(
     mj_model: Any,
     mj_data: Any,
@@ -773,73 +933,174 @@ def evaluate_retargeted_motion(
             if info.limit_upper is not None and math.isfinite(info.limit_upper):
                 urdf_hi[i] = float(info.limit_upper)
 
-    # Collect per-body evaluation geoms: exact convex hulls for polyhedra (MESH/BOX) and
-    # exact analytic support descriptors for curved primitives (SPHERE/CAPSULE/CYLINDER/ELLIPSOID)
-    # so floor penetration has zero discretization error in every orientation.
-    prim_tag_map = {
-        int(mujoco.mjtGeom.mjGEOM_SPHERE): "sphere",
-        int(mujoco.mjtGeom.mjGEOM_CAPSULE): "capsule",
-        int(mujoco.mjtGeom.mjGEOM_CYLINDER): "cylinder",
-        int(mujoco.mjtGeom.mjGEOM_ELLIPSOID): "ellipsoid",
-    }
-    _PrimEntry = tuple[str, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
-    body_geoms: dict[int, list[int]] = {}
-    body_coll_geoms: dict[int, list[int]] = {}
-    body_hull_pts: dict[int, NDArray[np.float64]] = {}
-    body_prims: dict[int, list[_PrimEntry]] = {}
-    body_coll_hull_pts: dict[int, NDArray[np.float64]] = {}
-    body_coll_prims: dict[int, list[_PrimEntry]] = {}
-    for gid in range(int(mj_model.ngeom)):
-        if int(mj_model.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_PLANE):
-            continue  # static floor/wall planes are never robot self-geometry
-        bid = int(mj_model.geom_bodyid[gid])
-        if has_free and bid == 0:
-            continue  # static world geoms (e.g. floor plane)
-        body_geoms.setdefault(bid, []).append(gid)
-        if int(mj_model.geom_contype[gid]) or int(mj_model.geom_conaffinity[gid]):
-            body_coll_geoms.setdefault(bid, []).append(gid)
-
-    def _split_poly_and_prims(
-        gids: Sequence[int],
-    ) -> tuple[
-        NDArray[np.float64] | None,
-        list[tuple[str, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]],
-    ]:
-        poly_chunks: list[NDArray[np.float64]] = []
-        prims: list[tuple[str, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]] = []
-        for gid in gids:
-            gtype = int(mj_model.geom_type[gid])
-            tag = prim_tag_map.get(gtype)
-            if tag is not None:
-                c_b = np.asarray(mj_model.geom_pos[gid], dtype=np.float64)
-                qw, qx, qy, qz = (float(v) for v in mj_model.geom_quat[gid])
-                r_b = _quat_xyzw_to_rotmat(np.array([qx, qy, qz, qw], dtype=np.float64))
-                sz = np.asarray(mj_model.geom_size[gid], dtype=np.float64)
-                prims.append((tag, c_b, r_b, sz))
-            else:
-                pts = _mj_geom_surface_points(mj_model, gid)
-                if pts.shape[0] > 0:
-                    poly_chunks.append(pts)
-        hull = _hull_vertices(np.vstack(poly_chunks)) if poly_chunks else None
-        return hull, prims
-
-    for bid, gids in body_geoms.items():
-        hull, prims = _split_poly_and_prims(gids)
-        if hull is not None:
-            body_hull_pts[bid] = hull
-        if prims:
-            body_prims[bid] = prims
-        cgids = body_coll_geoms.get(bid)
-        if cgids:
-            c_hull, c_prims = _split_poly_and_prims(cgids)
-            if c_hull is not None:
-                body_coll_hull_pts[bid] = c_hull
-            if c_prims:
-                body_coll_prims[bid] = c_prims
-
-    # Resolve foot body IDs (ankle + all kinematic descendants) and URDF link map.
+    # Collect or retrieve cached static per-model geometry, hulls, bounding spheres/AABBs,
+    # and zero-pose self-collision baselines (keyed by content hash of MuJoCo model arrays).
     urdf_path = Path(robot.preset.urdf_path) if robot.preset.urdf_path else None
-    link_to_mj = _urdf_link_to_mj_body(mj_model, urdf_path)
+    model_key = _eval_model_cache_key(mj_model, urdf_path, has_free, dof_qpos_adrs)
+    with _EVAL_MODEL_CACHE_LOCK:
+        static_geo = _EVAL_MODEL_CACHE.get(model_key)
+        if static_geo is not None:
+            _EVAL_MODEL_CACHE.move_to_end(model_key)
+
+    fromto_buf = np.zeros(6, dtype=np.float64)
+    if static_geo is None:
+        prim_tag_map = {
+            int(mujoco.mjtGeom.mjGEOM_SPHERE): "sphere",
+            int(mujoco.mjtGeom.mjGEOM_CAPSULE): "capsule",
+            int(mujoco.mjtGeom.mjGEOM_CYLINDER): "cylinder",
+            int(mujoco.mjtGeom.mjGEOM_ELLIPSOID): "ellipsoid",
+        }
+        _PrimEntry = tuple[str, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
+        body_geoms: dict[int, list[int]] = {}
+        body_coll_geoms: dict[int, list[int]] = {}
+        body_hull_pts: dict[int, NDArray[np.float64]] = {}
+        body_prims: dict[int, list[_PrimEntry]] = {}
+        body_coll_hull_pts: dict[int, NDArray[np.float64]] = {}
+        body_coll_prims: dict[int, list[_PrimEntry]] = {}
+        for gid in range(int(mj_model.ngeom)):
+            if int(mj_model.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_PLANE):
+                continue  # static floor/wall planes are never robot self-geometry
+            bid = int(mj_model.geom_bodyid[gid])
+            if has_free and bid == 0:
+                continue  # static world geoms (e.g. floor plane)
+            body_geoms.setdefault(bid, []).append(gid)
+            if int(mj_model.geom_contype[gid]) or int(mj_model.geom_conaffinity[gid]):
+                body_coll_geoms.setdefault(bid, []).append(gid)
+
+        geom_surf_cache: dict[int, NDArray[np.float64]] = {}
+        geom_bounds_cache: dict[int, tuple[NDArray[np.float64], float, NDArray[np.float64]]] = {}
+
+        def _split_poly_and_prims(
+            gids: Sequence[int],
+        ) -> tuple[
+            NDArray[np.float64] | None,
+            list[tuple[str, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]],
+        ]:
+            poly_chunks: list[NDArray[np.float64]] = []
+            prims: list[
+                tuple[str, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
+            ] = []
+            for gid in gids:
+                gtype = int(mj_model.geom_type[gid])
+                tag = prim_tag_map.get(gtype)
+                if tag is not None:
+                    c_b = np.asarray(mj_model.geom_pos[gid], dtype=np.float64)
+                    qw, qx, qy, qz = (float(v) for v in mj_model.geom_quat[gid])
+                    r_b = _quat_xyzw_to_rotmat(np.array([qx, qy, qz, qw], dtype=np.float64))
+                    sz = np.asarray(mj_model.geom_size[gid], dtype=np.float64)
+                    prims.append((tag, c_b, r_b, sz))
+                    if gid not in geom_bounds_cache:
+                        geom_bounds_cache[gid] = _geom_bounds_in_body(mj_model, gid)
+                else:
+                    pts = geom_surf_cache.get(gid)
+                    if pts is None:
+                        pts = _mj_geom_surface_points(mj_model, gid)
+                        geom_surf_cache[gid] = pts
+                    if gid not in geom_bounds_cache:
+                        geom_bounds_cache[gid] = _geom_bounds_in_body(mj_model, gid, surf_pts=pts)
+                    if pts.shape[0] > 0:
+                        poly_chunks.append(pts)
+            hull = _hull_vertices(np.vstack(poly_chunks)) if poly_chunks else None
+            return hull, prims
+
+        for bid, gids in body_geoms.items():
+            hull, prims = _split_poly_and_prims(gids)
+            if hull is not None:
+                body_hull_pts[bid] = hull
+            if prims:
+                body_prims[bid] = prims
+            cgids = body_coll_geoms.get(bid)
+            if cgids:
+                if cgids == gids:
+                    if hull is not None:
+                        body_coll_hull_pts[bid] = hull
+                    if prims:
+                        body_coll_prims[bid] = prims
+                else:
+                    c_hull, c_prims = _split_poly_and_prims(cgids)
+                    if c_hull is not None:
+                        body_coll_hull_pts[bid] = c_hull
+                    if c_prims:
+                        body_coll_prims[bid] = c_prims
+
+        link_to_mj = _urdf_link_to_mj_body(mj_model, urdf_path)
+        raw_sc_pairs, rotary_two_hop = _independent_body_pairs(mj_model, body_geoms)
+        zero_dof = np.zeros(len(dof_names), dtype=np.float64)
+        _set_mj_pose(
+            mj_model,
+            mj_data,
+            has_free=has_free,
+            root7=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+            dof_row=zero_dof,
+            dof_qpos_adrs=dof_qpos_adrs,
+        )
+        xmat0 = np.asarray(mj_data.xmat, dtype=np.float64).reshape(int(mj_model.nbody), 3, 3)
+        xpos0 = np.asarray(mj_data.xpos, dtype=np.float64)
+        raw_pair_d0 = np.full(len(raw_sc_pairs), 0.2, dtype=np.float64)
+        for p_idx, (a, b) in enumerate(raw_sc_pairs):
+            best0 = 0.2
+            for ga in body_geoms[a]:
+                ca_b, ra, ha_b = geom_bounds_cache[ga]
+                ca_w = xmat0[a] @ ca_b + xpos0[a]
+                ha_w = np.abs(xmat0[a]) @ ha_b
+                for gb in body_geoms[b]:
+                    cb_b, rb, hb_b = geom_bounds_cache[gb]
+                    cb_w = xmat0[b] @ cb_b + xpos0[b]
+                    dv = ca_w - cb_w
+                    lim0 = ra + rb + 1e-6
+                    if float(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]) >= lim0 * lim0:
+                        continue
+                    hb_w = np.abs(xmat0[b]) @ hb_b
+                    if (
+                        abs(float(dv[0])) - float(ha_w[0] + hb_w[0]) >= 1e-6
+                        or abs(float(dv[1])) - float(ha_w[1] + hb_w[1]) >= 1e-6
+                        or abs(float(dv[2])) - float(ha_w[2] + hb_w[2]) >= 1e-6
+                    ):
+                        continue
+                    cutoff = max(best0, 1e-6)
+                    d0_val = float(
+                        mujoco.mj_geomDistance(
+                            mj_model, mj_data, int(ga), int(gb), cutoff, fromto_buf
+                        )
+                    )
+                    best0 = min(best0, d0_val)
+            raw_pair_d0[p_idx] = best0
+        keep_mask = np.array(
+            [
+                not (pair in rotary_two_hop and d0 < -0.005)
+                for pair, d0 in zip(raw_sc_pairs, raw_pair_d0, strict=True)
+            ],
+            dtype=bool,
+        )
+        sc_pairs = [pair for pair, keep in zip(raw_sc_pairs, keep_mask, strict=True) if keep]
+        pair_d0 = raw_pair_d0[keep_mask]
+        pair_baseline = np.minimum(pair_d0, 0.0)
+        static_geo = {
+            "body_geoms": body_geoms,
+            "body_hull_pts": body_hull_pts,
+            "body_prims": body_prims,
+            "body_coll_hull_pts": body_coll_hull_pts,
+            "body_coll_prims": body_coll_prims,
+            "geom_bounds_cache": geom_bounds_cache,
+            "link_to_mj": link_to_mj,
+            "sc_pairs": sc_pairs,
+            "pair_baseline": pair_baseline,
+        }
+        with _EVAL_MODEL_CACHE_LOCK:
+            _EVAL_MODEL_CACHE[model_key] = static_geo
+            while len(_EVAL_MODEL_CACHE) > _MAX_EVAL_MODEL_CACHE:
+                _EVAL_MODEL_CACHE.popitem(last=False)
+
+    body_geoms = static_geo["body_geoms"]
+    body_hull_pts = static_geo["body_hull_pts"]
+    body_prims = static_geo["body_prims"]
+    body_coll_hull_pts = static_geo["body_coll_hull_pts"]
+    body_coll_prims = static_geo["body_coll_prims"]
+    geom_bounds_cache = static_geo["geom_bounds_cache"]
+    link_to_mj = static_geo["link_to_mj"]
+    sc_pairs = static_geo["sc_pairs"]
+    pair_baseline = static_geo["pair_baseline"]
+
     left_foot_links, right_foot_links = _foot_descendant_links(robot)
     left_foot_bids = {link_to_mj[k][0] for k in left_foot_links if k in link_to_mj}
     right_foot_bids = {link_to_mj[k][0] for k in right_foot_links if k in link_to_mj}
@@ -847,39 +1108,6 @@ def evaluate_retargeted_motion(
     all_geom_bids = set(body_hull_pts) | set(body_prims)
     all_coll_bids = set(body_coll_hull_pts) | set(body_coll_prims)
     body_nonfoot_bids = {bid for bid in all_geom_bids if bid not in foot_bids}
-
-    # Independent non-adjacent self-collision pairs & zero-pose differential baseline d0.
-    # Only verified rest-overlapping 2-hop rotary gimbal housings (2 consecutive hinge joints
-    # whose CAD meshes already overlap by > 5 mm at zero pose) are excluded; all other pairs —
-    # including clear 2-hop chains, prismatic chains, and rest-overlapping sibling links — are
-    # retained and scored differentially against min(d0, 0).
-    raw_sc_pairs, rotary_two_hop = _independent_body_pairs(mj_model, body_geoms)
-    zero_dof = np.zeros(len(dof_names), dtype=np.float64)
-    _set_mj_pose(
-        mj_model,
-        mj_data,
-        has_free=has_free,
-        root7=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
-        dof_row=zero_dof,
-        dof_qpos_adrs=dof_qpos_adrs,
-    )
-    raw_pair_d0 = np.array(
-        [
-            _pair_min_geom_distance(mj_model, mj_data, body_geoms[a], body_geoms[b])
-            for a, b in raw_sc_pairs
-        ],
-        dtype=np.float64,
-    )
-    keep_mask = np.array(
-        [
-            not (pair in rotary_two_hop and d0 < -0.005)
-            for pair, d0 in zip(raw_sc_pairs, raw_pair_d0, strict=True)
-        ],
-        dtype=bool,
-    )
-    sc_pairs = [pair for pair, keep in zip(raw_sc_pairs, keep_mask, strict=True) if keep]
-    pair_d0 = raw_pair_d0[keep_mask]
-    pair_baseline = np.minimum(pair_d0, 0.0)
 
     # Per-frame FK pass: body poses, exact floor envelopes, foot contact points, self-collision.
     n_bodies = int(mj_model.nbody)
@@ -899,7 +1127,7 @@ def evaluate_retargeted_motion(
 
     # Proxy capsule diagnostic setup (optional).
     proxy_self_gaps: list[float] = []
-    mapped_proxy_caps: list[tuple[int, NDArray[np.float64], NDArray[np.float64], float]] = []
+    caps_by_body: dict[int, list[tuple[NDArray[np.float64], NDArray[np.float64], float]]] = {}
     if proxy_capsules:
         for lname, cap_list in proxy_capsules.items():
             if lname not in link_to_mj:
@@ -908,83 +1136,214 @@ def evaluate_retargeted_motion(
             for p0, p1, rad in cap_list:
                 q0 = tx[:3, :3] @ np.asarray(p0, dtype=np.float64) + tx[:3, 3]
                 q1 = tx[:3, :3] @ np.asarray(p1, dtype=np.float64) + tx[:3, 3]
-                mapped_proxy_caps.append((bid, q0, q1, float(rad)))
+                caps_by_body.setdefault(bid, []).append((q0, q1, float(rad)))
+
+    # Pre-build flat broadphase geom-pair tables (exact sphere + exact rotated AABB culling).
+    has_sc_broadphase = False
+    if sc_pairs:
+        u_gid_to_idx: dict[int, int] = {}
+        u_bids_list: list[int] = []
+        u_c_list: list[NDArray[np.float64]] = []
+        u_r_list: list[float] = []
+        u_h_list: list[NDArray[np.float64]] = []
+        gp_ua_l: list[int] = []
+        gp_ub_l: list[int] = []
+        gp_ga_l: list[int] = []
+        gp_gb_l: list[int] = []
+        gp_pidx_l: list[int] = []
+        gp_lim_l: list[float] = []
+        gp_thresh_l: list[float] = []
+        gp_dmax_l: list[float] = []
+        gp_has_caps_l: list[bool] = []
+
+        def _reg_geom(gid: int, bid: int) -> int:
+            idx = u_gid_to_idx.get(gid)
+            if idx is not None:
+                return idx
+            idx = len(u_bids_list)
+            u_gid_to_idx[gid] = idx
+            c_loc, r_loc, h_loc = geom_bounds_cache[gid]
+            u_bids_list.append(bid)
+            u_c_list.append(c_loc)
+            u_r_list.append(r_loc)
+            u_h_list.append(h_loc)
+            return idx
+
+        for p_idx, (a, b) in enumerate(sc_pairs):
+            both_caps = bool(caps_by_body) and (a in caps_by_body) and (b in caps_by_body)
+            base_p = float(pair_baseline[p_idx])
+            thresh_p = max(base_p, 0.02) if both_caps else base_p
+            dmax_p = 0.025 if both_caps else 0.005
+            for ga in body_geoms[a]:
+                ua = _reg_geom(ga, a)
+                ra = u_r_list[ua]
+                for gb in body_geoms[b]:
+                    ub = _reg_geom(gb, b)
+                    rb = u_r_list[ub]
+                    gp_ua_l.append(ua)
+                    gp_ub_l.append(ub)
+                    gp_ga_l.append(int(ga))
+                    gp_gb_l.append(int(gb))
+                    gp_pidx_l.append(p_idx)
+                    gp_lim_l.append(ra + rb + thresh_p + 1e-6)
+                    gp_thresh_l.append(thresh_p + 1e-6)
+                    gp_dmax_l.append(dmax_p)
+                    gp_has_caps_l.append(both_caps)
+
+        if gp_ua_l:
+            has_sc_broadphase = True
+            u_bids_arr = np.asarray(u_bids_list, dtype=np.int64)
+            u_c_arr = np.asarray(u_c_list, dtype=np.float64)
+            u_h_arr = np.asarray(u_h_list, dtype=np.float64)
+            gp_ua_arr = np.asarray(gp_ua_l, dtype=np.int64)
+            gp_ub_arr = np.asarray(gp_ub_l, dtype=np.int64)
+            gp_ga_arr = np.asarray(gp_ga_l, dtype=np.int64)
+            gp_gb_arr = np.asarray(gp_gb_l, dtype=np.int64)
+            gp_pidx_arr = np.asarray(gp_pidx_l, dtype=np.int64)
+            gp_lim_arr = np.asarray(gp_lim_l, dtype=np.float64)
+            gp_lim_sq = np.where(gp_lim_arr > 0.0, gp_lim_arr * gp_lim_arr, -1.0)
+            gp_thresh_arr = np.asarray(gp_thresh_l, dtype=np.float64)
+            gp_dmax_arr = np.asarray(gp_dmax_l, dtype=np.float64)
+            gp_has_caps_arr = np.asarray(gp_has_caps_l, dtype=bool)
+
+    valid_dof_mask = dof_qpos_adrs >= 0
+    has_valid_dofs = bool(np.any(valid_dof_mask))
+    valid_qpos_adrs = dof_qpos_adrs[valid_dof_mask]
+    safe_dof_valid = safe_dof_q[:, valid_dof_mask] if has_valid_dofs else None
+    ext_rot_all = (
+        _quat_xyzw_to_rotmat(safe_root7[:, 3:7])
+        if (not has_free and safe_root7 is not None and n_frames > 0)
+        else None
+    )
 
     for f in range(n_frames):
-        r_ext, t_ext = _set_mj_pose(
-            mj_model,
-            mj_data,
-            has_free=has_free,
-            root7=safe_root7[f] if safe_root7 is not None else None,
-            dof_row=safe_dof_q[f],
-            dof_qpos_adrs=dof_qpos_adrs,
-        )
+        mj_data.qpos[:] = 0.0
+        if has_free:
+            if safe_root7 is not None:
+                r7 = safe_root7[f]
+                mj_data.qpos[0:3] = r7[0:3]
+                mj_data.qpos[3] = r7[6]
+                mj_data.qpos[4:7] = r7[3:6]
+            else:
+                mj_data.qpos[3] = 1.0
+        if has_valid_dofs and safe_dof_valid is not None:
+            mj_data.qpos[valid_qpos_adrs] = safe_dof_valid[f]
+        mujoco.mj_kinematics(mj_model, mj_data)
+
         xmat = np.asarray(mj_data.xmat, dtype=np.float64).reshape(n_bodies, 3, 3)
         xpos = np.asarray(mj_data.xpos, dtype=np.float64)
-        rot_w = np.einsum("ab,nbc->nac", r_ext, xmat)
-        pos_w = xpos @ r_ext.T + t_ext
-        body_world_rot[f] = rot_w
-        body_world_pos[f] = pos_w
+        if has_free or safe_root7 is None:
+            rot_w = xmat
+            pos_w = xpos
+            body_world_rot[f] = xmat
+            body_world_pos[f] = xpos
+        else:
+            assert ext_rot_all is not None
+            r_ext = ext_rot_all[f]
+            t_ext = safe_root7[f, 0:3]
+            rot_w = np.einsum("ab,nbc->nac", r_ext, xmat)
+            pos_w = xpos @ r_ext.T + t_ext
+            body_world_rot[f] = rot_w
+            body_world_pos[f] = pos_w
 
-        # Exact floor lower envelope per body: convex hulls for polyhedra + analytic support
-        # for curved primitives (pool multi-body foot links before computing bearing centroid).
+        # Exact sphere + rotated-AABB broadphase-culled GJK/EPA self-collision check.
+        sc_idx = sc_frame_map.get(f)
+        if sc_idx is not None and has_sc_broadphase:
+            u_mats = xmat[u_bids_arr]
+            u_centers = np.einsum("gab,gb->ga", u_mats, u_c_arr) + xpos[u_bids_arr]
+            diff = u_centers[gp_ua_arr] - u_centers[gp_ub_arr]
+            d2 = diff[:, 0] * diff[:, 0] + diff[:, 1] * diff[:, 1] + diff[:, 2] * diff[:, 2]
+            cands = np.flatnonzero(d2 < gp_lim_sq)
+            if cands.size > 0:
+                u_half_w = np.einsum("gab,gb->ga", np.abs(u_mats), u_h_arr)
+                abs_d = np.abs(diff[cands])
+                sum_h = u_half_w[gp_ua_arr[cands]] + u_half_w[gp_ub_arr[cands]]
+                aabb_ok = np.all(abs_d - sum_h < gp_thresh_arr[cands, None], axis=1)
+                cands = cands[aabb_ok]
+            if cands.size > 0:
+                touched: dict[int, tuple[float, bool]] = {}
+                for k_i in cands:
+                    p_idx = int(gp_pidx_arr[k_i])
+                    prev_entry = touched.get(p_idx)
+                    cur_best = float(gp_dmax_arr[k_i]) if prev_entry is None else prev_entry[0]
+                    cutoff = cur_best if cur_best > 1e-6 else 1e-6
+                    d_val = float(
+                        mujoco.mj_geomDistance(
+                            mj_model,
+                            mj_data,
+                            int(gp_ga_arr[k_i]),
+                            int(gp_gb_arr[k_i]),
+                            cutoff,
+                            fromto_buf,
+                        )
+                    )
+                    if prev_entry is None or d_val < cur_best:
+                        touched[p_idx] = (
+                            d_val if d_val < cur_best else cur_best,
+                            bool(gp_has_caps_arr[k_i]),
+                        )
+                worst_excess = 0.0
+                for p_idx, (best_d, check_caps) in touched.items():
+                    excess = float(pair_baseline[p_idx] - best_d)
+                    worst_excess = max(worst_excess, excess)
+                    if check_caps and best_d < 0.02:
+                        a, b = sc_pairs[p_idx]
+                        cap_d = _min_capsule_distance_for_bodies_map(
+                            caps_by_body, rot_w, pos_w, a, b
+                        )
+                        if math.isfinite(cap_d):
+                            proxy_self_gaps.append(max(0.0, (cap_d - best_d) * 1e3))
+                self_excess_pen[sc_idx] = worst_excess
+
+    # Vectorized exact floor lower envelopes across all T frames: convex hulls for polyhedra
+    # + analytic support for curved primitives (bit-equivalent to per-frame evaluation).
+    if n_frames > 0:
         for side_idx, side_bids in enumerate((left_foot_bids, right_foot_bids)):
-            side_world_chunks: list[NDArray[np.float64]] = []
+            side_chunks: list[NDArray[np.float64]] = []
             for bid in side_bids:
+                r_b_all = body_world_rot[:, bid]
+                p_b_all = body_world_pos[:, bid]
                 pts = body_hull_pts.get(bid)
                 if pts is not None and pts.shape[0] > 0:
-                    side_world_chunks.append(pts @ rot_w[bid].T + pos_w[bid])
+                    world_pts = np.einsum("tab,pb->tpa", r_b_all, pts) + p_b_all[:, None, :]
+                    side_chunks.append(world_pts)
                 for tag, c_b, r_b, sz in body_prims.get(bid, ()):
-                    _, p_w = _prim_lowest_world_point(tag, c_b, r_b, sz, rot_w[bid], pos_w[bid])
-                    side_world_chunks.append(p_w[None, :])
-            if side_world_chunks:
-                pooled = np.vstack(side_world_chunks)
-                zs = pooled[:, 2]
-                best_z = float(np.min(zs))
-                near = zs <= best_z + 0.01
-                best_xy = np.mean(pooled[near, :2], axis=0)
-            else:
-                best_z = np.inf
-                best_xy = np.zeros(2, dtype=np.float64)
-            foot_z_min[f, side_idx] = best_z
-            foot_xy_low[f, side_idx] = best_xy
+                    _, p_w_batch = _prim_lowest_world_points_batch(
+                        tag, c_b, r_b, sz, r_b_all, p_b_all
+                    )
+                    side_chunks.append(p_w_batch[:, None, :])
+            if side_chunks:
+                pooled = np.concatenate(side_chunks, axis=1)  # (T, N_pts, 3)
+                zs = pooled[:, :, 2]
+                best_z = np.min(zs, axis=1)
+                near = zs <= best_z[:, None] + 0.01
+                counts = np.maximum(np.sum(near, axis=1), 1)
+                best_xy = np.sum(pooled[:, :, :2] * near[:, :, None], axis=1) / counts[:, None]
+                foot_z_min[:, side_idx] = best_z
+                foot_xy_low[:, side_idx] = best_xy
 
-        nonfoot_lo = np.inf
         for bid in body_nonfoot_bids:
+            r_b_all = body_world_rot[:, bid]
+            p_b_all = body_world_pos[:, bid]
             pts = body_hull_pts.get(bid)
             if pts is not None and pts.shape[0] > 0:
-                z = pts @ rot_w[bid, 2, :] + pos_w[bid, 2]
-                nonfoot_lo = min(nonfoot_lo, float(np.min(z)))
+                z_b = np.min(r_b_all[:, 2, :] @ pts.T, axis=1) + p_b_all[:, 2]
+                body_nonfoot_z_min = np.minimum(body_nonfoot_z_min, z_b)
             for tag, c_b, r_b, sz in body_prims.get(bid, ()):
-                z_p, _ = _prim_lowest_world_point(tag, c_b, r_b, sz, rot_w[bid], pos_w[bid])
-                nonfoot_lo = min(nonfoot_lo, z_p)
-        body_nonfoot_z_min[f] = nonfoot_lo
-        overall_z_min[f] = min(float(np.min(foot_z_min[f])), nonfoot_lo)
+                z_p, _ = _prim_lowest_world_points_batch(tag, c_b, r_b, sz, r_b_all, p_b_all)
+                body_nonfoot_z_min = np.minimum(body_nonfoot_z_min, z_p)
+        overall_z_min = np.minimum(np.min(foot_z_min, axis=1), body_nonfoot_z_min)
 
-        coll_lo = np.inf
         for bid in all_coll_bids:
+            r_b_all = body_world_rot[:, bid]
+            p_b_all = body_world_pos[:, bid]
             cpts = body_coll_hull_pts.get(bid)
             if cpts is not None and cpts.shape[0] > 0:
-                cz = cpts @ rot_w[bid, 2, :] + pos_w[bid, 2]
-                coll_lo = min(coll_lo, float(np.min(cz)))
+                cz_b = np.min(r_b_all[:, 2, :] @ cpts.T, axis=1) + p_b_all[:, 2]
+                collision_overall_z_min = np.minimum(collision_overall_z_min, cz_b)
             for tag, c_b, r_b, sz in body_coll_prims.get(bid, ()):
-                z_p, _ = _prim_lowest_world_point(tag, c_b, r_b, sz, rot_w[bid], pos_w[bid])
-                coll_lo = min(coll_lo, z_p)
-        collision_overall_z_min[f] = coll_lo
-
-        # Independent GJK/EPA self-collision check.
-        sc_idx = sc_frame_map.get(f)
-        if sc_idx is not None and sc_pairs:
-            worst_excess = 0.0
-            for p_idx, (a, b) in enumerate(sc_pairs):
-                d = _pair_min_geom_distance(mj_model, mj_data, body_geoms[a], body_geoms[b])
-                excess = float(pair_baseline[p_idx] - d)
-                worst_excess = max(worst_excess, excess)
-                if mapped_proxy_caps and d < 0.02:
-                    cap_d = _min_capsule_distance_for_bodies(mapped_proxy_caps, rot_w, pos_w, a, b)
-                    if math.isfinite(cap_d):
-                        proxy_self_gaps.append(max(0.0, (cap_d - d) * 1e3))
-            self_excess_pen[sc_idx] = worst_excess
+                z_p, _ = _prim_lowest_world_points_batch(tag, c_b, r_b, sz, r_b_all, p_b_all)
+                collision_overall_z_min = np.minimum(collision_overall_z_min, z_p)
 
     # Ground penetration statistics (meters -> mm).
     foot_min_both = np.min(foot_z_min, axis=1)
@@ -1223,6 +1582,33 @@ def evaluate_retargeted_motion(
         steady_fps=steady_fps,
         proxy_diagnostic=proxy_diag,
     )
+
+
+def _min_capsule_distance_for_bodies_map(
+    caps_by_body: Mapping[int, Sequence[tuple[NDArray[np.float64], NDArray[np.float64], float]]],
+    rot_w: NDArray[np.float64],
+    pos_w: NDArray[np.float64],
+    bid_a: int,
+    bid_b: int,
+) -> float:
+    caps_a = caps_by_body.get(bid_a)
+    caps_b = caps_by_body.get(bid_b)
+    if not caps_a or not caps_b:
+        return math.inf
+    ra_mat = rot_w[bid_a]
+    pa_vec = pos_w[bid_a]
+    rb_mat = rot_w[bid_b]
+    pb_vec = pos_w[bid_b]
+    best = math.inf
+    for a0, a1, ra in caps_a:
+        wa0 = ra_mat @ a0 + pa_vec
+        wa1 = ra_mat @ a1 + pa_vec
+        for b0, b1, rb in caps_b:
+            wb0 = rb_mat @ b0 + pb_vec
+            wb1 = rb_mat @ b1 + pb_vec
+            d = _np_segment_distance(wa0, wa1, wb0, wb1) - ra - rb
+            best = min(best, d)
+    return best
 
 
 def _min_capsule_distance_for_bodies(

@@ -120,6 +120,14 @@ class FraxConfig:
             (fps-normalized via ``sca_decay ** (30 * dt)``).
         scale_normalize_weights: Normalize regularization, penalties, and Phase 2
             weights by active task weight RMS ``s_w / s_ref`` (Invariant 1).
+        fast_qp: Use ``elastiqp`` without Ruiz equilibration
+            (``ruiz=False, target_kappa=0.0``) and a conditional ``ruiz=True`` cold
+            fallback when non-converged (``True`` on ``emr``; requires ``packed_tape=True``
+            in offline pipelines to avoid unconditional vmap branch evaluation).
+        packed_tape: Execute clips via single-compilation packed tape
+            ``lax.scan`` (``TAPE_BLOCK <= 64``) with bounded multi-thread batch
+            lanes instead of per-bucket ``device_vmap`` compilation (``True`` on
+            ``emr``).
     """
 
     regularization: float = 0.1
@@ -159,6 +167,8 @@ class FraxConfig:
     accel_weight: float = 0.0
     sca_decay: float = 0.85
     scale_normalize_weights: bool = False
+    fast_qp: bool = False
+    packed_tape: bool = False
     hand_retarget_mode: HandRetargetMode = "off"
     _explicit_fields: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
 
@@ -212,6 +222,8 @@ class FraxConfig:
             "arm_frames",
             "stance_contact",
             "scale_normalize_weights",
+            "fast_qp",
+            "packed_tape",
         ):
             if not isinstance(getattr(self, bname), bool):
                 raise ValueError(f"retarget.frax.{bname} must be a boolean")
@@ -403,6 +415,8 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "arm_frames",
         "stance_contact",
         "scale_normalize_weights",
+        "fast_qp",
+        "packed_tape",
     ):
         if key in block:
             if not isinstance(block[key], bool):
