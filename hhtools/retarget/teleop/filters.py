@@ -446,6 +446,8 @@ class _TrackerSlot:
     filt: SE3Filter
     last_valid_pos: NDArray[np.float64] | None = None
     last_valid_quat: NDArray[np.float64] | None = None
+    last_raw_pos: NDArray[np.float64] | None = None
+    last_raw_quat: NDArray[np.float64] | None = None
     time_since_accepted_s: float = 0.0
     dropout_age_s: float = 0.0
     weight_scale: float = 0.0
@@ -614,6 +616,8 @@ class PoseStreamConditioner:
                 slot.filt.reset(p_raw, q_raw)
                 slot.last_valid_pos = p_raw.copy()
                 slot.last_valid_quat = q_raw.copy()
+                slot.last_raw_pos = p_raw.copy()
+                slot.last_raw_quat = q_raw.copy()
                 slot.time_since_accepted_s = 0.0
                 slot.dropout_age_s = 0.0
                 if was_evicted and gate.reentry_ramp_s > 1e-9:
@@ -638,11 +642,19 @@ class PoseStreamConditioner:
             else:
                 slot.weight_scale = 1.0
 
-            pos_err = float(np.linalg.norm(p_raw - slot.last_valid_pos))
-            rot_err = quat_geodesic_angle(q_raw, slot.last_valid_quat)
-            # Cap elapsed time used for jump allowance so waking from a long dropout still
-            # enters smooth slew-rate re-acquisition instead of snapping instantaneously.
-            gate_elapsed = min(elapsed, 0.25)
+            # Compare jump gate against the last accepted RAW pose (immune to One-Euro filter lag
+            # during fast sprinting/punching), while slew re-acquisition always steps from the
+            # filtered output ``last_valid_pos`` / ``last_valid_quat`` for smooth continuity.
+            ref_pos = slot.last_raw_pos if slot.last_raw_pos is not None else slot.last_valid_pos
+            ref_quat = (
+                slot.last_raw_quat if slot.last_raw_quat is not None else slot.last_valid_quat
+            )
+            pos_err = float(np.linalg.norm(p_raw - ref_pos))
+            rot_err = quat_geodesic_angle(q_raw, ref_quat)
+            # Cap elapsed time used for jump allowance so waking from a dropout or holding
+            # pending frames during a relocation never inflates the gate into snapping
+            # instantaneously instead of entering smooth slew-rate re-acquisition.
+            gate_elapsed = min(elapsed, max(dt_eff, 0.05))
             eff_pos_gate = gate.max_pos_jump_m + gate.max_linear_speed_mps * gate_elapsed
             eff_rot_gate = min(
                 math.pi, gate.max_rot_jump_rad + gate.max_angular_speed_rps * gate_elapsed
@@ -713,18 +725,21 @@ class PoseStreamConditioner:
                 max_dr = max(gate.reacquire_ang_speed_rps * dt_eff, 1e-6)
                 dp_vec = p_raw - slot.last_valid_pos
                 dp_norm = float(np.linalg.norm(dp_vec))
+                dr_angle = quat_geodesic_angle(q_raw, slot.last_valid_quat)
                 if dp_norm > max_dp:
                     p_out = slot.last_valid_pos + dp_vec * (max_dp / dp_norm)
                 else:
                     p_out = p_raw.copy()
-                if rot_err > max_dr:
-                    q_out = quat_slerp_xyzw(slot.last_valid_quat, q_raw, max_dr / rot_err)
+                if dr_angle > max_dr:
+                    q_out = quat_slerp_xyzw(slot.last_valid_quat, q_raw, max_dr / dr_angle)
                 else:
                     q_out = q_raw.copy()
 
                 slot.filt.reset(p_out, q_out)
                 slot.last_valid_pos = p_out
                 slot.last_valid_quat = q_out
+                slot.last_raw_pos = p_out.copy()
+                slot.last_raw_quat = q_out.copy()
                 slot.time_since_accepted_s = 0.0
 
                 rem_p = float(np.linalg.norm(p_raw - p_out))
@@ -754,6 +769,8 @@ class PoseStreamConditioner:
             p_out, q_out = slot.filt.update(p_raw, q_raw, dt_eff)
             slot.last_valid_pos = p_out
             slot.last_valid_quat = q_out
+            slot.last_raw_pos = p_raw.copy()
+            slot.last_raw_quat = q_raw.copy()
             slot.time_since_accepted_s = 0.0
             out[name] = ConditionedTrackerState(
                 name=name,

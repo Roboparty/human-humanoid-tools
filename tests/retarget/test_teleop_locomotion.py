@@ -339,3 +339,111 @@ def test_scale_locks_on_first_pelvis_observation_and_unwarmed_mode_is_rejected(t
     with pytest.raises(ValueError, match="not warmed"):
         solver.step({}, 1.0 / 60.0, mode="full", allow_lazy_compile=False)
     assert solver.compile_count == c_before
+
+
+@pytest.mark.skipif(not _frax_available(), reason="JAX/FRAX not installed")
+def test_teleop_locomotion_qp_warm_start_latchup_recovery(tmp_path) -> None:
+    """Poisoned dual warm starts must recover via cold-start retry and never latch up."""
+    import jax.numpy as jnp
+    from frax_toy_robot import write_toy_robot
+
+    robot = write_toy_robot(tmp_path)
+    solver = TeleopLocomotionSolver(
+        robot,
+        TeleopLocomotionConfig(mode="full", nominal_fps=30.0, qp_max_iter=40),
+    )
+    solver.warmup("full", warmup_steps=2)
+    c_after_warm = solver.compile_count
+
+    id_q = np.array([0.0, 0.0, 0.0, 1.0])
+    dt = 1.0 / 30.0
+    poses = {
+        "pelvis": ConditionedTrackerState("pelvis", np.array([0.0, 0.0, 0.85]), id_q, 1.0, True),
+        "head": ConditionedTrackerState("head", np.array([0.0, 0.0, 1.40]), id_q, 1.0, True),
+        "left_wrist": ConditionedTrackerState(
+            "left_wrist", np.array([0.2, 0.25, 1.05]), id_q, 1.0, True
+        ),
+        "right_wrist": ConditionedTrackerState(
+            "right_wrist", np.array([0.2, -0.25, 1.05]), id_q, 1.0, True
+        ),
+        "left_ankle": ConditionedTrackerState(
+            "left_ankle", np.array([0.0, 0.10, 0.06]), id_q, 1.0, True
+        ),
+        "right_ankle": ConditionedTrackerState(
+            "right_ankle", np.array([0.0, -0.10, 0.06]), id_q, 1.0, True
+        ),
+    }
+
+    for _ in range(3):
+        out0 = solver.step(poses, dt)
+        assert out0.qp_converged is True
+        assert np.all(np.isfinite(out0.joint_q))
+
+    # 1. Inject an adversarial finite warm start (huge velocity + huge duals) that stalls warm ADMM.
+    q_cur, v_cur, ws_cur = solver._state
+    poison_ws = (
+        jnp.full_like(ws_cur[0], 1e4),
+        jnp.full_like(ws_cur[1], 1e6),
+        jnp.full_like(ws_cur[2], 1e6),
+    )
+    solver._state = (q_cur, v_cur, poison_ws)
+
+    base_z = float(out0.joint_q[2])
+    for _ in range(15):
+        out = solver.step(poses, dt)
+        assert np.all(np.isfinite(out.joint_q))
+        assert out.qp_converged is True
+        assert abs(float(out.joint_q[2]) - base_z) < 0.25
+
+    # 2. Inject a NaN warm start -> sanitized and recovered with zero recompiles.
+    q_cur, v_cur, ws_cur = solver._state
+    nan_ws = (
+        jnp.full_like(ws_cur[0], jnp.nan),
+        ws_cur[1],
+        jnp.full_like(ws_cur[2], jnp.nan),
+    )
+    solver._state = (q_cur, v_cur, nan_ws)
+    out_nan = solver.step(poses, dt)
+    assert np.all(np.isfinite(out_nan.joint_q))
+    assert out_nan.qp_converged is True
+    assert solver.compile_count == c_after_warm
+
+    # 3. Unconditionally verify non-converged solve clears dual warm start and separates
+    # qp_slack_rejected from nonfinite_fallback.
+    tiny_solver = TeleopLocomotionSolver(
+        robot,
+        TeleopLocomotionConfig(
+            mode="full",
+            nominal_fps=30.0,
+            qp_max_iter=1,
+            max_unconverged_slack=0.0,
+        ),
+    )
+    tiny_solver.warmup("full", warmup_steps=1)
+    # Drive a large single-step displacement into floor/limits so 1-iter QP cannot converge.
+    hard_poses = {
+        "pelvis": ConditionedTrackerState("pelvis", np.array([0.0, 0.0, 0.20]), id_q, 1.0, True),
+        "head": ConditionedTrackerState("head", np.array([0.8, 0.0, 0.30]), id_q, 1.0, True),
+        "left_wrist": ConditionedTrackerState(
+            "left_wrist", np.array([0.9, 0.6, -0.30]), id_q, 1.0, True
+        ),
+        "right_wrist": ConditionedTrackerState(
+            "right_wrist", np.array([-0.9, -0.6, -0.30]), id_q, 1.0, True
+        ),
+        "left_ankle": ConditionedTrackerState(
+            "left_ankle", np.array([0.0, 0.10, -0.40]), id_q, 1.0, True
+        ),
+        "right_ankle": ConditionedTrackerState(
+            "right_ankle", np.array([0.0, -0.10, -0.40]), id_q, 1.0, True
+        ),
+    }
+    tiny_solver.step(poses, dt)
+    tiny_out = tiny_solver.step(hard_poses, dt)
+    assert np.all(np.isfinite(tiny_out.joint_q))
+    assert tiny_out.qp_converged is False
+    assert tiny_out.nonfinite_fallback is False
+    if tiny_out.max_slack > 0.0:
+        assert tiny_out.qp_slack_rejected is True
+    _, _, ws_after = tiny_solver._state
+    assert float(np.max(np.abs(np.asarray(ws_after[0])))) == 0.0
+    assert float(np.max(np.abs(np.asarray(ws_after[2])))) == 0.0

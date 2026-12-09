@@ -839,3 +839,126 @@ def test_phase2_calibrated_r_body_rest_rmat_and_r2r_mutual_exclusion(tmp_path: P
     jq_3, w_3 = _run_scaled_pipeline(3.0)
     assert np.allclose(w_3, 3.0 * w_1, rtol=1e-9, atol=1e-9)
     assert np.max(np.abs(jq_3 - jq_1)) < 5e-4
+
+
+@pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
+def test_phase2_emr_h2r_stamps_sole_grounded_and_avoids_export_double_shift(
+    tmp_path: Path,
+) -> None:
+    """Flat-ground H2R EMR stamps sole_grounded=True so export/viewer do not double-shift Z."""
+    from hhtools.io.export_bundle import bake_export_root_z, write_retarget_export_bundle
+    from hhtools.io.scene_serialize import (
+        constant_playback_mesh_z_lift,
+        serialize_robot_trajectory,
+    )
+    from hhtools.retarget.frax_backend import FraxPipeline
+    from hhtools.retarget.robot_to_robot import load_source_trajectory
+    from tests.retarget.frax_toy_robot import toy_humanoid_urdf_with_visuals, write_toy_robot
+
+    toy_vis = write_toy_robot(
+        tmp_path / "toy_emr_sole_vis",
+        urdf=toy_humanoid_urdf_with_visuals(),
+        name="toy_emr_sole_vis",
+    )
+    # Build a flat-ground walking motion whose frame 0 sits slightly higher than mid-clip stance
+    # (the exact pattern where frame-0 playback lift previously pushed exported clips underground).
+    motion = _make_walking_motion(n_frames=20, fps=30.0)
+    pos = motion.positions.copy()
+    pos[0, :, 2] += 0.04
+    motion_step0 = Motion(
+        name="walk_frame0_elevated",
+        hierarchy=motion.hierarchy,
+        positions=pos,
+        quaternions=motion.quaternions.copy(),
+        framerate=motion.framerate,
+    )
+    scaler_cfg = _scaler_for_walk(motion_step0)
+    pipe_cfg = PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0)
+
+    emr_pipe = FraxPipeline(
+        toy_vis,
+        scaler_config=scaler_cfg,
+        pipeline_config=pipe_cfg,
+        frax_config=FraxConfig.from_profile("emr", frame_bucket=16),
+    )
+    res_emr = emr_pipe.run(motion_step0)
+    assert res_emr.meta.get("sole_grounded") is True
+    assert res_emr.meta.get("clip_floor_snap_applied") is True
+    assert not res_emr.meta.get("flight_preserved")
+
+    # Export & viewer must preserve exact solver root Z without applying a frame-0 Z double-shift.
+    baked_q, lift = bake_export_root_z(toy_vis, res_emr, source_motion=motion_step0)
+    assert lift == pytest.approx(0.0, abs=1e-9)
+    assert np.array_equal(baked_q, res_emr.joint_q)
+    assert constant_playback_mesh_z_lift(toy_vis, res_emr) == pytest.approx(0.0, abs=1e-9)
+    pb = serialize_robot_trajectory(toy_vis, res_emr)
+    assert all(f["mesh_z_lift"] == pytest.approx(0.0, abs=1e-9) for f in pb["frames"])
+
+    out_npz = write_retarget_export_bundle(
+        res_emr,
+        toy_vis,
+        motion_step0,
+        tmp_path / "export_emr_npz",
+        stem="walk_emr",
+        fps=None,
+        fmt="npz",
+        backend="frax",
+        resample_fn=lambda ret, _fps: (ret.joint_q, ret.sample_rate),
+    )
+    reloaded = load_source_trajectory(out_npz, source_model=toy_vis)
+    assert reloaded.meta.get("sole_grounded") is True
+    assert np.allclose(reloaded.joint_q[:, 2], res_emr.joint_q[:, 2], atol=1e-5)
+
+    # Negative case 1: legacy spheres profile does NOT stamp sole_grounded.
+    legacy_pipe = FraxPipeline(
+        toy_vis,
+        scaler_config=scaler_cfg,
+        pipeline_config=pipe_cfg,
+        frax_config=FraxConfig.from_profile("legacy", frame_bucket=16),
+    )
+    res_legacy = legacy_pipe.run(motion_step0)
+    assert not res_legacy.meta.get("sole_grounded")
+
+    # Negative case 2: clip_floor_snap=False must NOT stamp sole_grounded (nor leak stale state).
+    nosnap_pipe = FraxPipeline(
+        toy_vis,
+        scaler_config=scaler_cfg,
+        pipeline_config=PipelineConfig(
+            num_initialization_frames=0,
+            num_stabilization_frames=0,
+            clip_floor_snap=False,
+        ),
+        frax_config=FraxConfig.from_profile("emr", frame_bucket=16),
+    )
+    nosnap_pipe._last_proxy_sole_grounded = True  # synthetic stale flag must be cleared on run()
+    res_nosnap = nosnap_pipe.run(motion_step0)
+    assert not res_nosnap.meta.get("sole_grounded")
+
+    # Negative case 3: batch with [grounded, airborne] stamps each clip independently.
+    air_pos = motion.positions.copy()
+    air_pos[:, :, 2] += 0.65
+    motion_air = Motion(
+        name="airborne_batch_clip",
+        hierarchy=motion.hierarchy,
+        positions=air_pos,
+        quaternions=motion.quaternions.copy(),
+        framerate=motion.framerate,
+        meta={"source_floor_z_world": 0.0},
+    )
+    batch_res = emr_pipe.run_batch([motion_step0, motion_air])
+    assert batch_res[0].meta.get("sole_grounded") is True
+    assert not batch_res[0].meta.get("flight_preserved")
+    assert batch_res[1].meta.get("flight_preserved") is True
+    assert not batch_res[1].meta.get("sole_grounded")
+
+    # Negative case 4: a floating prone clip (no upright frames, shift == 0) must NOT be
+    # falsely stamped sole_grounded=True or applied=True.
+    jq_prone = res_emr.joint_q[:4].copy()
+    # Pitch root 90 deg onto its back (xyzw) and hover 0.50 m in the air so root_z - foot_z < 0.25.
+    jq_prone[:, 3:7] = np.array([0.0, np.sin(np.pi / 4.0), 0.0, np.cos(np.pi / 4.0)], np.float32)
+    jq_prone[:, 2] = 0.80
+    emr_pipe._active_has_credible_foot_stance = None
+    _snapped_p, shift_p, applied_p = emr_pipe._apply_clip_floor_snap(jq_prone)
+    assert shift_p == pytest.approx(0.0, abs=1e-9)
+    assert applied_p is False
+    assert emr_pipe._last_proxy_sole_grounded is False

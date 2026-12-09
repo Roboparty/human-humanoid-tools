@@ -1564,6 +1564,7 @@ class FraxPipeline(IKPipelineBase):
         self._last_stats: dict[str, object] = {}
         self._snap_lock = threading.Lock()
         self._active_has_credible_foot_stance: bool | None = None
+        self._last_proxy_sole_grounded: bool = False
         self._foot_ground_deficit_m: float = _foot_descendant_ground_deficit_m(
             self.robot, self.frax_model, self.frax_config
         )
@@ -1648,6 +1649,7 @@ class FraxPipeline(IKPipelineBase):
 
     def _apply_clip_floor_snap(self, joint_q_out: NDArray) -> tuple[NDArray, float, bool]:
         """Snap whole clip by a constant Z shift using exact foot-descendant proxies."""
+        self._last_proxy_sole_grounded = False
         if (
             not self.frax_config.floor
             or self.frax_config.floor_mode != "points"
@@ -1760,8 +1762,14 @@ class FraxPipeline(IKPipelineBase):
                 if np.isfinite(body_floor):
                     shift = max(shift, min(0.0, target_z - body_floor))
         out_f32 = np.asarray(joint_q_out, dtype=np.float32)
-        if not np.isfinite(shift) or abs(shift) < 1e-6:
+        if not np.isfinite(shift):
             return out_f32, 0.0, False
+        is_flight = bool(self.frax_config.stance_contact and credible_stance is False)
+        grounded = (not is_flight) and (has_upright or shift > 1e-6)
+        if grounded:
+            self._last_proxy_sole_grounded = True
+        if abs(shift) < 1e-6:
+            return out_f32, 0.0, grounded
         snapped = out_f32.copy()
         snapped[:, 2] = (np.asarray(joint_q_out[:, 2], dtype=np.float64) + shift).astype(np.float32)
         return snapped, float(shift), True
@@ -1781,13 +1789,15 @@ class FraxPipeline(IKPipelineBase):
         )
         meta.pop("ik_iterations", None)
         meta["frax"] = self.frax_summary()
+        from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY, SOLE_GROUNDED_META_KEY
+
         if (
             self.frax_config.stance_contact
             and self._last_stats.get("has_credible_foot_stance") is False
         ):
-            from hhtools.core.grounding import FLIGHT_PRESERVED_META_KEY
-
             meta[FLIGHT_PRESERVED_META_KEY] = True
+        elif self._last_proxy_sole_grounded:
+            meta[SOLE_GROUNDED_META_KEY] = True
         return meta
 
     def frax_summary(self) -> dict[str, object]:
@@ -2112,6 +2122,7 @@ class FraxPipeline(IKPipelineBase):
         job: _ClipJob,
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> NDArray:
+        self._last_proxy_sole_grounded = False
         frames = job.frames
         n = frames["pos"].shape[0]
         _notify(progress_callback, 0, n)
@@ -2245,6 +2256,7 @@ class FraxPipeline(IKPipelineBase):
         active_sides = self._active_hand_sides_for_motion(motion)
         saved_model = self.frax_model
         saved_stance = self._active_has_credible_foot_stance
+        saved_proxy_sole = self._last_proxy_sole_grounded
         self.frax_model = _frax_model_for(
             self.robot, self.frax_config, active_hand_sides=active_sides
         )
@@ -2254,6 +2266,7 @@ class FraxPipeline(IKPipelineBase):
             job = self._clip_job(motion, prepared, self._active_motion_source_format)
             joint_q_all = self._solve_clip(job, progress_callback)
             self._active_has_credible_foot_stance = job.has_credible_foot_stance
+            self._last_proxy_sole_grounded = False
             result = self._finalize_solved_joint_q(joint_q_all, motion, job.prepared)
             res_meta = getattr(result, "meta", None)
             if isinstance(res_meta, dict) and isinstance(res_meta.get("frax"), dict):
@@ -2261,6 +2274,7 @@ class FraxPipeline(IKPipelineBase):
             return result
         finally:
             self._active_has_credible_foot_stance = saved_stance
+            self._last_proxy_sole_grounded = saved_proxy_sole
             self.frax_model = saved_model
 
     def run_many(self, motions) -> list[RetargetedMotion]:
@@ -2375,11 +2389,13 @@ class FraxPipeline(IKPipelineBase):
                     self._last_stats = batch_stats
                     saved_mapping, saved_format = self.ik_mapping, self._active_motion_source_format
                     saved_stance = self._active_has_credible_foot_stance
+                    saved_proxy_sole = self._last_proxy_sole_grounded
                     self.ik_mapping, self._active_motion_source_format = (
                         job.ik_mapping,
                         job.source_format,
                     )
                     self._active_has_credible_foot_stance = job.has_credible_foot_stance
+                    self._last_proxy_sole_grounded = False
                     try:
                         res_i = self._finalize_solved_joint_q(
                             self.frax_model.joint_q_from_frax_q(q_arr), job.motion, job.prepared
@@ -2394,6 +2410,7 @@ class FraxPipeline(IKPipelineBase):
                             saved_format,
                         )
                         self._active_has_credible_foot_stance = saved_stance
+                        self._last_proxy_sole_grounded = saved_proxy_sole
                     done += 1
                     _notify(progress_callback, done, total)
             finally:

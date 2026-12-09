@@ -243,3 +243,53 @@ def test_conditioner_rotational_jump_gate_and_bounded_slot_pruning() -> None:
     assert np.allclose(q0, id_q)
     _, q1 = se3.update([0.0, 0.0, 1.0], q_90, dt)
     assert quat_geodesic_angle(q1, q_90) < 1e-12
+
+
+def test_conditioner_athletic_speed_no_false_gate_vs_true_teleport() -> None:
+    """Fast 30 Hz athletic motion passes with tight defaults while 0.5 m / 90 deg spikes gate."""
+    dt = 1.0 / 30.0
+    cond = PoseStreamConditioner()  # default SE3FilterConfig + JumpGateConfig (6 m/s, 16 rad/s)
+    axis = np.array([0.0, 0.0, 1.0])
+
+    # 1. Single-frame 30 Hz outliers (0.5 m position spike and 90 deg orientation flip) MUST gate.
+    id_q = np.array([0.0, 0.0, 0.0, 1.0])
+    cond_spike = PoseStreamConditioner()
+    cond_spike.update({"pelvis": ([0.0, 0.0, 0.9], id_q)}, dt)
+    st_pos_50cm = cond_spike.update({"pelvis": ([0.5, 0.0, 0.9], id_q)}, dt)["pelvis"]
+    assert st_pos_50cm.gated is True
+    cond_rot = PoseStreamConditioner()
+    cond_rot.update({"pelvis": ([0.0, 0.0, 0.9], id_q)}, dt)
+    q_90 = _axis_angle_quat_xyzw(axis, math.pi / 2.0)
+    st_rot_90 = cond_rot.update({"pelvis": ([0.0, 0.0, 0.9], q_90)}, dt)["pelvis"]
+    assert st_rot_90.gated is True
+
+    # 2. Stream 30 frames of continuous 10 m/s sprint foot / punch motion + 20 rad/s spin.
+    for i in range(30):
+        t = i * dt
+        p = np.array([10.0 * t, 0.0, 0.5])
+        q = _axis_angle_quat_xyzw(axis, 20.0 * t)
+        st = cond.update({"left_ankle": (p, q)}, dt)["left_ankle"]
+        assert st.gated is False, f"false jump gate at frame {i}"
+        assert st.reacquiring is False, f"false reacquisition at frame {i}"
+
+    # 3. A sudden 1.5 m 1-frame teleport spike MUST still be gated immediately.
+    last_pos = st.pos.copy()
+    spike_pos = np.array([10.0 * 30 * dt + 1.5, 0.0, 0.5])
+    spike_q = _axis_angle_quat_xyzw(axis, 20.0 * 30 * dt)
+    st_spike = cond.update({"left_ankle": (spike_pos, spike_q)}, dt)["left_ankle"]
+    assert st_spike.gated is True
+    assert np.allclose(st_spike.pos, last_pos)
+
+    # 4. Sustained relocation triggers smooth slew with bounded angular step from last_valid_quat.
+    prev_q = st_spike.quat_xyzw.copy()
+    target_q = _axis_angle_quat_xyzw(axis, 20.0 * 30 * dt + math.pi * 0.75)
+    max_dr = cond.gate_config.reacquire_ang_speed_rps * dt
+    reacq_seen = False
+    for _ in range(20):
+        st_rel = cond.update({"left_ankle": (spike_pos, target_q)}, dt)["left_ankle"]
+        if st_rel.reacquiring:
+            reacq_seen = True
+            step_ang = quat_geodesic_angle(prev_q, st_rel.quat_xyzw)
+            assert step_ang <= max_dr + 1e-6
+        prev_q = st_rel.quat_xyzw.copy()
+    assert reacq_seen is True

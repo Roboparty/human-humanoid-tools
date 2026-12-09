@@ -467,15 +467,25 @@ def _expand_interaction_inputs(inputs: list[Path]) -> list[Path]:
     return out
 
 
+_RUN_DIR_MOTION_EXTS: tuple[str, ...] = (".npz", ".bvh", ".glb", ".gltf")
+
+
 def _expand_inputs(inputs: list[Path]) -> list[Path]:
-    """Expand directories into their NPZ children (non-recursive)."""
+    """Expand directories into supported motion children (.npz, .bvh, .glb, .gltf; non-recursive)."""
     out: list[Path] = []
     for raw in inputs:
         if raw.is_dir():
-            npzs = sorted(raw.glob("*.npz"))
-            if not npzs:
-                _log.warning("no *.npz in directory %s", raw)
-            out.extend(npzs)
+            found = sorted(
+                p
+                for p in raw.iterdir()
+                if p.is_file() and p.suffix.lower() in _RUN_DIR_MOTION_EXTS
+            )
+            if not found:
+                _log.warning(
+                    "no supported motion files (*.npz, *.bvh, *.glb, *.gltf) in directory %s",
+                    raw,
+                )
+            out.extend(found)
         else:
             out.append(raw)
     return out
@@ -483,7 +493,9 @@ def _expand_inputs(inputs: list[Path]) -> list[Path]:
 
 @app.command("run")
 def retarget(
-    inputs: list[Path] = typer.Argument(..., help="NPZ files or directories to retarget."),
+    inputs: list[Path] = typer.Argument(
+        ..., help="Motion files (.npz, .bvh, .glb, .gltf) or directories to retarget."
+    ),
     robot: str = typer.Option(
         ...,
         "--robot",
@@ -655,7 +667,7 @@ def retarget(
 
     files = _expand_inputs(inputs)
     if not files:
-        typer.echo("No NPZ inputs to process.", err=True)
+        typer.echo("No motion inputs to process.", err=True)
         raise typer.Exit(code=2)
 
     # Robot loading.
@@ -754,6 +766,7 @@ def retarget(
     used_destinations: set[str] = set()
     used_paths: list[Path] = []
 
+    warned_bvh_cal_ref = False
     for src in files:
         typer.echo(f"[retarget] {src}")
         try:
@@ -761,6 +774,19 @@ def retarget(
         except Exception as err:  # noqa: BLE001
             errors.append((src, f"load: {err}"))
             continue
+        if (
+            not warned_bvh_cal_ref
+            and calibration_reference == "smpl"
+            and src.suffix.lower() == ".bvh"
+        ):
+            suggested_ref = _bvh_dialect_reference(motion)
+            typer.echo(
+                f"warning: {src.name} is a BVH motion but --calibration-reference='smpl' is "
+                f"active; pass --calibration-reference {suggested_ref} if the robot has a "
+                "matching BVH calibration.",
+                err=True,
+            )
+            warned_bvh_cal_ref = True
         if limit_frames is not None and motion.num_frames > limit_frames:
             orig_n = motion.num_frames
             motion.positions = motion.positions[:limit_frames]

@@ -45,8 +45,9 @@ _FOOT_NAME_RE = re.compile(
 #: reveal it.  Such producers measure their own contact plane and declare it here.
 SOURCE_FLOOR_META_KEY = "source_floor_z_world"
 
-#: ``RetargetedMotion.meta`` flag marking flat-ground R2R outputs whose target
-#: mesh soles were already planted on ``z = 0`` by the solver's clip-floor snap.
+#: ``RetargetedMotion.meta`` flag marking flat-ground solver outputs (R2R or
+#: mesh-exact EMR H2R) whose target mesh soles were already planted on ``z = 0``
+#: by the solver's clip-floor snap.
 SOLE_GROUNDED_META_KEY = "sole_grounded"
 
 #: ``RetargetedMotion.meta`` flag marking outputs where stance detection
