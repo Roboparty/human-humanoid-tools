@@ -656,7 +656,11 @@ def load_calibration(path: str | Path) -> RobotRetargetCalibration:
                 calibrated_joint_q=dict(cached.calibrated_joint_q),
                 notes=cached.notes,
             )
-    data = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
+    import io
+
+    yaml_stream = io.BytesIO(raw_bytes)
+    yaml_stream.name = str(src)
+    data = yaml.safe_load(yaml_stream) or {}
     if not isinstance(data, dict):
         raise ValueError(f"{src}: yaml root must be a mapping")
     missing = [k for k in ("robot", "reference", "calibrated_joint_q") if k not in data]

@@ -641,6 +641,12 @@ class TeleopLocomotionConfig:
             )
         if int(self.steps_per_frame) < 1:
             raise ValueError(f"steps_per_frame must be >= 1, got {self.steps_per_frame!r}")
+        if (
+            isinstance(self.qp_max_iter, bool)
+            or not isinstance(self.qp_max_iter, int)
+            or self.qp_max_iter < 1
+        ):
+            raise ValueError(f"qp_max_iter must be a positive integer, got {self.qp_max_iter!r}")
         for name, val in (
             ("nominal_fps", self.nominal_fps),
             ("kp_pos", self.kp_pos),

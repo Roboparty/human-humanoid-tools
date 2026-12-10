@@ -1990,7 +1990,7 @@ def retarget_robot_to_robot(
     progress_callback=None,
     frax_config=None,
     frax_profile: str | None = None,
-    window_repair: bool = False,
+    window_repair: bool | None = None,
 ) -> RetargetedMotion:
     """Retarget a canonical ``source_motion`` (from source FK) onto the target.
 
@@ -2025,7 +2025,9 @@ def retarget_robot_to_robot(
 
         backend = default_ik_backend()
     backend = backend.strip().lower()
-    if backend != "frax" and (norm_profile is not None or frax_config is not None or window_repair):
+    if backend != "frax" and (
+        norm_profile is not None or frax_config is not None or window_repair is True
+    ):
         raise ValueError(
             f"frax_profile / frax_config / window_repair requires backend='frax', got {backend!r}"
         )
@@ -2060,14 +2062,16 @@ def retarget_robot_to_robot(
                     "hand_retarget_mode is only supported for H2R retargeting, not R2R "
                     f"(got {hmode!r})"
                 )
-            if window_repair and not getattr(eff_frax_cfg, "window_repair", False):
-                eff_frax_cfg = eff_frax_cfg.with_overrides(window_repair=True)
-        elif norm_profile is not None or window_repair:
+            if window_repair is not None and bool(window_repair) != getattr(
+                eff_frax_cfg, "window_repair", False
+            ):
+                eff_frax_cfg = eff_frax_cfg.with_overrides(window_repair=bool(window_repair))
+        elif norm_profile is not None or window_repair is not None:
             r2r_overrides: dict[str, object] = {}
             if norm_profile is not None:
                 r2r_overrides["profile"] = norm_profile
-            if window_repair:
-                r2r_overrides["window_repair"] = True
+            if window_repair is not None:
+                r2r_overrides["window_repair"] = bool(window_repair)
             eff_frax_cfg = frax_config_for_preset(target_model.preset, **r2r_overrides)
             if getattr(eff_frax_cfg, "hand_retarget_mode", "off") != "off":
                 eff_frax_cfg = eff_frax_cfg.with_overrides(hand_retarget_mode="off")
@@ -2171,14 +2175,16 @@ def retarget_robot_to_robot(
                     "hand_retarget_mode is only supported for H2R retargeting, not R2R "
                     f"(got {hmode!r})"
                 )
-            if window_repair and not getattr(eff_frax_cfg, "window_repair", False):
-                eff_frax_cfg = eff_frax_cfg.with_overrides(window_repair=True)
-        elif norm_profile is not None or window_repair:
+            if window_repair is not None and bool(window_repair) != getattr(
+                eff_frax_cfg, "window_repair", False
+            ):
+                eff_frax_cfg = eff_frax_cfg.with_overrides(window_repair=bool(window_repair))
+        elif norm_profile is not None or window_repair is not None:
             r2r_overrides: dict[str, object] = {}
             if norm_profile is not None:
                 r2r_overrides["profile"] = norm_profile
-            if window_repair:
-                r2r_overrides["window_repair"] = True
+            if window_repair is not None:
+                r2r_overrides["window_repair"] = bool(window_repair)
             eff_frax_cfg = frax_config_for_preset(target_model.preset, **r2r_overrides)
             if getattr(eff_frax_cfg, "hand_retarget_mode", "off") != "off":
                 eff_frax_cfg = eff_frax_cfg.with_overrides(hand_retarget_mode="off")

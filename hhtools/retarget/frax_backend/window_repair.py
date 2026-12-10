@@ -311,7 +311,8 @@ def _smooth_start(
         sign = np.where(np.sum(sm[:, 3:7] * q_win[:, 3:7], axis=1) < 0.0, -1.0, 1.0)
         q_interp = q_win[:, 3:7] + ramp[:, None] * (sign[:, None] * sm[:, 3:7] - q_win[:, 3:7])
         nrm = np.linalg.norm(q_interp, axis=1, keepdims=True)
-        out[:, 3:7] = np.where(nrm > 1e-12, q_interp / np.maximum(nrm, 1e-12), q_win[:, 3:7])
+        q_norm = np.where(nrm > 1e-12, q_interp / np.maximum(nrm, 1e-12), q_win[:, 3:7])
+        out[:, 3:7] = np.where(ramp[:, None] > 0.0, q_norm, q_win[:, 3:7])
     return out
 
 
@@ -726,23 +727,24 @@ class _WindowRepairKernels:
         assert self.sc is not None
         pr = self.sc_pairs_arr
         t = tf[:, self.sc_col]
-        w0 = t[..., :3, 3] + np.einsum("tcab,cb->tca", t[..., :3, :3], self.sc_p0)
-        w1 = t[..., :3, 3] + np.einsum("tcab,cb->tca", t[..., :3, :3], self.sc_p1)
-        c = 0.5 * (w0 + w1)
-        val = (
-            np.linalg.norm(c[:, pr[:, 0]] - c[:, pr[:, 1]], axis=-1)
-            - self.sc_half[pr[:, 0]]
-            - self.sc_half[pr[:, 1]]
-            - self.sc_offset
-        )
-        ti, mi = np.nonzero(val < exact_below)
-        if len(ti):
-            pa, pb = _np_segment_closest_points(
-                w0[ti, pr[mi, 0]], w1[ti, pr[mi, 0]], w0[ti, pr[mi, 1]], w1[ti, pr[mi, 1]]
+        with np.errstate(over="ignore", invalid="ignore"):
+            w0 = t[..., :3, 3] + np.einsum("tcab,cb->tca", t[..., :3, :3], self.sc_p0)
+            w1 = t[..., :3, 3] + np.einsum("tcab,cb->tca", t[..., :3, :3], self.sc_p1)
+            c = 0.5 * (w0 + w1)
+            val = (
+                np.linalg.norm(c[:, pr[:, 0]] - c[:, pr[:, 1]], axis=-1)
+                - self.sc_half[pr[:, 0]]
+                - self.sc_half[pr[:, 1]]
+                - self.sc_offset
             )
-            val[ti, mi] = (
-                np.sqrt(np.maximum(np.sum((pb - pa) ** 2, axis=-1), 1e-18)) - self.sc_offset[mi]
-            )
+            ti, mi = np.nonzero(np.isfinite(val) & (val < exact_below))
+            if len(ti):
+                pa, pb = _np_segment_closest_points(
+                    w0[ti, pr[mi, 0]], w1[ti, pr[mi, 0]], w0[ti, pr[mi, 1]], w1[ti, pr[mi, 1]]
+                )
+                val[ti, mi] = (
+                    np.sqrt(np.maximum(np.sum((pb - pa) ** 2, axis=-1), 1e-18)) - self.sc_offset[mi]
+                )
         return val
 
     def values_np(
@@ -1165,8 +1167,14 @@ class _WindowRepairKernels:
                 w_vo = w_o * v_o
                 task_error = task_error + jnp.sum(w_vo * w_vo)
 
-            # Velocity-level costs matching solvers.py:648 & 698:
-            # damping scales with residual task_error (zero at zero residual).
+            # Velocity-level costs matching solvers.py:647-648 & 698:
+            # damping scales with total residual task_error (including NoSlip rows).
+            ns_terms: tuple[Any, Any, Any] | None = None
+            if noslip_task is not None:
+                j_ns, v_ns, w_ns = noslip_task.linearize_with_fk(tfs, jv, jw, ref)
+                w_vns = w_ns * v_ns
+                task_error = task_error + jnp.sum(w_vns * w_vns)
+                ns_terms = (j_ns, v_ns, w_ns)
             qv = jnp.diag(reg_j + damping_f * task_error)
             bv = jnp.zeros((nv,), dtype=q.dtype)
             has_rvel = "root_vel_ref" in ref or "root_vel" in ref
@@ -1176,8 +1184,8 @@ class _WindowRepairKernels:
                     bv = bv.at[:3].add(root_w * ref["root_vel_ref"] * dt)
                 elif "root_vel" in ref:
                     bv = bv.at[:3].add(root_w * ref["root_vel"] * dt)
-            if noslip_task is not None:
-                j_ns, v_ns, w_ns = noslip_task.linearize_with_fk(tfs, jv, jw, ref)
+            if ns_terms is not None:
+                j_ns, v_ns, w_ns = ns_terms
                 wr = w_ns[:, None] * j_ns
                 qv = qv + wr.T @ wr
                 bv = bv + wr.T @ (w_ns * v_ns * dt)
@@ -1853,6 +1861,7 @@ def repair_solved_trajectory(
     w = 2 * s.half_window + 1
     win_len = w + 2 * s.context
     if n < win_len or (v_hi - v_lo) < w:
+        stats["skipped_reason"] = "too_short"
         stats["repair_s"] = round(time.perf_counter() - t0, 4)
         return q_orig.copy(), stats
 
@@ -2094,7 +2103,7 @@ def repair_solved_trajectory(
                 stats["kept"] += 1
                 stats["kept_windows"].append([int(a), int(b)])
 
-    stats["changed_frames"] = int(np.any(np.abs(q - q_orig) > 0.0, axis=1).sum())
+    stats["changed_frames"] = int(np.any(np.abs(q - q_orig) > 1e-12, axis=1).sum())
     stats["compile_s"] = round(float(stats["compile_s"]), 4)
     stats["sqp_s"] = round(float(stats["sqp_s"]), 4)
     stats["repair_s"] = round(max(0.0, time.perf_counter() - t0 - float(stats["compile_s"])), 4)

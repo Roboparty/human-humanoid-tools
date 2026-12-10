@@ -60,6 +60,15 @@ def test_h2_teleop_default_qp_budget_and_config_validation() -> None:
     assert fcfg.window_repair_detect_mps3 == DEFAULT_DETECT_MPS3
     assert fcfg.window_repair_detect_deg_per_s3 == DEFAULT_DETECT_DEG_PER_S3
 
+    with pytest.raises(ValueError, match="qp_max_iter"):
+        TeleopLocomotionConfig(qp_max_iter=0)
+    with pytest.raises(ValueError, match="qp_max_iter"):
+        TeleopLocomotionConfig(qp_max_iter=-5)
+    with pytest.raises(ValueError, match="qp_max_iter"):
+        TeleopLocomotionConfig(qp_max_iter="abc")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="qp_max_iter"):
+        TeleopLocomotionConfig(qp_max_iter=True)  # type: ignore[arg-type]
+
     with pytest.raises(ValueError, match="window_repair must be a boolean"):
         FraxConfig(window_repair="true")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="window_repair_causes"):
@@ -88,11 +97,13 @@ def test_ensure_continuous_vectorized_exact_parity() -> None:
         assert got.dtype == dtype
         np.testing.assert_array_equal(got, ref)
 
-    # Edge lengths 0 and 1.
+    # Edge lengths 0 and 1, plus 1D (4,) rejection matching base reshape semantics.
     empty = np.zeros((0, 3, 4), dtype=np.float64)
     assert Q.ensure_continuous(empty).shape == (0, 3, 4)
     one = np.array([[[0.0, 0.0, 0.0, 1.0]]], dtype=np.float64)
     np.testing.assert_array_equal(Q.ensure_continuous(one), one)
+    with pytest.raises(ValueError, match="quaternion array"):
+        Q.ensure_continuous(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64))
 
 
 def test_arms_vectorized_exact_parity_with_sequential() -> None:
@@ -156,10 +167,89 @@ def test_arms_vectorized_exact_parity_with_sequential() -> None:
     assert np.max(np.abs(ru_vec - ru_seq)) < 1e-13
     assert np.max(np.abs(rf_vec - rf_seq)) < 1e-13
 
+    # M1 mutant killer: full_bend -> in_blend across the +/-pi twist branch cut needs phi seed.
+    # Build 6 frames where u = +X, h_fb = +Y, and h_bend crosses from +170 deg (frame 1, full_bend)
+    # to -170 deg (frame 2, in_blend).
+    ps_m1 = np.zeros((6, 3), dtype=np.float64)
+    u_m1 = np.tile([1.0, 0.0, 0.0], (6, 1))
+    pe_m1 = ps_m1 + 0.30 * u_m1
+    bends_m1 = np.deg2rad([35.0, 35.0, 15.0, 15.0, 15.0, 35.0])
+    # Twist angle phi around u: cross(u, v) direction rotates from +170 deg to -170 deg.
+    phis_m1 = np.deg2rad([170.0, 170.0, -170.0, -165.0, -160.0, 170.0])
+    # If h_fb = +Y and e_b = u x h_fb = +Z, then h_bend = cos(phi)*Y + sin(phi)*Z,
+    # so v_perp = h_bend x u = sin(phi)*Y - cos(phi)*Z gives cross(u, v_perp) = h_bend.
+    v_m1 = np.stack(
+        [
+            np.cos(bends_m1),
+            np.sin(bends_m1) * np.sin(phis_m1),
+            -np.sin(bends_m1) * np.cos(phis_m1),
+        ],
+        axis=-1,
+    )
+    pw_m1 = pe_m1 + 0.28 * v_m1
+    rs_m1 = np.broadcast_to(np.eye(3, dtype=np.float64), (6, 3, 3)).copy()
+    re_m1 = rs_m1.copy()
+    basis_m1 = compute_dual_arm_rest_basis(ps_m1[0], pe_m1[0], pw_m1[0], rs_m1[0], re_m1[0])
+    # Force n_upper_local = +Y so raw_n = +Y = h_fb cleanly.
+    from dataclasses import replace as _dc_replace
+
+    basis_m1 = _dc_replace(
+        basis_m1,
+        n_upper_local=np.array([0.0, 1.0, 0.0], dtype=np.float64),
+    )
+    ru_m1_v, rf_m1_v = bone_arm_rotations_for_side(
+        ps_m1, pe_m1, pw_m1, rs_m1, re_m1, basis=basis_m1
+    )
+    ru_m1_s, rf_m1_s = _bone_arm_rotations_sequential(
+        ps_m1,
+        pe_m1,
+        pw_m1,
+        rs_m1,
+        re_m1,
+        basis_m1.b_upper.T,
+        basis_m1.b_fore.T,
+        basis_m1.n_upper_local,
+        None,
+        math.sin(math.radians(8.0)),
+        math.sin(math.radians(22.0)),
+    )
+    assert np.max(np.abs(ru_m1_v - ru_m1_s)) < 1e-13
+    assert np.max(np.abs(rf_m1_v - rf_m1_s)) < 1e-13
+
+    # M2 mutant killer: frame where rs @ n_upper_local is parallel to u triggers
+    # the sequential fallback path.
+    rs_m2 = rs_m1.copy()
+    # Rotate frame 3 so column 1 (+Y) maps onto +X (parallel to u = +X -> nh_fb == 0!).
+    rs_m2[3] = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    ru_m2_v, rf_m2_v = bone_arm_rotations_for_side(
+        ps_m1, pe_m1, pw_m1, rs_m2, re_m1, basis=basis_m1
+    )
+    ru_m2_s, rf_m2_s = _bone_arm_rotations_sequential(
+        ps_m1,
+        pe_m1,
+        pw_m1,
+        rs_m2,
+        re_m1,
+        basis_m1.b_upper.T,
+        basis_m1.b_fore.T,
+        basis_m1.n_upper_local,
+        None,
+        math.sin(math.radians(8.0)),
+        math.sin(math.radians(22.0)),
+    )
+    assert np.max(np.abs(ru_m2_v - ru_m2_s)) < 1e-13
+    assert np.max(np.abs(rf_m2_v - rf_m2_s)) < 1e-13
+
 
 def test_load_calibration_cache_content_invalidation_and_isolation(tmp_path: Path) -> None:
-    """load_calibration caches by content bytes, isolates dicts, and catches same-mtime edits."""
-    from hhtools.retarget.calibration.calibration import load_calibration
+    """load_calibration caches by bytes, bounds LRU, isolates copies, and reports YAML paths."""
+    import yaml
+
+    from hhtools.retarget.calibration.calibration import (
+        _CALIBRATION_LOAD_CACHE,
+        _CALIBRATION_LOAD_CACHE_MAX,
+        load_calibration,
+    )
 
     cal_file = tmp_path / "retarget_calibration_smpl.yaml"
     content_a = "robot: rp1\nreference: smpl\ncalibrated_joint_q:\n  j1: 0.1000\n"
@@ -171,9 +261,11 @@ def test_load_calibration_cache_content_invalidation_and_isolation(tmp_path: Pat
 
     c1 = load_calibration(cal_file)
     assert c1.calibrated_joint_q["j1"] == pytest.approx(0.1)
-    # Mutating returned dict must not corrupt cache.
+    # Cache hit returns a distinct isolated instance and dict copy.
     c1.calibrated_joint_q["j1"] = 999.0
     c2 = load_calibration(cal_file)
+    assert c2 is not c1
+    assert c2.calibrated_joint_q is not c1.calibrated_joint_q
     assert c2.calibrated_joint_q["j1"] == pytest.approx(0.1)
 
     # Rewrite with different content, identical byte size, and identical mtime!
@@ -181,6 +273,23 @@ def test_load_calibration_cache_content_invalidation_and_isolation(tmp_path: Pat
     os.utime(cal_file, ns=(st_a.st_atime_ns, st_a.st_mtime_ns))
     c3 = load_calibration(cal_file)
     assert c3.calibrated_joint_q["j1"] == pytest.approx(0.25)
+
+    # Malformed YAML error preserves the file path (not "<unicode string>").
+    bad_yaml = tmp_path / "broken_cal.yaml"
+    bad_yaml.write_text("robot: [unclosed\n", encoding="utf-8")
+    with pytest.raises(yaml.YAMLError) as exc_info:
+        load_calibration(bad_yaml)
+    assert str(bad_yaml) in str(exc_info.value)
+
+    # LRU cache stays bounded at _CALIBRATION_LOAD_CACHE_MAX (64).
+    for idx in range(_CALIBRATION_LOAD_CACHE_MAX + 6):
+        f_i = tmp_path / f"cal_{idx}.yaml"
+        f_i.write_text(
+            f"robot: rp1\nreference: smpl\ncalibrated_joint_q:\n  j1: {idx * 0.001:.4f}\n",
+            encoding="utf-8",
+        )
+        load_calibration(f_i)
+    assert len(_CALIBRATION_LOAD_CACHE) <= _CALIBRATION_LOAD_CACHE_MAX
 
 
 def test_window_repair_bspline_and_fps_normalized_physical_jerk() -> None:
@@ -427,20 +536,24 @@ def test_window_repair_end_to_end_reduces_pop_preserves_cache_and_guard(tmp_path
     fast_root = q_popped.copy()
     half_ang = 0.5 * (30.0 / fps)  # 30 rad/s turn vs 10 rad/s cap on boundary step 19 -> 20
     fast_root[20:41, 3:7] = np.array([math.cos(half_ang), 0.0, 0.0, math.sin(half_ang)])
+    orig_rc_key = k.root_cap_key
     k.root_cap_key = "root_cap"
-    reason_rc, _ = _guard(
-        k,
-        fast_root,
-        q_popped,
-        20,
-        41,
-        fps,
-        k.values(q_popped[20:41]),
-        WindowRepairSettings(),
-        tf_before,
-        frames=frames_rc,
-    )
-    assert reason_rc == "root_speed"
+    try:
+        reason_rc, _ = _guard(
+            k,
+            fast_root,
+            q_popped,
+            20,
+            41,
+            fps,
+            k.values(q_popped[20:41]),
+            WindowRepairSettings(),
+            tf_before,
+            frames=frames_rc,
+        )
+        assert reason_rc == "root_speed"
+    finally:
+        k.root_cap_key = orig_rc_key
 
 
 def test_contracts_and_legacy_job_spec_validate_window_repair() -> None:
@@ -819,16 +932,30 @@ def test_window_repair_per_contact_guard_narrow_limits_legacy_and_yaml(
     assert "floor_points" in vals_base
     assert vals_base["floor_points"].ndim == 2 and vals_base["floor_points"].shape[1] >= 2
     # Simulate baseline where point 0 is at -20 mm and point 1 is at -43 mm, then candidate
-    # lowers point 0 to -39 mm while point 1 stays at -43 mm: per-point guard MUST reject!
+    # lowers point 0 to -39.64 mm while point 1 stays at -43 mm: _guard MUST reject via per-point
+    # comparison even though the per-frame min stays at -43 mm!
     fake_base = {kk: arr.copy() for kk, arr in vals_base.items()}
     fake_base["floor_points"][:, 0] = -0.020
     fake_base["floor_points"][:, 1] = -0.043
     fake_cand = {kk: arr.copy() for kk, arr in fake_base.items()}
     fake_cand["floor_points"][5, 0] = -0.03964
-    worse_mat = np.minimum(fake_base["floor_points"], 0.0) - np.minimum(
-        fake_cand["floor_points"], 0.0
-    )
-    assert float(worse_mat.max()) > 0.019
+    orig_values_np = k_emr.values_np
+    k_emr.values_np = lambda *_a, **_kw: fake_cand  # type: ignore[method-assign]
+    try:
+        reason_pc, _ = _guard(
+            k_emr,
+            q_base,
+            q_base,
+            10,
+            31,
+            30.0,
+            fake_base,
+            WindowRepairSettings(),
+            tf_base,
+        )
+        assert reason_pc.startswith("floor_points:")
+    finally:
+        k_emr.values_np = orig_values_np
 
     # P1-3: narrow joint limit [-0.003, 0.003] must reject 0.030 rad in _guard.
     orig_lo, orig_hi = k_emr.q_min.copy(), k_emr.q_max.copy()
@@ -1610,3 +1737,354 @@ def test_window_repair_line_search_rejection_limit_envelope_and_guard_padding(
         tf_g_base,
     )
     assert reason_pad == "not_smoother"
+
+
+def test_opus_review_regressions(tmp_path: Path, monkeypatch) -> None:
+    """Covers Opus P1-1 (too_short), P2-1 (yaml opt-out), P2-2 (null 422), P2-3 (mixed),
+    P2-6 (_smooth_start endpoint preservation), and M9/M10 (teleop cold_max_iter budget)."""
+    from types import SimpleNamespace
+
+    import elastiqp.jax as eqp
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from hhtools.application.retarget import _retarget_single
+    from hhtools.core.hierarchy import Hierarchy
+    from hhtools.core.motion import Motion
+    from hhtools.io.r2r_export_bundle import write_r2r_export_bundle
+    from hhtools.io.r2r_scene import compute_r2r_target_scaled_scene
+    from hhtools.retarget.frax_backend.pipeline import FraxPipeline, _solver_for
+    from hhtools.retarget.frax_backend.window_repair import (
+        _smooth_start,
+        repair_solved_trajectory,
+    )
+    from hhtools.retarget.ik_pipeline import PipelineConfig
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+    from hhtools.retarget.retarget_result import RetargetedMotion
+    from hhtools.retarget.robot_to_robot import retarget_robot_to_robot
+    from hhtools.retarget.teleop.locomotion import TeleopLocomotionSolver
+    from hhtools.web.server.routes.batch import register_batch_routes
+    from hhtools.web.server.routes.h2r import register_h2r_routes
+    from hhtools.web.server.routes.r2r import register_r2r_routes
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    # --- Opus P1-1: short clip (< win_len) sets skipped_reason="too_short" ---
+    robot = write_toy_robot(tmp_path)
+    p = FraxPipeline(
+        robot,
+        scaler_config=ScalerConfig(),
+        pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
+        frax_config=FraxConfig.from_profile("emr").with_overrides(window_repair=True),
+    )
+    s = _solver_for(p, p.ik_mapping.entries, 30.0)
+    q0 = np.asarray(s.model.robot.default_configuration, dtype=np.float64).copy()
+    q_short = np.tile(q0, (12, 1))
+    q_rep_short, st_short = repair_solved_trajectory(s, q_short, {}, 30.0)
+    assert st_short["skipped_reason"] == "too_short"
+    assert not bool(st_short["enabled"] and not st_short.get("skipped_reason"))
+    assert st_short["changed_frames"] == 0
+    np.testing.assert_array_equal(q_rep_short, q_short)
+
+    # --- Opus P2-6: _smooth_start leaves outer clamped non-unit quaternions bit-identical ---
+    q_unnorm = np.tile(q0, (25, 1))
+    q_unnorm[:, 3:7] = np.array([1.0 + 1e-7, 0.0, 0.0, 0.0], dtype=np.float64)
+    q_unnorm[12, 7] += 0.5
+    sm_out = _smooth_start(q_unnorm, WindowRepairSettings(), 7)
+    # Outer context (2) + outer free edge (2) = first 4 and last 4 frames are strictly untouched.
+    np.testing.assert_array_equal(sm_out[:4, 3:7], q_unnorm[:4, 3:7])
+    np.testing.assert_array_equal(sm_out[-4:, 3:7], q_unnorm[-4:, 3:7])
+
+    # --- Opus P2-1: explicit window_repair=False opts out of robot.yaml window_repair: true ---
+    captured_h2r: list[FraxConfig | None] = []
+
+    class _FakeH2RPipe:
+        def __init__(self, *args, frax_config=None, **kwargs):
+            captured_h2r.append(frax_config)
+
+        def run(self, motion, progress_callback=None):
+            return RetargetedMotion(
+                name="demo",
+                dof_names=("j0",),
+                joint_q=np.zeros((4, 8), dtype=np.float32),
+                sample_rate=30.0,
+            )
+
+    yaml_preset = SimpleNamespace(
+        name="yaml_wr_on",
+        meta={"retarget": {"frax": {"profile": "emr", "window_repair": True}}},
+    )
+    dummy_motion = Motion(
+        name="demo",
+        hierarchy=Hierarchy(
+            bone_names=["pelvis"],
+            parent_indices=np.array([-1], dtype=np.int32),
+            parent_names=[None],
+        ),
+        positions=np.zeros((4, 1, 3), dtype=np.float32),
+        quaternions=np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (4, 1, 1)),
+        framerate=30.0,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr("hhtools.retarget.frax_backend.FraxPipeline", _FakeH2RPipe)
+        mp.setattr(
+            "hhtools.retarget.calibration.resolve_preset_calibration_file",
+            lambda *a, **k: tmp_path / "cal.yaml",
+        )
+        mp.setattr("hhtools.retarget.calibration.load_calibration", lambda *a, **k: None)
+        mp.setattr(
+            "hhtools.robot.retarget_profile.resolve_retarget_scaler_config",
+            lambda *a, **k: ScalerConfig(),
+        )
+        mp.setattr(
+            "hhtools.robot.retarget_profile.build_feet_stabilizer_config",
+            lambda *a, **k: None,
+        )
+        mp.setattr(
+            "hhtools.robot.retarget_profile.build_pipeline_config_for_preset",
+            lambda *a, **k: PipelineConfig(),
+        )
+        _retarget_single(
+            SimpleNamespace(preset=yaml_preset),
+            "yaml_wr_on",
+            dummy_motion,
+            "smpl",
+            "frax",
+            10,
+            1.7,
+            None,
+            None,
+            preset=yaml_preset,
+            window_repair=False,
+        )
+        _retarget_single(
+            SimpleNamespace(preset=yaml_preset),
+            "yaml_wr_on",
+            dummy_motion,
+            "smpl",
+            "frax",
+            10,
+            1.7,
+            None,
+            None,
+            preset=yaml_preset,
+            window_repair=None,
+        )
+    assert captured_h2r[0] is not None and captured_h2r[0].window_repair is False
+    assert captured_h2r[1] is None  # defers to preset YAML inside FraxPipeline
+
+    captured_r2r: list[FraxConfig | None] = []
+
+    class _FakeR2RPipe:
+        def __init__(self, *args, frax_config=None, **kwargs):
+            captured_r2r.append(frax_config)
+
+        def run(self, motion, progress_callback=None):
+            return RetargetedMotion(
+                name="demo",
+                dof_names=("j0",),
+                joint_q=np.zeros((4, 8), dtype=np.float32),
+                sample_rate=30.0,
+            )
+
+    with monkeypatch.context() as mp:
+        mp.setattr("hhtools.retarget.frax_backend.FraxPipeline", _FakeR2RPipe)
+        mp.setattr(
+            "hhtools.retarget.robot_to_robot._ensure_r2r_source_geometry_meta",
+            lambda _s, m: m,
+        )
+        mp.setattr(
+            "hhtools.retarget.robot_to_robot._build_scaler_config",
+            lambda *a, **k: (ScalerConfig(), SimpleNamespace(joint_names=("Hips",), height_m=1.0)),
+        )
+        mp.setattr(
+            "hhtools.retarget.robot_to_robot._adjust_scaler_config_for_declared_sole_floor",
+            lambda c, *a, **k: c,
+        )
+        mp.setattr(
+            "hhtools.robot.retarget_profile.build_feet_stabilizer_config",
+            lambda *a, **k: None,
+        )
+        mp.setattr(
+            "hhtools.robot.retarget_profile.build_pipeline_config_for_preset",
+            lambda *a, **k: PipelineConfig(),
+        )
+        retarget_robot_to_robot(
+            SimpleNamespace(preset=SimpleNamespace(name="src")),
+            SimpleNamespace(preset=yaml_preset),
+            calibrated_joint_q={"j0": 0.0},
+            source_motion=dummy_motion,
+            backend="frax",
+            window_repair=False,
+        )
+    assert captured_r2r[0] is not None and captured_r2r[0].window_repair is False
+
+    # --- Opus P2-2: all 4 HTTP routes uniformly reject {"window_repair": None} with 422 ---
+    class _Jobs:
+        def schedule(self, kind, request, fn, *, args=(), **kw):
+            return SimpleNamespace(id="j1")
+
+        def reserve_slot(self):
+            return SimpleNamespace(cancel=lambda: None)
+
+    target_stub = SimpleNamespace(
+        preset=SimpleNamespace(name="target", urdf_path=tmp_path / "target" / "robot.urdf")
+    )
+    state = SimpleNamespace(
+        motions={"loaded": {"motion": SimpleNamespace(terrain=None, objects=[])}},
+        r2r_sources={"loaded": {"source_robot": "source", "has_scene": False}},
+        robots={
+            "robot": SimpleNamespace(preset=SimpleNamespace()),
+            "source": SimpleNamespace(),
+            "target": target_stub,
+        },
+    )
+    app = FastAPI()
+    register_h2r_routes(app, state=state, jobs=_Jobs())
+    register_r2r_routes(app, state=state, jobs=_Jobs(), uploads=SimpleNamespace(store=None))
+    register_batch_routes(app, state=state, jobs=_Jobs())
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "hhtools.retarget.calibration.resolve_preset_calibration_file",
+            lambda *a: tmp_path / "cal.yaml",
+        )
+        mp.setattr(
+            "hhtools.retarget.robot_to_robot.load_r2r_calibration",
+            lambda *a, **k: {"j0": 0.0},
+        )
+        with TestClient(app) as client:
+            for url, payload in (
+                (
+                    "/api/retarget",
+                    {
+                        "robot": "robot",
+                        "motion_token": "loaded",
+                        "backend": "frax",
+                        "window_repair": None,
+                    },
+                ),
+                (
+                    "/api/r2r/retarget",
+                    {
+                        "source": "source",
+                        "target": "target",
+                        "source_token": "loaded",
+                        "backend": "frax",
+                        "window_repair": None,
+                    },
+                ),
+                (
+                    "/api/batch/retarget",
+                    {"robot": "robot", "backend": "frax", "window_repair": None},
+                ),
+                (
+                    "/api/r2r/batch/retarget",
+                    {
+                        "source": "source",
+                        "target": "target",
+                        "backend": "frax",
+                        "window_repair": None,
+                    },
+                ),
+            ):
+                resp = client.post(url, json=payload)
+                assert resp.status_code == 422, f"{url} should reject window_repair=null with 422"
+
+    # --- Opus P2-3: partial refined objects label as "mixed" in preview & export ---
+    src_dir = tmp_path / "r2r_mixed_clip"
+    src_dir.mkdir()
+    robot_csv = src_dir / "demo.csv"
+    robot_csv.write_text(
+        "# sample_rate: 30.0\ntime,root_x,root_y,root_z,root_qx,root_qy,root_qz,root_qw,j0\n"
+        + "\n".join(f"{i / 30.0},0,0,0.8,0,0,0,1,0" for i in range(4))
+        + "\n",
+        encoding="utf-8",
+    )
+    for oid, oname, x0 in ((0, "box_a", 1.0), (1, "box_b", 2.0)):
+        (src_dir / f"object_{oid}_{oname}.csv").write_text(
+            f"# name: {oname}\n# scale: 1.0\n# framerate: 30.0\n"
+            "time,pos_x,pos_y,pos_z,quat_w,quat_x,quat_y,quat_z\n"
+            + "\n".join(f"{i / 30.0:.6f},{x0},0.0,0.5,1,0,0,0" for i in range(4))
+            + "\n",
+            encoding="utf-8",
+        )
+    # Only object 0 has refined poses (shape (4, 1, 3)); object 1 falls back to raw!
+    mixed_meta = {
+        "objects_grounded": True,
+        "object_feedback": {
+            "refined_object_poses": {
+                "positions": np.tile(np.array([1.25, 0.0, 0.55], dtype=np.float32), (4, 1, 1)),
+                "quaternions_xyzw": np.tile(
+                    np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (4, 1, 1)
+                ),
+            }
+        },
+    }
+    mixed_scene = compute_r2r_target_scaled_scene(
+        dummy_motion,
+        scale_ratio=1.0,
+        terrain_loader=lambda _p: None,
+        clip_dir=src_dir,
+        profile="intermimic",
+        robot_path=robot_csv,
+        num_frames=4,
+        framerate=30.0,
+        retargeted_meta=mixed_meta,
+        use_refined_object_poses=True,
+    )
+    assert mixed_scene is not None
+    assert mixed_scene["object_poses_source"] == "mixed"
+
+    ret_mixed = RetargetedMotion(
+        name="demo",
+        dof_names=("j0",),
+        joint_q=np.tile(np.array([0, 0, 0.8, 0, 0, 0, 1, 0], dtype=np.float32), (4, 1)),
+        sample_rate=30.0,
+        meta=mixed_meta,
+    )
+    out_mixed = tmp_path / "mixed_export"
+    folder_mixed = write_r2r_export_bundle(
+        ret_mixed,
+        SimpleNamespace(preset=SimpleNamespace(name="h2"), dof_names=lambda: ("j0",)),
+        dummy_motion,
+        scene_scale_ratio=1.0,
+        entry={
+            "source_path": str(robot_csv),
+            "clip_dir": str(src_dir),
+            "stem": "demo",
+            "has_scene": True,
+            "upload_profile": "intermimic",
+        },
+        out_root=out_mixed,
+        stem="demo",
+        fps=None,
+        fmt="csv",
+        resample_fn=lambda r, f: (r.joint_q, r.sample_rate),
+        pack_scene=False,
+        use_refined_object_poses=True,
+    )
+    primary_csv = (folder_mixed / "demo.csv").read_text(encoding="utf-8")
+    assert "# object_poses_source: mixed" in primary_csv
+
+    # --- Opus M9/M10: teleop cold-start budget is 2x for qp_max_iter>=8 and exact for <8 ---
+    seen_budgets: list[int | None] = []
+    orig_eqp_solve = eqp.solve
+
+    def _spy_eqp_solve(*args, **kwargs):
+        seen_budgets.append(kwargs.get("max_iter"))
+        return orig_eqp_solve(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(eqp, "solve", _spy_eqp_solve)
+        seen_budgets.clear()
+        s_60 = TeleopLocomotionSolver(
+            robot, TeleopLocomotionConfig(mode="full", qp_max_iter=60, enable_floor=False)
+        )
+        s_60.warmup()
+        assert 60 in seen_budgets and 120 in seen_budgets
+
+        seen_budgets.clear()
+        s_4 = TeleopLocomotionSolver(
+            robot, TeleopLocomotionConfig(mode="full", qp_max_iter=4, enable_floor=False)
+        )
+        s_4.warmup()
+        assert 4 in seen_budgets and 8 not in seen_budgets

@@ -236,6 +236,8 @@ def ensure_continuous(q: NDArray) -> NDArray:
         A copy with per-frame signs adjusted for continuity.
     """
     out = np.array(q, dtype=q.dtype, copy=True)
+    if out.ndim < 2 or out.shape[-1] != 4:
+        raise ValueError(f"expected (F, ..., 4) quaternion array, got shape {out.shape}")
     if out.shape[0] <= 1:
         return out
     dots = np.sum(out[1:] * out[:-1], axis=-1)

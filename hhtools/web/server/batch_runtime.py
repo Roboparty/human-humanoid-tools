@@ -312,7 +312,7 @@ def _run_batch_entries_sequential(
                 foot_clamp_anti_penetration=foot_clamp_anti_penetration,
                 frax_profile=frax_profile if entry_backend == "frax" else None,
                 hand_retarget_mode=hand_retarget_mode if entry_backend == "frax" else None,
-                window_repair=window_repair if entry_backend == "frax" else False,
+                window_repair=window_repair if entry_backend == "frax" else None,
             )
         except Exception as err:  # noqa: BLE001
             failure_log = _record_batch_failure(

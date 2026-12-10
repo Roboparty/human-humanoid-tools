@@ -84,12 +84,8 @@ def resolve_r2r_source_clip_dir(entry: dict[str, Any]) -> Path | None:
 def clip_has_export_scene(clip_dir: Path, *, stem: str, profile: str = "") -> bool:
     clip_dir = Path(clip_dir)
     prof = (profile or "").strip().lower()
-    if (
-        prof == "meshmimic" or any(clip_dir.glob("*_terrain.obj"))
-    ) and (
-        (clip_dir / f"{stem}_terrain.obj").is_file() or any(
-            clip_dir.glob("*_terrain.obj")
-        )
+    if (prof == "meshmimic" or any(clip_dir.glob("*_terrain.obj"))) and (
+        (clip_dir / f"{stem}_terrain.obj").is_file() or any(clip_dir.glob("*_terrain.obj"))
     ):
         return True
     # Web robot-export: ``object_*.csv`` / ``object_*.npz`` + plain ``.obj`` (not only OMOMO
@@ -102,10 +98,7 @@ def clip_has_export_scene(clip_dir: Path, *, stem: str, profile: str = "") -> bo
     if any(clip_dir.glob("*_cleaned_simplified.obj")):
         return True
     if prof == "intermimic":
-        return any(
-            p.is_file() and "_terrain" not in p.name.lower()
-            for p in clip_dir.glob("*.obj")
-        )
+        return any(p.is_file() and "_terrain" not in p.name.lower() for p in clip_dir.glob("*.obj"))
     return False
 
 
@@ -234,9 +227,7 @@ def _time_align_r2r_object_track(
         )
 
     dst_rate = (
-        float(dst_sample_rate)
-        if np.isfinite(dst_sample_rate) and dst_sample_rate > 0
-        else 30.0
+        float(dst_sample_rate) if np.isfinite(dst_sample_rate) and dst_sample_rate > 0 else 30.0
     )
     ref_rate = (
         float(orig_sample_rate)
@@ -266,11 +257,7 @@ def _time_align_r2r_object_track(
     t_obj: np.ndarray | None = None
     if ob_times is not None:
         raw_t = np.asarray(ob_times, dtype=np.float64).reshape(-1)
-        if (
-            raw_t.shape[0] == n_src
-            and np.all(np.isfinite(raw_t))
-            and np.all(np.diff(raw_t) > 0.0)
-        ):
+        if raw_t.shape[0] == n_src and np.all(np.isfinite(raw_t)) and np.all(np.diff(raw_t) > 0.0):
             t_obj = raw_t
     if t_obj is None:
         t_obj = np.arange(n_src, dtype=np.float64) / src_rate
@@ -359,11 +346,7 @@ def _plan_r2r_object_tracks(
             suffix_n += 1
 
     eff_orig_rate = float(orig_sample_rate) if orig_sample_rate is not None else float(sample_rate)
-    fb = (
-        retargeted_meta.get("object_feedback")
-        if isinstance(retargeted_meta, Mapping)
-        else None
-    )
+    fb = retargeted_meta.get("object_feedback") if isinstance(retargeted_meta, Mapping) else None
     refined_track = (
         fb.get("refined_object_poses")
         if (use_refined_object_poses and isinstance(fb, Mapping))
@@ -667,7 +650,10 @@ def write_r2r_export_bundle(
     orig_sample_rate = float(getattr(retargeted, "sample_rate", 30.0))
     orig_num_frames = int(np.asarray(getattr(retargeted, "joint_q", np.zeros((0,)))).shape[0])
     retargeted, source_motion = apply_export_time_window(
-        retargeted, source_motion, t_start=t_start, t_end=t_end,
+        retargeted,
+        source_motion,
+        t_start=t_start,
+        t_end=t_end,
     )
 
     fmt = (fmt or "csv").lower()
@@ -706,7 +692,10 @@ def write_r2r_export_bundle(
     ratio = resolve_r2r_scene_scale(float(scene_scale_ratio), meta)
 
     clip_dir = resolve_clip_export_dir(
-        out_root, stem, source_path, has_scene=has_scene,
+        out_root,
+        stem,
+        source_path,
+        has_scene=has_scene,
     )
     primary_path = ensure_export_path(out_root, clip_dir / f"{stem}.{fmt}")
     if primary_path.exists() and primary_path.is_dir():
@@ -810,7 +799,10 @@ def write_r2r_export_bundle(
     if abs(playback_lift) > 1e-12:
         meta["playback_mesh_z_lift"] = f"{playback_lift:.6f}"
     ret2 = dataclasses.replace(
-        retargeted, joint_q=joint_q, sample_rate=sample_rate, meta=meta,
+        retargeted,
+        joint_q=joint_q,
+        sample_rate=sample_rate,
+        meta=meta,
     )
 
     z_offset = 0.0
@@ -837,11 +829,13 @@ def write_r2r_export_bundle(
             use_refined_object_poses=use_refined_object_poses,
         )
         if planned_tracks:
-            meta["object_poses_source"] = (
-                "refined"
-                if any(b.get("object_poses_source") == "refined" for _, b in planned_tracks)
-                else "raw"
-            )
+            sources = {b.get("object_poses_source", "raw") for _, b in planned_tracks}
+            if sources == {"refined"}:
+                meta["object_poses_source"] = "refined"
+            elif "refined" in sources:
+                meta["object_poses_source"] = "mixed"
+            else:
+                meta["object_poses_source"] = "raw"
             ret2 = dataclasses.replace(ret2, meta=meta)
         planned_meshes = _plan_r2r_scene_meshes(
             clip_dir,

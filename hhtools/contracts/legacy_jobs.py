@@ -135,7 +135,7 @@ def normalize_job_spec(payload: Any) -> dict[str, Any]:
                 raise JobSpecError("use_refined_object_poses 仅适用于 FRAX 后端。")
             if norm_request.get("hand_retarget_mode") is not None:
                 raise JobSpecError("hand_retarget_mode 仅适用于 FRAX 后端。")
-            if "window_repair" in norm_request and norm_request["window_repair"] is not None:
+            if "window_repair" in norm_request:
                 raise JobSpecError("window_repair 仅适用于 FRAX 后端。")
     return build_job_spec(kind, norm_request)
 

@@ -228,7 +228,7 @@ def _retarget_single(
     preset=None,
     frax_profile: str | None = None,
     hand_retarget_mode: str | None = None,
-    window_repair: bool = False,
+    window_repair: bool | None = None,
 ):
     """Run one clip through the requested backend, returning RetargetedMotion.
 
@@ -246,7 +246,7 @@ def _retarget_single(
         raise ValueError(
             f"hand_retarget_mode={norm_hand_mode!r} requires backend='frax', got {backend!r}"
         )
-    if window_repair and backend != "frax":
+    if window_repair is True and backend != "frax":
         raise ValueError(f"window_repair requires backend='frax', got {backend!r}")
 
     if preset is None:
@@ -347,8 +347,8 @@ def _retarget_single(
             frax_overrides["profile"] = norm_profile
         if norm_hand_mode is not None:
             frax_overrides["hand_retarget_mode"] = norm_hand_mode
-        if window_repair:
-            frax_overrides["window_repair"] = True
+        if window_repair is not None:
+            frax_overrides["window_repair"] = bool(window_repair)
         frax_cfg = frax_config_for_preset(preset, **frax_overrides) if frax_overrides else None
         frax_pipeline = FraxPipeline(
             model,

@@ -226,9 +226,7 @@ def _load_object_track_npz(path: Path) -> dict[str, Any] | None:
                 else 30.0
             )
             raw_name = (
-                str(np.asarray(data["name"]).reshape(-1)[0]).strip()
-                if "name" in keys
-                else ""
+                str(np.asarray(data["name"]).reshape(-1)[0]).strip() if "name" in keys else ""
             )
             extents = (
                 np.asarray(data["extents"], dtype=np.float32).reshape(3)
@@ -411,9 +409,7 @@ def _load_object_track_csv(path: Path) -> dict[str, Any] | None:
     positions = arr[:, pos_i].astype(np.float32)
     quats = arr[:, quat_i].astype(np.float32)  # xyzw
     if not (
-        np.all(np.isfinite(times))
-        and np.all(np.isfinite(positions))
-        and np.all(np.isfinite(quats))
+        np.all(np.isfinite(times)) and np.all(np.isfinite(positions)) and np.all(np.isfinite(quats))
     ):
         return None
 
@@ -585,11 +581,7 @@ def compute_r2r_target_scaled_scene(
     ratio = resolve_r2r_scene_scale(scale_ratio, retargeted_meta)
     z_min, z_terrain = resolve_r2r_scene_z_offsets(scene_motion, retargeted_meta)
     idx = _downsample_scene_frames(int(num_frames))
-    fb = (
-        retargeted_meta.get("object_feedback")
-        if isinstance(retargeted_meta, Mapping)
-        else None
-    )
+    fb = retargeted_meta.get("object_feedback") if isinstance(retargeted_meta, Mapping) else None
     refined_track = (
         fb.get("refined_object_poses")
         if (use_refined_object_poses and isinstance(fb, Mapping))
@@ -608,7 +600,7 @@ def compute_r2r_target_scaled_scene(
             ref_pos_all = cand_p
             ref_quat_all = cand_q
 
-    used_refined = False
+    refined_count = 0
     payload: dict[str, Any] = {
         "scale_ratio": round(ratio, 5),
         "objects": [],
@@ -624,7 +616,7 @@ def compute_r2r_target_scaled_scene(
                 ref_quat_all[:, i].copy(),
                 int(num_frames),
             )
-            used_refined = True
+            refined_count += 1
         else:
             ob_pos = np.asarray(ob.positions, dtype=np.float32).copy()
             if z_min != 0.0:
@@ -647,7 +639,12 @@ def compute_r2r_target_scaled_scene(
             _serialize_object_for_web(scaled, idx, source_index=i),
         )
     if scene_motion.objects:
-        payload["object_poses_source"] = "refined" if used_refined else "raw"
+        if refined_count == len(scene_motion.objects):
+            payload["object_poses_source"] = "refined"
+        elif refined_count > 0:
+            payload["object_poses_source"] = "mixed"
+        else:
+            payload["object_poses_source"] = "raw"
 
     if scene_motion.terrain is not None:
         payload["terrain"] = _serialize_terrain(

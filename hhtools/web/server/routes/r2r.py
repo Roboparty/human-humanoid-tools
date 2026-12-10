@@ -640,7 +640,7 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 raise HTTPException(status_code=422, detail=str(err)) from err
         else:
             use_refined = False
-        window_repair_present = "window_repair" in request and request["window_repair"] is not None
+        window_repair_present = "window_repair" in request
         if window_repair_present:
             from hhtools.contracts.execution import parse_strict_bool
 
