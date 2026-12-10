@@ -14,6 +14,7 @@ export interface RuntimeConfig {
   cacheDirectory: string
   logDirectory: string
   bodyModelsRoot?: string
+  bundledMotionRoot?: string
   bundledRobotRoot?: string
 }
 
@@ -226,6 +227,7 @@ export function resolveRuntime(options: ResolveRuntimeOptions): RuntimeConfig {
     cacheDirectory: resolve(env.HHTOOLS_CACHE_DIR ?? join(options.userData, 'hhtools-cache')),
     logDirectory: resolve(env.HHTOOLS_LOG_DIR ?? join(options.userData, 'logs')),
     bodyModelsRoot,
+    bundledMotionRoot: bundledMotions,
     bundledRobotRoot
   }
 }
@@ -241,6 +243,7 @@ const ENV_ALLOWLIST = new Set([
   'HHTOOLS_MOTION_LIBRARY_ROOT',
   'HHTOOLS_MOTION_LIBRARY_SETTINGS_PATH',
   'HHTOOLS_BODY_MODELS',
+  'HHTOOLS_BUNDLED_MOTION_PATH',
   'HHTOOLS_BUNDLED_ROBOT_PATH',
   'HHTOOLS_GVHMR_BODY_MODELS',
   'HHTOOLS_GVHMR_IMAGE',
@@ -278,7 +281,8 @@ export function buildSidecarEnvironment(
   source: NodeJS.ProcessEnv = process.env,
   packagedBodyModels?: string,
   bundledRobotRoot?: string,
-  includeParentPythonPath = true
+  includeParentPythonPath = true,
+  bundledMotionRoot?: string
 ): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = {}
 
@@ -321,6 +325,9 @@ export function buildSidecarEnvironment(
   }
   if (bundledRobotRoot && source.HHTOOLS_BUNDLED_ROBOT_PATH === undefined) {
     result.HHTOOLS_BUNDLED_ROBOT_PATH = bundledRobotRoot
+  }
+  if (bundledMotionRoot && source.HHTOOLS_BUNDLED_MOTION_PATH === undefined) {
+    result.HHTOOLS_BUNDLED_MOTION_PATH = bundledMotionRoot
   }
   return result
 }

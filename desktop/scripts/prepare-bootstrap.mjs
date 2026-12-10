@@ -106,6 +106,9 @@ function stageFixture(fixtureRoot, assetsRoot) {
 }
 
 function buildAssets(uv, assetsRoot) {
+  // Setuptools reuses repository build/lib across wheel builds unless cleared,
+  // which can leak obsolete hashed frontend chunks into newly built wheels.
+  rmSync(join(repositoryRoot, 'build'), { recursive: true, force: true })
   run(uv, [
     'build',
     '--wheel',

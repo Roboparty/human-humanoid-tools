@@ -473,12 +473,21 @@ def save_calibration_for_preset(
         bundled_directory,
         bundled_directory / f"retarget_calibration_{reference}.yaml",
     )
-    from hhtools.utils.paths import user_calibration_overlay_dir
+    from hhtools.utils.paths import (
+        HHTOOLS_BUNDLED_ROBOT_PATH_ENV,
+        is_bundled_asset_path,
+        user_calibration_overlay_dir,
+    )
 
     overlay_directory = user_calibration_overlay_dir(
         _safe_preset_component(preset.name), user_root=user_robot_root
     )
     bundle_root = Path(preset.root_dir).resolve(strict=False)
+    use_user_overlay = prefer_user_overlay or is_bundled_asset_path(
+        bundle_root,
+        bundled_directory,
+        env_var=HHTOOLS_BUNDLED_ROBOT_PATH_ENV,
+    )
     overlaps_bundle = (
         user_directory.is_relative_to(bundle_root)
         or bundle_root.is_relative_to(user_directory)
@@ -486,7 +495,7 @@ def save_calibration_for_preset(
         or bundled_directory.is_relative_to(user_directory)
     )
     if _user_override_exists(overlay_directory, reference) or (
-        prefer_user_overlay and overlaps_bundle
+        use_user_overlay and overlaps_bundle
     ):
         if overlay_directory.is_relative_to(bundle_root):
             raise ValueError("calibration overlay must be outside the registered robot bundle")
@@ -497,7 +506,7 @@ def save_calibration_for_preset(
         return save_calibration(calibration, overlay_target, derived=derived)
 
     if (
-        prefer_user_overlay
+        use_user_overlay
         or bundled_target.resolve(strict=False) == user_target.resolve(strict=False)
         or _user_override_exists(user_directory, reference)
         or not _path_appears_writable(bundled_target)

@@ -414,4 +414,26 @@ describe('resolveRuntime', () => {
 
     expect(environment.PYTHONPATH).toBe('C:\\Program Files\\HHTools\\resources\\runtime\\app')
   })
+
+  it('exposes packaged bundled motions and preserves explicit overrides', () => {
+    const environment = buildSidecarEnvironment(
+      undefined,
+      { PATH: '/usr/bin' },
+      undefined,
+      '/packaged/robots',
+      false,
+      '/packaged/motions'
+    )
+    expect(environment.HHTOOLS_BUNDLED_MOTION_PATH).toBe('/packaged/motions')
+
+    const overridden = buildSidecarEnvironment(
+      undefined,
+      { HHTOOLS_BUNDLED_MOTION_PATH: '/custom/motions' },
+      undefined,
+      '/packaged/robots',
+      false,
+      '/packaged/motions'
+    )
+    expect(overridden.HHTOOLS_BUNDLED_MOTION_PATH).toBe('/custom/motions')
+  })
 })

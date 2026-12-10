@@ -17,17 +17,28 @@ verifier = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verifier)
 
 
-def _wheel(path: Path, *, omit: str = "", corrupt: str = "") -> Path:
+def _wheel(
+    path: Path,
+    *,
+    omit: str = "",
+    corrupt: str = "",
+    extra: dict[str, bytes] | None = None,
+) -> Path:
+    static_root = REPO / "hhtools" / "web" / "static"
+    static_files = {
+        file.relative_to(REPO).as_posix(): file.read_bytes()
+        for file in sorted(static_root.rglob("*"))
+        if file.is_file()
+    }
     files = {
-        "hhtools/web/static/index.html": b"<html></html>",
-        "hhtools/web/static/assets/app.js": b"export {}",
-        "hhtools/web/static/assets/app.css": b"body {}",
+        **static_files,
         "hhtools/viewer/anatomy.py": b"",
         "hhtools/viewer/cache.py": b"",
         "hhtools/viewer/library.py": b"",
         "hhtools/io/isaaclab_trajectory.py": b"",
         "hhtools/py.typed": b"",
         **{name: (REPO / name).read_bytes() for name in verifier.NUMERICAL_RESOURCES},
+        **(extra or {}),
     }
     with ZipFile(path, "w") as archive:
         for name, data in files.items():
@@ -50,3 +61,20 @@ def test_rejects_missing_numerical_resource(tmp_path: Path, name: str) -> None:
 def test_rejects_changed_numerical_resource(tmp_path: Path, name: str) -> None:
     with pytest.raises(SystemExit, match="differs from source"):
         verifier.verify_wheel(_wheel(tmp_path / "corrupt.whl", corrupt=name))
+
+
+def test_rejects_stale_web_static_asset(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match="stale or unexpected Web static files"):
+        verifier.verify_wheel(
+            _wheel(
+                tmp_path / "stale.whl",
+                extra={"hhtools/web/static/assets/index-STALE123.js": b"console.log(1)"},
+            )
+        )
+
+
+def test_rejects_changed_web_static_asset(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match="Web static file differs from source"):
+        verifier.verify_wheel(
+            _wheel(tmp_path / "stale-index.whl", corrupt="hhtools/web/static/index.html")
+        )

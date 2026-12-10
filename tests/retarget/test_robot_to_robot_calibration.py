@@ -401,3 +401,45 @@ def test_user_calibration_symlink_is_rejected(tmp_path: Path) -> None:
             target_robot="target_bot",
             user_root=user_root,
         )
+
+
+@pytest.mark.parametrize("mode", ["env", "app_bundle"])
+def test_bundled_r2r_robot_forces_user_overlay_even_when_writable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    if mode == "app_bundle":
+        bundle_root = (
+            tmp_path
+            / "Human-Humanoid Tools.app"
+            / "Contents"
+            / "Resources"
+            / "builtin"
+            / "robots"
+        )
+        monkeypatch.delenv("HHTOOLS_BUNDLED_ROBOT_PATH", raising=False)
+    else:
+        bundle_root = tmp_path / "packaged" / "builtin" / "robots"
+        monkeypatch.setenv("HHTOOLS_BUNDLED_ROBOT_PATH", str(bundle_root))
+    target_dir = bundle_root / "target_bot"
+    target_dir.mkdir(parents=True)
+    user_root = tmp_path / "user-robots"
+
+    saved = r2r.save_r2r_calibration(
+        target_dir,
+        target_robot="target_bot",
+        source_robot="source_bot",
+        calibrated_joint_q={"hip": 0.4},
+        user_root=user_root,
+    )
+
+    assert saved == (user_root / "target_bot" / "r2r_calibration_source_bot.yaml").resolve()
+    assert saved.is_file()
+    assert list(target_dir.iterdir()) == []
+    assert r2r.load_r2r_calibration(
+        target_dir,
+        "source_bot",
+        target_robot="target_bot",
+        user_root=user_root,
+    ) == {"hip": 0.4}

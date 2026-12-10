@@ -53,7 +53,11 @@ import yaml
 
 from hhtools.robot.base import RobotPreset
 from hhtools.robot.scaffold import scaffold_yaml_file
-from hhtools.utils.paths import user_robot_dir
+from hhtools.utils.paths import (
+    HHTOOLS_BUNDLED_ROBOT_PATH_ENV,
+    is_bundled_asset_path,
+    user_robot_dir,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -122,7 +126,11 @@ def refresh() -> list[RobotPreset]:
     global _CACHE
     _CACHE = {}
     for root in _discovery_roots():
-        for preset in _scan_root(root):
+        scaffold_missing = not is_bundled_asset_path(
+            root,
+            env_var=HHTOOLS_BUNDLED_ROBOT_PATH_ENV,
+        )
+        for preset in _scan_root(root, scaffold_missing=scaffold_missing):
             # Later discovery roots override earlier ones on duplicate names so
             # Web UI uploads in ``~/.config/hhtools/robots/`` take precedence
             # over same-named repo presets (``configs/robots/<name>``).

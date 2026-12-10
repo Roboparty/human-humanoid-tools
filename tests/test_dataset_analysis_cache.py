@@ -139,3 +139,63 @@ def test_inputs_changed_during_analysis_are_not_cached(tmp_path: Path, monkeypat
     result = analysis.run_analysis(root, root)
     assert result["meta"]["fingerprint"] is None
     assert analysis.load_cached(root, root, "handcrafted", entries) is None
+
+
+def test_load_cached_never_creates_cache_directory_on_miss(tmp_path: Path):
+    root, _, entries = _fixture(tmp_path)
+    fallback = tmp_path / "cache"
+
+    assert analysis.load_cached(root, fallback, "handcrafted", entries) is None
+    assert not (root / ".hhtools_analysis").exists()
+    assert not (fallback / ".hhtools_analysis").exists()
+
+
+@pytest.mark.parametrize("mode", ["env", "app_bundle"])
+def test_bundled_motion_root_is_never_modified_by_lookup_or_analysis(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+):
+    from hhtools.analysis import collection
+
+    if mode == "app_bundle":
+        root = (
+            tmp_path
+            / "Human-Humanoid Tools.app"
+            / "Contents"
+            / "Resources"
+            / "builtin"
+            / "motions"
+        )
+        monkeypatch.delenv("HHTOOLS_BUNDLED_MOTION_PATH", raising=False)
+    else:
+        root = tmp_path / "packaged" / "builtin" / "motions"
+        monkeypatch.setenv("HHTOOLS_BUNDLED_MOTION_PATH", str(root))
+    root.mkdir(parents=True)
+    clip = root / "walk.bvh"
+    clip.write_text("original", encoding="utf-8")
+    entries = [{"source_path": str(clip), "clip_id": "walk", "dataset": "lafan"}]
+    user_cache = tmp_path / "user-cache"
+    monkeypatch.setenv("HHTOOLS_CACHE_DIR", str(tmp_path / "env-cache"))
+    monkeypatch.setattr(analysis, "build_entries", lambda _: entries)
+    calls = []
+    monkeypatch.setattr(
+        collection, "analyze_entries", lambda *args, **kwargs: calls.append(1) or []
+    )
+    monkeypatch.setattr(collection, "build_summary", lambda *args: {})
+
+    before = sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+
+    assert analysis.load_cached(root, user_cache, "handcrafted", entries) is None
+    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*")) == before
+
+    analysis.run_analysis(root, user_cache)
+    assert len(calls) == 1
+    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*")) == before
+    assert not (root / ".hhtools_analysis").exists()
+
+    # Second run hits the per-user cache without touching the bundle.
+    analysis.run_analysis(root, user_cache)
+    assert len(calls) == 1
+    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*")) == before
+    assert any(user_cache.rglob("manifest_handcrafted.json"))

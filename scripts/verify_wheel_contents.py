@@ -30,6 +30,15 @@ def verify_wheel(wheel: Path, *, source_root: Path = REPO_ROOT) -> None:
         "hhtools/py.typed",
         *NUMERICAL_RESOURCES,
     }
+    static_root = source_root / "hhtools" / "web" / "static"
+    if not static_root.is_dir():
+        raise SystemExit(f"source Web static directory is missing: {static_root}")
+    expected_static = {
+        path.relative_to(source_root).as_posix(): path
+        for path in sorted(static_root.rglob("*"))
+        if path.is_file()
+    }
+
     with ZipFile(wheel) as archive:
         names = set(archive.namelist())
         missing = sorted(required - names)
@@ -43,6 +52,24 @@ def verify_wheel(wheel: Path, *, source_root: Path = REPO_ROOT) -> None:
                 raise SystemExit(f"source numerical resource is missing: {name}")
             if archive.read(name) != source.read_bytes():
                 raise SystemExit(f"wheel numerical resource differs from source: {name}")
+        wheel_static = {
+            name
+            for name in names
+            if name.startswith("hhtools/web/static/") and not name.endswith("/")
+        }
+        missing_static = sorted(set(expected_static) - wheel_static)
+        if missing_static:
+            raise SystemExit(
+                f"wheel is missing Web static files: {', '.join(missing_static)}"
+            )
+        extra_static = sorted(wheel_static - set(expected_static))
+        if extra_static:
+            raise SystemExit(
+                f"wheel contains stale or unexpected Web static files: {', '.join(extra_static)}"
+            )
+        for name, source in expected_static.items():
+            if archive.read(name) != source.read_bytes():
+                raise SystemExit(f"wheel Web static file differs from source: {name}")
     if not any(
         name.startswith("hhtools/web/static/assets/") and name.endswith(".js") for name in names
     ):

@@ -223,7 +223,8 @@ async function startDesktop(): Promise<void> {
       process.env,
       runtime!.bodyModelsRoot,
       runtime!.bundledRobotRoot,
-      runtime!.kind === 'checkout'
+      runtime!.kind === 'checkout',
+      runtime!.bundledMotionRoot
     ),
     // A user-selected optional-component path must win over checkout defaults.
     ...optionalComponents?.sidecarEnvironment(),

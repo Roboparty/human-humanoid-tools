@@ -1591,17 +1591,25 @@ def save_r2r_calibration(
         payload["notes"] = notes
     sibling = r2r_calibration_path(target_dir, source)
     user_path = r2r_user_calibration_path(target, source, user_root=user_root)
-    from hhtools.utils.paths import user_calibration_overlay_dir
+    from hhtools.utils.paths import (
+        HHTOOLS_BUNDLED_ROBOT_PATH_ENV,
+        is_bundled_asset_path,
+        user_calibration_overlay_dir,
+    )
 
     overlay_directory = user_calibration_overlay_dir(
         _safe_target_component(target), user_root=user_root
     )
     overlay_path = _path_below(overlay_directory, _calibration_filename(source))
     bundled_directory = Path(target_dir).expanduser().resolve(strict=False)
+    use_user_overlay = prefer_user_overlay or is_bundled_asset_path(
+        bundled_directory,
+        env_var=HHTOOLS_BUNDLED_ROBOT_PATH_ENV,
+    )
     overlaps_bundle = user_path.parent.is_relative_to(
         bundled_directory
     ) or bundled_directory.is_relative_to(user_path.parent)
-    if _user_r2r_override_exists(overlay_path) or (prefer_user_overlay and overlaps_bundle):
+    if _user_r2r_override_exists(overlay_path) or (use_user_overlay and overlaps_bundle):
         if overlay_directory.is_relative_to(bundled_directory):
             raise ValueError("calibration overlay must be outside the registered robot bundle")
         _atomic_write_r2r_payload(overlay_path, payload)
@@ -1610,7 +1618,7 @@ def save_r2r_calibration(
     # Once a user override exists it remains authoritative, even in a source
     # checkout whose sibling directory becomes writable again.
     same_storage_path = sibling.resolve(strict=False) == user_path.resolve(strict=False)
-    if prefer_user_overlay or _user_r2r_override_exists(user_path) or same_storage_path:
+    if use_user_overlay or _user_r2r_override_exists(user_path) or same_storage_path:
         _atomic_write_r2r_payload(user_path, payload)
         return user_path
 

@@ -54,7 +54,8 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = _parser()
     args = parser.parse_args(argv)
-    args.source.mkdir(parents=True, exist_ok=True)
+    if not args.source.is_dir():
+        args.source.mkdir(parents=True, exist_ok=True)
     args.save_dir.mkdir(parents=True, exist_ok=True)
     args.cache.mkdir(parents=True, exist_ok=True)
     # Electron normally uses the environment so the secret is not exposed in process listings.

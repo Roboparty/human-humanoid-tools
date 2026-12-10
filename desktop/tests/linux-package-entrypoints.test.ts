@@ -113,7 +113,14 @@ describe('Linux package entry points', () => {
     expect(runtimeId.startsWith(`${packageMetadata.version}+sha256.`)).toBe(true)
     expect(runtimeId.split('+sha256.')[1]).toMatch(/^[a-f0-9]{20}$/)
     expect(installer).toContain(`embedded_runtime_id='${runtimeId}'`)
+    expect(installer).toContain('--reinstall-package hhtools')
+    expect(installer).toContain('"./$wheel_name"')
+    expect(installer).not.toContain('hhtools @ file://')
+    expect(installer.indexOf('mktemp -d')).toBeLessThan(
+      installer.indexOf('rm -f -- "$runtime_marker"')
+    )
     expect(installer).not.toMatch(/(^|[;&|]\s*)curl(?:\s|$)/m)
+    expect(spawnSync('/bin/sh', ['-n', join(output, 'install.sh')], { encoding: 'utf8' }).status).toBe(0)
     expect(
       spawnSync(process.platform === 'darwin' ? 'shasum' : 'sha256sum',
         [...(process.platform === 'darwin' ? ['-a', '256'] : []), '-c', 'SHA256SUMS'], {

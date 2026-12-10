@@ -9,10 +9,73 @@ from platformdirs import user_cache_dir, user_config_dir, user_data_dir
 
 HHTOOLS_CACHE_ENV = "HHTOOLS_CACHE_DIR"
 HHTOOLS_ROBOT_DIR_ENV = "HHTOOLS_ROBOT_DIR"
+HHTOOLS_BUNDLED_ROBOT_PATH_ENV = "HHTOOLS_BUNDLED_ROBOT_PATH"
+HHTOOLS_BUNDLED_MOTION_PATH_ENV = "HHTOOLS_BUNDLED_MOTION_PATH"
 HHTOOLS_JOB_HISTORY_DIR_ENV = "HHTOOLS_JOB_HISTORY_DIR"
 HHTOOLS_WEB_SETTINGS_PATH_ENV = "HHTOOLS_WEB_SETTINGS_PATH"
 HHTOOLS_MOTION_LIBRARY_ROOT_ENV = "HHTOOLS_MOTION_LIBRARY_ROOT"
 HHTOOLS_MOTION_LIBRARY_SETTINGS_PATH_ENV = "HHTOOLS_MOTION_LIBRARY_SETTINGS_PATH"
+
+
+def is_inside_app_bundle_resources(path: str | Path) -> bool:
+    """Return True when ``path`` resides under a macOS ``*.app/Contents/Resources`` bundle."""
+    raw = Path(path).expanduser()
+    for candidate in (raw, raw.resolve(strict=False)):
+        parts = candidate.parts
+        for idx in range(len(parts) - 2):
+            if (
+                parts[idx].endswith(".app")
+                and parts[idx + 1] == "Contents"
+                and parts[idx + 2] == "Resources"
+            ):
+                return True
+    return False
+
+
+def _configured_bundle_roots(env_var: str) -> tuple[Path, ...]:
+    raw = os.environ.get(env_var, "")
+    roots: list[Path] = []
+    for part in raw.split(os.pathsep):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        roots.append(Path(cleaned).expanduser().resolve(strict=False))
+    if env_var == HHTOOLS_BUNDLED_MOTION_PATH_ENV:
+        # Packaged desktop builds place bundled motions beside bundled robots
+        # under ``builtin/motions``; recognize that sibling even if only
+        # ``HHTOOLS_BUNDLED_ROBOT_PATH`` was forwarded.
+        for part in os.environ.get(HHTOOLS_BUNDLED_ROBOT_PATH_ENV, "").split(os.pathsep):
+            cleaned = part.strip()
+            if not cleaned:
+                continue
+            robot_root = Path(cleaned).expanduser().resolve(strict=False)
+            if robot_root.name == "robots":
+                roots.append((robot_root.parent / "motions").resolve(strict=False))
+    return tuple(roots)
+
+
+def is_bundled_asset_path(
+    *paths: str | Path | None,
+    env_var: str | None = None,
+) -> bool:
+    """Return True if any path lies inside packaged read-only app resources.
+
+    Protects signed desktop bundles (``*.app/Contents/Resources/...``) and
+    configured bundled asset roots (``HHTOOLS_BUNDLED_ROBOT_PATH`` /
+    ``HHTOOLS_BUNDLED_MOTION_PATH``) from accidental in-place writes even when
+    the installation directory happens to be user-writable.
+    """
+    roots = _configured_bundle_roots(env_var) if env_var else ()
+    for item in paths:
+        if item is None:
+            continue
+        if is_inside_app_bundle_resources(item):
+            return True
+        resolved = Path(item).expanduser().resolve(strict=False)
+        for root in roots:
+            if resolved.is_relative_to(root):
+                return True
+    return False
 
 
 def hhtools_cache_dir() -> Path:
@@ -150,6 +213,8 @@ def user_motion_library_settings_path() -> Path:
 
 
 __all__ = [
+    "HHTOOLS_BUNDLED_MOTION_PATH_ENV",
+    "HHTOOLS_BUNDLED_ROBOT_PATH_ENV",
     "HHTOOLS_CACHE_ENV",
     "HHTOOLS_JOB_HISTORY_DIR_ENV",
     "HHTOOLS_MOTION_LIBRARY_ROOT_ENV",
@@ -157,6 +222,8 @@ __all__ = [
     "HHTOOLS_ROBOT_DIR_ENV",
     "HHTOOLS_WEB_SETTINGS_PATH_ENV",
     "hhtools_cache_dir",
+    "is_bundled_asset_path",
+    "is_inside_app_bundle_resources",
     "user_calibration_overlay_dir",
     "user_job_history_dir",
     "user_motion_library_root",
