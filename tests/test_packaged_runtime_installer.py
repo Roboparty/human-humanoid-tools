@@ -119,8 +119,10 @@ def test_packaged_installer_uses_local_inputs_and_publishes_runtime_marker(
     ) == f"{RUNTIME_ID}\n"
     passed_arguments = arguments.read_text(encoding="utf-8").splitlines()
     assert passed_arguments[:2] == ["tool", "install"]
+    assert "--reinstall-package" in passed_arguments
+    assert "hhtools" in passed_arguments
     assert "--with-requirements" in passed_arguments
-    assert passed_arguments[-1].startswith("hhtools @ file://")
+    assert passed_arguments[-1] == f"./{WHEEL}"
 
 
 def test_packaged_installer_rejects_tampered_local_asset(tmp_path: Path) -> None:

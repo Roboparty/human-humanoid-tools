@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import time
 import uuid
 from pathlib import Path, PurePosixPath
@@ -55,15 +56,22 @@ _BUNDLED_MOTION_ENV = "HHTOOLS_BUNDLED_MOTION_PATH"
 _BUNDLED_ROBOT_ENV = "HHTOOLS_BUNDLED_ROBOT_PATH"
 
 
+def _norm_path_for_compare(path: Path) -> Path:
+    resolved = path.expanduser().resolve(strict=False)
+    if sys.platform in {"darwin", "win32"}:
+        return Path(str(resolved).lower())
+    return resolved
+
+
 def _is_inside_app_bundle_resources(path: Path) -> bool:
     raw = path.expanduser()
     for candidate in (raw, raw.resolve(strict=False)):
-        parts = candidate.parts
+        parts = tuple(part.lower() for part in candidate.parts)
         for idx in range(len(parts) - 2):
             if (
                 parts[idx].endswith(".app")
-                and parts[idx + 1] == "Contents"
-                and parts[idx + 2] == "Resources"
+                and parts[idx + 1] == "contents"
+                and parts[idx + 2] == "resources"
             ):
                 return True
     return False
@@ -72,18 +80,18 @@ def _is_inside_app_bundle_resources(path: Path) -> bool:
 def _is_bundled_source_root(source_root: Path) -> bool:
     if _is_inside_app_bundle_resources(source_root):
         return True
-    resolved = source_root.expanduser().resolve(strict=False)
+    resolved = _norm_path_for_compare(source_root)
     roots: list[Path] = []
     for part in os.environ.get(_BUNDLED_MOTION_ENV, "").split(os.pathsep):
         cleaned = part.strip()
         if cleaned:
-            roots.append(Path(cleaned).expanduser().resolve(strict=False))
+            roots.append(_norm_path_for_compare(Path(cleaned)))
     for part in os.environ.get(_BUNDLED_ROBOT_ENV, "").split(os.pathsep):
         cleaned = part.strip()
         if cleaned:
             robot_root = Path(cleaned).expanduser().resolve(strict=False)
-            if robot_root.name == "robots":
-                roots.append((robot_root.parent / "motions").resolve(strict=False))
+            if robot_root.name.lower() == "robots":
+                roots.append(_norm_path_for_compare(robot_root.parent / "motions"))
     return any(resolved.is_relative_to(root) for root in roots)
 
 

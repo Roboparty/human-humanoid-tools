@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from platformdirs import user_cache_dir, user_config_dir, user_data_dir
@@ -17,16 +18,23 @@ HHTOOLS_MOTION_LIBRARY_ROOT_ENV = "HHTOOLS_MOTION_LIBRARY_ROOT"
 HHTOOLS_MOTION_LIBRARY_SETTINGS_PATH_ENV = "HHTOOLS_MOTION_LIBRARY_SETTINGS_PATH"
 
 
+def _norm_path_for_compare(path: Path) -> Path:
+    resolved = path.expanduser().resolve(strict=False)
+    if sys.platform in {"darwin", "win32"}:
+        return Path(str(resolved).lower())
+    return resolved
+
+
 def is_inside_app_bundle_resources(path: str | Path) -> bool:
     """Return True when ``path`` resides under a macOS ``*.app/Contents/Resources`` bundle."""
     raw = Path(path).expanduser()
     for candidate in (raw, raw.resolve(strict=False)):
-        parts = candidate.parts
+        parts = tuple(part.lower() for part in candidate.parts)
         for idx in range(len(parts) - 2):
             if (
                 parts[idx].endswith(".app")
-                and parts[idx + 1] == "Contents"
-                and parts[idx + 2] == "Resources"
+                and parts[idx + 1] == "contents"
+                and parts[idx + 2] == "resources"
             ):
                 return True
     return False
@@ -39,7 +47,7 @@ def _configured_bundle_roots(env_var: str) -> tuple[Path, ...]:
         cleaned = part.strip()
         if not cleaned:
             continue
-        roots.append(Path(cleaned).expanduser().resolve(strict=False))
+        roots.append(_norm_path_for_compare(Path(cleaned)))
     if env_var == HHTOOLS_BUNDLED_MOTION_PATH_ENV:
         # Packaged desktop builds place bundled motions beside bundled robots
         # under ``builtin/motions``; recognize that sibling even if only
@@ -49,8 +57,8 @@ def _configured_bundle_roots(env_var: str) -> tuple[Path, ...]:
             if not cleaned:
                 continue
             robot_root = Path(cleaned).expanduser().resolve(strict=False)
-            if robot_root.name == "robots":
-                roots.append((robot_root.parent / "motions").resolve(strict=False))
+            if robot_root.name.lower() == "robots":
+                roots.append(_norm_path_for_compare(robot_root.parent / "motions"))
     return tuple(roots)
 
 
@@ -71,7 +79,7 @@ def is_bundled_asset_path(
             continue
         if is_inside_app_bundle_resources(item):
             return True
-        resolved = Path(item).expanduser().resolve(strict=False)
+        resolved = _norm_path_for_compare(Path(item))
         for root in roots:
             if resolved.is_relative_to(root):
                 return True

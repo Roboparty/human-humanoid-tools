@@ -117,6 +117,8 @@ def _repository_slug(repository: str) -> str:
 
 
 def _safe_relative(path: str) -> str:
+    if "\\" in path:
+        raise ValueError(f"unsafe archive path: {path!r}")
     candidate = PurePosixPath(path)
     if candidate.is_absolute() or not candidate.parts or ".." in candidate.parts:
         raise ValueError(f"unsafe archive path: {path!r}")
@@ -631,13 +633,20 @@ def _install(
     if target.exists() and replace:
         verified = _verified_pinned_manifest(source, target)
         if verified is not None:
-            return _refresh_verified_local(
-                source,
-                target,
-                library,
-                verified,
-                with_calibrations=with_calibrations,
-            )
+            try:
+                return _refresh_verified_local(
+                    source,
+                    target,
+                    library,
+                    verified,
+                    with_calibrations=with_calibrations,
+                )
+            except Exception as error:  # noqa: BLE001 - fall back to fresh download
+                print(
+                    f"  warning: local refresh failed for {source.name} ({error}); "
+                    "falling back to fresh archive download",
+                    file=sys.stderr,
+                )
 
     print(f"fetching {source.display_name} @ {source.commit[:12]}...", flush=True)
     with tempfile.TemporaryDirectory(prefix=f"hhtools-{source.name}-") as temp:

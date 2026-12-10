@@ -428,30 +428,42 @@ def _independent_body_pairs(
     active = sorted(bid for bid, gids in body_geoms.items() if gids)
     if len(active) < 2:
         return [], set()
-    active_set = set(active)
 
-    # 1. Collapsed active-body graph (virtual root -1 links root-level active bodies).
+    # Collapse rigidly welded bodies (static fixed-joint children when compiled with
+    # fusestatic=False) onto their MuJoCo weld group so welded assemblies never
+    # collide with themselves or with directly adjacent weld groups.
+    weld_of = {b: int(mj_model.body_weldid[b]) for b in active}
+    active_welds = sorted(set(weld_of.values()))
+    if len(active_welds) < 2:
+        return [], set()
+    active_weld_set = set(active_welds)
+
+    def _weld_parent(wid: int) -> int:
+        p = int(mj_model.body_parentid[wid])
+        return int(mj_model.body_weldid[p])
+
+    # 1. Collapsed active weld-group graph (virtual root -1 links root-level groups).
     virtual_root = -1
-    adj_col: dict[int, set[int]] = {b: set() for b in active}
+    adj_col: dict[int, set[int]] = {w: set() for w in active_welds}
     adj_col[virtual_root] = set()
-    parent_active: dict[int, int | None] = {b: None for b in active}
-    for b in active:
-        cur = int(mj_model.body_parentid[b])
+    parent_active: dict[int, int | None] = {w: None for w in active_welds}
+    for w in active_welds:
+        cur = _weld_parent(w)
         hops = 0
-        while cur != b and hops < 64:
-            if cur in active_set:
-                adj_col[b].add(cur)
-                adj_col[cur].add(b)
-                parent_active[b] = cur
+        while cur != w and hops < 64:
+            if cur in active_weld_set:
+                adj_col[w].add(cur)
+                adj_col[cur].add(w)
+                parent_active[w] = cur
                 break
-            nxt = int(mj_model.body_parentid[cur])
+            nxt = _weld_parent(cur)
             if nxt == cur:
                 break
             cur = nxt
             hops += 1
-        if parent_active[b] is None:
-            adj_col[b].add(virtual_root)
-            adj_col[virtual_root].add(b)
+        if parent_active[w] is None:
+            adj_col[w].add(virtual_root)
+            adj_col[virtual_root].add(w)
 
     def _is_hinge_only_body(bid: int) -> bool:
         jadr = int(mj_model.body_jntadr[bid])
@@ -474,28 +486,31 @@ def _independent_body_pairs(
                     queue.append(v)
         return dist
 
+    weld_dists = {w: _bfs(adj_col, w, 2) for w in active_welds}
     pairs: list[tuple[int, int]] = []
     rotary_two_hop_same_chain: set[tuple[int, int]] = set()
     for i, a in enumerate(active):
-        d_col = _bfs(adj_col, a, 2)
+        wa = weld_of[a]
+        d_col = weld_dists[wa]
         for b in active[i + 1 :]:
-            if d_col.get(b, 999) < 2:
+            wb = weld_of[b]
+            if wa == wb or d_col.get(wb, 999) < 2:
                 continue
             pairs.append((a, b))
-            # Check if a and b are exact 2-hop rotary ancestor/descendant (grandparent-grandchild
-            # in the real MuJoCo tree across two hinge joints, i.e. a 2-DoF rotary gimbal housing).
-            pb = int(mj_model.body_parentid[b])
-            pa = int(mj_model.body_parentid[a])
+            # Check if wa and wb are exact 2-hop rotary ancestor/descendant across two
+            # hinge joints (i.e. a 2-DoF rotary gimbal housing).
+            pb = _weld_parent(wb)
+            pa = _weld_parent(wa)
             if (
-                pb != b
-                and int(mj_model.body_parentid[pb]) == a
+                pb != wb
+                and _weld_parent(pb) == wa
                 and _is_hinge_only_body(pb)
-                and _is_hinge_only_body(b)
+                and _is_hinge_only_body(wb)
             ) or (
-                pa != a
-                and int(mj_model.body_parentid[pa]) == b
+                pa != wa
+                and _weld_parent(pa) == wb
                 and _is_hinge_only_body(pa)
-                and _is_hinge_only_body(a)
+                and _is_hinge_only_body(wa)
             ):
                 rotary_two_hop_same_chain.add((a, b))
     return pairs, rotary_two_hop_same_chain

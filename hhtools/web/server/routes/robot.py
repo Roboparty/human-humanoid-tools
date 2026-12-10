@@ -181,36 +181,48 @@ def register_robot_routes(app, *, state, uploads) -> RobotRouteOperations:
                 refresh()
             default_calibrations: dict[str, list[str]] | None = None
             try:
+                import anyio
+
                 from hhtools.retarget.calibration.assistant import (
                     generate_default_calibrations,
                 )
                 from hhtools.robot.loader import load_robot
 
-                uploaded_preset = preset_from_dir(drop)
-                cal_dir = (
-                    Path(uploaded_preset.urdf_path).parent
-                    if uploaded_preset.urdf_path is not None
-                    else drop
-                )
-                cal_model = load_robot(uploaded_preset, compile_mjcf=False)
-                cal_results = generate_default_calibrations(
-                    cal_model,
-                    target_dir=cal_dir,
-                    existing_policy="missing",
-                    archive_existing=False,
-                    notes="auto-generated validated default calibration (uploaded robot)",
-                )
-                default_calibrations = {
-                    "saved": [
-                        item.reference
-                        for item in cal_results
-                        if item.action in {"saved", "repaired"}
-                    ],
-                    "kept": [item.reference for item in cal_results if item.action == "kept_valid"],
-                    "skipped": [
-                        item.reference for item in cal_results if item.action == "skipped_invalid"
-                    ],
-                }
+                def _auto_calibrate() -> dict[str, list[str]]:
+                    uploaded_preset = preset_from_dir(drop)
+                    cal_dir = (
+                        Path(uploaded_preset.urdf_path).parent
+                        if uploaded_preset.urdf_path is not None
+                        else drop
+                    )
+                    cal_model = load_robot(uploaded_preset, compile_mjcf=False)
+                    cal_results = generate_default_calibrations(
+                        cal_model,
+                        target_dir=cal_dir,
+                        existing_policy="missing",
+                        archive_existing=False,
+                        notes="auto-generated validated default calibration (uploaded robot)",
+                    )
+                    return {
+                        "saved": [
+                            item.reference
+                            for item in cal_results
+                            if item.action in {"saved", "repaired"}
+                        ],
+                        "kept": [
+                            item.reference
+                            for item in cal_results
+                            if item.action == "kept_valid" and item.valid
+                        ],
+                        "skipped": [
+                            item.reference
+                            for item in cal_results
+                            if item.action == "skipped_invalid"
+                            or (item.action == "kept_valid" and not item.valid)
+                        ],
+                    }
+
+                default_calibrations = await anyio.to_thread.run_sync(_auto_calibrate)
             except Exception:  # noqa: BLE001 - non-humanoid/custom URDFs still upload cleanly
                 _log.warning(
                     "auto-calibration skipped for uploaded robot %s",

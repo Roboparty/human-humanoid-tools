@@ -632,14 +632,19 @@ def _compile_urdf_file(compile_path: Path) -> tuple[mujoco.MjModel, str]:
     mujoco = _import_mujoco()
     if hasattr(mujoco, "MjSpec"):
         spec = mujoco.MjSpec.from_file(str(compile_path))
-        # MuJoCo's URDF fusestatic pass can drop non-identity fixed-joint origins
-        # on subtrees with downstream movable joints (e.g. rp1_hand.urdf wrist
-        # mounts lh_hand_mount / rh_hand_mount). Preserving fixed bodies keeps
-        # MuJoCo and FRAX/URDF kinematics strictly identical.
-        if hasattr(spec, "compiler") and hasattr(spec.compiler, "fusestatic"):
-            spec.compiler.fusestatic = False
+        # In MuJoCo 3.7+, calling ``spec.compile()`` mutates the MjSpec in place
+        # so a subsequent ``spec.to_xml()`` on the same instance loses
+        # non-identity fixed-joint mount transforms (e.g. rp1_hand.urdf
+        # ``lh_hand_mount`` / ``rh_hand_mount``) for downstream movable bodies.
+        # Copy the uncompiled spec before compiling so ``to_xml()`` serializes
+        # an exact round-trip MJCF while keeping MuJoCo's default static fusion.
+        xml_spec = (
+            spec.copy()
+            if hasattr(spec, "copy")
+            else mujoco.MjSpec.from_file(str(compile_path))
+        )
         model = spec.compile()
-        return model, spec.to_xml()
+        return model, xml_spec.to_xml()
     model = mujoco.MjModel.from_xml_path(str(compile_path))
     return model, _dump_mjcf(model)
 
@@ -677,13 +682,23 @@ def _compile_mjcf(
             ensure_urdf_meshes_resolvable(urdf_path, search_dirs=dirs)
             return _compile_urdf_file(urdf_path)
 
-        persist_target: Path | None = urdf_path
-        try:
-            probe = urdf_dir / ".hhtools_write_test"
-            probe.write_text("", encoding="utf-8")
-            probe.unlink()
-        except OSError:
-            persist_target = None
+        from hhtools.utils.paths import (
+            HHTOOLS_BUNDLED_ROBOT_PATH_ENV,
+            is_bundled_asset_path,
+        )
+
+        persist_target: Path | None = (
+            None
+            if is_bundled_asset_path(urdf_path, env_var=HHTOOLS_BUNDLED_ROBOT_PATH_ENV)
+            else urdf_path
+        )
+        if persist_target is not None:
+            try:
+                probe = urdf_dir / ".hhtools_write_test"
+                probe.write_text("", encoding="utf-8")
+                probe.unlink()
+            except OSError:
+                persist_target = None
 
         fd, tmp = tempfile.mkstemp(
             prefix=f"hhtools_urdf_{urdf_path.stem}_",
