@@ -1403,3 +1403,210 @@ def test_explicit_false_window_repair_and_cli_repro_strict_bool(
         },
     )
     assert bad_str["available"] is False
+
+
+def test_window_repair_line_search_rejection_limit_envelope_and_guard_padding(
+    tmp_path: Path,
+) -> None:
+    """Covers Carbon P1-1 (line-search fail revert) and P2-1 (limit envelope & 3-frame guard)."""
+    import jax.numpy as jnp
+
+    from hhtools.retarget.frax_backend.pipeline import FraxPipeline, _solver_for
+    from hhtools.retarget.frax_backend.window_repair import (
+        _get_kernels,
+        _guard,
+        link_jerks,
+        repair_solved_trajectory,
+    )
+    from hhtools.retarget.ik_pipeline import PipelineConfig
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    robot = write_toy_robot(tmp_path)
+    p = FraxPipeline(
+        robot,
+        scaler_config=ScalerConfig(),
+        pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
+        frax_config=FraxConfig.from_profile("emr").with_overrides(window_repair=True),
+    )
+    s = _solver_for(p, p.ik_mapping.entries, 30.0)
+    q0 = np.asarray(s.model.robot.default_configuration, dtype=np.float64).copy()
+
+    # --- P1-1: all SQP line searches fail (qp_ok=True, step_accepted=False) -> reject & revert ---
+    s_ls = WindowRepairSettings(
+        causes="all", detect_mps3=500.0, detect_deg_per_s3=50_000.0, penalty=1e-6
+    )
+    k_ls = _get_kernels(s, s_ls)
+    q_floor = q0.copy()
+    q_floor[2] = 0.85 - float(k_ls.values(q_floor[None])["floor_points"].min())
+    q_popped = np.tile(q_floor, (60, 1))
+    arm_j = next(
+        j
+        for j in range(k_ls.n_act)
+        if float(
+            k_ls.values(
+                np.vstack(
+                    [
+                        q_floor,
+                        np.r_[
+                            q_floor[: k_ls.nq_f + j],
+                            q_floor[k_ls.nq_f + j] + 0.65,
+                            q_floor[k_ls.nq_f + j + 1 :],
+                        ],
+                    ]
+                )
+            )["floor_points"].min()
+        )
+        >= -1e-9
+    )
+    q_popped[30, k_ls.nq_f + arm_j] += 0.65
+    tfs_ls = np.stack(
+        [
+            np.asarray(s.model.robot.joint_to_world_transforms(jnp.asarray(q_floor)))
+            for _ in range(60)
+        ]
+    )
+    tj, rj = np.asarray(k_ls.pos_task.joints), np.asarray(k_ls.rot_task.joints)
+    pos_tgt = tfs_ls[:, tj][..., :3, 3].copy()
+    pos_tgt[:, :, 2] -= 5.0
+    frames_ls = {
+        "pos": pos_tgt,
+        "rmat": tfs_ls[:, rj][..., :3, :3].copy(),
+        "w_pos": np.full((60, len(tj)), 100.0),
+        "w_rot": np.full((60, len(rj)), 5.0),
+        "contact_w": np.zeros((60, 2)),
+        "plant_w": np.zeros((60, 2)),
+    }
+    observed_qp: list[np.ndarray] = []
+    observed_step: list[np.ndarray] = []
+    orig_sqp = k_ls.sqp
+
+    def _spy_sqp(wl: int, args: tuple):
+        fn, cs = orig_sqp(wl, args)
+
+        def _wrapped(*a):
+            out = fn(*a)
+            observed_qp.append(np.asarray(out["qp_ok"], dtype=bool))
+            observed_step.append(np.asarray(out["step_accepted"], dtype=bool))
+            return out
+
+        return _wrapped, cs
+
+    k_ls.sqp = _spy_sqp
+    try:
+        q_rep_ls, st_ls = repair_solved_trajectory(s, q_popped, frames_ls, 30.0, settings=s_ls)
+    finally:
+        k_ls.sqp = orig_sqp
+    assert observed_qp and np.all(observed_qp[0])
+    assert observed_step and not np.any(observed_step[0])
+    assert st_ls["kept"] == 0
+    assert st_ls["line_search_failed_windows"] >= 1
+    assert st_ls["reasons"].get("line_search_failed", 0) >= 1
+    assert st_ls["changed_frames"] == 0
+    np.testing.assert_array_equal(q_rep_ls, q_popped)
+
+    # Mixed failure (qp_ok=[True, False, False], step_accepted=[False, False, False])
+    # must also reject and revert.
+    def _mixed_fail_sqp(wl: int, args: tuple):
+        fn, cs = orig_sqp(wl, args)
+
+        def _wrapped(*a):
+            out = dict(fn(*a))
+            b = out["qp_ok"].shape[0]
+            n_it = out["qp_ok"].shape[1]
+            qp_m = np.zeros((b, n_it), dtype=bool)
+            qp_m[:, 0] = True
+            out["qp_ok"] = qp_m
+            out["step_accepted"] = np.zeros((b, n_it), dtype=bool)
+            return out
+
+        return _wrapped, cs
+
+    k_ls.sqp = _mixed_fail_sqp
+    try:
+        q_rep_mix, st_mix = repair_solved_trajectory(s, q_popped, frames_ls, 30.0, settings=s_ls)
+    finally:
+        k_ls.sqp = orig_sqp
+    assert st_mix["kept"] == 0
+    assert st_mix["line_search_failed_windows"] >= 1
+    np.testing.assert_array_equal(q_rep_mix, q_popped)
+
+    # --- P2-1a: unselected joint with soft-limit slack stays bit-identical (zero boundary jerk) ---
+    s_env = WindowRepairSettings(
+        causes="all", joints=4, detect_mps3=500.0, detect_deg_per_s3=50_000.0
+    )
+    k_env = _get_kernels(s, s_env)
+    q_hi = q0.copy()
+    q_hi[2] = 1.10
+    q_traj = np.tile(q_hi, (60, 1))
+    tfs_env = np.stack(
+        [np.asarray(s.model.robot.joint_to_world_transforms(jnp.asarray(q_hi))) for _ in range(60)]
+    )
+    frames_env = {
+        "pos": tfs_env[:, tj][..., :3, 3].copy(),
+        "rmat": tfs_env[:, rj][..., :3, :3].copy(),
+        "w_pos": np.full((60, len(tj)), 10.0),
+        "w_rot": np.full((60, len(rj)), 5.0),
+        "contact_w": np.zeros((60, 2)),
+        "plant_w": np.zeros((60, 2)),
+    }
+    q_traj[:, k_env.nq_f + 2] = k_env.q_max[2] + 0.015
+    q_traj[32, k_env.nq_f + 0] += 0.65
+    q_rep_env, st_env = repair_solved_trajectory(s, q_traj, frames_env, 30.0, settings=s_env)
+    assert st_env["kept"] >= 1
+    np.testing.assert_array_equal(q_rep_env[:, k_env.nq_f + 2], q_traj[:, k_env.nq_f + 2])
+    _, jr_after = link_jerks(
+        k_env.link_poses(q_rep_env)[..., :3, 3],
+        k_env.link_poses(q_rep_env)[..., :3, :3],
+        fps=30.0,
+    )
+    a_kept, b_kept = st_env["kept_windows"][0]
+    assert st_env["changed_frames"] <= (b_kept - a_kept - 4)
+    np.testing.assert_array_equal(q_rep_env[a_kept : a_kept + 2], q_traj[a_kept : a_kept + 2])
+    np.testing.assert_array_equal(q_rep_env[b_kept - 2 : b_kept], q_traj[b_kept - 2 : b_kept])
+    # Zero step jump at outer boundary frames a-3..a-1, and link 3 stays strictly rigid with root.
+    np.testing.assert_allclose(jr_after[a_kept - 3 : a_kept, 3], 0.0, atol=1e-9)
+    np.testing.assert_allclose(jr_after[:, 3], jr_after[:, 0], atol=1e-6)
+
+    # --- P2-1b: _guard with default context=2 catches jerk spike at global index a - 2 ---
+    a_g, b_g = 20, 41
+    w_g = b_g - a_g
+    q_g_base = np.tile(q_hi, (60, 1))
+    # Small interior pop so baseline max |d3p| inside [a-2..b] is 3 * 0.005 = 0.015 m.
+    q_g_base[a_g + 10, 0] += 0.005
+    tf_g_base = k_env.link_poses(q_g_base)
+    vals_g_base = k_env.values_np(tf_g_base[a_g:b_g], q=q_g_base[a_g:b_g])
+
+    # Build a smooth interior candidate on [a_g, b_g) that removes the pop at a_g+10 and has
+    # |d3p[a_g - 2]| == 0.030 > 0.015 while every |d3p[a_g - 1 .. b_g]| < 0.013 (so a 2-frame
+    # guard window [a_g - 2, b_g + 2) would miss a_g - 2 and falsely accept!).
+    # Solve min ||D3_rest @ u||_2 subject to u[0] = 0.030 (zero outside [a_g, b_g)).
+    n_rows_rest = w_g + 2  # global indices a_g - 1 .. b_g
+    d3_mat = np.zeros((n_rows_rest, w_g), dtype=np.float64)
+    for row_i, g_idx in enumerate(range(a_g - 1, b_g + 1)):
+        for coeff, t_g in ((-1.0, g_idx - 1), (3.0, g_idx), (-3.0, g_idx + 1), (1.0, g_idx + 2)):
+            if a_g <= t_g < b_g:
+                d3_mat[row_i, t_g - a_g] += coeff
+    u_free, *_ = np.linalg.lstsq(d3_mat[:, 1:], -d3_mat[:, 0] * 0.030, rcond=None)
+    u_cand = np.concatenate([[0.030], u_free])
+    # Sanity-check our test fixture: old [a-1..b-1] slice looks much smoother, while a-2 spikes!
+    x_full = np.zeros(60, dtype=np.float64)
+    x_full[a_g:b_g] = u_cand
+    d3_full = np.abs(x_full[3:] - 3.0 * x_full[2:-1] + 3.0 * x_full[1:-2] - x_full[:-3])
+    assert d3_full[a_g - 3] == pytest.approx(0.030, abs=1e-9)  # global index a_g - 2
+    assert float(d3_full[a_g - 2 : b_g - 1].max()) < 0.013  # global indices a_g - 1 .. b_g - 1
+
+    q_g_cand = np.tile(q_hi, (60, 1))
+    q_g_cand[a_g:b_g, 0] += u_cand
+    reason_pad, _ = _guard(
+        k_env,
+        q_g_cand,
+        q_g_base,
+        a_g,
+        b_g,
+        30.0,
+        vals_g_base,
+        WindowRepairSettings(context=2, detect_mps3=10.0, detect_deg_per_s3=100_000.0),
+        tf_g_base,
+    )
+    assert reason_pad == "not_smoother"

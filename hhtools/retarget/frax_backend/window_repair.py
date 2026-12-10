@@ -66,7 +66,7 @@ class WindowRepairSettings:
     floor_rows: int = 6  # per-frame foot/body floor rows
     sc_rows: int = 12  # per-frame capsule/sphere self-collision rows
     limit_rows: int = 16  # per-frame joint limit rows
-    window_floor_rows: int = 40
+    window_floor_rows: int = 136
     window_sc_rows: int = 48
     window_limit_rows: int = 64
     window_speed_rows: int = 32
@@ -880,13 +880,9 @@ class _WindowRepairKernels:
             hf = pw[:, 2] - self.pfloor_margin + slack_pf[pf_offset : pf_offset + n_pts]
             pf_offset += n_pts
             k_eff = min(int(k_rows), n_pts)
-            if k_eff < n_pts:
-                _, ik = jax.lax.top_k((-hf).astype(jnp.float32), k_eff)
-                pw_sel = pw[ik]
-                hf_sel = hf[ik]
-            else:
-                pw_sel = pw
-                hf_sel = hf
+            _, ik = jax.lax.top_k((-hf).astype(jnp.float32), k_eff)
+            pw_sel = pw[ik]
+            hf_sel = hf[ik]
             r_off = pw_sel - tf[:3, 3]
             j_mat = point_jacobians(
                 jnp.broadcast_to(jv[j_idx], (k_eff, 3, self.nv)),
@@ -943,7 +939,27 @@ class _WindowRepairKernels:
 
         if not gs:
             return jnp.zeros((0, self.nv), dtype=tfs.dtype), jnp.zeros((0,), dtype=tfs.dtype)
-        return jnp.concatenate(gs, axis=0), jnp.concatenate(hs, axis=0)
+        # Interleave tightest-first rows round-robin across foot/body/sphere groups so tied
+        # flat-stance floor margins never starve the second foot during window top_k selection.
+        g_cat = jnp.concatenate(gs, axis=0)
+        h_cat = jnp.concatenate(hs, axis=0)
+        if len(gs) > 1:
+            sizes = [int(arr.shape[0]) for arr in hs]
+            offsets: list[int] = []
+            acc = 0
+            for sz in sizes:
+                offsets.append(acc)
+                acc += sz
+            rr_order = [
+                offsets[gi] + ri
+                for ri in range(max(sizes))
+                for gi, sz in enumerate(sizes)
+                if ri < sz
+            ]
+            rr_idx = jnp.asarray(rr_order, dtype=jnp.int32)
+            g_cat = g_cat[rr_idx]
+            h_cat = h_cat[rr_idx]
+        return g_cat, h_cat
 
     def _floor_rows_per_frame(self, k_rows: int) -> int:
         n_f = sum(min(int(k_rows), len(pts)) for _, _, pts in self.foot_groups)
@@ -1092,10 +1108,15 @@ class _WindowRepairKernels:
         d1_j = jnp.asarray(d1, dtype=jnp.float64)
         d2_j = jnp.asarray(d2, dtype=jnp.float64)
         d3_j = jnp.asarray(d3, dtype=jnp.float64)
-        basis_j = jnp.asarray(basis, dtype=jnp.float64)
         m_smooth_j = jnp.asarray(m_smooth, dtype=jnp.float64)
         xb_gram_j = jnp.asarray(xb.T @ xb, dtype=jnp.float64)
         sel_free = np.arange(ctx, ctx + w_len)
+        # Only frames with non-zero B-spline basis can move; excluding clamped endpoint frames
+        # prevents zero-Jacobian rows from consuming window constraint budgets.
+        active_local = np.flatnonzero(np.any(basis != 0.0, axis=1))
+        n_active = int(len(active_local))
+        sel_active = ctx + active_local
+        basis_active_j = jnp.asarray(basis[active_local], dtype=jnp.float64)
 
         def frame_terms(
             q: Any,
@@ -1298,10 +1319,10 @@ class _WindowRepairKernels:
 
                 gsel: list[Any] = []
                 hsel: list[Any] = []
-                if n_row_frame > 0:
-                    gf = ft["G"][sel_free]
-                    hf = ft["h"][sel_free]
-                    g1 = jnp.einsum("trv,tk->trkv", gf, basis_j)
+                if n_row_frame > 0 and n_active > 0:
+                    gf = ft["G"][sel_active]
+                    hf = ft["h"][sel_active]
+                    g1 = jnp.einsum("trv,tk->trkv", gf, basis_active_j)
                     for lo_r, hi_r, r_win in (
                         (0, k_fl, s.window_floor_rows),
                         (k_fl, k_fl + k_sc_total, s.window_sc_rows),
@@ -1309,8 +1330,10 @@ class _WindowRepairKernels:
                     ):
                         if hi_r <= lo_r or r_win <= 0:
                             continue
-                        gk = g1[:, lo_r:hi_r].reshape(-1, n_var)
-                        hk = hf[:, lo_r:hi_r].reshape(-1)
+                        # Transpose (frame, row) -> (row, frame) before top_k so tied margins
+                        # break round-robin across all active frames instead of starving later ones.
+                        gk = jnp.swapaxes(g1[:, lo_r:hi_r], 0, 1).reshape(-1, n_var)
+                        hk = jnp.swapaxes(hf[:, lo_r:hi_r], 0, 1).reshape(-1)
                         if r_win >= hk.shape[0]:
                             gsel.append(gk)
                             hsel.append(hk)
@@ -1448,9 +1471,9 @@ class _WindowRepairKernels:
                 }
 
             n_rows = (
-                (min(s.window_floor_rows, w_len * k_fl) if k_fl > 0 else 0)
-                + (min(s.window_sc_rows, w_len * k_sc_total) if k_sc_total > 0 else 0)
-                + (min(s.window_limit_rows, w_len * 2 * k_lim) if k_lim > 0 else 0)
+                (min(s.window_floor_rows, n_active * k_fl) if k_fl > 0 else 0)
+                + (min(s.window_sc_rows, n_active * k_sc_total) if k_sc_total > 0 else 0)
+                + (min(s.window_limit_rows, n_active * 2 * k_lim) if k_lim > 0 else 0)
                 + (2 * min(s.window_speed_rows, n_steps * m_j) if has_speed else 0)
                 + (26 * k_rc_steps if k_rc_steps > 0 else 0)
             )
@@ -1746,7 +1769,8 @@ def _guard(  # noqa: PLR0911 - sequential early-exit safety checks
         ):
             return "root_speed", {}
 
-    lo, hi = max(a - s.context, 0), min(b + s.context, len(cand))
+    pad_ctx = max(int(s.context), 3)
+    lo, hi = max(a - pad_ctx, 0), min(b + pad_ctx, len(cand))
     tf_new = k.link_poses(cand[lo:hi])
     if not np.all(np.isfinite(tf_new)):
         return "nonfinite", {}
@@ -1774,7 +1798,7 @@ def _guard(  # noqa: PLR0911 - sequential early-exit safety checks
         return "nonfinite", {}
     if not (jn <= jo - JERK_TOL):
         return "not_smoother", {}
-    return "", {"tf": tf_new, "vals": vals}
+    return "", {"tf": tf_new, "vals": vals, "lo": lo}
 
 
 def repair_solved_trajectory(
@@ -1818,6 +1842,7 @@ def repair_solved_trajectory(
         "kept": 0,
         "rejected": 0,
         "qp_failed_windows": 0,
+        "line_search_failed_windows": 0,
         "reasons": {},
         "kept_windows": [],
         "changed_frames": 0,
@@ -2004,8 +2029,10 @@ def repair_solved_trajectory(
             out_sqp = fn(*args)
             q_new = np.asarray(out_sqp["q"], dtype=np.float64)
             qp_ok_all = np.asarray(out_sqp["qp_ok"], dtype=bool)
+            step_ok_all = np.asarray(out_sqp["step_accepted"], dtype=bool)
             stats["sqp_s"] += time.perf_counter() - t1
 
+            edge = 2 if w >= 5 else (1 if w >= 3 else w)
             for bi, (a, b) in enumerate(chunk):
                 stats["windows"] += 1
                 if not np.any(qp_ok_all[bi]):
@@ -2013,15 +2040,38 @@ def repair_solved_trajectory(
                     stats["qp_failed_windows"] += 1
                     stats["reasons"]["qp_failed"] = stats["reasons"].get("qp_failed", 0) + 1
                     continue
+                if not np.any(step_ok_all[bi]):
+                    stats["rejected"] += 1
+                    stats["line_search_failed_windows"] += 1
+                    stats["reasons"]["line_search_failed"] = (
+                        stats["reasons"].get("line_search_failed", 0) + 1
+                    )
+                    continue
                 prev = q[a:b].copy()
                 q[a:b] = q_new[bi, s.context : s.context + w]
+                # Preserve strictly clamped outer free endpoints and unselected/locked DOFs;
+                # project only selected interior DOFs onto the non-degrading limit envelope so
+                # soft-limit slack in q_orig never creates boundary step artifacts.
+                if edge > 0:
+                    q[a : a + edge] = prev[:edge]
+                    q[b - edge : b] = prev[w - edge :]
                 if k.n_act > 0:
-                    j_cur = q[a:b, k.nq_f :]
-                    j_cur = np.where(k.has_lo, np.maximum(j_cur, k.q_min), j_cur)
-                    j_cur = np.where(k.has_hi, np.minimum(j_cur, k.q_max), j_cur)
-                    if np.any(k.locked):
-                        j_cur = np.where(k.locked, q_orig[a:b, k.nq_f :], j_cur)
-                    q[a:b, k.nq_f :] = j_cur
+                    sel_j = j_sel[bi]
+                    cand_act = prev[:, k.nq_f :].copy()
+                    if len(sel_j) > 0 and w > 2 * edge:
+                        inner = slice(edge, w - edge)
+                        j_sel_new = q[a + edge : b - edge, k.nq_f + sel_j].copy()
+                        j_sel_orig = q_orig[a + edge : b - edge, k.nq_f + sel_j]
+                        lo_env = np.minimum(k.q_min[sel_j], j_sel_orig)
+                        hi_env = np.maximum(k.q_max[sel_j], j_sel_orig)
+                        j_sel_new = np.where(
+                            k.has_lo[sel_j], np.maximum(j_sel_new, lo_env), j_sel_new
+                        )
+                        j_sel_new = np.where(
+                            k.has_hi[sel_j], np.minimum(j_sel_new, hi_env), j_sel_new
+                        )
+                        cand_act[inner, sel_j] = j_sel_new
+                    q[a:b, k.nq_f :] = cand_act
                 reason, new = _guard(
                     k,
                     q,
@@ -2040,7 +2090,7 @@ def repair_solved_trajectory(
                     rkey = reason.split(":")[0]
                     stats["reasons"][rkey] = stats["reasons"].get(rkey, 0) + 1
                     continue
-                st.keep(a, b, max(a - s.context, 0), new["tf"], new["vals"])
+                st.keep(a, b, int(new["lo"]), new["tf"], new["vals"])
                 stats["kept"] += 1
                 stats["kept_windows"].append([int(a), int(b)])
 

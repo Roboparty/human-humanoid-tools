@@ -796,7 +796,6 @@ def apply_bone_arm_rotations(
 
     pos = np.asarray(motion.positions, dtype=np.float64)
     quats_in = np.asarray(motion.quaternions, dtype=np.float64)
-    n_frames = pos.shape[0]
 
     # Per-frame torso forward direction (if torso landmarks are available).
     fwd_world: NDArray[np.float64] | None = None
