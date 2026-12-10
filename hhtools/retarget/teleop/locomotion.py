@@ -606,7 +606,10 @@ class TeleopLocomotionConfig:
     reach_soft_ratio: float = 0.92
     reach_max_ratio: float = 0.99
     solver_tol: float = 1e-4
-    qp_max_iter: int = 40
+    #: Primary QP iteration cap. Steady-state frames exit in 2-5 iters; 60 gives enough headroom
+    #: for coupled floor + self-collision transition frames (e.g. 31-DOF H2 fall/crouch poses)
+    #: without triggering cold-start non-convergence latch-up.
+    qp_max_iter: int = 60
     #: Maximum constraint slack allowed when integrating a finite, non-converged QP step.
     max_unconverged_slack: float = 0.25
     penalty: float = 1e5
@@ -638,6 +641,12 @@ class TeleopLocomotionConfig:
             )
         if int(self.steps_per_frame) < 1:
             raise ValueError(f"steps_per_frame must be >= 1, got {self.steps_per_frame!r}")
+        if (
+            isinstance(self.qp_max_iter, bool)
+            or not isinstance(self.qp_max_iter, int)
+            or self.qp_max_iter < 1
+        ):
+            raise ValueError(f"qp_max_iter must be a positive integer, got {self.qp_max_iter!r}")
         for name, val in (
             ("nominal_fps", self.nominal_fps),
             ("kp_pos", self.kp_pos),
@@ -1416,7 +1425,11 @@ def _build_mode_bundle(
             )
             ws_in = jax.tree.map(lambda a, z: jnp.where(ws_ok, a, z), ws, zero_ws)
 
-            cold_max_iter = int(cfg.qp_max_iter)
+            prim_max_iter = int(cfg.qp_max_iter)
+            # Give cold-start Ruiz retry 2x budget on normal configs so a coupled floor +
+            # self-collision transition frame converges and restores a valid warm start instead
+            # of latching into repeated zero-warm-start stalls; keep tiny test budgets (< 8) exact.
+            cold_max_iter = prim_max_iter if prim_max_iter < 8 else 2 * prim_max_iter
             max_unconv_slack = float(cfg.max_unconverged_slack)
             use_fast = self.fast_qp
             prim_ruiz = not use_fast

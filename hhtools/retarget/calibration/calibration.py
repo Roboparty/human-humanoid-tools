@@ -50,15 +50,15 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import threading
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
-
-_log = logging.getLogger(__name__)
 
 from hhtools.core.math import quaternion as Q
 from hhtools.retarget.calibration.reference import (
@@ -74,6 +74,11 @@ if TYPE_CHECKING:
     from hhtools.retarget.newton_basic.rest_pose import SourceRestPose
     from hhtools.robot.base import RobotPreset
     from hhtools.robot.loader import URDFRobotModel
+
+_log = logging.getLogger(__name__)
+_CALIBRATION_LOAD_LOCK = threading.Lock()
+_CALIBRATION_LOAD_CACHE: OrderedDict[tuple[str, bytes], RobotRetargetCalibration] = OrderedDict()
+_CALIBRATION_LOAD_CACHE_MAX = 64
 
 CALIBRATION_FILENAME = "retarget_calibration.yaml"
 
@@ -258,9 +263,7 @@ def _user_calibration_directory(
     else:
         root = Path(user_root).expanduser()
     resolved_root = root.resolve(strict=False)
-    candidate = (resolved_root / _safe_preset_component(preset.name)).resolve(
-        strict=False
-    )
+    candidate = (resolved_root / _safe_preset_component(preset.name)).resolve(strict=False)
     try:
         candidate.relative_to(resolved_root)
     except ValueError as err:
@@ -289,9 +292,7 @@ def _contained_calibration_path(directory: Path, candidate: Path) -> Path:
     try:
         resolved.relative_to(root)
     except ValueError as err:
-        raise ValueError(
-            f"calibration path escapes its preset directory: {candidate}"
-        ) from err
+        raise ValueError(f"calibration path escapes its preset directory: {candidate}") from err
     return resolved
 
 
@@ -318,16 +319,13 @@ def _validate_preset_calibration_candidate(
 
     if calibration.robot != preset.name:
         raise ValueError(
-            f"{path}: calibration robot {calibration.robot!r} does not match "
-            f"preset {preset.name!r}"
+            f"{path}: calibration robot {calibration.robot!r} does not match preset {preset.name!r}"
         )
     actual = normalize_calibration_reference(str(calibration.reference))
     if actual != wanted:
         if legacy:
             return False
-        raise ValueError(
-            f"{path}: calibration reference {actual!r} does not match {wanted!r}"
-        )
+        raise ValueError(f"{path}: calibration reference {actual!r} does not match {wanted!r}")
     return True
 
 
@@ -342,17 +340,13 @@ def _resolve_calibration_in_directory(
         preferred = directory / filename
         if preferred.is_file() or preferred.is_symlink():
             preferred = _contained_calibration_path(directory, preferred)
-            if _validate_preset_calibration_candidate(
-                preferred, preset, reference, legacy=False
-            ):
+            if _validate_preset_calibration_candidate(preferred, preset, reference, legacy=False):
                 return preferred
 
     legacy = directory / CALIBRATION_FILENAME
     if legacy.is_file() or legacy.is_symlink():
         legacy = _contained_calibration_path(directory, legacy)
-        if _validate_preset_calibration_candidate(
-            legacy, preset, reference, legacy=True
-        ):
+        if _validate_preset_calibration_candidate(legacy, preset, reference, legacy=True):
             return legacy
     return None
 
@@ -399,9 +393,7 @@ def resolve_preset_calibration_file(
         if resolved_directory in seen:
             continue
         seen.add(resolved_directory)
-        candidate = _resolve_calibration_in_directory(
-            resolved_directory, preset, reference
-        )
+        candidate = _resolve_calibration_in_directory(resolved_directory, preset, reference)
         if candidate is not None:
             return candidate
     return None
@@ -411,10 +403,7 @@ def _user_override_exists(directory: Path, reference: str) -> bool:
     """Whether this preset has adopted user-layer calibration storage."""
 
     filenames = (*_reference_specific_filenames(reference), CALIBRATION_FILENAME)
-    if any(
-        (directory / name).exists() or (directory / name).is_symlink()
-        for name in filenames
-    ):
+    if any((directory / name).exists() or (directory / name).is_symlink() for name in filenames):
         return True
     try:
         return any(directory.glob("retarget_calibration_*.yaml"))
@@ -467,8 +456,7 @@ def save_calibration_for_preset(
     reference = _require_calibration_reference(str(calibration.reference))
     if calibration.robot != preset.name:
         raise ValueError(
-            f"calibration robot {calibration.robot!r} does not match preset "
-            f"{preset.name!r}"
+            f"calibration robot {calibration.robot!r} does not match preset {preset.name!r}"
         )
 
     user_directory = _user_calibration_directory(preset, user_robot_root)
@@ -605,19 +593,13 @@ def save_calibration(
     if derived is not None:
         payload["derived"] = {
             "robot_root_link": derived.robot_root_link or "",
-            "reference_root": (
-                derived.reference.root_joint if derived.reference else ""
-            ),
-            "scales": {
-                k: float(v) for k, v in sorted(derived.scales.items())
-            },
+            "reference_root": (derived.reference.root_joint if derived.reference else ""),
+            "scales": {k: float(v) for k, v in sorted(derived.scales.items())},
             "link_quaternions": {
-                k: [float(x) for x in v]
-                for k, v in sorted(derived.link_quaternions.items())
+                k: [float(x) for x in v] for k, v in sorted(derived.link_quaternions.items())
             },
             "translation_offsets": {
-                k: [float(x) for x in v]
-                for k, v in sorted(derived.translation_offsets.items())
+                k: [float(x) for x in v] for k, v in sorted(derived.translation_offsets.items())
             },
             "_comment": (
                 "Informational cache of the closed-form scale + offset "
@@ -662,8 +644,23 @@ def load_calibration(path: str | Path) -> RobotRetargetCalibration:
             f"no retarget calibration at {src!s} — start the calibration "
             f"flow from the viewer's Robot tab to create one."
         )
-    with src.open("r", encoding="utf-8") as fp:
-        data = yaml.safe_load(fp) or {}
+    raw_bytes = src.read_bytes()
+    cache_key = (str(src.resolve(strict=False)), raw_bytes)
+    with _CALIBRATION_LOAD_LOCK:
+        cached = _CALIBRATION_LOAD_CACHE.get(cache_key)
+        if cached is not None:
+            _CALIBRATION_LOAD_CACHE.move_to_end(cache_key)
+            return RobotRetargetCalibration(
+                robot=cached.robot,
+                reference=cached.reference,
+                calibrated_joint_q=dict(cached.calibrated_joint_q),
+                notes=cached.notes,
+            )
+    import io
+
+    yaml_stream = io.BytesIO(raw_bytes)
+    yaml_stream.name = str(src)
+    data = yaml.safe_load(yaml_stream) or {}
     if not isinstance(data, dict):
         raise ValueError(f"{src}: yaml root must be a mapping")
     missing = [k for k in ("robot", "reference", "calibrated_joint_q") if k not in data]
@@ -678,11 +675,22 @@ def load_calibration(path: str | Path) -> RobotRetargetCalibration:
     joint_q = data["calibrated_joint_q"] or {}
     if not isinstance(joint_q, dict):
         raise ValueError(f"{src}: calibrated_joint_q must be a mapping")
-    return RobotRetargetCalibration(
+    parsed = RobotRetargetCalibration(
         robot=str(data["robot"]),
         reference=reference,  # type: ignore[arg-type]
         calibrated_joint_q={str(k): float(v) for k, v in joint_q.items()},
         notes=str(data.get("notes", "")),
+    )
+    with _CALIBRATION_LOAD_LOCK:
+        _CALIBRATION_LOAD_CACHE[cache_key] = parsed
+        _CALIBRATION_LOAD_CACHE.move_to_end(cache_key)
+        while len(_CALIBRATION_LOAD_CACHE) > _CALIBRATION_LOAD_CACHE_MAX:
+            _CALIBRATION_LOAD_CACHE.popitem(last=False)
+    return RobotRetargetCalibration(
+        robot=parsed.robot,
+        reference=parsed.reference,
+        calibrated_joint_q=dict(parsed.calibrated_joint_q),
+        notes=parsed.notes,
     )
 
 
@@ -786,16 +794,12 @@ class _DerivedParams:
     scales: dict[str, float] = field(default_factory=dict)
     # Rotation offsets in the joint's local (post-rotation) sense — xyzw.
     # These are the robot link's world quaternion at the calibrated pose.
-    link_quaternions: dict[str, tuple[float, float, float, float]] = field(
-        default_factory=dict
-    )
+    link_quaternions: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
     # Translation offsets in each link's local frame (applied AFTER the
     # rotation offset rebased by q_source[0] at runtime).  Non-zero when
     # the robot's link direction doesn't match the reference human's
     # displacement direction; closes the residual exactly.
-    translation_offsets: dict[str, tuple[float, float, float]] = field(
-        default_factory=dict
-    )
+    translation_offsets: dict[str, tuple[float, float, float]] = field(default_factory=dict)
     # The reference pose that was resolved (for UI display + error
     # messages); also carries the root joint name we should hand to the
     # ScalerConfig for proper root-translation handling.
@@ -1032,16 +1036,15 @@ def derive_calibration_params(
     with model_pose_lock(model):
         saved_q = snapshot_configuration(model)
         try:
-            link_transforms = _collect_link_transforms_at_q(
-                model, calibration.calibrated_joint_q
-            )
+            link_transforms = _collect_link_transforms_at_q(model, calibration.calibrated_joint_q)
         finally:
             model.apply_configuration(saved_q)
 
     # Resolve the robot's "root link" — the ik_map entry for the
     # reference's root joint (mapped to canonical) takes precedence.
     _ref_root_canonical = reference.source_to_canonical.get(
-        reference.root_joint, reference.root_joint,
+        reference.root_joint,
+        reference.root_joint,
     )
     robot_root_link = model.base_link
     for canonical, link_name in pairs:
@@ -1075,9 +1078,8 @@ def derive_calibration_params(
 
     from hhtools.retarget.newton_basic.human_aliases import is_xsens_mocap_like
 
-    _xsens_ref = (
-        str(calibration.reference).lower() == "xsens_mocap"
-        or is_xsens_mocap_like(tuple(reference.joint_names))
+    _xsens_ref = str(calibration.reference).lower() == "xsens_mocap" or is_xsens_mocap_like(
+        tuple(reference.joint_names)
     )
     _xsens_hip_knee: dict[str, str] = {
         "left_hip": "left_knee",
@@ -1104,9 +1106,7 @@ def derive_calibration_params(
             continue
 
         off = t_offsets.get(canonical)
-        link_pos = (
-            link_T[:3, 3] + link_T[:3, :3] @ off if off is not None else link_T[:3, 3]
-        )
+        link_pos = link_T[:3, 3] + link_T[:3, :3] @ off if off is not None else link_T[:3, 3]
         rot_link_name = rot_links.get(canonical, link_name)
         rot_link_T = link_transforms.get(rot_link_name, link_T)
         link_R = rot_link_T[:3, :3]
@@ -1129,9 +1129,7 @@ def derive_calibration_params(
                 knee_link = link_for_canonical.get(knee_canon)
                 knee_T = link_transforms.get(knee_link) if knee_link else None
                 if knee_idx is not None and knee_T is not None:
-                    human_for_scale = (
-                        ref_positions[knee_idx] - ref_positions[_root_ref_idx]
-                    )
+                    human_for_scale = ref_positions[knee_idx] - ref_positions[_root_ref_idx]
                     robot_for_scale = knee_T[:3, 3] - robot_root_pos
                     h_norm = float(np.linalg.norm(human_for_scale))
                     r_norm = float(np.linalg.norm(robot_for_scale))
@@ -1154,8 +1152,10 @@ def derive_calibration_params(
         # the Scaler-config builder will rebase it with the source
         # motion's frame-0 quaternion conjugate.
         out.link_quaternions[canonical] = (
-            float(link_q[0]), float(link_q[1]),
-            float(link_q[2]), float(link_q[3]),
+            float(link_q[0]),
+            float(link_q[1]),
+            float(link_q[2]),
+            float(link_q[3]),
         )
 
         # Translation offset in the link's local (post-rotation) frame
@@ -1168,7 +1168,9 @@ def derive_calibration_params(
         t_offset = Q.rotate(Q.conjugate(link_q), residual.astype(np.float32))
         out.scales[canonical] = float(scale)
         out.translation_offsets[canonical] = (
-            float(t_offset[0]), float(t_offset[1]), float(t_offset[2])
+            float(t_offset[0]),
+            float(t_offset[1]),
+            float(t_offset[2]),
         )
 
     return out
@@ -1259,7 +1261,8 @@ def build_scaler_config_from_calibration(
     preset = getattr(model, "preset", None)
     if preset is not None:
         calibration = repair_apose_calibration_for_straight_t_reference(
-            calibration, preset,
+            calibration,
+            preset,
         )
 
     from hhtools.retarget.newton_basic.human_aliases import (
@@ -1369,7 +1372,14 @@ def build_scaler_config_from_calibration(
     # via :data:`_CANONICAL_HUMAN_HEIGHT_M` if a future preset (children,
     # very tall reference humans) needs a different normalisation.
     if _ref in (
-        "smpl", "smplx", "gvhmr", "soma_bvh", "lafan_bvh", "mocap_bvh", "xsens_mocap", "glb",
+        "smpl",
+        "smplx",
+        "gvhmr",
+        "soma_bvh",
+        "lafan_bvh",
+        "mocap_bvh",
+        "xsens_mocap",
+        "glb",
     ):
         rest_pose = _dc_replace(
             rest_pose,
@@ -1490,7 +1500,9 @@ def _compute_body_heading_alignment(
         _q = np.asarray(reference_motion.quaternions, dtype=np.float32)
         _identity = np.zeros(4, dtype=np.float32)
         _identity[3] = 1.0
-        _is_pos_only = float(np.abs(_q[:min(5, _q.shape[0])] - _identity[None, None, :]).max()) < 0.01
+        _is_pos_only = (
+            float(np.abs(_q[: min(5, _q.shape[0])] - _identity[None, None, :]).max()) < 0.01
+        )
         _use_motion_fwd = _is_pos_only
         if not _use_motion_fwd:
             from hhtools.retarget.newton_basic.rest_pose import motion_frame0_is_bind_pose
@@ -1693,9 +1705,7 @@ def build_scaler_config_soma_style(
     with model_pose_lock(model):
         saved_q = snapshot_configuration(model)
         try:
-            link_transforms = _collect_link_transforms_at_q(
-                model, calibration.calibrated_joint_q
-            )
+            link_transforms = _collect_link_transforms_at_q(model, calibration.calibrated_joint_q)
         finally:
             model.apply_configuration(saved_q)
 
@@ -1703,16 +1713,15 @@ def build_scaler_config_soma_style(
     # native name (e.g. "Hips", "pelvis") so we first map it to canonical
     # to look it up in the ik_map.
     _ref_root_canonical = reference.source_to_canonical.get(
-        reference.root_joint, reference.root_joint,
+        reference.root_joint,
+        reference.root_joint,
     )
     robot_root_link = model.base_link
     for canonical, link_name in pairs:
         if canonical == _ref_root_canonical:
             robot_root_link = link_name
             break
-    robot_root_T = link_transforms.get(
-        robot_root_link, np.eye(4, dtype=np.float64)
-    )
+    robot_root_T = link_transforms.get(robot_root_link, np.eye(4, dtype=np.float64))
     p_rbt_root = robot_root_T[:3, 3].astype(np.float32)
     # Scales, offsets and the root height are measured from ``p_rbt_root``.
     # On a robot rooted at foot level that is the hip midpoint instead of the
@@ -1737,10 +1746,7 @@ def build_scaler_config_soma_style(
         # ankle→toe preview segments and drops toes below the ground plane.
         auto_merged = _auto_source_to_canonical(tuple(bone_names))
         ref_map = reference.source_to_canonical
-        src2can = {
-            n: (ref_map[n] if n in ref_map else auto_merged.get(n, n))
-            for n in bone_names
-        }
+        src2can = {n: (ref_map[n] if n in ref_map else auto_merged.get(n, n)) for n in bone_names}
     else:
         src2can = _auto_source_to_canonical(tuple(bone_names))
 
@@ -1780,7 +1786,9 @@ def build_scaler_config_soma_style(
                 "source candidates %r (picked %r by first-wins). Drop the "
                 "anatomically-wrong alias from the source→canonical map "
                 "to avoid freezing this joint at rest.",
-                canonical_name, cand, can2src.get(canonical_name),
+                canonical_name,
+                cand,
+                can2src.get(canonical_name),
             )
     for name in bone_names:
         can2src.setdefault(name, name)
@@ -1814,7 +1822,8 @@ def build_scaler_config_soma_style(
             "canonical root %r has no source alias — falling back to "
             "rest_pose.root_name %r which may be a virtual BVH node; "
             "expect degraded scaling quality.",
-            src_root_canonical, src_root_name,
+            src_root_canonical,
+            src_root_name,
         )
     src_root_idx = rest_pose.index(src_root_name)
     if src_root_idx < 0:
@@ -1836,8 +1845,12 @@ def build_scaler_config_soma_style(
     # can map the root's local +X onto world +Z (straight up), making
     # quaternion-based yaw extraction degenerate.
     q_body_align = _compute_body_heading_alignment(
-        p_src_rest, can2src, rest_pose,
-        link_transforms, pairs, p_rbt_root,
+        p_src_rest,
+        can2src,
+        rest_pose,
+        link_transforms,
+        pairs,
+        p_rbt_root,
         reference_motion=reference_motion,
     )
 
@@ -1878,9 +1891,7 @@ def build_scaler_config_soma_style(
         _walk_name = rest_pose.parent_names[_wi] if _wi is not None else None
 
     joint_scales: dict[str, float] = {
-        name: 1.0
-        for name in bone_names
-        if name not in ancestors_of_root
+        name: 1.0 for name in bone_names if name not in ancestors_of_root
     }
     joint_offsets: dict[
         str, tuple[tuple[float, float, float], tuple[float, float, float, float]]
@@ -1930,11 +1941,7 @@ def build_scaler_config_soma_style(
             knee_src = can2src.get(knee_canon)
             knee_link = _link_for_canonical.get(knee_canon)
             knee_T = link_transforms.get(knee_link) if knee_link else None
-            if (
-                knee_src
-                and knee_src in rest_pose.bone_names
-                and knee_T is not None
-            ):
+            if knee_src and knee_src in rest_pose.bone_names and knee_T is not None:
                 knee_idx = rest_pose.index(knee_src)
                 src_disp = p_src_aligned[knee_idx] - p_src_root
                 rbt_disp = knee_T[:3, 3].astype(np.float32) - p_rbt_root
@@ -2000,15 +2007,9 @@ def build_scaler_config_soma_style(
         # outward-toe angle relative to the body.
         q_rest_target = q_rbt_j
         if canonical in ("left_ankle", "right_ankle"):
-            _foot_canon = (
-                "left_foot" if canonical == "left_ankle" else "right_foot"
-            )
+            _foot_canon = "left_foot" if canonical == "left_ankle" else "right_foot"
             _toe_src = can2src.get(_foot_canon)
-            if (
-                _toe_src
-                and _toe_src != src_name
-                and _toe_src in rest_pose.bone_names
-            ):
+            if _toe_src and _toe_src != src_name and _toe_src in rest_pose.bone_names:
                 _toe_idx = rest_pose.index(_toe_src)
                 _v = p_src_aligned[_toe_idx] - p_src_j
                 _xy_norm_sq = float(_v[0] * _v[0] + _v[1] * _v[1])
@@ -2019,9 +2020,7 @@ def build_scaler_config_soma_style(
                         [0.0, 0.0, float(np.sin(_half)), float(np.cos(_half))],
                         dtype=np.float32,
                     )
-                    q_rest_target = Q.normalize(
-                        Q.multiply(q_src_yaw[None, :], q_rbt_j[None, :])
-                    )[0]
+                    q_rest_target = Q.normalize(Q.multiply(q_src_yaw[None, :], q_rbt_j[None, :]))[0]
 
         # ---------- q_offset[j] ----------
         # q_out[j, 0] = q_src_aligned[j] * q_offset[j] =! q_rest_target[j]
@@ -2130,14 +2129,18 @@ def build_scaler_config_soma_style(
             "ScalerConfig mapping coverage: %d/%d ik_map joints resolved. "
             "Skipped (no source bone found): %s. Source rig root=%r, "
             "%d bones. Scales for skipped joints default to 1.0.",
-            n_resolved, total_ik, skipped_canonicals,
-            src_root_name, len(bone_names),
+            n_resolved,
+            total_ik,
+            skipped_canonicals,
+            src_root_name,
+            len(bone_names),
         )
     else:
         _log.info(
-            "ScalerConfig mapping: all %d ik_map joints resolved "
-            "(source root=%r, %d bones).",
-            total_ik, src_root_name, len(bone_names),
+            "ScalerConfig mapping: all %d ik_map joints resolved (source root=%r, %d bones).",
+            total_ik,
+            src_root_name,
+            len(bone_names),
         )
 
     # ---- Ground-alignment shift -------------------------------------------
@@ -2148,9 +2151,7 @@ def build_scaler_config_soma_style(
     # LAFAN rest poses often float ~10 cm above the lowest foot contact).
     from hhtools.core.grounding import foot_floor_z_in_positions
 
-    z_floor = float(
-        foot_floor_z_in_positions(p_src_rest, tuple(bone_names))
-    )
+    z_floor = float(foot_floor_z_in_positions(p_src_rest, tuple(bone_names)))
     p_src_root_z = float(p_src_root[2]) - z_floor
     robot_pelvis_height: float | None = None
     try:
@@ -2168,7 +2169,8 @@ def build_scaler_config_soma_style(
     from hhtools.robot.standing_height import estimate_robot_standing_height
 
     robot_height = estimate_robot_standing_height(
-        model, calibration.calibrated_joint_q,
+        model,
+        calibration.calibrated_joint_q,
     )
     human_height_assumption = float(rest_pose.height_m)
 
@@ -2201,7 +2203,9 @@ def build_scaler_config_soma_style(
 
 
 def _robot_scale_anchor(
-    model: URDFRobotModel, root_link: str, root_transform: NDArray,
+    model: URDFRobotModel,
+    root_link: str,
+    root_transform: NDArray,
 ) -> NDArray | None:
     """Hip midpoint (posed by ``root_transform``) when ``root_link`` sits at foot level.
 
@@ -2233,7 +2237,9 @@ def _robot_scale_anchor(
 
 
 def _estimate_robot_pelvis_height_at_q(
-    model: URDFRobotModel, joint_q: dict[str, float], pelvis_link: str,
+    model: URDFRobotModel,
+    joint_q: dict[str, float],
+    pelvis_link: str,
 ) -> float:
     """Vertical distance from the robot's pelvis link origin to its lowest
     mesh vertex when posed at ``joint_q`` with floating-base identity.
@@ -2274,12 +2280,7 @@ def _estimate_robot_pelvis_height_at_q(
                 if not isinstance(geom, _trimesh.Trimesh) or geom.is_empty:
                     continue
                 v = np.asarray(geom.vertices, dtype=np.float64)
-                z = (
-                    mat[2, 0] * v[:, 0]
-                    + mat[2, 1] * v[:, 1]
-                    + mat[2, 2] * v[:, 2]
-                    + mat[2, 3]
-                )
+                z = mat[2, 0] * v[:, 0] + mat[2, 1] * v[:, 1] + mat[2, 2] * v[:, 2] + mat[2, 3]
                 zmin = float(z.min())
                 min_z = zmin if min_z is None or zmin < min_z else min_z
 
@@ -2301,9 +2302,7 @@ def _estimate_robot_pelvis_height_at_q(
     return pelvis_z - min_z
 
 
-def _estimate_source_pelvis_height(
-    clip, src_root_idx: int, foot_indices: list[int]
-) -> float:
+def _estimate_source_pelvis_height(clip, src_root_idx: int, foot_indices: list[int]) -> float:
     """Vertical distance from the source clip's pelvis to its lowest
     foot position at frame 0.
 
@@ -2430,11 +2429,7 @@ def _motion_overlay_stature_m(
     bone_names = tuple(motion.hierarchy.bone_names)
     if headless:
         src2can = auto_source_to_canonical(bone_names)
-        keep = [
-            i
-            for i, n in enumerate(bone_names)
-            if src2can.get(n, n) not in ("head", "neck")
-        ]
+        keep = [i for i, n in enumerate(bone_names) if src2can.get(n, n) not in ("head", "neck")]
         if not keep:
             keep = list(range(len(bone_names)))
         rel_z = pos[:, keep, 2] - z_floor
@@ -2535,12 +2530,7 @@ def _estimate_robot_mapped_stature(
                 if not isinstance(geom, _trimesh.Trimesh) or geom.is_empty:
                     continue
                 v = np.asarray(geom.vertices, dtype=np.float64)
-                z = (
-                    mat[2, 0] * v[:, 0]
-                    + mat[2, 1] * v[:, 1]
-                    + mat[2, 2] * v[:, 2]
-                    + mat[2, 3]
-                )
+                z = mat[2, 0] * v[:, 0] + mat[2, 1] * v[:, 1] + mat[2, 2] * v[:, 2] + mat[2, 3]
                 zmin = float(z.min())
                 min_z = zmin if min_z is None or zmin < min_z else min_z
             if min_z is None:

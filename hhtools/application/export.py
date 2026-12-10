@@ -93,6 +93,7 @@ def _write_r2r_export(
     yellow_foot_z: float | None = None,
     t_start: float | None = None,
     t_end: float | None = None,
+    use_refined_object_poses: bool = False,
 ):
     """R2R clip bundle: target robot traj + rescaled terrain/object sidecars."""
     from hhtools.io.export_bundle import resolve_clip_export_dir
@@ -127,6 +128,7 @@ def _write_r2r_export(
         yellow_foot_z=yellow_foot_z,
         t_start=t_start,
         t_end=t_end,
+        use_refined_object_poses=use_refined_object_poses,
     )
     if subdir is not None and path.suffix == ".zip":
         from hhtools.io.r2r_export_bundle import resolve_r2r_source_clip_dir

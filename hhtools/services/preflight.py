@@ -72,6 +72,7 @@ _PARAMETERS = frozenset(
         "frax_profile",
         "use_refined_object_poses",
         "hand_retarget_mode",
+        "window_repair",
     }
 )
 _ACTUATED_JOINT_TYPES = frozenset({"revolute", "continuous", "prismatic"})
@@ -577,6 +578,21 @@ def _normalize_parameters(
             )
         hand_retarget_mode = norm_hand_mode
 
+    window_repair_present = "window_repair" in raw and raw["window_repair"] is not None
+    window_repair = raw.get("window_repair", False) if window_repair_present else False
+    if not isinstance(window_repair, bool):
+        _fail(
+            "INVALID_PARAMETER",
+            "window_repair must be a boolean.",
+            details={"parameter": "window_repair"},
+        )
+    if window_repair_present and backend.backend_id != "frax":
+        _fail(
+            "INVALID_PARAMETER",
+            "window_repair is only supported by the FRAX backend.",
+            details={"parameter": "window_repair", "backend": backend.backend_id},
+        )
+
     normalized: dict[str, Any] = {
         "run_mode": run_mode,
         "limit_frames": limit_frames,
@@ -594,6 +610,8 @@ def _normalize_parameters(
         normalized["use_refined_object_poses"] = True
     if hand_retarget_mode is not None:
         normalized["hand_retarget_mode"] = hand_retarget_mode
+    if window_repair:
+        normalized["window_repair"] = True
     return normalized
 
 

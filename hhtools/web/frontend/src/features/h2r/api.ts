@@ -99,6 +99,7 @@ export interface RetargetResult {
   readonly has_refined_object_poses?: boolean;
   readonly use_refined_object_poses?: boolean;
   readonly hand_retarget_mode?: HandRetargetMode;
+  readonly window_repair?: boolean;
   readonly num_frames: number;
   readonly execution_provenance: ExecutionProvenance;
 }
@@ -112,6 +113,7 @@ export interface RetargetRequest {
   readonly frax_profile?: FraxProfile;
   readonly use_refined_object_poses?: boolean;
   readonly hand_retarget_mode?: HandRetargetMode;
+  readonly window_repair?: boolean;
 }
 
 interface RequestOptions {
@@ -269,6 +271,9 @@ export async function retarget(
   }
   if (body.backend === "frax" && body.hand_retarget_mode !== undefined) {
     payload.hand_retarget_mode = body.hand_retarget_mode;
+  }
+  if (body.backend === "frax" && body.window_repair) {
+    payload.window_repair = true;
   }
   const started = await jsonPost<{ job_id?: unknown }>(
     "/api/retarget",

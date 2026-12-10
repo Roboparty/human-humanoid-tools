@@ -106,6 +106,7 @@ class RunR2R(Protocol):
         ik_iterations: int,
         progress_callback: Callable[[int, int], None],
         frax_profile: str | None = None,
+        window_repair: bool = False,
     ) -> Any: ...
 
 
@@ -305,6 +306,8 @@ class R2RJobExecutor:
             r2r_extra: dict[str, Any] = {}
             if parameters.frax_profile is not None:
                 r2r_extra["frax_profile"] = parameters.frax_profile
+            if parameters.window_repair:
+                r2r_extra["window_repair"] = True
             retargeted = self._bindings.run_r2r(
                 source_model,
                 target_model,
@@ -351,6 +354,21 @@ class R2RJobExecutor:
             emr_meta: dict[str, Any] = {}
             if parameters.frax_profile is not None:
                 emr_meta["frax_profile"] = parameters.frax_profile
+            ret_meta = getattr(retargeted, "meta", None)
+            if not isinstance(ret_meta, dict):
+                ret_meta = getattr(retargeted, "metadata", None)
+            frax_meta = ret_meta.get("frax") if isinstance(ret_meta, dict) else None
+            wr_meta = (
+                ret_meta.get("window_repair")
+                if isinstance(ret_meta, dict) and isinstance(ret_meta.get("window_repair"), dict)
+                else (frax_meta.get("window_repair") if isinstance(frax_meta, dict) else None)
+            )
+            if (
+                isinstance(wr_meta, dict)
+                and bool(wr_meta.get("enabled"))
+                and not wr_meta.get("skipped_reason")
+            ):
+                emr_meta["window_repair"] = True
             context.publish_json(
                 kind="preview",
                 document=dict(preview.document),

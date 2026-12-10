@@ -396,6 +396,7 @@ def _r2r_retarget_from_path(
     source_fps: float | None = None,
     job: Job | None = None,
     frax_profile: str | None = None,
+    window_repair: bool = False,
 ):
     from hhtools.retarget import robot_to_robot as r2r
 
@@ -434,6 +435,7 @@ def _r2r_retarget_from_path(
         ik_iterations=ik_iters,
         progress_callback=_cb if job is not None else None,
         frax_profile=frax_profile,
+        window_repair=window_repair,
     )
     return ret, motion
 
@@ -457,6 +459,21 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
         from hhtools.application.retarget import _normalize_frax_profile
 
         frax_profile = _normalize_frax_profile(body.get("frax_profile"))
+        if "use_refined_object_poses" in body:
+            from hhtools.contracts.execution import parse_strict_bool
+
+            use_refined_object_poses = parse_strict_bool(
+                body["use_refined_object_poses"], name="use_refined_object_poses"
+            )
+        else:
+            use_refined_object_poses = False
+        window_repair_present = "window_repair" in body and body["window_repair"] is not None
+        if window_repair_present:
+            from hhtools.contracts.execution import parse_strict_bool
+
+            window_repair = parse_strict_bool(body["window_repair"], name="window_repair")
+        else:
+            window_repair = False
         backend = (
             (
                 body.get("backend")
@@ -469,6 +486,10 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
             raise ValueError(
                 f"frax_profile={frax_profile!r} requires backend='frax', got {backend!r}"
             )
+        if use_refined_object_poses and backend != "frax":
+            raise ValueError(f"use_refined_object_poses requires backend='frax', got {backend!r}")
+        if window_repair_present and backend != "frax":
+            raise ValueError(f"window_repair requires backend='frax', got {backend!r}")
 
         r2r_batch_req = {
             **job.request,
@@ -486,6 +507,10 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
         }
         if frax_profile is not None:
             r2r_batch_req["frax_profile"] = frax_profile
+        if use_refined_object_poses:
+            r2r_batch_req["use_refined_object_poses"] = True
+        if window_repair:
+            r2r_batch_req["window_repair"] = True
         job.request = _snapshot_job_request(r2r_batch_req)
 
         from hhtools.retarget import robot_to_robot as r2r
@@ -555,6 +580,7 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
                     source_fps=source_fps,
                     job=job,
                     frax_profile=frax_profile,
+                    window_repair=window_repair,
                 )
             except Exception as err:  # noqa: BLE001
                 errors.append(f"{stem}: {err}")
@@ -591,6 +617,7 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
                     csv_header=csv_header,
                     t_start=export_t_start,
                     t_end=export_t_end,
+                    use_refined_object_poses=(use_refined_object_poses and backend == "frax"),
                 )
                 written.append(str(out_path.relative_to(out_dir)))
             except Exception as err:  # noqa: BLE001

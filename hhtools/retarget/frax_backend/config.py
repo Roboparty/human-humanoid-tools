@@ -28,6 +28,7 @@ _VALID_FLOOR_MODES: frozenset[str] = frozenset({"spheres", "points"})
 _VALID_SC_MODES: frozenset[str] = frozenset({"spheres", "links", "capsules"})
 _VALID_PROFILES: frozenset[str] = frozenset({"legacy", "emr"})
 _VALID_HAND_MODES: frozenset[str] = frozenset({"off", "auto", "kp", "hm", "two_stage"})
+_VALID_WINDOW_REPAIR_CAUSES: frozenset[str] = frozenset({"constraint", "all"})
 
 
 @dataclass(frozen=True)
@@ -169,6 +170,10 @@ class FraxConfig:
     scale_normalize_weights: bool = False
     fast_qp: bool = False
     packed_tape: bool = False
+    window_repair: bool = False
+    window_repair_causes: Literal["constraint", "all"] = "constraint"
+    window_repair_detect_mps3: float = 1350.0
+    window_repair_detect_deg_per_s3: float = 270_000.0
     hand_retarget_mode: HandRetargetMode = "off"
     _explicit_fields: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
 
@@ -212,6 +217,11 @@ class FraxConfig:
             raise ValueError(
                 f"retarget.frax.hand_retarget_mode must be one of {sorted(_VALID_HAND_MODES)}"
             )
+        if not isinstance(self.window_repair_causes, str) or self.window_repair_causes not in (
+            "constraint",
+            "all",
+        ):
+            raise ValueError("retarget.frax.window_repair_causes must be 'constraint' or 'all'")
         for bname in (
             "velocity_limits",
             "floor",
@@ -224,6 +234,7 @@ class FraxConfig:
             "scale_normalize_weights",
             "fast_qp",
             "packed_tape",
+            "window_repair",
         ):
             if not isinstance(getattr(self, bname), bool):
                 raise ValueError(f"retarget.frax.{bname} must be a boolean")
@@ -253,6 +264,8 @@ class FraxConfig:
             ("root_smooth_weight", True),
             ("sca_smooth_weight", True),
             ("accel_weight", True),
+            ("window_repair_detect_mps3", False),
+            ("window_repair_detect_deg_per_s3", False),
         ):
             raw = getattr(self, fname)
             if isinstance(raw, bool) or not isinstance(raw, numbers.Real):
@@ -381,6 +394,8 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "root_smooth_weight": True,
         "sca_smooth_weight": True,
         "accel_weight": True,
+        "window_repair_detect_mps3": False,
+        "window_repair_detect_deg_per_s3": False,
     }
     for key, allow_zero in scalar_floats.items():
         if key in block:
@@ -417,6 +432,7 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "scale_normalize_weights",
         "fast_qp",
         "packed_tape",
+        "window_repair",
     ):
         if key in block:
             if not isinstance(block[key], bool):
@@ -474,6 +490,14 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
                 f"got {block['hand_retarget_mode']!r}"
             )
         values["hand_retarget_mode"] = hm
+    if "window_repair_causes" in block:
+        wrc = str(block["window_repair_causes"]).strip().lower()
+        if wrc not in _VALID_WINDOW_REPAIR_CAUSES:
+            raise ValueError(
+                "retarget.frax.window_repair_causes must be one of "
+                f"{sorted(_VALID_WINDOW_REPAIR_CAUSES)}, got {block['window_repair_causes']!r}"
+            )
+        values["window_repair_causes"] = wrc
 
     if "joint_regularization" in block or "joint_damping" in block:
         joint_reg = block.get("joint_regularization") or block.get("joint_damping") or {}
@@ -520,6 +544,7 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "self_collision_zero_pose_clearance",
         "global_ik_init",
         "self_collision_rows",
+        "self_collision_correction_steps",
         "converge_max_iters",
         "frame_bucket",
         "global_ik_samples",
@@ -527,6 +552,10 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "arm_frames",
         "stance_contact",
         "scale_normalize_weights",
+        "fast_qp",
+        "packed_tape",
+        "window_repair",
+        "window_repair_causes",
         "joint_regularization",
         "joint_damping",
         "joint_limit_overrides",

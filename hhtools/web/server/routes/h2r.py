@@ -361,6 +361,12 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 )
             else:
                 use_refined_object_poses = False
+            if "window_repair" in body:
+                from hhtools.contracts.execution import parse_strict_bool
+
+                window_repair = parse_strict_bool(body["window_repair"], name="window_repair")
+            else:
+                window_repair = False
             from hhtools.robot.registry import get as _get_preset
 
             human_height = _request_human_height(body, _get_preset(robot), reference)
@@ -387,6 +393,8 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                         f"hand_retarget_mode={hand_retarget_mode!r} requires backend='frax', "
                         f"got {backend!r}"
                     )
+                if window_repair:
+                    raise ValueError(f"window_repair requires backend='frax', got {backend!r}")
             source_entry = rec.get("library_entry")
             snap_req = {
                 **job.request,
@@ -407,6 +415,8 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 snap_req["use_refined_object_poses"] = True
             if hand_retarget_mode is not None:
                 snap_req["hand_retarget_mode"] = hand_retarget_mode
+            if window_repair:
+                snap_req["window_repair"] = True
             job.request = _snapshot_job_request(snap_req)
             motion_src = rec["motion"]
             motion_source_fps = float(motion_src.framerate)
@@ -430,6 +440,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 foot_clamp_anti_penetration=foot_clamp_anti_penetration,
                 frax_profile=frax_profile,
                 hand_retarget_mode=hand_retarget_mode,
+                window_repair=window_repair,
             )
             traj, scaled, diagnostics, scaled_scene = _build_h2r_result_preview_bundle(
                 model,
@@ -518,6 +529,21 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 job.result["frax_profile"] = frax_profile
             if hand_retarget_mode is not None:
                 job.result["hand_retarget_mode"] = hand_retarget_mode
+            frax_meta = ret_meta.get("frax") if isinstance(ret_meta, dict) else None
+            wr_meta = (
+                ret_meta.get("window_repair")
+                if isinstance(ret_meta, dict) and isinstance(ret_meta.get("window_repair"), dict)
+                else (frax_meta.get("window_repair") if isinstance(frax_meta, dict) else None)
+            )
+            effective_window_repair = bool(
+                isinstance(wr_meta, dict)
+                and wr_meta.get("enabled")
+                and not wr_meta.get("skipped_reason")
+            )
+            if effective_window_repair:
+                job.result["window_repair"] = True
+            elif window_repair:
+                job.result["window_repair"] = False
             if isinstance(ret_meta, dict) and isinstance(ret_meta.get("hand_retarget"), dict):
                 job.result["hand_retarget"] = ret_meta["hand_retarget"]
             job.progress = 1.0
@@ -570,12 +596,19 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                     status_code=422,
                     detail="hand_retarget_mode requires backend='frax'",
                 )
+            if "window_repair" in request.model_fields_set or body.get("window_repair"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="window_repair requires backend='frax'",
+                )
         if body.get("frax_profile") is None:
             body.pop("frax_profile", None)
         if not body.get("use_refined_object_poses"):
             body.pop("use_refined_object_poses", None)
         if body.get("hand_retarget_mode") is None:
             body.pop("hand_retarget_mode", None)
+        if not body.get("window_repair"):
+            body.pop("window_repair", None)
         job = _schedule_job("retarget", body, _run_retarget_job, args=(body,))
         return {"job_id": job.id}
 
