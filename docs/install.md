@@ -7,15 +7,15 @@
 
 ## Desktop app
 
-Download a package from the [latest release](https://github.com/Roboparty/human-humanoid-tools/releases/latest). Every 0.1.6 package includes 30 built-in motions and seven robots. **ROBOTO 01** (`rp1`) is listed first, ahead of Unitree G1; **ROBOTO_ORIGIN** (`roboto_origin`) remains a separate model.
+Download a package from the [latest release](https://github.com/Roboparty/human-humanoid-tools/releases/latest). Every 0.1.7 package includes 30 built-in motions and seven pre-calibrated robots (319 curated asset files + manifests and **49 validated default calibrations** across all 7 motion references). **ROBOTO 01** (`rp1`, 50 DoF with dexterous hands) is listed first, ahead of Unitree G1; **ROBOTO_ORIGIN** (`roboto_origin`) remains a separate model.
 
 GVHMR and separately licensed SMPL-family weights are optional on all platforms and are not included. Build details are in [`desktop/README.md`](../desktop/README.md#desktop-packages).
 
 | Platform | Package | Checksum file | Size |
 |----------|---------|---------------|------|
-| Windows x64 | [hhtools-0.1.6-x64-setup.exe](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-x64-setup.exe) | [SHA-256](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-x64-setup.exe.sha256) | 433 MiB |
-| Linux amd64 | [hhtools-0.1.6-linux-amd64.deb](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-linux-amd64.deb) | [SHA-256](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-linux-amd64.deb.sha256) | 233 MiB |
-| macOS 12+, Apple Silicon | [hhtools-0.1.6-mac-arm64.dmg](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-mac-arm64.dmg) | [SHA-256](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-mac-arm64.dmg.sha256) | 287 MiB |
+| Windows x64 | [hhtools-0.1.7-x64-setup.exe](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-x64-setup.exe) | [SHA-256](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-x64-setup.exe.sha256) | 545 MiB |
+| Linux amd64 | [hhtools-0.1.7-linux-amd64.deb](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-linux-amd64.deb) | [SHA-256](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-linux-amd64.deb.sha256) | 240 MiB |
+| macOS 12+, Apple Silicon | [hhtools-0.1.7-mac-arm64.dmg](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-mac-arm64.dmg) | [SHA-256](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-mac-arm64.dmg.sha256) | 293 MiB |
 
 ### Windows
 
@@ -27,28 +27,26 @@ The installer bundles Python, the application dependencies, and the Microsoft C+
 To check a downloaded copy in PowerShell:
 
 ```powershell
-Get-FileHash .\hhtools-0.1.6-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\hhtools-0.1.7-x64-setup.exe -Algorithm SHA256
 ```
 
-Expected SHA-256: `50b57519bfe0cce1df110385198fb9f7a795cada808794d220e65a739212f8c9`
+Expected SHA-256: `ac21ded899f0e4db2b785692917306d48c592fe6abff870239294ee11bff60ae`
 
 The bundled Torch build is CPU-only. Optional GVHMR video-to-motion uses Docker and needs a compatible NVIDIA GPU, its image and checkpoints, and licensed SMPL-X assets. These are not included, and GPU inference was not validated for this installer.
 
 ### Linux
 
-For a local **0.1.7** amd64 package, see [build in Ubuntu 22.04 Docker and verify on three Ubuntu releases](../docker/deb/README.md). The public download commands below still refer to the 0.1.6 release.
+Verified on Ubuntu 22.04, 24.04, and 26.04 (amd64). To build the package locally in Docker, see [build in Ubuntu 22.04 Docker and verify on three Ubuntu releases](../docker/deb/README.md).
 
 ```bash
-sha256sum -c hhtools-0.1.6-linux-amd64.deb.sha256
-sudo apt install ./hhtools-0.1.6-linux-amd64.deb
+sha256sum -c hhtools-0.1.7-linux-amd64.deb.sha256
+sudo apt install ./hhtools-0.1.7-linux-amd64.deb
 hhtools-desktop
 ```
 
 The Debian package contains Electron plus the curated built-in motions and robots. On first launch, its setup page uses the HHTools wheel, locked dependency list, uv configuration, and uv executable carried inside the package. The recommended per-user option needs no administrator password; the all-users option opens the operating system authentication dialog.
 
-The package was installed and launched on Linux before release.
-
-Expected SHA-256: `6c0a0864a197c34cc1ea05582dfeb1d14a284d8d620e4e6e6742337a669ecd8a`
+Expected SHA-256: `f344829e4ed9aa018bea48404cd80e6919ee112fdd96b77a973a138596f30f58`
 
 ### macOS
 
@@ -56,11 +54,11 @@ Expected SHA-256: `6c0a0864a197c34cc1ea05582dfeb1d14a284d8d620e4e6e6742337a669ec
 2. Launch the app from Applications. This preview is ad-hoc signed and has not been notarized by Apple. If macOS blocks it, approve it under **System Settings → Privacy & Security → Open Anyway**.
 3. Follow the first-run setup and keep an internet connection while it downloads an isolated Python 3.12 environment. No existing Python, source checkout, or Homebrew installation is needed, and the runtime is installed for the current user without an administrator password.
 
-Expected SHA-256: `bd9df0930b1ae6d2a312ee2a0e6ccaaf66a6d4c8f16e1644cf0790beacdf5fc6`
+Expected SHA-256: `f59b882f04f6b4d869fc42b30f86348d418aae92dd01219e84f2205d210d3145` (DMG) · `165d7481644bf72b0088457bc52b9af0725ba1b81252a8e414e3c34dac81c49a` (ZIP)
 
 Platform limits:
 
-- Warp retargeting runs on CPU. Intel Macs and the local NVIDIA GVHMR pipeline are unsupported.
+- FRAX/EMR and Warp retargeting run on CPU. Intel Macs and the local NVIDIA GVHMR pipeline are unsupported.
 - Desktop builds hide Video → Motion, video import, V2M batch, and GVHMR setup. H2R, R2R, existing-motion imports, and SMPL-family motion support remain available. Windows, Linux, and the ordinary WebUI keep their video-to-motion entry points.
 
 ## From source
@@ -99,7 +97,7 @@ uv run python scripts/install_builtin_robots.py
 uv run python scripts/install_builtin_robots.py --only rp1
 ```
 
-The installer downloads pinned official archives and keeps the selected URDFs, referenced meshes, and upstream license files where provided, plus a checksummed `SOURCE.json`. ROBOTO 01's URDF and meshes come from the pinned public [`Roboparty/rp1_description`](https://github.com/Roboparty/rp1_description/tree/84529a55649b5c9796d49093c266208c879f9f29) repository; that revision (`84529a55649b5c9796d49093c266208c879f9f29`) does not provide a `LICENSE` file.
+The installer downloads pinned official archives, generates all 7 validated default calibrations per robot (49 total across the 7 curated robots), and keeps the selected URDFs, referenced meshes, and upstream license files where provided, plus a checksummed `SOURCE.json`. ROBOTO 01's 50-DoF dexterous-hand URDF (`urdf/rp1_hand.urdf`) and meshes come from the pinned public [`Roboparty/rp1_description`](https://github.com/Roboparty/rp1_description/tree/93cf6cd84316be6446e8f04e9013b4c0f6c40e45) repository; that revision (`93cf6cd84316be6446e8f04e9013b4c0f6c40e45`) does not provide a `LICENSE` file.
 
 `--replace` atomically replaces local changes in the selected preset. Desktop bundles can point `HHTOOLS_BUNDLED_ROBOT_DIR` at an audited Robot Library.
 

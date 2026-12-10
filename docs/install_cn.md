@@ -7,15 +7,15 @@
 
 ## 桌面版
 
-从 [最新版本](https://github.com/Roboparty/human-humanoid-tools/releases/latest) 下载安装包。0.1.6 的每个安装包都内置 30 个动作和 7 款机器人。**ROBOTO 01**（`rp1`）排在 Unitree G1 前面的首位；**ROBOTO_ORIGIN**（`roboto_origin`）仍是独立模型。
+从 [最新版本](https://github.com/Roboparty/human-humanoid-tools/releases/latest) 下载安装包。0.1.7 的每个安装包都内置 30 个动作和 7 款预标定机器人（319 个精选资产文件 + 清单，含全部 **49 份通过几何校验的默认标定**）。**ROBOTO 01**（`rp1`，50-DoF 带灵巧手）排在 Unitree G1 前面的首位；**ROBOTO_ORIGIN**（`roboto_origin`）仍是独立模型。
 
 三端都不默认打包 GVHMR 和受单独许可约束的 SMPL 系权重。构建说明见 [`desktop/README.md`](../desktop/README.md#desktop-packages)。
 
 | 平台 | 安装包 | 校验文件 | 大小 |
 |------|--------|----------|------|
-| Windows x64 | [hhtools-0.1.6-x64-setup.exe](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-x64-setup.exe) | [SHA-256](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-x64-setup.exe.sha256) | 433 MiB |
-| Linux amd64 | [hhtools-0.1.6-linux-amd64.deb](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-linux-amd64.deb) | [SHA-256](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-linux-amd64.deb.sha256) | 233 MiB |
-| macOS 12+，Apple Silicon | [hhtools-0.1.6-mac-arm64.dmg](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-mac-arm64.dmg) | [SHA-256](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-mac-arm64.dmg.sha256) | 287 MiB |
+| Windows x64 | [hhtools-0.1.7-x64-setup.exe](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-x64-setup.exe) | [SHA-256](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-x64-setup.exe.sha256) | 545 MiB |
+| Linux amd64 | [hhtools-0.1.7-linux-amd64.deb](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-linux-amd64.deb) | [SHA-256](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-linux-amd64.deb.sha256) | 240 MiB |
+| macOS 12+，Apple Silicon | [hhtools-0.1.7-mac-arm64.dmg](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-mac-arm64.dmg) | [SHA-256](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-mac-arm64.dmg.sha256) | 293 MiB |
 
 ### Windows
 
@@ -27,28 +27,26 @@
 可在 PowerShell 中核对下载文件：
 
 ```powershell
-Get-FileHash .\hhtools-0.1.6-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\hhtools-0.1.7-x64-setup.exe -Algorithm SHA256
 ```
 
-预期 SHA-256：`50b57519bfe0cce1df110385198fb9f7a795cada808794d220e65a739212f8c9`
+预期 SHA-256：`ac21ded899f0e4db2b785692917306d48c592fe6abff870239294ee11bff60ae`
 
 包内 Torch 为 CPU 版本。可选的 GVHMR 视频转动作使用 Docker，需另备兼容的 NVIDIA GPU、镜像与权重，以及获授权的 SMPL-X 模型。这些资源不随包分发，本安装包也未验证 GPU 推理。
 
 ### Linux
 
-如需自行构建 **0.1.7** 的 amd64 包，见 [Ubuntu 22.04 Docker 打包与三版本验证](../docker/deb/README.md)。下方下载命令仍对应已发布的 0.1.6。
+已在 Ubuntu 22.04、24.04 与 26.04（amd64）上完成验证。如需在本地 Docker 中自行构建，见 [Ubuntu 22.04 Docker 打包与三版本验证](../docker/deb/README.md)。
 
 ```bash
-sha256sum -c hhtools-0.1.6-linux-amd64.deb.sha256
-sudo apt install ./hhtools-0.1.6-linux-amd64.deb
+sha256sum -c hhtools-0.1.7-linux-amd64.deb.sha256
+sudo apt install ./hhtools-0.1.7-linux-amd64.deb
 hhtools-desktop
 ```
 
 Debian 包包含 Electron、精选内置动作与机器人。首次启动页会用同一 deb 内置的 HHTools wheel、锁定依赖清单、uv 配置和 uv 二进制安装独立运行环境。推荐的当前用户安装不需要管理员密码；所有用户安装则会打开操作系统认证窗口。
 
-发布前已在 Linux 上完成安装与启动检查。
-
-预期 SHA-256：`6c0a0864a197c34cc1ea05582dfeb1d14a284d8d620e4e6e6742337a669ecd8a`
+预期 SHA-256：`f344829e4ed9aa018bea48404cd80e6919ee112fdd96b77a973a138596f30f58`
 
 ### macOS
 
@@ -56,11 +54,11 @@ Debian 包包含 Electron、精选内置动作与机器人。首次启动页会�
 2. 从“应用程序”启动。此预览版使用 ad-hoc 签名，尚未经过 Apple 公证。若被 macOS 阻止，请在 **系统设置 → 隐私与安全性 → 仍要打开** 中允许。
 3. 按首次启动页提示完成安装，下载独立的 Python 3.12 环境期间请保持联网。无需预装 Python、源码仓库或 Homebrew；运行环境只安装到当前用户目录，不需要管理员密码。
 
-预期 SHA-256：`bd9df0930b1ae6d2a312ee2a0e6ccaaf66a6d4c8f16e1644cf0790beacdf5fc6`
+预期 SHA-256：`f59b882f04f6b4d869fc42b30f86348d418aae92dd01219e84f2205d210d3145`（DMG）· `165d7481644bf72b0088457bc52b9af0725ba1b81252a8e414e3c34dac81c49a`（ZIP）
 
 平台限制：
 
-- Warp 重映射使用 CPU；不支持 Intel Mac 与本机 NVIDIA GVHMR 流程。
+- FRAX/EMR 与 Warp 重映射使用 CPU；不支持 Intel Mac 与本机 NVIDIA GVHMR 流程。
 - 桌面版隐藏视频转动作、视频导入、V2M 批处理及 GVHMR 配置入口。H2R、R2R、已有动作导入及 SMPL 系动作支持继续保留；Windows、Linux 和普通 WebUI 仍有视频转动作入口。
 
 ## 源码安装
@@ -99,7 +97,7 @@ uv run python scripts/install_builtin_robots.py
 uv run python scripts/install_builtin_robots.py --only rp1
 ```
 
-安装器下载固定提交的官方归档，只保留所选 URDF、其引用的 mesh、上游实际提供的许可证文件，以及带校验和的 `SOURCE.json`。ROBOTO 01 的 URDF 和 mesh 来自公开仓库 [`Roboparty/rp1_description`](https://github.com/Roboparty/rp1_description/tree/84529a55649b5c9796d49093c266208c879f9f29) 的固定提交；该提交（`84529a55649b5c9796d49093c266208c879f9f29`）未提供 `LICENSE` 文件。
+安装器下载固定提交的官方归档，为每台机器人自动生成 7 份通过校验的默认标定（7 款精选机器人共 49 份），只保留所选 URDF、其引用的 mesh、上游实际提供的许可证文件，以及带校验和的 `SOURCE.json`。ROBOTO 01 的 50-DoF 带灵巧手 URDF（`urdf/rp1_hand.urdf`）和 mesh 来自公开仓库 [`Roboparty/rp1_description`](https://github.com/Roboparty/rp1_description/tree/93cf6cd84316be6446e8f04e9013b4c0f6c40e45) 的固定提交；该提交（`93cf6cd84316be6446e8f04e9013b4c0f6c40e45`）未提供 `LICENSE` 文件。
 
 `--replace` 会原子替换所选预设的本地修改。桌面包可以用 `HHTOOLS_BUNDLED_ROBOT_DIR` 指向审核后的 Robot Library。
 
