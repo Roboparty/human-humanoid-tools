@@ -24,6 +24,15 @@ const stagingRoot = resolve(desktopRoot, `.builtin.staging-${process.pid}`)
 const expectedMotionEntries = 30
 const expectedMotionFiles = 62
 const expectedRobots = 7
+const requiredRobotCalibrations = [
+  'retarget_calibration_smplx.yaml',
+  'retarget_calibration_smpl.yaml',
+  'retarget_calibration_gvhmr.yaml',
+  'retarget_calibration_soma_bvh.yaml',
+  'retarget_calibration_lafan_bvh.yaml',
+  'retarget_calibration_mocap_bvh.yaml',
+  'retarget_calibration_xsens_mocap.yaml',
+]
 
 function fail(message) {
   throw new Error(`[prepare-builtin-assets] ${message}`)
@@ -209,6 +218,14 @@ function stageRobots(manifest) {
       bytes += metadata.size
     }
     if (!seen.has('robot.yaml')) fail(`installed robot has no robot.yaml: ${robot.preset}`)
+    const missingCalibrations = requiredRobotCalibrations.filter((name) => !seen.has(name))
+    if (missingCalibrations.length > 0) {
+      fail(
+        `installed robot is missing default calibrations (${missingCalibrations.join(', ')}): `
+        + `${robot.preset}; re-run \`uv run python scripts/install_builtin_robots.py `
+        + '--destination <release-robots> --replace`'
+      )
+    }
     copyRegularFile(
       sourceManifestPath,
       join(stagingRoot, 'robots', robot.preset, 'SOURCE.json'),

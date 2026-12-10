@@ -632,6 +632,12 @@ def _compile_urdf_file(compile_path: Path) -> tuple[mujoco.MjModel, str]:
     mujoco = _import_mujoco()
     if hasattr(mujoco, "MjSpec"):
         spec = mujoco.MjSpec.from_file(str(compile_path))
+        # MuJoCo's URDF fusestatic pass can drop non-identity fixed-joint origins
+        # on subtrees with downstream movable joints (e.g. rp1_hand.urdf wrist
+        # mounts lh_hand_mount / rh_hand_mount). Preserving fixed bodies keeps
+        # MuJoCo and FRAX/URDF kinematics strictly identical.
+        if hasattr(spec, "compiler") and hasattr(spec.compiler, "fusestatic"):
+            spec.compiler.fusestatic = False
         model = spec.compile()
         return model, spec.to_xml()
     model = mujoco.MjModel.from_xml_path(str(compile_path))

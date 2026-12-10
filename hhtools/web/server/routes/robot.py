@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,6 +17,8 @@ from hhtools.application.robots import (
     _start_robot_prewarm,
 )
 from hhtools.web.server.boundary import _safe_upload_directory_name
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,7 +179,48 @@ def register_robot_routes(app, *, state, uploads) -> RobotRouteOperations:
                 _merge_retarget_references(yaml_path, preserved_references)
             if preserved_references:
                 refresh()
-            return _serialize_and_store_robot(preset.name)
+            default_calibrations: dict[str, list[str]] | None = None
+            try:
+                from hhtools.retarget.calibration.assistant import (
+                    generate_default_calibrations,
+                )
+                from hhtools.robot.loader import load_robot
+
+                uploaded_preset = preset_from_dir(drop)
+                cal_dir = (
+                    Path(uploaded_preset.urdf_path).parent
+                    if uploaded_preset.urdf_path is not None
+                    else drop
+                )
+                cal_model = load_robot(uploaded_preset, compile_mjcf=False)
+                cal_results = generate_default_calibrations(
+                    cal_model,
+                    target_dir=cal_dir,
+                    existing_policy="missing",
+                    archive_existing=False,
+                    notes="auto-generated validated default calibration (uploaded robot)",
+                )
+                default_calibrations = {
+                    "saved": [
+                        item.reference
+                        for item in cal_results
+                        if item.action in {"saved", "repaired"}
+                    ],
+                    "kept": [item.reference for item in cal_results if item.action == "kept_valid"],
+                    "skipped": [
+                        item.reference for item in cal_results if item.action == "skipped_invalid"
+                    ],
+                }
+            except Exception:  # noqa: BLE001 - non-humanoid/custom URDFs still upload cleanly
+                _log.warning(
+                    "auto-calibration skipped for uploaded robot %s",
+                    preset.name,
+                    exc_info=True,
+                )
+            payload = _serialize_and_store_robot(preset.name)
+            if default_calibrations is not None:
+                payload["default_calibrations"] = default_calibrations
+            return payload
         except HTTPException:
             raise
         except Exception as err:  # noqa: BLE001

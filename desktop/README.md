@@ -128,9 +128,11 @@ All packages include only the 30 motions and seven robot bundles selected by
 into a release library and point the stager at that library:
 
 ```bash
-uv run python scripts/install_builtin_robots.py --destination /path/to/release-robots
+uv run python scripts/install_builtin_robots.py --destination /path/to/release-robots --replace
 export HHTOOLS_BUNDLED_ROBOT_DIR=/path/to/release-robots
 ```
+
+Each robot must report `7 default calibrations` (49 validated default calibrations across all 7 built-in robots); `prepare-builtin-assets.mjs` refuses to stage a robot library missing any default calibration file.
 
 The 0.1.6 packages are built from `release/0.1.6` (`ee04b87`); source tag `0.1.6` contains the same code.
 Build the shared frontend first:
