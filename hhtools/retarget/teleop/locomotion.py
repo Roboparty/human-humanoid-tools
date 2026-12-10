@@ -57,6 +57,7 @@ __all__ = [
     "apply_spine_arc_displacement",
     "canonicalize_tracker_name",
     "extract_teleop_robot_geometry",
+    "hip_gimbal_ranges",
     "project_hand_to_reach_sphere",
 ]
 
@@ -345,8 +346,7 @@ def extract_teleop_robot_geometry(
     # Shift all rest positions into standing world frame where soles sit on z = 0.
     z_lift = -urdf_sole_z
     slot_rest_pos: dict[str, NDArray[np.float64]] = {
-        k: p + np.array([0.0, 0.0, z_lift], dtype=np.float64)
-        for k, p in raw_pos.items()
+        k: p + np.array([0.0, 0.0, z_lift], dtype=np.float64) for k, p in raw_pos.items()
     }
 
     pelvis_p = slot_rest_pos.get("pelvis", np.array([0.0, 0.0, 0.85], dtype=np.float64))
@@ -362,8 +362,7 @@ def extract_teleop_robot_geometry(
             (
                 ln
                 for ln in sorted(tfs)
-                if any(tok in ln.lower() for tok in ("head", "neck"))
-                and "camera" not in ln.lower()
+                if any(tok in ln.lower() for tok in ("head", "neck")) and "camera" not in ln.lower()
             ),
             None,
         )
@@ -374,8 +373,10 @@ def extract_teleop_robot_geometry(
             slot_rest_pos["head"] = mat[:3, 3].copy() + np.array([0.0, 0.0, z_lift])
             slot_rest_rot_xyzw["head"] = rotmat_to_quat_xyzw(mat[:3, :3])
         else:
-            host_slot = "chest" if "chest" in slot_to_link else (
-                "spine" if "spine" in slot_to_link else "pelvis"
+            host_slot = (
+                "chest"
+                if "chest" in slot_to_link
+                else ("spine" if "spine" in slot_to_link else "pelvis")
             )
             if host_slot in slot_to_link:
                 host_link = slot_to_link[host_slot]
@@ -605,7 +606,10 @@ class TeleopLocomotionConfig:
     reach_soft_ratio: float = 0.92
     reach_max_ratio: float = 0.99
     solver_tol: float = 1e-4
-    qp_max_iter: int = 40
+    #: Primary QP iteration cap. Steady-state frames exit in 2-5 iters; 60 gives enough headroom
+    #: for coupled floor + self-collision transition frames (e.g. 31-DOF H2 fall/crouch poses)
+    #: without triggering cold-start non-convergence latch-up.
+    qp_max_iter: int = 60
     #: Maximum constraint slack allowed when integrating a finite, non-converged QP step.
     max_unconverged_slack: float = 0.25
     penalty: float = 1e5
@@ -613,19 +617,36 @@ class TeleopLocomotionConfig:
     dt_max: float = 1.0 / 10.0
     human_height_m: float | None = None
     scale_to_robot: bool = True
+    #: Optional margin (degrees) keeping each leg's middle hip joint away from its gimbal-lock
+    #: singularity where the first and third hip axes align (EMR v0.2.0; ``None`` disables).
+    hip_gimbal_margin_deg: float | None = 10.0
+    #: Multiplier applied to pelvis vertical (Z) tracking weight (e.g. >1 reduces knee dip during
+    #: high overhead reaches in sparse modes; ``1.0`` keeps uniform XYZ pelvis weight).
+    root_z_weight_scale: float = 1.0
     #: Align incoming world-space bone/tracker orientations to robot rest link frames on first
     #: observation (or explicit ``calibrate()``). Keep ``True`` for BVH / SMPL / VR tracker
     #: streams whose local bone axes differ from URDF link frames; set ``False`` only when
     #: input quaternions are already expressed directly in URDF link frames.
     align_rotations_to_rest: bool = True
+    #: Solve steady-state QPs without Ruiz equilibration (``ruiz=False, target_kappa=0.0``) and
+    #: fall back to ``ruiz=True`` inside the cold-start retry branch on non-convergence.
+    fast_qp: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.fast_qp, bool):
+            raise ValueError(f"fast_qp must be a bool, got {self.fast_qp!r}")
         if self.mode not in VALID_TRACKING_MODES:
             raise ValueError(
                 f"unsupported teleop mode {self.mode!r}; expected one of {VALID_TRACKING_MODES}"
             )
         if int(self.steps_per_frame) < 1:
             raise ValueError(f"steps_per_frame must be >= 1, got {self.steps_per_frame!r}")
+        if (
+            isinstance(self.qp_max_iter, bool)
+            or not isinstance(self.qp_max_iter, int)
+            or self.qp_max_iter < 1
+        ):
+            raise ValueError(f"qp_max_iter must be a positive integer, got {self.qp_max_iter!r}")
         for name, val in (
             ("nominal_fps", self.nominal_fps),
             ("kp_pos", self.kp_pos),
@@ -647,6 +668,18 @@ class TeleopLocomotionConfig:
             raise ValueError(
                 f"max_unconverged_slack must be finite and >= 0, got {self.max_unconverged_slack!r}"
             )
+        if self.hip_gimbal_margin_deg is not None:
+            hgm = float(self.hip_gimbal_margin_deg)
+            if not math.isfinite(hgm) or hgm < 0.0 or hgm >= 90.0:
+                raise ValueError(
+                    "hip_gimbal_margin_deg must be None or in [0, 90), "
+                    f"got {self.hip_gimbal_margin_deg!r}"
+                )
+        rzs = float(self.root_z_weight_scale)
+        if not math.isfinite(rzs) or rzs <= 0.0:
+            raise ValueError(
+                f"root_z_weight_scale must be positive and finite, got {self.root_z_weight_scale!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -663,6 +696,7 @@ class LocomotionStepOutput:
     max_slack: float
     nonfinite_fallback: bool
     qp_slack_rejected: bool = False
+    qp_ruiz_fallback: bool = False
     reach_clamped_sides: tuple[str, ...] = ()
     active_slots: tuple[str, ...] = ()
     scale_ratio: float = 1.0
@@ -680,6 +714,120 @@ class _CompiledModeBundle:
     floor_active: bool = False
     self_collision_active: bool = False
     primary_task: Any = None
+    pos_buf: NDArray[np.float64] = field(default_factory=lambda: np.zeros((0, 3), dtype=np.float64))
+    rmat_buf: NDArray[np.float64] = field(
+        default_factory=lambda: np.zeros((0, 3, 3), dtype=np.float64)
+    )
+    w_pos_buf: NDArray[np.float64] = field(default_factory=lambda: np.zeros((0,), dtype=np.float64))
+    w_rot_buf: NDArray[np.float64] = field(default_factory=lambda: np.zeros((0,), dtype=np.float64))
+    rest_pos_buf: NDArray[np.float64] = field(
+        default_factory=lambda: np.zeros((0, 3), dtype=np.float64)
+    )
+    rest_rmat_buf: NDArray[np.float64] = field(
+        default_factory=lambda: np.zeros((0, 3, 3), dtype=np.float64)
+    )
+    q_default_buf: NDArray[np.float64] = field(
+        default_factory=lambda: np.zeros((0,), dtype=np.float64)
+    )
+    q_init_buf: NDArray[np.float64] = field(
+        default_factory=lambda: np.zeros((0,), dtype=np.float64)
+    )
+    zero_v_buf: NDArray[np.float64] = field(
+        default_factory=lambda: np.zeros((0,), dtype=np.float64)
+    )
+
+
+def hip_gimbal_ranges(
+    robot: Any,
+    foot_joint_indices: Sequence[int],
+    margin_rad: float,
+) -> list[tuple[int, float, float]]:
+    """Compute safe ``(actuated_index, lo, hi)`` bounds avoiding hip gimbal-lock singularities.
+
+    Adapted from EMR v0.2.0: for each leg chain ending at a foot joint, finds the last 6
+    revolute joints and inspects its first 3 hip joints ``(j1, j2, j3)``. When the first/second
+    and second/third axes are nearly orthogonal (``|cos| <= 0.1``) at the robot's default pose,
+    computes the two nearest middle-joint angles where ``axis_3`` aligns with ``±axis_1`` and
+    returns an interval around the default pose keeping ``margin_rad`` clearance from both.
+    """
+    margin = float(margin_rad)
+    if not math.isfinite(margin) or margin < 0.0:
+        raise ValueError(f"margin_rad must be finite and >= 0, got {margin_rad!r}")
+    if margin == 0.0 or not foot_joint_indices:
+        return []
+
+    q0 = np.asarray(robot.default_configuration, dtype=np.float64)
+    tfs = np.asarray(robot.joint_to_world_transforms(q0), dtype=np.float64)
+    axes = np.asarray(robot.joint_axes, dtype=np.float64)
+    rev = np.asarray(robot.revolute_mask, dtype=bool)
+    parents = np.asarray(robot.parent_idxs, dtype=np.int64)
+    n_base = int(len(robot.joint_names) - int(robot.num_actuated_joints))
+    nq_float = int(robot.nq_floating)
+
+    seen_mid: set[int] = set()
+    out: list[tuple[int, float, float]] = []
+    for foot_j in foot_joint_indices:
+        chain_rev: list[int] = []
+        cur = int(foot_j)
+        visited: set[int] = set()
+        while 0 <= cur < len(parents) and cur not in visited:
+            visited.add(cur)
+            if cur >= n_base and bool(rev[cur]):
+                chain_rev.append(cur)
+            nxt = int(parents[cur])
+            if nxt == cur or nxt < 0:
+                break
+            cur = nxt
+        chain_rev.reverse()
+        if len(chain_rev) < 5:
+            continue
+        # 6+ joint chains (standard 6-DoF leg, or waist + 6-DoF leg) select the first 3 of
+        # the last 6 revolute joints; 5-joint chains (5-DoF leg or proximal ankle link such
+        # as Unitree H2's ankle_roll_link) select the 3 hip joints at chain_rev[:3].
+        j1, j2, j3 = (
+            (chain_rev[-6], chain_rev[-5], chain_rev[-4])
+            if len(chain_rev) >= 6
+            else (chain_rev[0], chain_rev[1], chain_rev[2])
+        )
+        act_mid = int(j2 - n_base)
+        if act_mid < 0 or act_mid in seen_mid:
+            continue
+
+        u1 = tfs[j1, :3, :3] @ axes[j1]
+        u2 = tfs[j2, :3, :3] @ axes[j2]
+        u3 = tfs[j3, :3, :3] @ axes[j3]
+        n1, n2, n3 = np.linalg.norm(u1), np.linalg.norm(u2), np.linalg.norm(u3)
+        if n1 < 1e-8 or n2 < 1e-8 or n3 < 1e-8:
+            continue
+        u1, u2, u3 = u1 / n1, u2 / n2, u3 / n3
+        if abs(float(np.dot(u1, u2))) > 0.1 or abs(float(np.dot(u2, u3))) > 0.1:
+            continue
+
+        v1 = u1 - float(np.dot(u1, u2)) * u2
+        v3 = u3 - float(np.dot(u3, u2)) * u2
+        nv1, nv3 = np.linalg.norm(v1), np.linalg.norm(v3)
+        if nv1 < 1e-8 or nv3 < 1e-8:
+            continue
+        v1, v3 = v1 / nv1, v3 / nv3
+
+        # Angle delta_theta about u2 that rotates v3 onto +v1; singularities at phi and phi ± pi.
+        phi = math.atan2(float(np.dot(u2, np.cross(v3, v1))), float(np.dot(v3, v1)))
+        if abs(phi) < 1e-6 or abs(abs(phi) - math.pi) < 1e-6:
+            continue
+        if phi > 0.0:
+            lo_sing = phi - math.pi
+            hi_sing = phi
+        else:
+            lo_sing = phi
+            hi_sing = phi + math.pi
+
+        q0_mid = float(q0[nq_float + act_mid]) if nq_float + act_mid < len(q0) else 0.0
+        lo = q0_mid + lo_sing + margin
+        hi = q0_mid + hi_sing - margin
+        if lo < hi:
+            seen_mid.add(act_mid)
+            out.append((act_mid, lo, hi))
+    return out
 
 
 def _build_mode_bundle(
@@ -698,9 +846,10 @@ def _build_mode_bundle(
     import elastiqp
     import jax
     import jax.numpy as jnp
-    from frax.ik import DiffIKSolver, FrameTask
+    from frax.ik import DEFAULT_PENALTY, DiffIKSolver, FrameTask
     from frax.ik.constraints import InequalityConstraint
     from frax.ik.tasks import Task
+    from frax.utils.spatial_utils import offset_transforms_and_jacobians
 
     robot = frax_model.robot
     slot_spec = _MODE_SLOT_WEIGHTS[mode]
@@ -718,7 +867,9 @@ def _build_mode_bundle(
         local_off = geom.slot_local_offsets.get(slot, np.eye(4, dtype=np.float64))
         slots.append(slot)
         joint_idxs.append(int(j_idx))
-        offsets.append(np.asarray(T_j_link, dtype=np.float64) @ np.asarray(local_off, dtype=np.float64))
+        offsets.append(
+            np.asarray(T_j_link, dtype=np.float64) @ np.asarray(local_off, dtype=np.float64)
+        )
         base_pos_w.append(float(pw))
         base_rot_w.append(float(rw))
 
@@ -745,6 +896,8 @@ def _build_mode_bundle(
             kp_pos: float,
             kp_rot: float,
             max_gain_dt: float,
+            pelvis_slot_idx: int | None = None,
+            root_z_weight_scale: float = 1.0,
         ) -> None:
             super().__init__(
                 rob,
@@ -761,20 +914,39 @@ def _build_mode_bundle(
             self.kp_rot = float(kp_rot)
             self.max_gain_dt = float(max_gain_dt)
             self._n_slots = int(len(j_arr))
+            self._pelvis_z_row = (
+                6 * int(pelvis_slot_idx) + 2
+                if pelvis_slot_idx is not None and abs(float(root_z_weight_scale) - 1.0) > 1e-12
+                else None
+            )
+            self._root_z_weight_scale = float(root_z_weight_scale)
 
-        def linearize(self, q, ref):
-            J, v_unit, _ = super().linearize(q, ref)
+        def linearize_with_fk(self, tfs, Jv, Jw, ref):
+            tfs_j = tfs[self.joints]
+            Jv_j = Jv[self.joints]
+            Jw_j = Jw[self.joints]
+            if self.offsets is not None:
+                tfs_j, Jv_j, Jw_j = offset_transforms_and_jacobians(tfs_j, Jv_j, Jw_j, self.offsets)
+            J, v_unit, _ = self._pose_rows(tfs_j, jnp.concatenate([Jv_j, Jw_j], axis=1), ref)
             dt = ref["dt"]
             g_pos = jnp.minimum(self.kp_pos, self.max_gain_dt / dt)
             g_rot = jnp.minimum(self.kp_rot, self.max_gain_dt / dt)
             # FRAX _PoseTask._pose_rows interleaves [pos(3), rot(3)] PER TRACKER!
-            g_slot = jnp.array([g_pos, g_pos, g_pos, g_rot, g_rot, g_rot], dtype=q.dtype)
+            g_slot = jnp.array([g_pos, g_pos, g_pos, g_rot, g_rot, g_rot], dtype=tfs.dtype)
             v_des = v_unit * jnp.tile(g_slot, self._n_slots)
             w_pos_3 = jnp.repeat(ref["w_pos"][:, None], 3, axis=1)
             w_rot_3 = jnp.repeat(ref["w_rot"][:, None], 3, axis=1)
             w_all = jnp.concatenate([w_pos_3, w_rot_3], axis=1).reshape(-1)
+            if self._pelvis_z_row is not None:
+                w_all = w_all.at[self._pelvis_z_row].multiply(self._root_z_weight_scale)
             return J, v_des, w_all
 
+        def linearize(self, q, ref):
+            tfs = self.robot.joint_to_world_transforms(q)
+            Jv, Jw = self.robot._joint_jacobians(tfs)
+            return self.linearize_with_fk(tfs, Jv, Jw, ref)
+
+    pelvis_slot_idx = slots.index("pelvis") if "pelvis" in slots else None
     primary_task = _DynamicDtFrameTask(
         robot,
         joints_arr,
@@ -782,6 +954,8 @@ def _build_mode_bundle(
         kp_pos=cfg.kp_pos,
         kp_rot=cfg.kp_rot,
         max_gain_dt=cfg.max_gain_dt,
+        pelvis_slot_idx=pelvis_slot_idx,
+        root_z_weight_scale=cfg.root_z_weight_scale,
     )
 
     # Identify locked joints (frozen_joints + optional hand_locked_frax_joints).
@@ -790,7 +964,6 @@ def _build_mode_bundle(
     nv_float = int(robot.nv_floating)
     nq_float = int(robot.nq_floating)
     n_act = int(robot.nv) - nv_float
-    act_v_idxs = np.arange(nv_float, int(robot.nv), dtype=np.int32)
     act_q_idxs = np.arange(nq_float, int(robot.nq), dtype=np.int32)
     q_nom_act = np.asarray(robot.default_configuration[act_q_idxs], dtype=np.float64)
 
@@ -826,13 +999,12 @@ def _build_mode_bundle(
             self.damping2 = float(damping) * float(damping)
             self.max_gain_dt = float(max_gain_dt)
 
-        def linearize(self, q, ref):
+        def linearize_with_primary(self, q, ref, J_p, w_p):
             dt = ref["dt"]
             g_eff = jnp.minimum(self.gain, self.max_gain_dt / dt)
             v_post_act = -g_eff * (q[self.act_q] - self.q_nom)
             v_full = jnp.zeros((self.robot.nv,), dtype=q.dtype).at[self.act_v].set(v_post_act)
 
-            J_p, _, w_p = self.primary_task.linearize(q, ref)
             # Active binary/soft mask (normalised so zero-weight dropped trackers release rows).
             w_scale = jnp.where(w_p > 1e-6, jnp.minimum(w_p, 1.0), 0.0)
             Jw = J_p * w_scale[:, None]
@@ -841,6 +1013,10 @@ def _build_mode_bundle(
             y = jnp.linalg.solve(A, Jw @ v_full)
             v_null = v_full - Jw.T @ y
             return self.J, v_null[self.act_v], jnp.asarray(self.weight, dtype=q.dtype)
+
+        def linearize(self, q, ref):
+            J_p, _, w_p = self.primary_task.linearize(q, ref)
+            return self.linearize_with_primary(q, ref, J_p, w_p)
 
     tasks: list[Any] = [primary_task]
     if cfg.nullspace_weight > 0.0 and n_act > 0:
@@ -857,11 +1033,26 @@ def _build_mode_bundle(
         )
 
     # Joint position, velocity, AND acceleration limits (guaranteed non-empty feasible box!).
-    j_lo = np.asarray(robot.actuated_joint_lower_limits, dtype=np.float64)
-    j_hi = np.asarray(robot.actuated_joint_upper_limits, dtype=np.float64)
+    j_lo = np.asarray(robot.actuated_joint_lower_limits, dtype=np.float64).copy()
+    j_hi = np.asarray(robot.actuated_joint_upper_limits, dtype=np.float64).copy()
     j_lo = np.where(np.isfinite(j_lo), j_lo, -1e4)
     j_hi = np.where(np.isfinite(j_hi), j_hi, 1e4)
     j_hi = np.maximum(j_hi, j_lo)
+    if cfg.hip_gimbal_margin_deg is not None and float(cfg.hip_gimbal_margin_deg) > 0.0:
+        foot_j_idxs: list[int] = []
+        for foot_slot in ("left_ankle", "right_ankle", "left_foot", "right_foot"):
+            link_name = geom.slot_to_link.get(foot_slot)
+            if link_name and link_name in frax_model.link_frames:
+                foot_j_idxs.append(int(frax_model.link_frames[link_name][0]))
+        for k_mid, lo_mid, hi_mid in hip_gimbal_ranges(
+            robot, foot_j_idxs, math.radians(float(cfg.hip_gimbal_margin_deg))
+        ):
+            if 0 <= k_mid < n_act:
+                new_lo = max(float(j_lo[k_mid]), lo_mid)
+                new_hi = min(float(j_hi[k_mid]), hi_mid)
+                if new_lo <= new_hi:
+                    j_lo[k_mid] = new_lo
+                    j_hi[k_mid] = new_hi
     v_max_act = np.full(n_act, float(cfg.max_joint_velocity), dtype=np.float64)
     a_max_act = np.full(n_act, float(cfg.max_joint_accel), dtype=np.float64)
     for lk in locked_set:
@@ -940,8 +1131,16 @@ def _build_mode_bundle(
             use_acc = ref["use_acc"]
 
             q_act = q[self.nq_float :]
-            u_pos_act = jnp.clip((self.hi - q_act) / dt, -self.v_max_all[self.nv_float :], self.v_max_all[self.nv_float :])
-            l_pos_act = jnp.clip((self.lo - q_act) / dt, -self.v_max_all[self.nv_float :], self.v_max_all[self.nv_float :])
+            u_pos_act = jnp.clip(
+                (self.hi - q_act) / dt,
+                -self.v_max_all[self.nv_float :],
+                self.v_max_all[self.nv_float :],
+            )
+            l_pos_act = jnp.clip(
+                (self.lo - q_act) / dt,
+                -self.v_max_all[self.nv_float :],
+                self.v_max_all[self.nv_float :],
+            )
             u_pos = jnp.concatenate([self.v_max_all[: self.nv_float], u_pos_act])
             l_pos = jnp.concatenate([-self.v_max_all[: self.nv_float], l_pos_act])
 
@@ -980,13 +1179,20 @@ def _build_mode_bundle(
             self.eta = float(eta)
             self.gain = self.base_gain
 
-        def rows(self, q, ref):
-            G, h = self.inner.rows(q, ref)
+        def _scale_h(self, G, h, ref):
             if self.base_gain <= 0.0:
                 return G, h
             dt = ref["dt"]
             eff_gain = jnp.minimum(self.base_gain, self.eta / dt)
             return G, h * (eff_gain / self.base_gain)
+
+        def rows(self, q, ref):
+            G, h = self.inner.rows(q, ref)
+            return self._scale_h(G, h, ref)
+
+        def rows_with_fk(self, joint_tfs, jv, jw, ref):
+            G, h = self.inner.rows_with_fk(joint_tfs, jv, jw, ref)
+            return self._scale_h(G, h, ref)
 
     proxies = getattr(frax_model, "proxies", None)
     floor_active = False
@@ -1100,7 +1306,7 @@ def _build_mode_bundle(
 
     @jax.tree_util.register_static
     class _TeleopDiffIKSolver(DiffIKSolver):
-        """Real-time DiffIK solver with velocity-change damping and NaN fallback."""
+        """Real-time DiffIK solver with shared-FK QP assembly, fast QP, and NaN fallback."""
 
         def __init__(self) -> None:
             super().__init__(
@@ -1113,16 +1319,76 @@ def _build_mode_bundle(
                 warm_start=True,
             )
             self.vel_damp = float(cfg.velocity_damping)
+            self.fast_qp = bool(cfg.fast_qp)
 
         def _qp(self, q, ref):
-            P, c, G, h, A, b, cost = super()._qp(q, ref)
+            rob = self.robot
+            joint_tfs = rob.joint_to_world_transforms(q)
+            jv, jw = rob._joint_jacobians(joint_tfs)
+
+            js_list = []
+            v_des_list = []
+            ws_list = []
+            primary_cache: tuple[Any, Any] | None = None
+            for task in self.tasks:
+                if hasattr(task, "linearize_with_fk"):
+                    j_t, v_t, w_t = task.linearize_with_fk(joint_tfs, jv, jw, ref)
+                    if task is primary_task:
+                        primary_cache = (j_t, w_t)
+                elif hasattr(task, "linearize_with_primary") and primary_cache is not None:
+                    j_t, v_t, w_t = task.linearize_with_primary(
+                        q, ref, primary_cache[0], primary_cache[1]
+                    )
+                else:
+                    j_t, v_t, w_t = task.linearize(q, ref)
+                js_list.append(j_t)
+                v_des_list.append(v_t)
+                ws_list.append(w_t)
+
+            w = jnp.concatenate(ws_list)
+            wj = w[:, None] * jnp.concatenate(js_list)
+            w_v_des = w * jnp.concatenate(v_des_list)
+            task_error = jnp.sum(w_v_des**2)
+            P = wj.T @ wj + jnp.diag(self.regularization + self.damping * task_error)
+            c = -w_v_des @ wj
+
+            gs_list = [jnp.zeros((0, rob.nv), dtype=P.dtype)]
+            hs_list = [jnp.zeros((0,), dtype=P.dtype)]
+            for con in self.inequalities:
+                inner = getattr(con, "inner", con)
+                if hasattr(con, "rows_with_fk") and hasattr(inner, "rows_with_fk"):
+                    g_c, h_c = con.rows_with_fk(joint_tfs, jv, jw, ref)
+                else:
+                    g_c, h_c = con.rows(q, ref)
+                gs_list.append(g_c)
+                hs_list.append(h_c)
+            G = jnp.concatenate(gs_list)
+            h = jnp.concatenate(hs_list)
+            cost = task_error + jnp.maximum(-h, 0.0) @ self.penalty
+
+            A = b = None
+            if self.equalities:
+                as_list = []
+                bs_list = []
+                for con in self.equalities:
+                    inner = getattr(con, "inner", con)
+                    if hasattr(con, "rows_with_fk") and hasattr(inner, "rows_with_fk"):
+                        a_c, b_c = con.rows_with_fk(joint_tfs, jv, jw, ref)
+                    else:
+                        a_c, b_c = con.rows(q, ref)
+                    as_list.append(a_c)
+                    bs_list.append(b_c)
+                A = jnp.concatenate(as_list)
+                b = jnp.concatenate(bs_list)
+                cost = cost + DEFAULT_PENALTY * jnp.sum(jnp.abs(b))
+
             if self.vel_damp > 0.0:
                 use_acc = ref["use_acc"]
                 dt = ref["dt"]
                 # Normalize velocity-smoothing term for dt so smoothing time constant stays consistent.
                 w_v = jnp.where(use_acc > 0.5, self.vel_damp * (1.0 / (60.0 * dt)), 0.0)
                 v_prev = ref["v_prev"]
-                P = P + w_v * jnp.eye(self.robot.nv, dtype=P.dtype)
+                P = P + w_v * jnp.eye(rob.nv, dtype=P.dtype)
                 c = c - w_v * v_prev
             return P, c, G, h, A, b, cost
 
@@ -1159,8 +1425,15 @@ def _build_mode_bundle(
             )
             ws_in = jax.tree.map(lambda a, z: jnp.where(ws_ok, a, z), ws, zero_ws)
 
-            cold_max_iter = int(cfg.qp_max_iter)
+            prim_max_iter = int(cfg.qp_max_iter)
+            # Give cold-start Ruiz retry 2x budget on normal configs so a coupled floor +
+            # self-collision transition frame converges and restores a valid warm start instead
+            # of latching into repeated zero-warm-start stalls; keep tiny test budgets (< 8) exact.
+            cold_max_iter = prim_max_iter if prim_max_iter < 8 else 2 * prim_max_iter
             max_unconv_slack = float(cfg.max_unconverged_slack)
+            use_fast = self.fast_qp
+            prim_ruiz = not use_fast
+            eff_kappa = 0.0 if use_fast else 1e-3
 
             res1 = elastiqp.jax.solve(
                 P_s,
@@ -1172,6 +1445,8 @@ def _build_mode_bundle(
                 b=b_s,
                 eps_abs=self.solver_tol,
                 max_iter=int(cfg.qp_max_iter),
+                ruiz=prim_ruiz,
+                target_kappa=eff_kappa,
                 warm_start=ws_in,
             )
             sol1_ok = (
@@ -1182,8 +1457,8 @@ def _build_mode_bundle(
             )
             conv1 = (res1.converged != 0) & sol1_ok
 
-            # If a warm-started solve stalls at max_iter (active-set cycle), retry once from a
-            # true cold start (warm_start=None -> warm=False). Skipped on converged steady steps.
+            # If a warm-started (or ruiz=False) solve stalls, retry once from a clean cold start
+            # with ruiz=True (warm_start=None -> warm=False). Skipped on converged steady steps.
             def _keep_first(_):
                 return (
                     res1.x,
@@ -1192,6 +1467,7 @@ def _build_mode_bundle(
                     conv1,
                     res1.iters.astype(jnp.int32),
                     sol1_ok,
+                    jnp.asarray(False),
                 )
 
             def _cold_retry(_):
@@ -1205,6 +1481,8 @@ def _build_mode_bundle(
                     b=b_s,
                     eps_abs=self.solver_tol,
                     max_iter=cold_max_iter,
+                    ruiz=True,
+                    target_kappa=eff_kappa,
                     warm_start=None,
                 )
                 sol2_ok = (
@@ -1237,9 +1515,10 @@ def _build_mode_bundle(
                     conv2,
                     (res1.iters + res2.iters).astype(jnp.int32),
                     sok,
+                    jnp.asarray(use_fast),
                 )
 
-            v, res_y, res_z, conv_ok, iters_used, sol_ok = jax.lax.cond(
+            v, res_y, res_z, conv_ok, iters_used, sol_ok, ruiz_fb = jax.lax.cond(
                 conv1 | (~qp_ok),
                 _keep_first,
                 _cold_retry,
@@ -1268,6 +1547,7 @@ def _build_mode_bundle(
                 max_slack,
                 ~sol_ok,
                 slack_rejected,
+                ruiz_fb,
             )
 
     solver = _TeleopDiffIKSolver()
@@ -1291,8 +1571,8 @@ def _build_mode_bundle(
         ref_init["dt"] = jnp.asarray(1.0 / max(cfg.nominal_fps, 30.0), dtype=jnp.float64)
 
         def _body(_i, carry):
-            q_c, ws_c, conv_c, it_c, sl_c, fb_c, sr_c = carry
-            v_s, ws_n, conv_n, it_n, sl_n, fb_n, sr_n = solver.solve_safe(q_c, ref_init, ws_c)
+            q_c, ws_c, conv_c, it_c, sl_c, fb_c, sr_c, rf_c = carry
+            v_s, ws_n, conv_n, it_n, sl_n, fb_n, sr_n, rf_n = solver.solve_safe(q_c, ref_init, ws_c)
             q_n = robot.integrate(q_c, v_s, ref_init["dt"])
             nf_n = fb_n | (~jnp.all(jnp.isfinite(q_n)))
             ok = (~nf_n) & (~sr_n)
@@ -1302,9 +1582,9 @@ def _build_mode_bundle(
                 ws_n,
                 zero_ws_init,
             )
-            return (q_out, ws_out, conv_n & ok, it_n, sl_n, fb_c | nf_n, sr_c | sr_n)
+            return (q_out, ws_out, conv_n & ok, it_n, sl_n, fb_c | nf_n, sr_c | sr_n, rf_c | rf_n)
 
-        q_f, ws_f, conv_f, it_f, sl_f, fb_f, sr_f = jax.lax.fori_loop(
+        q_f, ws_f, conv_f, it_f, sl_f, fb_f, sr_f, rf_f = jax.lax.fori_loop(
             0,
             24,
             _body,
@@ -1316,9 +1596,10 @@ def _build_mode_bundle(
                 jnp.asarray(0.0, dtype=jnp.float64),
                 jnp.asarray(False),
                 jnp.asarray(False),
+                jnp.asarray(False),
             ),
         )
-        return (q_f, zero_v, ws_f), (conv_f, it_f, sl_f, fb_f, sr_f)
+        return (q_f, zero_v, ws_f), (conv_f, it_f, sl_f, fb_f, sr_f, rf_f)
 
     def _step_fn(state, ref):
         q_cur, v_prev, ws_cur = state
@@ -1331,12 +1612,13 @@ def _build_mode_bundle(
         max_sl = jnp.asarray(0.0, dtype=jnp.float64)
         any_fb = jnp.asarray(False)
         any_sr = jnp.asarray(False)
+        any_rf = jnp.asarray(False)
 
         for _ in range(k_steps):
             ref_k = dict(ref)
             ref_k["v_prev"] = v_prev / float(k_steps)
             ref_k["use_acc"] = jnp.asarray(1.0, dtype=jnp.float64)
-            v_k, ws_n, conv_k, it_k, sl_k, fb_k, sr_k = solver.solve_safe(
+            v_k, ws_n, conv_k, it_k, sl_k, fb_k, sr_k, rf_k = solver.solve_safe(
                 q_work, ref_k, ws_work
             )
             q_next = robot.integrate(q_work, v_k, dt)
@@ -1354,9 +1636,10 @@ def _build_mode_bundle(
             max_sl = jnp.maximum(max_sl, sl_k)
             any_fb = any_fb | nf_k
             any_sr = any_sr | sr_k
+            any_rf = any_rf | rf_k
 
         v_next = jnp.where(any_fb | any_sr, zero_v, v_sum)
-        return (q_work, v_next, ws_work), (conv_all, iters_tot, max_sl, any_fb, any_sr)
+        return (q_work, v_next, ws_work), (conv_all, iters_tot, max_sl, any_fb, any_sr, any_rf)
 
     example_ref = {
         "frame_pos": jnp.zeros((n_slots, 3), dtype=jnp.float64),
@@ -1375,6 +1658,18 @@ def _build_mode_bundle(
     compiled_step = jax.jit(_step_fn).lower(example_state, example_ref).compile()
     compile_ms = (time.perf_counter() - t0) * 1000.0
 
+    rest_pos_buf = np.zeros((n_slots, 3), dtype=np.float64)
+    rest_rmat_buf = np.zeros((n_slots, 3, 3), dtype=np.float64)
+    for i, slot in enumerate(slots):
+        rp = geom.slot_rest_pos.get(slot)
+        if rp is not None:
+            rest_pos_buf[i] = rp
+        rq = geom.slot_rest_rot_xyzw.get(slot)
+        rest_rmat_buf[i] = (
+            quat_to_rotmat_xyzw(rq) if rq is not None else np.eye(3, dtype=np.float64)
+        )
+    q_default_np = np.asarray(robot.default_configuration, dtype=np.float64).copy()
+
     return _CompiledModeBundle(
         mode=mode,
         slots=tuple(slots),
@@ -1386,6 +1681,15 @@ def _build_mode_bundle(
         floor_active=floor_active,
         self_collision_active=self_collision_active,
         primary_task=primary_task,
+        pos_buf=np.zeros((n_slots, 3), dtype=np.float64),
+        rmat_buf=np.broadcast_to(np.eye(3, dtype=np.float64), (n_slots, 3, 3)).copy(),
+        w_pos_buf=np.zeros((n_slots,), dtype=np.float64),
+        w_rot_buf=np.zeros((n_slots,), dtype=np.float64),
+        rest_pos_buf=rest_pos_buf,
+        rest_rmat_buf=rest_rmat_buf,
+        q_default_buf=q_default_np,
+        q_init_buf=q_default_np.copy(),
+        zero_v_buf=np.zeros((int(robot.nv),), dtype=np.float64),
     )
 
 
@@ -1527,13 +1831,7 @@ class TeleopLocomotionSolver:
                 )
             }
             self._locked_frax_joints = tuple(
-                sorted(
-                    {
-                        name_to_idx[n]
-                        for n in self._locked_hand_joint_names
-                        if n in name_to_idx
-                    }
-                )
+                sorted({name_to_idx[n] for n in self._locked_hand_joint_names if n in name_to_idx})
             )
 
     def _get_bundle(
@@ -1772,17 +2070,14 @@ class TeleopLocomotionSolver:
         dt_eff: float,
         human_height_override: float | None,
     ) -> tuple[dict[str, Any], tuple[str, ...], tuple[str, ...]]:
-        import jax.numpy as jnp
-
         geom = self.geometry
         cfg = self.config
         scale = self._update_scale(conditioned, human_height_override)
-        n_slots = len(bundle.slots)
 
-        pos_arr = np.zeros((n_slots, 3), dtype=np.float64)
-        rmat_arr = np.broadcast_to(np.eye(3, dtype=np.float64), (n_slots, 3, 3)).copy()
-        w_pos = np.zeros((n_slots,), dtype=np.float64)
-        w_rot = np.zeros((n_slots,), dtype=np.float64)
+        pos_arr = bundle.pos_buf
+        rmat_arr = bundle.rmat_buf
+        w_pos = bundle.w_pos_buf
+        w_rot = bundle.w_rot_buf
         active_slots: list[str] = []
         clamped_sides: list[str] = []
 
@@ -1798,19 +2093,36 @@ class TeleopLocomotionSolver:
             if yaw_est is not None:
                 self._init_heading_yaw = yaw_est
 
+        align_rest = cfg.align_rotations_to_rest
+        rest_rots = geom.slot_rest_rot_xyzw
+        rest_offsets = self._rest_rot_offsets
         for slot, st in conditioned.items():
-            if st.weight_scale <= 1e-6:
+            ws_val = float(st.weight_scale)
+            if ws_val <= 1e-6:
                 continue
-            p_sc = np.asarray(st.pos, dtype=np.float64).reshape(3) * scale
+            p_raw = st.pos
+            p_sc = np.array(
+                (float(p_raw[0]) * scale, float(p_raw[1]) * scale, float(p_raw[2]) * scale),
+                dtype=np.float64,
+            )
             q_in, _ = normalize_quat_xyzw(st.quat_xyzw)
-            if cfg.align_rotations_to_rest and slot in geom.slot_rest_rot_xyzw:
-                if slot not in self._rest_rot_offsets:
+            if align_rest and slot in rest_rots:
+                off_q = rest_offsets.get(slot)
+                if off_q is None:
                     q_rest_h = self._heading_rest_quat(slot)
-                    self._rest_rot_offsets[slot] = quat_mul_xyzw(quat_inv_xyzw(q_in), q_rest_h)
-                q_in, _ = normalize_quat_xyzw(quat_mul_xyzw(q_in, self._rest_rot_offsets[slot]))
+                    off_q = quat_mul_xyzw(quat_inv_xyzw(q_in), q_rest_h)
+                    rest_offsets[slot] = off_q
+                x1, y1, z1, w1 = float(q_in[0]), float(q_in[1]), float(q_in[2]), float(q_in[3])
+                x2, y2, z2, w2 = float(off_q[0]), float(off_q[1]), float(off_q[2]), float(off_q[3])
+                mx = w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2
+                my = w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2
+                mz = w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2
+                mw = w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2
+                inv_n = 1.0 / max(math.sqrt(mx * mx + my * my + mz * mz + mw * mw), 1e-12)
+                q_in = np.array((mx * inv_n, my * inv_n, mz * inv_n, mw * inv_n), dtype=np.float64)
             scaled_pos[slot] = p_sc
             scaled_quat[slot] = q_in
-            slot_wscale[slot] = float(st.weight_scale)
+            slot_wscale[slot] = ws_val
 
         # If a VR stream supplies left_foot / right_foot without left_ankle / right_ankle,
         # use it as the ankle tracker fallback (without overwriting an explicit ankle tracker).
@@ -1824,11 +2136,7 @@ class TeleopLocomotionSolver:
 
         # Spine arc displacement (5pt pelvis synthesis & 4pt/full spine over-extension clamp).
         if cfg.enable_spine_arc and "head" in scaled_pos:
-            foot_xys = [
-                scaled_pos[k][:2]
-                for k in ("left_ankle", "right_ankle")
-                if k in scaled_pos
-            ]
+            foot_xys = [scaled_pos[k][:2] for k in ("left_ankle", "right_ankle") if k in scaled_pos]
             foot_mid = np.mean(foot_xys, axis=0) if foot_xys else None
             adj_head, syn_pelvis_p, syn_pelvis_q = apply_spine_arc_displacement(
                 scaled_pos["head"],
@@ -1853,9 +2161,7 @@ class TeleopLocomotionSolver:
             # Extract yaw-only pelvis heading for natural foot placement.
             fwd = quat_rotate_vec_xyzw(q_pel, np.array([1.0, 0.0, 0.0], dtype=np.float64))
             yaw = math.atan2(float(fwd[1]), float(fwd[0]))
-            yaw_q = np.array(
-                [0.0, 0.0, math.sin(0.5 * yaw), math.cos(0.5 * yaw)], dtype=np.float64
-            )
+            yaw_q = np.array([0.0, 0.0, math.sin(0.5 * yaw), math.cos(0.5 * yaw)], dtype=np.float64)
             for side in ("left", "right"):
                 a_slot = f"{side}_ankle"
                 if a_slot not in scaled_pos and a_slot in geom.slot_rest_pos:
@@ -1869,7 +2175,7 @@ class TeleopLocomotionSolver:
                         self._stance_anchor_xy[side] = target_xy.copy()
                     else:
                         delta_xy = prev_xy - target_xy
-                        dist_xy = float(np.linalg.norm(delta_xy))
+                        dist_xy = math.hypot(float(delta_xy[0]), float(delta_xy[1]))
                         if dist_xy > 0.15:
                             self._stance_anchor_xy[side] = target_xy + delta_xy * (0.15 / dist_xy)
                     foot_z = float(geom.slot_rest_pos[a_slot][2])
@@ -1912,40 +2218,59 @@ class TeleopLocomotionSolver:
                 if was_clamped:
                     clamped_sides.append(side)
 
-        # Populate fixed-shape arrays matching the compiled mode slots.
+        # Populate pre-allocated fixed-shape buffers matching the compiled mode slots.
+        base_pos_w = bundle.base_pos_w
+        base_rot_w = bundle.base_rot_w
+        rest_pos_buf = bundle.rest_pos_buf
+        rest_rmat_buf = bundle.rest_rmat_buf
         for i, slot in enumerate(bundle.slots):
-            if slot in scaled_pos:
-                pos_arr[i] = scaled_pos[slot]
-                rmat_arr[i] = quat_to_rotmat_xyzw(scaled_quat[slot])
+            sp = scaled_pos.get(slot)
+            if sp is not None:
+                pos_arr[i] = sp
+                sq = scaled_quat[slot]
+                x, y, z, w = float(sq[0]), float(sq[1]), float(sq[2]), float(sq[3])
+                xx, yy, zz = x * x, y * y, z * z
+                xy, xz, yz = x * y, x * z, y * z
+                wx, wy, wz = w * x, w * y, w * z
+                rmat_arr[i, 0, 0] = 1.0 - 2.0 * (yy + zz)
+                rmat_arr[i, 0, 1] = 2.0 * (xy - wz)
+                rmat_arr[i, 0, 2] = 2.0 * (xz + wy)
+                rmat_arr[i, 1, 0] = 2.0 * (xy + wz)
+                rmat_arr[i, 1, 1] = 1.0 - 2.0 * (xx + zz)
+                rmat_arr[i, 1, 2] = 2.0 * (yz - wx)
+                rmat_arr[i, 2, 0] = 2.0 * (xz - wy)
+                rmat_arr[i, 2, 1] = 2.0 * (yz + wx)
+                rmat_arr[i, 2, 2] = 1.0 - 2.0 * (xx + yy)
                 ws = slot_wscale[slot]
-                w_pos[i] = bundle.base_pos_w[i] * ws
-                w_rot[i] = bundle.base_rot_w[i] * ws
+                w_pos[i] = base_pos_w[i] * ws
+                w_rot[i] = base_rot_w[i] * ws
                 active_slots.append(slot)
             else:
-                pos_arr[i] = geom.slot_rest_pos.get(slot, np.zeros(3, dtype=np.float64))
-                rmat_arr[i] = quat_to_rotmat_xyzw(
-                    geom.slot_rest_rot_xyzw.get(slot, np.array([0.0, 0.0, 0.0, 1.0]))
-                )
+                pos_arr[i] = rest_pos_buf[i]
+                rmat_arr[i] = rest_rmat_buf[i]
                 w_pos[i] = 0.0
                 w_rot[i] = 0.0
 
         # Build initial root guess q_init (used only on frame 0 init).
-        q_init = np.asarray(self._frax_model.robot.default_configuration, dtype=np.float64).copy()
-        if "pelvis" in scaled_pos:
-            q_init[0:3] = scaled_pos["pelvis"]
-            pq = scaled_quat["pelvis"]
-            q_init[3] = pq[3]  # frax wxyz
-            q_init[4:7] = pq[0:3]
+        q_init = bundle.q_init_buf
+        if self._state is None:
+            np.copyto(q_init, bundle.q_default_buf)
+            pel_p = scaled_pos.get("pelvis")
+            if pel_p is not None:
+                q_init[0:3] = pel_p
+                pq = scaled_quat["pelvis"]
+                q_init[3] = pq[3]  # frax wxyz
+                q_init[4:7] = pq[0:3]
 
         ref = {
-            "frame_pos": jnp.asarray(pos_arr, dtype=jnp.float64),
-            "frame_rmat": jnp.asarray(rmat_arr, dtype=jnp.float64),
-            "w_pos": jnp.asarray(w_pos, dtype=jnp.float64),
-            "w_rot": jnp.asarray(w_rot, dtype=jnp.float64),
-            "dt": jnp.asarray(dt_eff, dtype=jnp.float64),
-            "v_prev": jnp.zeros((self._frax_model.nv,), dtype=jnp.float64),
-            "use_acc": jnp.asarray(1.0, dtype=jnp.float64),
-            "q_init": jnp.asarray(q_init, dtype=jnp.float64),
+            "frame_pos": pos_arr,
+            "frame_rmat": rmat_arr,
+            "w_pos": w_pos,
+            "w_rot": w_rot,
+            "dt": np.float64(dt_eff),
+            "v_prev": bundle.zero_v_buf,
+            "use_acc": np.float64(1.0),
+            "q_init": q_init,
         }
         return ref, tuple(active_slots), tuple(clamped_sides)
 
@@ -1988,7 +2313,7 @@ class TeleopLocomotionSolver:
         self._state_mode = use_mode
 
         q_frax = np.asarray(self._state[0], dtype=np.float64)
-        conv, iters, max_sl, fb, sr = diag
+        conv, iters, max_sl, fb, sr, rf = diag
         solve_ms = (time.perf_counter() - t0) * 1000.0
         self._step_count += 1
 
@@ -2004,6 +2329,7 @@ class TeleopLocomotionSolver:
             max_slack=float(max_sl),
             nonfinite_fallback=bool(fb),
             qp_slack_rejected=bool(sr),
+            qp_ruiz_fallback=bool(rf),
             reach_clamped_sides=clamped_sides,
             active_slots=active_slots,
             scale_ratio=float(self._scale_ratio),

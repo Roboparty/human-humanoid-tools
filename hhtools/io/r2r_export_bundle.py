@@ -84,12 +84,8 @@ def resolve_r2r_source_clip_dir(entry: dict[str, Any]) -> Path | None:
 def clip_has_export_scene(clip_dir: Path, *, stem: str, profile: str = "") -> bool:
     clip_dir = Path(clip_dir)
     prof = (profile or "").strip().lower()
-    if (
-        prof == "meshmimic" or any(clip_dir.glob("*_terrain.obj"))
-    ) and (
-        (clip_dir / f"{stem}_terrain.obj").is_file() or any(
-            clip_dir.glob("*_terrain.obj")
-        )
+    if (prof == "meshmimic" or any(clip_dir.glob("*_terrain.obj"))) and (
+        (clip_dir / f"{stem}_terrain.obj").is_file() or any(clip_dir.glob("*_terrain.obj"))
     ):
         return True
     # Web robot-export: ``object_*.csv`` / ``object_*.npz`` + plain ``.obj`` (not only OMOMO
@@ -102,10 +98,7 @@ def clip_has_export_scene(clip_dir: Path, *, stem: str, profile: str = "") -> bo
     if any(clip_dir.glob("*_cleaned_simplified.obj")):
         return True
     if prof == "intermimic":
-        return any(
-            p.is_file() and "_terrain" not in p.name.lower()
-            for p in clip_dir.glob("*.obj")
-        )
+        return any(p.is_file() and "_terrain" not in p.name.lower() for p in clip_dir.glob("*.obj"))
     return False
 
 
@@ -234,9 +227,7 @@ def _time_align_r2r_object_track(
         )
 
     dst_rate = (
-        float(dst_sample_rate)
-        if np.isfinite(dst_sample_rate) and dst_sample_rate > 0
-        else 30.0
+        float(dst_sample_rate) if np.isfinite(dst_sample_rate) and dst_sample_rate > 0 else 30.0
     )
     ref_rate = (
         float(orig_sample_rate)
@@ -266,11 +257,7 @@ def _time_align_r2r_object_track(
     t_obj: np.ndarray | None = None
     if ob_times is not None:
         raw_t = np.asarray(ob_times, dtype=np.float64).reshape(-1)
-        if (
-            raw_t.shape[0] == n_src
-            and np.all(np.isfinite(raw_t))
-            and np.all(np.diff(raw_t) > 0.0)
-        ):
+        if raw_t.shape[0] == n_src and np.all(np.isfinite(raw_t)) and np.all(np.diff(raw_t) > 0.0):
             t_obj = raw_t
     if t_obj is None:
         t_obj = np.arange(n_src, dtype=np.float64) / src_rate
@@ -315,6 +302,8 @@ def _plan_r2r_object_tracks(
     orig_num_frames: int | None = None,
     t_start: float | None = None,
     t_end: float | None = None,
+    retargeted_meta: Mapping[str, Any] | None = None,
+    use_refined_object_poses: bool = False,
 ) -> list[tuple[Path, dict[str, object]]]:
     """Plan collision-free R2R object sidecar paths before modifying disk."""
     from hhtools.io.r2r_scene import (
@@ -357,28 +346,67 @@ def _plan_r2r_object_tracks(
             suffix_n += 1
 
     eff_orig_rate = float(orig_sample_rate) if orig_sample_rate is not None else float(sample_rate)
+    fb = retargeted_meta.get("object_feedback") if isinstance(retargeted_meta, Mapping) else None
+    refined_track = (
+        fb.get("refined_object_poses")
+        if (use_refined_object_poses and isinstance(fb, Mapping))
+        else None
+    )
+    ref_pos_all: np.ndarray | None = None
+    ref_quat_all: np.ndarray | None = None
+    if (
+        isinstance(refined_track, Mapping)
+        and "positions" in refined_track
+        and "quaternions_xyzw" in refined_track
+    ):
+        cand_p = np.asarray(refined_track["positions"], dtype=np.float32)
+        cand_q = np.asarray(refined_track["quaternions_xyzw"], dtype=np.float32)
+        if cand_p.ndim == 3 and cand_q.ndim == 3 and cand_p.shape[:2] == cand_q.shape[:2]:
+            ref_pos_all = cand_p
+            ref_quat_all = cand_q
+
     planned: list[tuple[Path, dict[str, object]]] = []
     seen_keys: set[str] = {primary_key}
     seen_paths: list[Path] = [primary_path]
     for i, (ob, safe) in enumerate(loaded_objs):
-        positions = np.asarray(ob["positions"], dtype=np.float32).copy()
-        if z_offset != 0.0:
-            positions[:, 2] -= np.float32(z_offset)
-        positions *= np.float32(ratio)
-        quat_xyzw = np.asarray(ob["quaternions"], dtype=np.float32)
-        ob_fps = float(ob.get("framerate") or eff_orig_rate)
-        positions, quat_xyzw = _time_align_r2r_object_track(
-            positions,
-            quat_xyzw,
-            ob_fps=ob_fps,
-            orig_sample_rate=eff_orig_rate,
-            orig_num_frames=orig_num_frames,
-            dst_sample_rate=float(sample_rate),
-            dst_num_frames=int(num_frames),
-            t_start=t_start,
-            t_end=t_end,
-            ob_times=ob.get("times"),
-        )
+        if ref_pos_all is not None and ref_quat_all is not None and i < ref_pos_all.shape[1]:
+            # Refined tracks from apply_export_time_window are already in scaled/grounded
+            # target-robot world coordinates and already sliced to [t_start, t_end).
+            positions = ref_pos_all[:, i].copy()
+            quat_xyzw = ref_quat_all[:, i].copy()
+            positions, quat_xyzw = _time_align_r2r_object_track(
+                positions,
+                quat_xyzw,
+                ob_fps=eff_orig_rate,
+                orig_sample_rate=eff_orig_rate,
+                orig_num_frames=int(positions.shape[0]),
+                dst_sample_rate=float(sample_rate),
+                dst_num_frames=int(num_frames),
+                t_start=None,
+                t_end=None,
+                ob_times=None,
+            )
+            poses_source = "refined"
+        else:
+            positions = np.asarray(ob["positions"], dtype=np.float32).copy()
+            if z_offset != 0.0:
+                positions[:, 2] -= np.float32(z_offset)
+            positions *= np.float32(ratio)
+            quat_xyzw = np.asarray(ob["quaternions"], dtype=np.float32)
+            ob_fps = float(ob.get("framerate") or eff_orig_rate)
+            positions, quat_xyzw = _time_align_r2r_object_track(
+                positions,
+                quat_xyzw,
+                ob_fps=ob_fps,
+                orig_sample_rate=eff_orig_rate,
+                orig_num_frames=orig_num_frames,
+                dst_sample_rate=float(sample_rate),
+                dst_num_frames=int(num_frames),
+                t_start=t_start,
+                t_end=t_end,
+                ob_times=ob.get("times"),
+            )
+            poses_source = "raw"
         extents = np.asarray(ob["extents"], dtype=np.float32) * np.float32(ratio)
         quat_wxyz = np.empty_like(quat_xyzw)
         quat_wxyz[..., 0] = quat_xyzw[..., 3]
@@ -406,6 +434,7 @@ def _plan_r2r_object_tracks(
             "extents": extents,
             "mesh_filename": Path(mesh_str).name if mesh_str else "",
             "sample_rate": float(sample_rate),
+            "object_poses_source": poses_source,
         }
         planned.append((out_path, blob))
     return planned
@@ -605,6 +634,7 @@ def write_r2r_export_bundle(
     pack_scene: bool = True,
     t_start: float | None = None,
     t_end: float | None = None,
+    use_refined_object_poses: bool = False,
 ) -> Path:
     """Write robot + rescaled scene sidecars; zip when terrain/objects present.
 
@@ -620,7 +650,10 @@ def write_r2r_export_bundle(
     orig_sample_rate = float(getattr(retargeted, "sample_rate", 30.0))
     orig_num_frames = int(np.asarray(getattr(retargeted, "joint_q", np.zeros((0,)))).shape[0])
     retargeted, source_motion = apply_export_time_window(
-        retargeted, source_motion, t_start=t_start, t_end=t_end,
+        retargeted,
+        source_motion,
+        t_start=t_start,
+        t_end=t_end,
     )
 
     fmt = (fmt or "csv").lower()
@@ -659,7 +692,10 @@ def write_r2r_export_bundle(
     ratio = resolve_r2r_scene_scale(float(scene_scale_ratio), meta)
 
     clip_dir = resolve_clip_export_dir(
-        out_root, stem, source_path, has_scene=has_scene,
+        out_root,
+        stem,
+        source_path,
+        has_scene=has_scene,
     )
     primary_path = ensure_export_path(out_root, clip_dir / f"{stem}.{fmt}")
     if primary_path.exists() and primary_path.is_dir():
@@ -763,7 +799,10 @@ def write_r2r_export_bundle(
     if abs(playback_lift) > 1e-12:
         meta["playback_mesh_z_lift"] = f"{playback_lift:.6f}"
     ret2 = dataclasses.replace(
-        retargeted, joint_q=joint_q, sample_rate=sample_rate, meta=meta,
+        retargeted,
+        joint_q=joint_q,
+        sample_rate=sample_rate,
+        meta=meta,
     )
 
     z_offset = 0.0
@@ -786,7 +825,18 @@ def write_r2r_export_bundle(
             orig_num_frames=orig_num_frames,
             t_start=t_start,
             t_end=t_end,
+            retargeted_meta=meta,
+            use_refined_object_poses=use_refined_object_poses,
         )
+        if planned_tracks:
+            sources = {b.get("object_poses_source", "raw") for _, b in planned_tracks}
+            if sources == {"refined"}:
+                meta["object_poses_source"] = "refined"
+            elif "refined" in sources:
+                meta["object_poses_source"] = "mixed"
+            else:
+                meta["object_poses_source"] = "raw"
+            ret2 = dataclasses.replace(ret2, meta=meta)
         planned_meshes = _plan_r2r_scene_meshes(
             clip_dir,
             source_clip_dir,

@@ -424,6 +424,8 @@ class InteractionMeshSettings:
     sample_alpha: float = 4.0
     topology_stride: int = 4
     topology_disp_tol: float = 0.015
+    #: Opt-in: reuse top-k object collision surface sample candidates across inner GN iterations.
+    reuse_collision_candidates: bool = False
     iters_first: int = 12
     warmup_iters_first: int = 8
     iters: int = 6
@@ -724,7 +726,18 @@ class InteractionMeshRetargeter:
             ]
         )
 
-        def gn_step(x, x_prev, has_prev, fr, *, warmup: bool, fps_scale: float):
+        def _select_pen_candidates(x, fr):
+            P_c = coupled.link_poses(x)
+            Ts_c = P_c[surf_lidx]
+            Xs_c = jnp.einsum("nij,nj->ni", Ts_c[:, :3, :3], surf_pts) + Ts_c[:, :3, 3]
+            vals_c = jnp.einsum("ni,phi->nph", Xs_c, fr["obj_n"]) + fr["obj_b"][None, :, :]
+            sd_part_c = jnp.max(vals_c, axis=-1)
+            sd_part_c = jnp.where(fr["obj_valid"][None, :], sd_part_c, 1e3)
+            sd_min_c = jnp.min(sd_part_c, axis=-1)
+            _, sel_c = jax.lax.top_k((-sd_min_c).astype(jnp.float32), n_pen)
+            return sel_c
+
+        def gn_step(x, x_prev, has_prev, fr, *, warmup: bool, fps_scale: float, cached_sel=None):
             P, Jv, Jw, orig = coupled.link_poses_and_jacobians(x)
 
             def jpt(l_idx, pts_w):
@@ -827,26 +840,47 @@ class InteractionMeshRetargeter:
 
             # 1. Hand-object convex-part non-penetration rows.
             if has_object and n_pen > 0:
-                Ts = P[surf_lidx]
-                Xs = jnp.einsum("nij,nj->ni", Ts[:, :3, :3], surf_pts) + Ts[:, :3, 3]  # (Ns, 3)
-                # Signed distance to each convex part: max_h (n_{p,h} . X + b_{p,h}).
-                # Outside part p => sd_p > 0; inside => sd_p <= 0.
-                vals = (
-                    jnp.einsum("ni,phi->nph", Xs, fr["obj_n"]) + fr["obj_b"][None, :, :]
-                )  # (Ns, P, H)
-                h_best = jnp.argmax(vals, axis=-1)  # (Ns, P)
-                sd_part = jnp.take_along_axis(vals, h_best[..., None], axis=-1)[..., 0]  # (Ns, P)
-                sd_part = jnp.where(fr["obj_valid"][None, :], sd_part, 1e3)
-                p_best = jnp.argmin(sd_part, axis=-1)  # (Ns,)
-                sd_min = jnp.take_along_axis(sd_part, p_best[:, None], axis=-1)[:, 0]  # (Ns,)
-                # Select top-k deepest (smallest sd_min) samples via float32 top_k for fast CPU XLA.
-                _, sel = jax.lax.top_k((-sd_min).astype(jnp.float32), n_pen)
-                sel_l = surf_lidx[sel]
-                sel_X = Xs[sel]
-                sel_p = p_best[sel]
-                sel_h = h_best[sel, sel_p]
-                sel_n = fr["obj_n"][sel_p, sel_h]  # (n_pen, 3) outward normal
-                sel_sd = sd_min[sel]
+                if cached_sel is not None:
+                    sel = cached_sel
+                    sel_l = surf_lidx[sel]
+                    Ts_sel = P[sel_l]
+                    sel_X = (
+                        jnp.einsum("kij,kj->ki", Ts_sel[:, :3, :3], surf_pts[sel])
+                        + Ts_sel[:, :3, 3]
+                    )
+                    vals_sel = (
+                        jnp.einsum("ki,phi->kph", sel_X, fr["obj_n"]) + fr["obj_b"][None, :, :]
+                    )  # (n_pen, P, H)
+                    h_best_s = jnp.argmax(vals_sel, axis=-1)  # (n_pen, P)
+                    sd_part_s = jnp.take_along_axis(
+                        vals_sel, h_best_s[..., None], axis=-1
+                    )[..., 0]
+                    sd_part_s = jnp.where(fr["obj_valid"][None, :], sd_part_s, 1e3)
+                    sel_p = jnp.argmin(sd_part_s, axis=-1)  # (n_pen,)
+                    sel_sd = jnp.take_along_axis(sd_part_s, sel_p[:, None], axis=-1)[:, 0]
+                    sel_h = h_best_s[jnp.arange(n_pen), sel_p]
+                    sel_n = fr["obj_n"][sel_p, sel_h]
+                else:
+                    Ts = P[surf_lidx]
+                    Xs = jnp.einsum("nij,nj->ni", Ts[:, :3, :3], surf_pts) + Ts[:, :3, 3]  # (Ns, 3)
+                    # Signed distance to each convex part: max_h (n_{p,h} . X + b_{p,h}).
+                    # Outside part p => sd_p > 0; inside => sd_p <= 0.
+                    vals = (
+                        jnp.einsum("ni,phi->nph", Xs, fr["obj_n"]) + fr["obj_b"][None, :, :]
+                    )  # (Ns, P, H)
+                    h_best = jnp.argmax(vals, axis=-1)  # (Ns, P)
+                    sd_part = jnp.take_along_axis(vals, h_best[..., None], axis=-1)[..., 0]
+                    sd_part = jnp.where(fr["obj_valid"][None, :], sd_part, 1e3)
+                    p_best = jnp.argmin(sd_part, axis=-1)  # (Ns,)
+                    sd_min = jnp.take_along_axis(sd_part, p_best[:, None], axis=-1)[:, 0]  # (Ns,)
+                    # Select top-k deepest (smallest sd_min) samples via float32 top_k.
+                    _, sel = jax.lax.top_k((-sd_min).astype(jnp.float32), n_pen)
+                    sel_l = surf_lidx[sel]
+                    sel_X = Xs[sel]
+                    sel_p = p_best[sel]
+                    sel_h = h_best[sel, sel_p]
+                    sel_n = fr["obj_n"][sel_p, sel_h]  # (n_pen, 3) outward normal
+                    sel_sd = sd_min[sel]
                 J_sel = jpt(sel_l, sel_X)  # (n_pen, 3, nv)
                 # Require sd + n^T J v >= pen_margin => (-n^T J) v <= sd - pen_margin.
                 G_obj = -jnp.einsum("ki,kij->kj", sel_n, J_sel)
@@ -1009,10 +1043,22 @@ class InteractionMeshRetargeter:
                 )
 
                 def run_main(x_cur, n_it):
+                    sel_cached = (
+                        _select_pen_candidates(x_cur, fr)
+                        if (has_object and n_pen > 0 and bool(st.reuse_collision_candidates))
+                        else None
+                    )
+
                     def m_step(c, _):
                         xc, fb = c
                         xn, f1 = gn_step(
-                            xc, x_prev, has_prev, fr, warmup=False, fps_scale=fps_scale
+                            xc,
+                            x_prev,
+                            has_prev,
+                            fr,
+                            warmup=False,
+                            fps_scale=fps_scale,
+                            cached_sel=sel_cached,
                         )
                         return (xn, fb + f1), None
 

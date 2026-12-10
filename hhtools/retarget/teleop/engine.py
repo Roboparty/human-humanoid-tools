@@ -121,9 +121,7 @@ def _parse_wire_float_array(
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{field_name!r} must contain numeric values") from exc
     if arr.shape != expected_shape:
-        raise ValueError(
-            f"{field_name!r} must have shape {expected_shape}, got {arr.shape}"
-        )
+        raise ValueError(f"{field_name!r} must have shape {expected_shape}, got {arr.shape}")
     return arr
 
 
@@ -276,6 +274,27 @@ def _extract_motion_hand_kp_frame(
     return kp_t
 
 
+_FOOT_ROT_FILTER_SLOTS: tuple[str, ...] = (
+    "left_ankle",
+    "right_ankle",
+    "left_foot",
+    "right_foot",
+)
+
+
+def _resolve_foot_rot_cutoff(
+    configured: float | None,
+) -> dict[str, float] | None:
+    if configured is None:
+        return None
+    val = float(configured)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(
+            f"foot_rot_min_cutoff_hz must be None or a positive float, got {configured!r}"
+        )
+    return {slot: val for slot in _FOOT_ROT_FILTER_SLOTS}
+
+
 @dataclass(frozen=True)
 class TeleopConfig:
     """Unified configuration for :class:`TeleopEngine`."""
@@ -287,6 +306,9 @@ class TeleopConfig:
     hands: HandTeleopConfig | None = None
     filter: SE3FilterConfig = field(default_factory=SE3FilterConfig)
     gate: JumpGateConfig = field(default_factory=JumpGateConfig)
+    #: Opt-in independent causal One-Euro SO(3) min_cutoff (Hz) for foot/ankle trackers
+    #: (``None`` preserves the global ``filter.rot_min_cutoff`` on all trackers).
+    foot_rot_min_cutoff_hz: float | None = None
     freeze_gc: bool = False
     #: Record per-step latencies up to this rolling window for p50/p95/p99 summaries.
     latency_history_limit: int = 2000
@@ -378,6 +400,12 @@ class TeleopConfig:
                 raw.get("max_rot_jump_rad", 0.85), "max_rot_jump_rad"
             ),
         )
+        foot_rot_raw = raw.get("foot_rot_min_cutoff_hz")
+        foot_rot_val: float | None = None
+        if foot_rot_raw is not None:
+            foot_rot_val = _parse_wire_float(foot_rot_raw, "foot_rot_min_cutoff_hz")
+            if foot_rot_val <= 0.0:
+                raise ValueError(f"foot_rot_min_cutoff_hz must be positive, got {foot_rot_val!r}")
         return cls(
             mode=mode_raw,  # type: ignore[arg-type]
             nominal_fps=fps,
@@ -386,6 +414,7 @@ class TeleopConfig:
             hands=hands_cfg,
             filter=filt_cfg,
             gate=gate_cfg,
+            foot_rot_min_cutoff_hz=foot_rot_val,
             freeze_gc=False,
         )
 
@@ -485,9 +514,7 @@ class TeleopFrame:
                 hk = raw_hands.get(side_k)
                 if hk is None:
                     continue
-                h_arr = _parse_wire_float_array(
-                    hk, (N_HAND_KEYPOINTS, 3), f"hands.{side_k}"
-                )
+                h_arr = _parse_wire_float_array(hk, (N_HAND_KEYPOINTS, 3), f"hands.{side_k}")
                 if side_k == "left":
                     left_kp = h_arr
                 else:
@@ -528,6 +555,7 @@ class TeleopStepResult:
     max_slack: float
     nonfinite_fallback: bool
     qp_slack_rejected: bool = False
+    qp_ruiz_fallback: bool = False
     gated_trackers: tuple[str, ...] = ()
     dropped_trackers: tuple[str, ...] = ()
     reach_clamped_sides: tuple[str, ...] = ()
@@ -551,6 +579,7 @@ class TeleopStepResult:
                 "max_slack": round(self.max_slack, 6),
                 "nonfinite_fallback": self.nonfinite_fallback,
                 "qp_slack_rejected": self.qp_slack_rejected,
+                "qp_ruiz_fallback": self.qp_ruiz_fallback,
                 "gated_trackers": list(self.gated_trackers),
                 "dropped_trackers": list(self.dropped_trackers),
                 "reach_clamped_sides": list(self.reach_clamped_sides),
@@ -575,6 +604,8 @@ class LatencySummary:
     recompiles_after_warmup: int
     nonfinite_fallbacks: int
     gated_frames: int
+    qp_ruiz_fallbacks: int = 0
+    qp_ruiz_fallback_rate: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -603,9 +634,21 @@ def build_motion_slot_map(motion: Motion) -> dict[str, int]:
         "chest": ("chest", "spine3", "spine2", "torso"),
         "head": ("head",),
         "left_shoulder": ("left_arm", "leftarm", "left_upper_arm", "left_shoulder", "l_shoulder"),
-        "right_shoulder": ("right_arm", "rightarm", "right_upper_arm", "right_shoulder", "r_shoulder"),
+        "right_shoulder": (
+            "right_arm",
+            "rightarm",
+            "right_upper_arm",
+            "right_shoulder",
+            "r_shoulder",
+        ),
         "left_elbow": ("left_fore_arm", "left_forearm", "leftforearm", "left_elbow", "l_elbow"),
-        "right_elbow": ("right_fore_arm", "right_forearm", "rightforearm", "right_elbow", "r_elbow"),
+        "right_elbow": (
+            "right_fore_arm",
+            "right_forearm",
+            "rightforearm",
+            "right_elbow",
+            "r_elbow",
+        ),
         "left_wrist": ("left_wrist", "l_wrist", "left_hand", "l_hand", "lefthand"),
         "right_wrist": ("right_wrist", "r_wrist", "right_hand", "r_hand", "righthand"),
         "left_hip": ("left_up_leg", "leftupleg", "left_hip", "l_hip", "left_thigh"),
@@ -701,9 +744,11 @@ class TeleopEngine:
     ) -> None:
         self.robot_model = robot_model
         self.config = config or TeleopConfig()
+        foot_rot_overrides = _resolve_foot_rot_cutoff(self.config.foot_rot_min_cutoff_hz)
         self.conditioner = PoseStreamConditioner(
             filter_config=self.config.filter,
             gate_config=self.config.gate,
+            per_tracker_rot_min_cutoff=foot_rot_overrides,
         )
         self.hands = StreamingHandRetargeter(
             robot_model,
@@ -721,6 +766,7 @@ class TeleopEngine:
         self._latencies_ms: list[float] = []
         self._nonfinite_fallbacks: int = 0
         self._gated_frames: int = 0
+        self._qp_ruiz_fallbacks: int = 0
 
     @property
     def dof_names(self) -> tuple[str, ...]:
@@ -798,6 +844,7 @@ class TeleopEngine:
         self._latencies_ms.clear()
         self._nonfinite_fallbacks = 0
         self._gated_frames = 0
+        self._qp_ruiz_fallbacks = 0
 
     def _resolve_dt(self, frame: TeleopFrame, dt_override: float | None) -> float:
         nom_dt = 1.0 / max(float(self.config.nominal_fps), 30.0)
@@ -875,6 +922,8 @@ class TeleopEngine:
             self._nonfinite_fallbacks += 1
         if gated:
             self._gated_frames += 1
+        if body_out.qp_ruiz_fallback:
+            self._qp_ruiz_fallbacks += 1
 
         # Record steady-state latency (skip frame 0 init convergence for p99 telemetry).
         if step_idx >= 1:
@@ -898,6 +947,7 @@ class TeleopEngine:
             max_slack=body_out.max_slack,
             nonfinite_fallback=any_fb,
             qp_slack_rejected=body_out.qp_slack_rejected,
+            qp_ruiz_fallback=body_out.qp_ruiz_fallback,
             gated_trackers=gated,
             dropped_trackers=dropped,
             reach_clamped_sides=body_out.reach_clamped_sides,
@@ -907,6 +957,11 @@ class TeleopEngine:
 
     def latency_summary(self) -> LatencySummary:
         """Compute steady-state p50 / p95 / p99 / max latency stats over recent steps."""
+        ruiz_rate = (
+            float(self._qp_ruiz_fallbacks) / float(self._step_index)
+            if self._step_index > 0
+            else 0.0
+        )
         if not self._latencies_ms:
             return LatencySummary(
                 count=0,
@@ -920,6 +975,8 @@ class TeleopEngine:
                 recompiles_after_warmup=self.recompiles_after_warmup,
                 nonfinite_fallbacks=self._nonfinite_fallbacks,
                 gated_frames=self._gated_frames,
+                qp_ruiz_fallbacks=self._qp_ruiz_fallbacks,
+                qp_ruiz_fallback_rate=ruiz_rate,
             )
         arr = np.asarray(self._latencies_ms, dtype=np.float64)
         p99 = float(np.percentile(arr, 99))
@@ -935,6 +992,8 @@ class TeleopEngine:
             recompiles_after_warmup=self.recompiles_after_warmup,
             nonfinite_fallbacks=self._nonfinite_fallbacks,
             gated_frames=self._gated_frames,
+            qp_ruiz_fallbacks=self._qp_ruiz_fallbacks,
+            qp_ruiz_fallback_rate=ruiz_rate,
         )
 
     def replay_motion(

@@ -176,15 +176,32 @@ class PointFloorConstraint(InequalityConstraint):
         n_active = jnp.sum((z - self.margin) < active_threshold).astype(jnp.int32)
         return jnp.maximum(n_active - jnp.asarray(self.num_rows, dtype=jnp.int32), 0)
 
-    def rows(self, q: jax.Array, ref: Any) -> tuple[jax.Array, jax.Array]:
-        joint_tfs = self.robot.joint_to_world_transforms(q)
+    def rows_and_overflow_with_fk(
+        self, joint_tfs: jax.Array, jv: jax.Array, jw: jax.Array, ref: Any
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
         z, r = self.heights(joint_tfs)
         h = z - self.margin
-        keep = slice(None) if self.max_rows is None else _top_k_smallest_indices(h, self.max_rows)
-        jv, jw = self.robot._joint_jacobians(joint_tfs)
+        if self.max_rows is None:
+            keep: Any = slice(None)
+            ov = jnp.asarray(0, dtype=jnp.int32)
+        else:
+            keep = _top_k_smallest_indices(h, self.max_rows)
+            n_active = jnp.sum(h < 0.0).astype(jnp.int32)
+            ov = jnp.maximum(n_active - jnp.asarray(self.num_rows, dtype=jnp.int32), 0)
         j_keep = jnp.asarray(self.joint_idx)[keep]
         jac = point_jacobians(jv[j_keep], jw[j_keep], r[keep])
-        return -jac[:, 2], self.gain * h[keep]
+        return -jac[:, 2], self.gain * h[keep], ov
+
+    def rows_with_fk(
+        self, joint_tfs: jax.Array, jv: jax.Array, jw: jax.Array, ref: Any
+    ) -> tuple[jax.Array, jax.Array]:
+        g, h, _ = self.rows_and_overflow_with_fk(joint_tfs, jv, jw, ref)
+        return g, h
+
+    def rows(self, q: jax.Array, ref: Any) -> tuple[jax.Array, jax.Array]:
+        joint_tfs = self.robot.joint_to_world_transforms(q)
+        jv, jw = self.robot._joint_jacobians(joint_tfs)
+        return self.rows_with_fk(joint_tfs, jv, jw, ref)
 
 
 @jax.tree_util.register_static
@@ -255,16 +272,21 @@ class LinkPointFloorConstraint(InequalityConstraint):
             zz = jnp.where(cols == idx[:, None], jnp.inf, zz)
         return z, jnp.stack(sel, axis=1)
 
-    def rows(self, q: jax.Array, ref: Any) -> tuple[jax.Array, jax.Array]:
-        joint_tfs = self.robot.joint_to_world_transforms(q)
+    def rows_with_fk(
+        self, joint_tfs: jax.Array, jv: jax.Array, jw: jax.Array, ref: Any
+    ) -> tuple[jax.Array, jax.Array]:
         z, sel = self.lowest(joint_tfs)
         h = jnp.take_along_axis(z, sel, axis=1).reshape(-1) - self.margin
         rows_joint = np.repeat(self.joint_idx, self.rows_per_link)
         p = jnp.take_along_axis(jnp.asarray(self.points), sel[..., None], axis=1).reshape(-1, 3)
         r = jnp.einsum("kab,kb->ka", joint_tfs[rows_joint, :3, :3], p)
-        jv, jw = self.robot._joint_jacobians(joint_tfs)
         jac = point_jacobians(jv[rows_joint], jw[rows_joint], r)
         return -jac[:, 2], self.gain * h
+
+    def rows(self, q: jax.Array, ref: Any) -> tuple[jax.Array, jax.Array]:
+        joint_tfs = self.robot.joint_to_world_transforms(q)
+        jv, jw = self.robot._joint_jacobians(joint_tfs)
+        return self.rows_with_fk(joint_tfs, jv, jw, ref)
 
 
 @jax.tree_util.register_static
@@ -343,34 +365,76 @@ class CapsuleSelfCollision(InequalityConstraint):
         d, _ = _safe_norm_and_unit(pb - pa)
         return d - self.offset, pa, pb
 
+    def overflow_count_from_h(self, h: jax.Array, active_threshold: float = 0.0) -> jax.Array:
+        if self.max_rows is None:
+            return jnp.asarray(0, dtype=jnp.int32)
+        n_active = jnp.sum(h < active_threshold).astype(jnp.int32)
+        return jnp.maximum(n_active - jnp.asarray(self.num_rows, dtype=jnp.int32), 0)
+
     def overflow_count(self, joint_tfs: jax.Array, active_threshold: float = 0.0) -> jax.Array:
         """Number of capsule pairs with ``h < active_threshold`` exceeding ``num_rows``."""
         if self.max_rows is None:
             return jnp.asarray(0, dtype=jnp.int32)
         h, _, _ = self.distances(joint_tfs)
-        n_active = jnp.sum(h < active_threshold).astype(jnp.int32)
-        return jnp.maximum(n_active - jnp.asarray(self.num_rows, dtype=jnp.int32), 0)
+        return self.overflow_count_from_h(h, active_threshold=active_threshold)
+
+    def active_dof_mask_from_h(self, h: jax.Array, dist_thresh: float = 0.015) -> jax.Array:
+        near = h <= float(dist_thresh)
+        return jnp.any(near[:, None] & jnp.asarray(self.pair_chain_mask), axis=0)
 
     def active_dof_mask(self, joint_tfs: jax.Array, dist_thresh: float = 0.015) -> jax.Array:
         """Boolean ``(nv,)`` mask of actuated DOFs driving any pair with ``h <= dist_thresh``."""
         h, _, _ = self.distances(joint_tfs)
-        near = h <= float(dist_thresh)
-        return jnp.any(near[:, None] & jnp.asarray(self.pair_chain_mask), axis=0)
+        return self.active_dof_mask_from_h(h, dist_thresh=dist_thresh)
 
-    def rows(self, q: jax.Array, ref: Any) -> tuple[jax.Array, jax.Array]:
-        joint_tfs = self.robot.joint_to_world_transforms(q)
+    def rows_and_overflow_with_fk(
+        self, joint_tfs: jax.Array, jv: jax.Array, jw: jax.Array, ref: Any
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
         h, pa, pb = self.distances(joint_tfs)
+        ov = self.overflow_count_from_h(h)
         keep = slice(None) if self.max_rows is None else _top_k_smallest_indices(h, self.max_rows)
         pairs = jnp.asarray(self.pairs)[keep]
         ja = jnp.asarray(self.joint_idx)[pairs[:, 0]]
         jb = jnp.asarray(self.joint_idx)[pairs[:, 1]]
         pa, pb, h = pa[keep], pb[keep], h[keep]
         _, n = _safe_norm_and_unit(pb - pa)
-        jv, jw = self.robot._joint_jacobians(joint_tfs)
         jpa = point_jacobians(jv[ja], jw[ja], pa - joint_tfs[ja, :3, 3])
         jpb = point_jacobians(jv[jb], jw[jb], pb - joint_tfs[jb, :3, 3])
         jac = jnp.einsum("ka,kav->kv", n, jpb - jpa)
-        return -jac, self.gain * h
+        return -jac, self.gain * h, ov
+
+    def rows_with_fk(
+        self, joint_tfs: jax.Array, jv: jax.Array, jw: jax.Array, ref: Any
+    ) -> tuple[jax.Array, jax.Array]:
+        g, h, _ = self.rows_and_overflow_with_fk(joint_tfs, jv, jw, ref)
+        return g, h
+
+    def rows(self, q: jax.Array, ref: Any) -> tuple[jax.Array, jax.Array]:
+        joint_tfs = self.robot.joint_to_world_transforms(q)
+        jv, jw = self.robot._joint_jacobians(joint_tfs)
+        return self.rows_with_fk(joint_tfs, jv, jw, ref)
+
+
+def _clamped_reference_configuration(robot: Any) -> np.ndarray:
+    """Reference configuration with actuated joints clamped to finite URDF limits.
+
+    Matches the clamped ``qpos0`` reference pose used by
+    :func:`hhtools.retarget.frax_backend.proxies._filter_exclude_pairs`.
+    """
+    q_ref = np.asarray(robot.default_configuration, dtype=np.float64).copy()
+    nq_f = int(getattr(robot, "nq_floating", 0))
+    if len(q_ref) <= nq_f:
+        return q_ref
+    lo_raw = getattr(robot, "actuated_joint_lower_limits", None)
+    hi_raw = getattr(robot, "actuated_joint_upper_limits", None)
+    if lo_raw is not None and hi_raw is not None:
+        lo = np.asarray(lo_raw, dtype=np.float64).reshape(-1)
+        hi = np.asarray(hi_raw, dtype=np.float64).reshape(-1)
+        if len(lo) == len(q_ref) - nq_f and len(hi) == len(lo):
+            valid = np.isfinite(lo) & np.isfinite(hi) & (lo <= hi)
+            act = q_ref[nq_f:]
+            q_ref[nq_f:] = np.where(valid, np.clip(act, lo, hi), act)
+    return q_ref
 
 
 def compute_capsule_zero_pose_margins(
@@ -382,18 +446,84 @@ def compute_capsule_zero_pose_margins(
     pairs: Any,
     *,
     margin: float = 0.002,
+    verify_sphere_overlap: bool = False,
 ) -> np.ndarray:
-    """Compute per-pair ``min(margin, d0)`` at the robot's default zero pose.
+    """Compute per-pair zero-pose capsule margins with optional sphere verification.
 
-    Prevents permanent rest-pose capsule overlaps from exerting artificial forces
-    while keeping full ``margin`` on all clear pairs.
+    Evaluates capsule distances at the limit-clamped reference configuration so
+    default behavior strictly upholds ``h(q_ref) >= 0`` (zero artificial push
+    at rest).  When ``verify_sphere_overlap=True`` (opt-in EMR v0.2.0 rule for
+    tightly hand-fitted capsule sets), a negative reference-pose capsule
+    distance (``d0 < 0``) is retained only when the two links' collision
+    spheres also overlap there; otherwise ``d0`` is clamped to ``0.0``.
     """
     tmp = CapsuleSelfCollision(
         robot, joint_idx, p0, p1, radius, pairs, max_rows=None, gain=1.0, margin=0.0
     )
-    q0 = jnp.asarray(robot.default_configuration, dtype=jnp.float64)
+    q0 = jnp.asarray(_clamped_reference_configuration(robot), dtype=jnp.float64)
     tfs0 = robot.joint_to_world_transforms(q0)
     d0 = np.asarray(tmp.distances(tfs0)[0], dtype=np.float64)
+
+    if (
+        verify_sphere_overlap
+        and np.any(d0 < 0.0)
+        and bool(getattr(robot, "has_collision_data", False))
+    ):
+        try:
+            d0_eff = d0.copy()
+            j_arr = tmp.joint_idx
+            if hasattr(robot, "_link_collision_positions") and hasattr(
+                robot, "flat_collision_parent_idxs"
+            ):
+                pos_sph = np.asarray(robot._link_collision_positions(tfs0), dtype=np.float64)
+                rad_sph = np.asarray(robot.flat_collision_radii, dtype=np.float64)
+                own_sph = np.asarray(robot.flat_collision_parent_idxs, dtype=np.int64)
+                for idx, (ia, ib) in enumerate(tmp.pairs):
+                    if d0_eff[idx] >= 0.0:
+                        continue
+                    ja_c, jb_c = int(j_arr[ia]), int(j_arr[ib])
+                    sa = own_sph == ja_c
+                    sb = own_sph == jb_c
+                    if np.any(sa) and np.any(sb):
+                        diff = pos_sph[sa][:, None, :] - pos_sph[sb][None, :, :]
+                        d_sph = (
+                            np.linalg.norm(diff, axis=-1)
+                            - rad_sph[sa][:, None]
+                            - rad_sph[sb][None, :]
+                        )
+                        if float(np.min(d_sph)) >= 0.0:
+                            d0_eff[idx] = 0.0
+            elif bool(getattr(robot, "has_sc_data", False)):
+                sc_pairs = np.asarray(robot.sc_pairs)
+                k_sph = int(np.asarray(robot.padded_collision_positions).shape[1])
+                frame = np.asarray(robot.collision_slice_indices) // k_sph
+                d_sph0 = np.asarray(robot.self_collision_distances(q0), dtype=np.float64)
+                if len(sc_pairs) == len(d_sph0) and len(sc_pairs) > 0:
+                    sphere_min_d0: dict[tuple[int, int], float] = {}
+                    fa = frame[sc_pairs[:, 0]]
+                    fb = frame[sc_pairs[:, 1]]
+                    for ja_s, jb_s, ds in zip(fa, fb, d_sph0, strict=True):
+                        key = (int(ja_s), int(jb_s)) if ja_s <= jb_s else (int(jb_s), int(ja_s))
+                        prev = sphere_min_d0.get(key)
+                        val = float(ds)
+                        if prev is None or val < prev:
+                            sphere_min_d0[key] = val
+                    for idx, (ia, ib) in enumerate(tmp.pairs):
+                        if d0_eff[idx] >= 0.0:
+                            continue
+                        ja_c, jb_c = int(j_arr[ia]), int(j_arr[ib])
+                        key = (ja_c, jb_c) if ja_c <= jb_c else (jb_c, ja_c)
+                        sph_d = sphere_min_d0.get(key)
+                        if sph_d is not None and sph_d >= 0.0:
+                            d0_eff[idx] = 0.0
+            d0 = d0_eff
+        except AttributeError as exc:
+            import logging
+
+            logging.getLogger(__name__).debug(
+                "skipping zero-pose sphere-overlap check (missing robot attribute): %s", exc
+            )
+
     return np.minimum(float(margin), d0)
 
 
@@ -515,9 +645,16 @@ class LinkPairSelfCollision(SelfCollisionConstraint):
         near = h_lp <= float(dist_thresh)
         return jnp.any(near[:, None] & jnp.asarray(self.pair_chain_mask), axis=0)
 
-    def rows(self, q: jax.Array, ref: Any) -> tuple[jax.Array, jax.Array]:
-        joint_tfs = self.robot.joint_to_world_transforms(q)
+    def rows_and_overflow_with_fk(
+        self, joint_tfs: jax.Array, jv: jax.Array, jw: jax.Array, ref: Any
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
         h_min, idx, pos = self.closest_per_link_pair(joint_tfs)
+        if self.max_rows is None:
+            ov = jnp.asarray(0, dtype=jnp.int32)
+        else:
+            h_lp = jnp.min(h_min, axis=1) if self.pairs_per_link > 1 else h_min
+            n_active = jnp.sum(h_lp < 0.0).astype(jnp.int32)
+            ov = jnp.maximum(n_active - jnp.asarray(self.max_rows, dtype=jnp.int32), 0)
         keep_valid: jax.Array | None = None
         if self.pairs_per_link > 1:
             h_block, index = h_min, idx
@@ -557,7 +694,6 @@ class LinkPairSelfCollision(SelfCollisionConstraint):
             - jnp.asarray(self.robot.sc_tols)[keep]
             - margin
         )
-        jv, jw = self.robot._joint_jacobians(joint_tfs)
         # Use the guarded unit normal directly rather than robot._self_collision_jacobian,
         # which divides by the unguarded center distance and yields NaN at coincident spheres.
         ja = self.robot._link_collision_jacobians(joint_tfs, jv, jw, pairs[:, 0])
@@ -568,4 +704,15 @@ class LinkPairSelfCollision(SelfCollisionConstraint):
             # never silently inject duplicated constraints for robot.sc_pairs[0].
             jac = jnp.where(keep_valid[:, None], jac, 0.0)
             h_keep = jnp.where(keep_valid, h_keep, jnp.asarray(1e6, dtype=h_keep.dtype))
-        return -jac, self.gain * h_keep
+        return -jac, self.gain * h_keep, ov
+
+    def rows_with_fk(
+        self, joint_tfs: jax.Array, jv: jax.Array, jw: jax.Array, ref: Any
+    ) -> tuple[jax.Array, jax.Array]:
+        g, h, _ = self.rows_and_overflow_with_fk(joint_tfs, jv, jw, ref)
+        return g, h
+
+    def rows(self, q: jax.Array, ref: Any) -> tuple[jax.Array, jax.Array]:
+        joint_tfs = self.robot.joint_to_world_transforms(q)
+        jv, jw = self.robot._joint_jacobians(joint_tfs)
+        return self.rows_with_fk(joint_tfs, jv, jw, ref)

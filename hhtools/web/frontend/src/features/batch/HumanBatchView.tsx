@@ -50,9 +50,10 @@ interface ReferenceCheck {
 
 const initialSettings: CommonBatchSettingsValue = {
   backend: "newton",
-  fraxProfile: "",
+  fraxProfile: "emr",
   handRetargetMode: "",
-  useRefinedObjectPoses: false,
+  useRefinedObjectPoses: true,
+  windowRepair: true,
   format: "pkl",
   csvHeader: true,
   retargetFps: "",
@@ -321,6 +322,7 @@ export function HumanBatchView({
                 ...(settings.fraxProfile !== "legacy" && settings.useRefinedObjectPoses
                   ? { use_refined_object_poses: true }
                   : {}),
+                ...(settings.windowRepair ? { window_repair: true } : {}),
               }
             : {}),
         },
@@ -436,6 +438,7 @@ export function HumanBatchView({
           value={settings}
           batchSize={batchSize}
           allowRefinedObjectPoses
+          allowHandRetargetMode
           disabled={busy}
           onChange={(patch) => {
             if (patch.backend !== undefined) setBackendTouched(true);

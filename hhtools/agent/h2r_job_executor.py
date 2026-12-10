@@ -95,6 +95,7 @@ class RunRetarget(Protocol):
         foot_clamp_anti_penetration: bool,
         frax_profile: str | None = None,
         hand_retarget_mode: str | None = None,
+        window_repair: bool = False,
     ) -> Any: ...
 
 
@@ -486,6 +487,8 @@ class H2RJobExecutor:
                 retarget_extra["frax_profile"] = parameters.frax_profile
             if parameters.hand_retarget_mode is not None:
                 retarget_extra["hand_retarget_mode"] = parameters.hand_retarget_mode
+            if parameters.window_repair:
+                retarget_extra["window_repair"] = True
             retargeted = self._bindings.run_retarget(
                 model,
                 spec.robot.robot_id,
@@ -541,6 +544,21 @@ class H2RJobExecutor:
                 emr_meta["use_refined_object_poses"] = True
             if parameters.hand_retarget_mode is not None:
                 emr_meta["hand_retarget_mode"] = parameters.hand_retarget_mode
+            ret_meta = getattr(retargeted, "meta", None)
+            if not isinstance(ret_meta, dict):
+                ret_meta = getattr(retargeted, "metadata", None)
+            frax_meta = ret_meta.get("frax") if isinstance(ret_meta, dict) else None
+            wr_meta = (
+                ret_meta.get("window_repair")
+                if isinstance(ret_meta, dict) and isinstance(ret_meta.get("window_repair"), dict)
+                else (frax_meta.get("window_repair") if isinstance(frax_meta, dict) else None)
+            )
+            if (
+                isinstance(wr_meta, dict)
+                and bool(wr_meta.get("enabled"))
+                and not wr_meta.get("skipped_reason")
+            ):
+                emr_meta["window_repair"] = True
             context.publish_json(
                 kind="preview",
                 document=dict(preview.document),

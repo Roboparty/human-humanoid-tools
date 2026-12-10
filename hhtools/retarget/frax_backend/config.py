@@ -28,6 +28,7 @@ _VALID_FLOOR_MODES: frozenset[str] = frozenset({"spheres", "points"})
 _VALID_SC_MODES: frozenset[str] = frozenset({"spheres", "links", "capsules"})
 _VALID_PROFILES: frozenset[str] = frozenset({"legacy", "emr"})
 _VALID_HAND_MODES: frozenset[str] = frozenset({"off", "auto", "kp", "hm", "two_stage"})
+_VALID_WINDOW_REPAIR_CAUSES: frozenset[str] = frozenset({"constraint", "all"})
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,18 @@ class FraxConfig:
             rotations in source space before scaling (auto-disabled for R2R).
         stance_contact: Enable foot contact detection, C^2 stance target
             locking with leg-reach attenuation, and QP ``NoSlipTask``.
+        contact_speed_fade_mps: Push-off speed fade band (m/s) releasing foot
+            stance target lock and ``NoSlipTask`` weights as a grounded foot
+            accelerates into swing (``0.0`` disables push-off gating).
+        contact_speed_thresh_mps: Upper speed threshold (m/s) at which the
+            push-off speed gate reaches ``0.0`` (default ``0.25`` m/s, matching
+            hhtools' stance exit hysteresis threshold).
+        self_collision_correction_steps: Number of post-IK hold-in-place
+            correction steps executed when any capsule self-collision pair
+            remains overlapping past ``self_collision_correction_tol``
+            (``0`` disables).
+        self_collision_correction_tol: Capsule overlap threshold (metres) that
+            triggers a post-IK self-collision correction step (default 0.5 mm).
         no_slip_weight: Relative (when ``scale_normalize_weights`` is True) or
             absolute ``NoSlipTask`` contact-centroid XY weight.
         plant_weight: Relative or absolute soft floor-planting weight pulling
@@ -108,6 +121,14 @@ class FraxConfig:
             (fps-normalized via ``sca_decay ** (30 * dt)``).
         scale_normalize_weights: Normalize regularization, penalties, and Phase 2
             weights by active task weight RMS ``s_w / s_ref`` (Invariant 1).
+        fast_qp: Use ``elastiqp`` without Ruiz equilibration
+            (``ruiz=False, target_kappa=0.0``) and a conditional ``ruiz=True`` cold
+            fallback when non-converged (``True`` on ``emr``; requires ``packed_tape=True``
+            in offline pipelines to avoid unconditional vmap branch evaluation).
+        packed_tape: Execute clips via single-compilation packed tape
+            ``lax.scan`` (``TAPE_BLOCK <= 64``) with bounded multi-thread batch
+            lanes instead of per-bucket ``device_vmap`` compilation (``True`` on
+            ``emr``).
     """
 
     regularization: float = 0.1
@@ -136,6 +157,10 @@ class FraxConfig:
     steps_per_frame: int = 1
     arm_frames: bool = False
     stance_contact: bool = False
+    contact_speed_fade_mps: float = 0.0
+    contact_speed_thresh_mps: float = 0.25
+    self_collision_correction_steps: int = 0
+    self_collision_correction_tol: float = 0.0005
     no_slip_weight: float = 0.0
     plant_weight: float = 0.0
     root_smooth_weight: float = 0.0
@@ -143,6 +168,12 @@ class FraxConfig:
     accel_weight: float = 0.0
     sca_decay: float = 0.85
     scale_normalize_weights: bool = False
+    fast_qp: bool = False
+    packed_tape: bool = False
+    window_repair: bool = False
+    window_repair_causes: Literal["constraint", "all"] = "constraint"
+    window_repair_detect_mps3: float = 1350.0
+    window_repair_detect_deg_per_s3: float = 270_000.0
     hand_retarget_mode: HandRetargetMode = "off"
     _explicit_fields: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
 
@@ -186,6 +217,11 @@ class FraxConfig:
             raise ValueError(
                 f"retarget.frax.hand_retarget_mode must be one of {sorted(_VALID_HAND_MODES)}"
             )
+        if not isinstance(self.window_repair_causes, str) or self.window_repair_causes not in (
+            "constraint",
+            "all",
+        ):
+            raise ValueError("retarget.frax.window_repair_causes must be 'constraint' or 'all'")
         for bname in (
             "velocity_limits",
             "floor",
@@ -196,6 +232,9 @@ class FraxConfig:
             "arm_frames",
             "stance_contact",
             "scale_normalize_weights",
+            "fast_qp",
+            "packed_tape",
+            "window_repair",
         ):
             if not isinstance(getattr(self, bname), bool):
                 raise ValueError(f"retarget.frax.{bname} must be a boolean")
@@ -217,11 +256,16 @@ class FraxConfig:
             ("floor_margin", True),
             ("self_collision_margin", True),
             ("solver_tol", False),
+            ("contact_speed_fade_mps", True),
+            ("contact_speed_thresh_mps", False),
+            ("self_collision_correction_tol", True),
             ("no_slip_weight", True),
             ("plant_weight", True),
             ("root_smooth_weight", True),
             ("sca_smooth_weight", True),
             ("accel_weight", True),
+            ("window_repair_detect_mps3", False),
+            ("window_repair_detect_deg_per_s3", False),
         ):
             raw = getattr(self, fname)
             if isinstance(raw, bool) or not isinstance(raw, numbers.Real):
@@ -256,6 +300,17 @@ class FraxConfig:
         ):
             raise ValueError("retarget.frax.sca_decay must lie in [0, 1)")
         object.__setattr__(self, "sca_decay", float(self.sca_decay))
+        if (
+            isinstance(self.self_collision_correction_steps, bool)
+            or not isinstance(self.self_collision_correction_steps, numbers.Integral)
+            or int(self.self_collision_correction_steps) < 0
+        ):
+            raise ValueError(
+                "retarget.frax.self_collision_correction_steps must be a non-negative integer"
+            )
+        object.__setattr__(
+            self, "self_collision_correction_steps", int(self.self_collision_correction_steps)
+        )
         if self.profile != "legacy":
             from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
 
@@ -331,11 +386,16 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "floor_margin": True,
         "self_collision_margin": True,
         "solver_tol": False,
+        "contact_speed_fade_mps": True,
+        "contact_speed_thresh_mps": False,
+        "self_collision_correction_tol": True,
         "no_slip_weight": True,
         "plant_weight": True,
         "root_smooth_weight": True,
         "sca_smooth_weight": True,
         "accel_weight": True,
+        "window_repair_detect_mps3": False,
+        "window_repair_detect_deg_per_s3": False,
     }
     for key, allow_zero in scalar_floats.items():
         if key in block:
@@ -370,6 +430,9 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "arm_frames",
         "stance_contact",
         "scale_normalize_weights",
+        "fast_qp",
+        "packed_tape",
+        "window_repair",
     ):
         if key in block:
             if not isinstance(block[key], bool):
@@ -388,6 +451,13 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
             if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
                 raise ValueError(f"retarget.frax.{key} must be a positive integer")
             values[key] = raw
+    if "self_collision_correction_steps" in block:
+        raw = block["self_collision_correction_steps"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise ValueError(
+                "retarget.frax.self_collision_correction_steps must be a non-negative integer"
+            )
+        values["self_collision_correction_steps"] = raw
     if "profile" in block:
         prof = str(block["profile"]).strip().lower()
         if prof not in _VALID_PROFILES:
@@ -420,6 +490,14 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
                 f"got {block['hand_retarget_mode']!r}"
             )
         values["hand_retarget_mode"] = hm
+    if "window_repair_causes" in block:
+        wrc = str(block["window_repair_causes"]).strip().lower()
+        if wrc not in _VALID_WINDOW_REPAIR_CAUSES:
+            raise ValueError(
+                "retarget.frax.window_repair_causes must be one of "
+                f"{sorted(_VALID_WINDOW_REPAIR_CAUSES)}, got {block['window_repair_causes']!r}"
+            )
+        values["window_repair_causes"] = wrc
 
     if "joint_regularization" in block or "joint_damping" in block:
         joint_reg = block.get("joint_regularization") or block.get("joint_damping") or {}
@@ -466,6 +544,7 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "self_collision_zero_pose_clearance",
         "global_ik_init",
         "self_collision_rows",
+        "self_collision_correction_steps",
         "converge_max_iters",
         "frame_bucket",
         "global_ik_samples",
@@ -473,6 +552,10 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "arm_frames",
         "stance_contact",
         "scale_normalize_weights",
+        "fast_qp",
+        "packed_tape",
+        "window_repair",
+        "window_repair_causes",
         "joint_regularization",
         "joint_damping",
         "joint_limit_overrides",

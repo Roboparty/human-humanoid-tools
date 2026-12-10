@@ -92,6 +92,12 @@ class TwoStageHOIConfig:
     contact_leave_m: float = 0.055
     contact_min_frames: int = 2
     contact_ramp: int = 8
+    #: Rest/contact blend profile: ``"linear"`` (default) or half-cosine ``"smooth"``.
+    rest_ramp_mode: Literal["smooth", "linear"] = "linear"
+    #: Running median window (frames) applied to Stage 3 refit deltas (1 disables, 3 kills spikes).
+    projection_median: int = 1
+    #: Soft joint-limit easing margin (degrees) on non-zero Stage 3 refit deltas (0 disables).
+    smooth_w_limit_deg: float = 0.0
     near_m: float = 0.05
     far_m: float = 0.25
     free_sigma_frames: float = 4.0
@@ -151,8 +157,18 @@ class HandPlan:
 
 
 # --------------------------------------------------------------------------- pure-NumPy utilities
-def contact_blend(mask: NDArray[np.bool_], ramp: int) -> NDArray[np.float64]:
-    """Smooth ``[0, 1]`` ramp rising linearly over ``ramp`` frames into/out of ``mask``."""
+def contact_blend(
+    mask: NDArray[np.bool_],
+    ramp: int,
+    *,
+    mode: Literal["linear", "smooth"] = "linear",
+) -> NDArray[np.float64]:
+    """Smooth ``[0, 1]`` ramp rising over ``ramp`` frames into/out of ``mask``.
+
+    ``mode="linear"`` uses a triangular ramp; ``mode="smooth"`` (EMR v0.1.9.2)
+    uses a C^1 half-cosine ramp ``0.5 * (1 - cos(pi * u))`` and bridges short
+    speed-flicker gaps narrower than ``ramp`` frames.
+    """
     m = np.asarray(mask, dtype=bool).reshape(-1)
     T = len(m)
     if T == 0:
@@ -161,13 +177,24 @@ def contact_blend(mask: NDArray[np.bool_], ramp: int) -> NDArray[np.float64]:
         return np.zeros(T, dtype=np.float64)
     if ramp <= 0:
         return m.astype(np.float64)
+    if mode == "smooth":
+        # Merge brief flicker gaps narrower than ramp frames before half-cosine blending.
+        idx0 = np.flatnonzero(m)
+        if len(idx0) > 1:
+            m = m.copy()
+            gaps = np.diff(idx0) - 1
+            for k in np.flatnonzero((gaps > 0) & (gaps < int(ramp))):
+                m[idx0[k] + 1 : idx0[k + 1]] = True
     idx = np.flatnonzero(m)
     t_arr = np.arange(T)
     pos = np.searchsorted(idx, t_arr)
     left_d = np.where(pos > 0, t_arr - idx[np.maximum(pos - 1, 0)], T + int(ramp))
     right_d = np.where(pos < len(idx), idx[np.minimum(pos, len(idx) - 1)] - t_arr, T + int(ramp))
     dist = np.minimum(left_d, right_d)
-    return np.clip(1.0 - dist / float(ramp), 0.0, 1.0)
+    u = np.clip(1.0 - dist / float(ramp), 0.0, 1.0)
+    if mode == "smooth":
+        return 0.5 * (1.0 - np.cos(np.pi * u))
+    return u
 
 
 def distance_blend(dist_m: NDArray[np.float64], near_m: float, far_m: float) -> NDArray[np.float64]:
@@ -229,16 +256,63 @@ def refit_fingers(
     refit_out: NDArray[np.float64],
     mask: NDArray[np.bool_],
     sigma: float,
+    *,
+    median_window: int = 1,
+    joint_lower: NDArray[np.float64] | None = None,
+    joint_upper: NDArray[np.float64] | None = None,
+    limit_soft_deg: float = 0.0,
 ) -> NDArray[np.float64]:
-    """Add Gaussian-smoothed refit delta on ``mask`` frames to ``plan_fingers``."""
+    """Add filtered refit delta on ``mask`` frames to ``plan_fingers``.
+
+    When ``median_window >= 3`` (EMR v0.1.9.2 ``projection_median``), applies a
+    temporal running median filter to the refit delta before Gaussian smoothing
+    to remove single-frame projection spikes.  When ``joint_lower`` /
+    ``joint_upper`` and ``limit_soft_deg > 0`` are supplied, eases smoothed
+    values softly inside the final limit margin instead of hard clipping.
+    """
     delta = np.where(
         np.asarray(mask, dtype=bool)[:, None],
         np.asarray(refit_out, dtype=np.float64) - np.asarray(plan_fingers, dtype=np.float64),
         0.0,
     )
+    mw = int(median_window)
+    if mw >= 3 and len(delta) >= mw:
+        from scipy.ndimage import median_filter
+
+        delta = median_filter(delta, size=(mw | 1, 1), mode="nearest")
     if sigma > 0.0 and len(delta) >= 3:
         delta = gaussian_filter1d(delta, float(sigma), axis=0, mode="constant")
-    return np.asarray(plan_fingers, dtype=np.float64) + delta
+    plan_arr = np.asarray(plan_fingers, dtype=np.float64)
+    out = plan_arr + delta
+    if joint_lower is not None and joint_upper is not None:
+        lo = np.asarray(joint_lower, dtype=np.float64)
+        hi = np.asarray(joint_upper, dtype=np.float64)
+        if float(limit_soft_deg) > 0.0:
+            span = np.maximum(hi - lo, 0.0)
+            margin = np.minimum(np.radians(float(limit_soft_deg)), 0.25 * span)
+            plan_c = np.clip(plan_arr, lo, hi)
+            # Compress ONLY the excess driven toward a limit by a non-zero refit delta.
+            # When delta == 0 (including episode boundaries), out == plan_c with zero shift.
+            start_hi = np.maximum(plan_c, hi - margin)
+            room_hi = np.maximum(hi - start_hi, 0.0)
+            safe_r_hi = np.where(room_hi > 1e-9, room_hi, 1.0)
+            excess_hi = (plan_c + delta) - start_hi
+            out = np.where(
+                (delta > 0.0) & (excess_hi > 0.0) & (room_hi > 1e-9),
+                start_hi + safe_r_hi * np.tanh(excess_hi / safe_r_hi),
+                out,
+            )
+            start_lo = np.minimum(plan_c, lo + margin)
+            room_lo = np.maximum(start_lo - lo, 0.0)
+            safe_r_lo = np.where(room_lo > 1e-9, room_lo, 1.0)
+            excess_lo = start_lo - (plan_c + delta)
+            out = np.where(
+                (delta < 0.0) & (excess_lo > 0.0) & (room_lo > 1e-9),
+                start_lo - safe_r_lo * np.tanh(excess_lo / safe_r_lo),
+                out,
+            )
+        out = np.clip(out, lo, hi)
+    return out
 
 
 def merge_hand_joints_into_q(
@@ -1037,7 +1111,7 @@ class HandStage:
                     leave=float(cfg.contact_leave_m),
                     min_frames=int(cfg.contact_min_frames),
                 )
-                c_bl = contact_blend(cmask, int(cfg.contact_ramp))
+                c_bl = contact_blend(cmask, int(cfg.contact_ramp), mode=cfg.rest_ramp_mode)
                 d_bl = distance_blend(min_d, float(cfg.near_m), float(cfg.far_m))
                 bl = np.maximum(c_bl, d_bl)
             else:
@@ -1406,8 +1480,16 @@ class HandStage:
                     )
                     # Smooth each object episode independently so refit deltas never bleed
                     # across object switches onto a neighboring episode.
+                    spec_s = plan.hand_specs[side]
                     plan_f[a:b] = refit_fingers(
-                        plan_f[a:b], refit_seg, refit_mask[a:b], float(cfg.refit_sigma_frames)
+                        plan_f[a:b],
+                        refit_seg,
+                        refit_mask[a:b],
+                        float(cfg.refit_sigma_frames),
+                        median_window=int(cfg.projection_median),
+                        joint_lower=spec_s.joint_lower,
+                        joint_upper=spec_s.joint_upper,
+                        limit_soft_deg=float(cfg.smooth_w_limit_deg),
                     )
             spec = plan.hand_specs[side]
             final_fingers[side] = np.clip(plan_f, spec.joint_lower, spec.joint_upper)

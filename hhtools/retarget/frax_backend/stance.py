@@ -34,6 +34,7 @@ __all__ = [
     "extract_source_foot_positions",
     "lock_stance_targets",
     "make_no_slip_task",
+    "pushoff_speed_gate",
 ]
 
 
@@ -365,18 +366,90 @@ def _contiguous_runs(mask: NDArray[np.bool_]) -> list[tuple[int, int]]:
     return runs
 
 
+def pushoff_speed_gate(
+    ankle_pos: ArrayLike,
+    *,
+    fps: float,
+    toe_pos: ArrayLike | None = None,
+    speed_thresh: float = 0.25,
+    speed_fade: float = 0.0,
+    height_margin: float = 0.03,
+    floor_percentile: float = 5.0,
+) -> NDArray[np.float64]:
+    """Smooth push-off speed gate ``(F, N_feet)`` in ``[0, 1]`` for stance weights.
+
+    For each foot, evaluates the slower point among ankle and (optional) toe
+    within ``height_margin`` of the clip's pooled floor percentile (across all
+    feet so single-leg hops never misestimate the raised foot's floor). Returns
+    ``1.0`` while speed ``<= speed_thresh - speed_fade`` and falls smoothly via
+    cubic smoothstep to ``0.0`` at ``speed_thresh``.
+    """
+    safe_fps = float(fps)
+    if not math.isfinite(safe_fps) or safe_fps <= 0.0:
+        raise ValueError(f"fps must be positive and finite, got {fps!r}")
+    ank = np.asarray(ankle_pos, dtype=np.float64)
+    if ank.ndim != 3 or ank.shape[2] != 3 or ank.shape[1] < 1:
+        raise ValueError(f"ankle_pos must have shape (F, N_feet, 3), got {ank.shape}")
+    n_frames, n_feet, _ = ank.shape
+    fade = float(speed_fade)
+    if n_frames == 0:
+        return np.zeros((0, n_feet), dtype=np.float64)
+    if fade <= 0.0 or n_frames <= 1:
+        return np.ones((n_frames, n_feet), dtype=np.float64)
+
+    speed = np.full((n_frames, n_feet), np.inf, dtype=np.float64)
+    point_sets: list[NDArray[np.float64]] = [ank]
+    if toe_pos is not None:
+        toe = np.asarray(toe_pos, dtype=np.float64)
+        if toe.shape == ank.shape:
+            point_sets.append(toe)
+
+    pct = float(np.clip(floor_percentile, 0.0, 100.0))
+    hm = float(height_margin)
+    for pts in point_sets:
+        finite = np.all(np.isfinite(pts), axis=-1)
+        if not np.any(finite):
+            continue
+        # Pool all feet when estimating the clip floor level (matching EMR) so a
+        # permanently lifted leg during a single-leg hop is not mistaken for grounded.
+        floor_z = float(np.percentile(pts[finite, 2], pct))
+        diffs = np.linalg.norm(np.diff(pts, axis=0), axis=-1) * safe_fps
+        vel = np.full((n_frames, n_feet), np.inf, dtype=np.float64)
+        vel[0] = diffs[0]
+        vel[-1] = diffs[-1]
+        if n_frames > 2:
+            d_prev = diffs[:-1]
+            d_next = diffs[1:]
+            ok_prev = np.isfinite(d_prev)
+            ok_next = np.isfinite(d_next)
+            vel[1:-1] = np.where(
+                ok_prev & ok_next,
+                0.5 * (d_prev + d_next),
+                np.where(ok_prev, d_prev, np.where(ok_next, d_next, np.inf)),
+            )
+        near_floor = finite & (pts[..., 2] < floor_z + hm) & np.isfinite(vel)
+        speed = np.minimum(speed, np.where(near_floor, vel, np.inf))
+
+    x = np.clip((float(speed_thresh) - speed) / fade, 0.0, 1.0)
+    return (x * x * (3.0 - 2.0 * x)).astype(np.float64, copy=False)
+
+
 def contact_weights(
     contacts: ArrayLike,
     *,
     fps: float,
     fade_s: float = 0.05,
+    gate: ArrayLike | None = None,
 ) -> NDArray[np.float64]:
     """Smooth cosine fade-in / fade-out weights in ``[0, 1]`` for stance masks.
 
     Frames outside stance have weight strictly ``0.0``; interior stance frames
     (and clip boundaries that start/end already in stance) have weight ``1.0``;
     internal swing ↔ stance transitions ramp smoothly via
-    ``0.5 * (1 - cos(pi * u))``.
+    ``0.5 * (1 - cos(pi * u))``.  When ``gate`` ``(F, N_feet)`` in ``[0, 1]``
+    is supplied (e.g. from :func:`pushoff_speed_gate`), each stance interval
+    multiplies weights from its peak-gate (slowest) frame onward by ``gate`` so
+    a foot accelerating into push-off releases smoothly before lift-off.
     """
     safe_fps = float(fps)
     if not math.isfinite(safe_fps) or safe_fps <= 0.0:
@@ -389,10 +462,21 @@ def contact_weights(
     if n == 0:
         return weights
 
+    gate_arr: NDArray[np.float64] | None = None
+    if gate is not None:
+        gate_raw = np.asarray(gate, dtype=np.float64)
+        if gate_raw.shape != (n, n_feet):
+            raise ValueError(f"gate must have shape {(n, n_feet)}, got {gate_raw.shape}")
+        gate_arr = np.where(np.isfinite(gate_raw), np.clip(gate_raw, 0.0, 1.0), 1.0)
+
     ramp = max(1, int(round(max(0.0, float(fade_s)) * safe_fps))) if fade_s > 0.0 else 0
     for side in range(n_feet):
         for a, b in _contiguous_runs(mask[:, side]):
             weights[a : b + 1, side] = 1.0
+            if gate_arr is not None:
+                run_gate = gate_arr[a : b + 1, side]
+                k_peak = int(np.argmax(run_gate))
+                weights[a + k_peak : b + 1, side] *= run_gate[k_peak:]
             if ramp <= 0:
                 continue
             if a > 0:
@@ -567,6 +651,7 @@ def lock_stance_targets(
     strength: float = 1.0,
     reach_soft_ratio: float = 0.92,
     reach_hard_ratio: float = 1.00,
+    gate: ArrayLike | None = None,
     return_reach_weights: bool = False,
 ) -> NDArray[np.float64] | tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Anchor stance-foot target XY with C^2 quintic blending and leg-reach attenuation.
@@ -614,6 +699,12 @@ def lock_stance_targets(
 
     ramp = max(1, int(round(max(0.0, float(blend_s)) * safe_fps))) if blend_s > 0.0 else 0
     clamped_strength = min(max(float(strength), 0.0), 1.0)
+    gate_arr: NDArray[np.float64] | None = None
+    if gate is not None:
+        gate_raw = np.asarray(gate, dtype=np.float64)
+        if gate_raw.shape != (n, 2):
+            raise ValueError(f"gate shape {gate_raw.shape} must be ({n}, 2)")
+        gate_arr = np.where(np.isfinite(gate_raw), np.clip(gate_raw, 0.0, 1.0), 1.0)
 
     for side in range(2):
         fi = foot_indices[side]
@@ -663,6 +754,10 @@ def lock_stance_targets(
             anchor_xy = np.median(seg_xy[finite_xy], axis=0)
             seg_len = b - a + 1
             w_env = np.ones(seg_len, dtype=np.float64)
+            if gate_arr is not None:
+                run_gate = gate_arr[a : b + 1, side]
+                k_peak = int(np.argmax(run_gate))
+                w_env[k_peak:] *= run_gate[k_peak:]
             if ramp > 0:
                 if a > 0:
                     k = min(seg_len, ramp)
@@ -783,9 +878,8 @@ def _get_no_slip_task_cls() -> Any:
             self.use_plant = self.plant_weight > 0.0
             self.num_rows = self.n_feet * (3 if self.use_plant else 2)
 
-        def linearize(self, q: Any, ref: Any):
-            joint_tfs = self.robot.joint_to_world_transforms(q)
-            jv, jw = self.robot._joint_jacobians(joint_tfs)
+        def linearize_with_fk(self, joint_tfs: Any, jv: Any, jw: Any, ref: Any):
+            dtype = joint_tfs.dtype
             tfs = joint_tfs[self.joint_idx]
             r = jnp.einsum("kab,kb->ka", tfs[:, :3, :3], self.points)
             world_pts = tfs[:, :3, 3] + r
@@ -800,10 +894,10 @@ def _get_no_slip_task_cls() -> Any:
             )
             if use_terrain:
                 terr = ref[self.terrain_key]
-                heights = jnp.asarray(terr["heights"], dtype=q.dtype)
-                origin = jnp.asarray(terr["origin"], dtype=q.dtype)
-                inv_dx = jnp.asarray(terr["inv_dx"], dtype=q.dtype)
-                base_floor = jnp.asarray(terr["floor_z"], dtype=q.dtype)
+                heights = jnp.asarray(terr["heights"], dtype=dtype)
+                origin = jnp.asarray(terr["origin"], dtype=dtype)
+                inv_dx = jnp.asarray(terr["inv_dx"], dtype=dtype)
+                base_floor = jnp.asarray(terr["floor_z"], dtype=dtype)
                 f_xy = (world_pts[:, :2] - origin[None, :]) * inv_dx
                 shape = jnp.asarray(heights.shape)
                 on_grid = jnp.all((f_xy >= -0.5) & (f_xy <= shape - 0.5), axis=-1)
@@ -820,19 +914,19 @@ def _get_no_slip_task_cls() -> Any:
                 and self.floor_z_key in ref
             )
             floor_z_arr = (
-                jnp.asarray(ref[self.floor_z_key], dtype=q.dtype) if use_per_foot_floor else None
+                jnp.asarray(ref[self.floor_z_key], dtype=dtype) if use_per_foot_floor else None
             )
 
-            c_xy = jnp.asarray(ref[self.contact_key], dtype=q.dtype)
+            c_xy = jnp.asarray(ref[self.contact_key], dtype=dtype)
             if self.plant_key is not None and isinstance(ref, Mapping) and self.plant_key in ref:
-                c_z = jnp.asarray(ref[self.plant_key], dtype=q.dtype)
+                c_z = jnp.asarray(ref[self.plant_key], dtype=dtype)
             else:
                 c_z = c_xy
 
             j_rows = []
             v_rows = []
             w_rows = []
-            zero2 = jnp.zeros((2,), dtype=q.dtype)
+            zero2 = jnp.zeros((2,), dtype=dtype)
             for f, (s0, s1) in enumerate(self.slices):
                 col = self.side_indices[f]
                 z_f = z_rel[s0:s1]
@@ -852,11 +946,11 @@ def _get_no_slip_task_cls() -> Any:
                     sigma_plant = min(self.sigma, 0.003)
                     p_plant = jax.nn.softmax(-(z_f - z_min_f) / sigma_plant)
                     j_z = jnp.einsum("k,kv->v", p_plant, jac_f[:, 2, :])[None, :]
-                    v_z = jnp.array([-self.gain * clearance], dtype=q.dtype)
+                    v_z = jnp.array([-self.gain * clearance], dtype=dtype)
                     plant_gate = jnp.clip(clearance / 0.002, 0.0, 1.0)
                     w_z = jnp.array(
                         [self.plant_weight * plant_gate * jnp.sqrt(jnp.maximum(c_z[col], 0.0))],
-                        dtype=q.dtype,
+                        dtype=dtype,
                     )
                     j_rows.append(j_z)
                     v_rows.append(v_z)
@@ -867,6 +961,11 @@ def _get_no_slip_task_cls() -> Any:
                 jnp.concatenate(v_rows, axis=0),
                 jnp.concatenate(w_rows, axis=0),
             )
+
+        def linearize(self, q: Any, ref: Any):
+            joint_tfs = self.robot.joint_to_world_transforms(q)
+            jv, jw = self.robot._joint_jacobians(joint_tfs)
+            return self.linearize_with_fk(joint_tfs, jv, jw, ref)
 
     _NO_SLIP_TASK_CLS = NoSlipTask
     return _NO_SLIP_TASK_CLS

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
+
+from pydantic import Field
 
 from hhtools.contracts.execution import (
     ExecutionIdentifier,
@@ -27,3 +29,4 @@ class RobotRetargetRequest(SolverExecutionOptions):
     target: ExecutionIdentifier
     source: ExecutionIdentifier
     source_token: ExecutionIdentifier
+    use_refined_object_poses: Annotated[bool, Field(strict=True)] = False
