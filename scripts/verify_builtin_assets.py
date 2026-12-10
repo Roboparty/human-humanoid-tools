@@ -23,6 +23,15 @@ DEFAULT_MANIFEST = REPOSITORY_ROOT / "configs" / "builtin-assets.json"
 EXPECTED_MOTION_ENTRIES = 30
 EXPECTED_MOTION_FILES = 62
 EXPECTED_ROBOTS = 7
+REQUIRED_ROBOT_CALIBRATIONS: tuple[str, ...] = (
+    "retarget_calibration_smplx.yaml",
+    "retarget_calibration_smpl.yaml",
+    "retarget_calibration_gvhmr.yaml",
+    "retarget_calibration_soma_bvh.yaml",
+    "retarget_calibration_lafan_bvh.yaml",
+    "retarget_calibration_mocap_bvh.yaml",
+    "retarget_calibration_xsens_mocap.yaml",
+)
 
 
 class BuiltinAssetManifestError(ValueError):
@@ -339,6 +348,13 @@ def validate_robot_bundles(payload: dict[str, Any], robot_root: Path) -> dict[st
             total_bytes += expected_size
         if "robot.yaml" not in seen:
             raise BuiltinAssetManifestError(f"installed robot has no robot.yaml: {preset}")
+        missing_cals = [name for name in REQUIRED_ROBOT_CALIBRATIONS if name not in seen]
+        if missing_cals:
+            raise BuiltinAssetManifestError(
+                f"installed robot is missing default calibrations ({', '.join(missing_cals)}): "
+                f"{preset}; re-run `uv run python scripts/install_builtin_robots.py "
+                "--destination <robot-root> --replace`"
+            )
     return {"files": files, "bytes": total_bytes}
 
 

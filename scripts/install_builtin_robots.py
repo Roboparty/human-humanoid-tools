@@ -27,6 +27,18 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY_ROOT))
 
 MANIFEST_NAME, MAX_ARCHIVE_BYTES, MAX_MEMBER_BYTES = "SOURCE.json", 2 * 1024**3, 256 * 1024**2
+REQUIRED_CALIBRATION_REFERENCES: tuple[str, ...] = (
+    "smplx",
+    "smpl",
+    "gvhmr",
+    "soma_bvh",
+    "lafan_bvh",
+    "mocap_bvh",
+    "xsens_mocap",
+)
+REQUIRED_CALIBRATION_FILES: tuple[str, ...] = tuple(
+    f"retarget_calibration_{ref}.yaml" for ref in REQUIRED_CALIBRATION_REFERENCES
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,8 +55,8 @@ SOURCES: tuple[RobotSource, ...] = (
     RobotSource(
         "rp1", "ROBOTO 01",
         "https://github.com/Roboparty/rp1_description.git",
-        "84529a55649b5c9796d49093c266208c879f9f29",
-        "urdf/rp1.urdf", (),
+        "93cf6cd84316be6446e8f04e9013b4c0f6c40e45",
+        "urdf/rp1_hand.urdf", (),
     ),
     RobotSource(
         "g1_29dof", "Unitree G1",
@@ -105,6 +117,8 @@ def _repository_slug(repository: str) -> str:
 
 
 def _safe_relative(path: str) -> str:
+    if "\\" in path:
+        raise ValueError(f"unsafe archive path: {path!r}")
     candidate = PurePosixPath(path)
     if candidate.is_absolute() or not candidate.parts or ".." in candidate.parts:
         raise ValueError(f"unsafe archive path: {path!r}")
@@ -346,11 +360,45 @@ def _installed_file_matches(record: object, target: Path, seen: set[str]) -> boo
     return path.stat().st_size == size and _sha256_file(path) == digest
 
 
-def _is_up_to_date(source: RobotSource, target: Path) -> bool:
+def _has_humanoid_ik_slots(ik_map: object) -> bool:
+    """True when a preset exposes core humanoid limb slots for geometric calibration."""
+    if not isinstance(ik_map, dict):
+        return False
+    required = {
+        "hips",
+        "left_shoulder",
+        "left_wrist",
+        "right_shoulder",
+        "right_wrist",
+        "left_hip",
+        "left_ankle",
+        "right_hip",
+        "right_ankle",
+    }
+    return required <= set(ik_map)
+
+
+def _source_files_valid(source_files: object, seen: set[str]) -> bool:
+    if not isinstance(source_files, list) or not source_files:
+        return False
+    for entry in source_files:
+        if not isinstance(entry, dict):
+            return False
+        try:
+            rel = _safe_relative(str(entry["installed_path"]))
+        except (KeyError, TypeError, ValueError):
+            return False
+        if rel not in seen:
+            return False
+    return True
+
+
+def _verified_pinned_manifest(source: RobotSource, target: Path) -> dict[str, object] | None:
+    """Return parsed SOURCE.json when ``target`` holds intact pinned upstream files."""
     try:
         manifest = json.loads((target / MANIFEST_NAME).read_text(encoding="utf-8"))
     except (FileNotFoundError, OSError, json.JSONDecodeError):
-        return False
+        return None
     upstream = manifest.get("source")
     source_matches = (
         manifest.get("preset") == source.name
@@ -363,13 +411,47 @@ def _is_up_to_date(source: RobotSource, target: Path) -> bool:
     )
     installed = manifest.get("installed_files")
     if not source_matches or not isinstance(installed, list) or not installed:
-        return False
+        return None
     seen: set[str] = set()
-    return (
+    urdf_name = PurePosixPath(source.main_urdf).name
+    valid_files = (
         all(_installed_file_matches(record, target, seen) for record in installed)
         and "robot.yaml" in seen
-        and _installed_ik_map_is_valid(target)
+        and urdf_name in seen
+        and _source_files_valid(manifest.get("source_files"), seen)
     )
+    return manifest if valid_files else None
+
+
+def _is_up_to_date(
+    source: RobotSource,
+    target: Path,
+    *,
+    require_calibrations: bool = True,
+) -> bool:
+    manifest = _verified_pinned_manifest(source, target)
+    if manifest is None:
+        return False
+    if not _installed_ik_map_is_valid(target):
+        return False
+    installed = manifest["installed_files"]
+    assert isinstance(installed, list)
+    seen = {str(record["path"]) for record in installed if isinstance(record, dict)}
+    return not (
+        require_calibrations
+        and _installed_has_humanoid_ik_slots(target)
+        and not all(name in seen for name in REQUIRED_CALIBRATION_FILES)
+    )
+
+
+def _installed_has_humanoid_ik_slots(target: Path) -> bool:
+    try:
+        from hhtools.robot.registry import preset_from_yaml
+
+        preset = preset_from_yaml(target / "robot.yaml")
+        return _has_humanoid_ik_slots(dict(preset.ik_map))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _installed_ik_map_is_valid(target: Path) -> bool:
@@ -418,28 +500,118 @@ def _publish(staged: Path, target: Path, *, replace: bool) -> None:
 
 
 def _generate_builtin_calibrations(staged: Path) -> int:
-    """Generate validated default calibration files inside a staged robot preset."""
-    from hhtools.retarget.calibration.assistant import generate_default_calibrations
-    from hhtools.robot.loader import load_robot
-    from hhtools.robot.registry import preset_from_dir
+    """Generate validated default calibration files inside a staged robot preset.
 
+    Raises loudly if HHTools runtime dependencies are unavailable (for example,
+    running with system ``python3`` instead of ``uv run python``) or if a
+    humanoid robot fails to produce all 7 validated default calibrations.
+    Synthetic non-humanoid URDF fixtures without core humanoid IK slots are
+    skipped cleanly.
+    """
     try:
-        preset = preset_from_dir(staged)
-        model = load_robot(preset, compile_mjcf=False)
-        results = generate_default_calibrations(
-            model,
-            target_dir=staged,
-            existing_policy="missing",
-            archive_existing=False,
-            notes="auto-generated validated default calibration (builtin robot)",
-        )
-    except Exception as error:  # noqa: BLE001 - never break synthetic/non-humanoid installs
-        print(
-            f"  warning: skipped default calibrations for {staged.name}: {error}",
-            file=sys.stderr,
-        )
+        from hhtools.retarget.calibration.assistant import generate_default_calibrations
+        from hhtools.robot.loader import load_robot
+        from hhtools.robot.registry import preset_from_dir
+    except ModuleNotFoundError as error:
+        raise RuntimeError(
+            "Default calibration generation requires HHTools dependencies "
+            f"(missing {error.name!r}). Run with "
+            "`uv run python scripts/install_builtin_robots.py ...` "
+            "(or pass --skip-calibrations explicitly)."
+        ) from error
+
+    preset = preset_from_dir(staged)
+    if not _has_humanoid_ik_slots(dict(preset.ik_map)):
         return 0
-    return sum(1 for item in results if item.action in {"saved", "repaired"})
+    model = load_robot(preset, compile_mjcf=False)
+    results = generate_default_calibrations(
+        model,
+        references=REQUIRED_CALIBRATION_REFERENCES,
+        target_dir=staged,
+        existing_policy="missing",
+        archive_existing=False,
+        notes="auto-generated validated default calibration (builtin robot)",
+    )
+    saved = [item for item in results if item.action in {"saved", "repaired"}]
+    failed = [item for item in results if not item.valid]
+    if failed or len(saved) < len(REQUIRED_CALIBRATION_REFERENCES):
+        details = ", ".join(
+            f"{item.reference} ({'; '.join(item.alignment_errors) or item.action})"
+            for item in failed
+        ) or f"only {len(saved)}/{len(REQUIRED_CALIBRATION_REFERENCES)} saved"
+        raise RuntimeError(
+            f"{staged.name}: failed to generate all {len(REQUIRED_CALIBRATION_REFERENCES)} "
+            f"default calibrations: {details}"
+        )
+    return len(saved)
+
+
+def _finalize_staged_preset(
+    source: RobotSource,
+    staged: Path,
+    source_files: list[dict[str, object]],
+    *,
+    with_calibrations: bool,
+) -> tuple[int, int]:
+    from hhtools.robot.scaffold import scaffold_yaml_file
+    from hhtools.robot.urdf_normalize import (
+        detect_mesh_path_issues,
+        ensure_urdf_meshes_resolvable,
+    )
+
+    urdf = staged / PurePosixPath(source.main_urdf).name
+    ensure_urdf_meshes_resolvable(urdf, output_path=urdf)
+    issues = detect_mesh_path_issues(urdf)
+    if issues:
+        raise ValueError(f"{source.name}: unresolved mesh: {'; '.join(issues[:5])}")
+    scaffold = scaffold_yaml_file(urdf, root_dir=staged, overwrite=True)
+    if scaffold.preset.name != source.name:
+        raise ValueError(f"{source.name}: scaffold generated {scaffold.preset.name!r}")
+    _set_display_name(scaffold.yaml_path, source.display_name)
+    cal_count = _generate_builtin_calibrations(staged) if with_calibrations else 0
+    _write_manifest(source, staged, source_files)
+    mesh_count = len(list((staged / "meshes").iterdir())) if (staged / "meshes").is_dir() else 0
+    return mesh_count, cal_count
+
+
+def _refresh_verified_local(
+    source: RobotSource,
+    target: Path,
+    library: Path,
+    manifest: dict[str, object],
+    *,
+    with_calibrations: bool,
+) -> str:
+    """Re-scaffold and calibrate from verified pinned upstream files without re-downloading."""
+    source_files = manifest["source_files"]
+    assert isinstance(source_files, list)
+    print(
+        f"refreshing {source.display_name} @ {source.commit[:12]} from verified local assets...",
+        flush=True,
+    )
+    with tempfile.TemporaryDirectory(
+        prefix=f".{source.name}-refresh-", dir=library
+    ) as install_temp:
+        staged = Path(install_temp) / source.name
+        staged.mkdir()
+        (staged / "meshes").mkdir()
+        (staged / "licenses").mkdir()
+        for entry in source_files:
+            assert isinstance(entry, dict)
+            rel = _safe_relative(str(entry["installed_path"]))
+            src_file = target / rel
+            dst_file = staged / rel
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, dst_file)
+        mesh_count, cal_count = _finalize_staged_preset(
+            source,
+            staged,
+            source_files,
+            with_calibrations=with_calibrations,
+        )
+        _publish(staged, target, replace=True)
+    suffix = f", {cal_count} default calibrations" if cal_count else ""
+    return f"refreshed: {source.name} ({mesh_count} referenced meshes{suffix})"
 
 
 def _install(
@@ -452,8 +624,29 @@ def _install(
     target = library / source.name
     if target.is_symlink():
         raise ValueError(f"refusing to use symlinked preset: {target}")
-    if target.exists() and not replace and _is_up_to_date(source, target):
+    if target.exists() and not replace and _is_up_to_date(
+        source,
+        target,
+        require_calibrations=with_calibrations,
+    ):
         return f"up to date: {source.name}"
+    if target.exists() and replace:
+        verified = _verified_pinned_manifest(source, target)
+        if verified is not None:
+            try:
+                return _refresh_verified_local(
+                    source,
+                    target,
+                    library,
+                    verified,
+                    with_calibrations=with_calibrations,
+                )
+            except Exception as error:  # noqa: BLE001 - fall back to fresh download
+                print(
+                    f"  warning: local refresh failed for {source.name} ({error}); "
+                    "falling back to fresh archive download",
+                    file=sys.stderr,
+                )
 
     print(f"fetching {source.display_name} @ {source.commit[:12]}...", flush=True)
     with tempfile.TemporaryDirectory(prefix=f"hhtools-{source.name}-") as temp:
@@ -469,27 +662,12 @@ def _install(
             staged.mkdir()
             source_files = _materialize_model(source, archive, members, staged)
             source_files.extend(_materialize_licenses(source, archive, members, staged))
-
-            from hhtools.robot.scaffold import scaffold_yaml_file
-            from hhtools.robot.urdf_normalize import (
-                detect_mesh_path_issues,
-                ensure_urdf_meshes_resolvable,
+            mesh_count, cal_count = _finalize_staged_preset(
+                source,
+                staged,
+                source_files,
+                with_calibrations=with_calibrations,
             )
-
-            urdf = staged / PurePosixPath(source.main_urdf).name
-            ensure_urdf_meshes_resolvable(urdf, output_path=urdf)
-            issues = detect_mesh_path_issues(urdf)
-            if issues:
-                raise ValueError(f"{source.name}: unresolved mesh: {'; '.join(issues[:5])}")
-            scaffold = scaffold_yaml_file(urdf, root_dir=staged, overwrite=True)
-            if scaffold.preset.name != source.name:
-                raise ValueError(
-                    f"{source.name}: scaffold generated {scaffold.preset.name!r}"
-                )
-            _set_display_name(scaffold.yaml_path, source.display_name)
-            cal_count = _generate_builtin_calibrations(staged) if with_calibrations else 0
-            _write_manifest(source, staged, source_files)
-            mesh_count = len(list((staged / "meshes").iterdir()))
             _publish(staged, target, replace=replace)
     suffix = f", {cal_count} default calibrations" if cal_count else ""
     return f"installed: {source.name} ({mesh_count} referenced meshes{suffix})"

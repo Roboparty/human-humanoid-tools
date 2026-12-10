@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import time
 import uuid
 from pathlib import Path, PurePosixPath
@@ -51,8 +52,86 @@ def read_upload_source_hint(source_root: str | Path | None) -> str | None:
         return None
 
 
+_BUNDLED_MOTION_ENV = "HHTOOLS_BUNDLED_MOTION_PATH"
+_BUNDLED_ROBOT_ENV = "HHTOOLS_BUNDLED_ROBOT_PATH"
+
+
+def _norm_path_for_compare(path: Path) -> Path:
+    resolved = path.expanduser().resolve(strict=False)
+    if sys.platform in {"darwin", "win32"}:
+        return Path(str(resolved).lower())
+    return resolved
+
+
+def _is_inside_app_bundle_resources(path: Path) -> bool:
+    raw = path.expanduser()
+    for candidate in (raw, raw.resolve(strict=False)):
+        parts = tuple(part.lower() for part in candidate.parts)
+        for idx in range(len(parts) - 2):
+            if (
+                parts[idx].endswith(".app")
+                and parts[idx + 1] == "contents"
+                and parts[idx + 2] == "resources"
+            ):
+                return True
+    return False
+
+
+def _is_bundled_source_root(source_root: Path) -> bool:
+    if _is_inside_app_bundle_resources(source_root):
+        return True
+    resolved = _norm_path_for_compare(source_root)
+    roots: list[Path] = []
+    for part in os.environ.get(_BUNDLED_MOTION_ENV, "").split(os.pathsep):
+        cleaned = part.strip()
+        if cleaned:
+            roots.append(_norm_path_for_compare(Path(cleaned)))
+    for part in os.environ.get(_BUNDLED_ROBOT_ENV, "").split(os.pathsep):
+        cleaned = part.strip()
+        if cleaned:
+            robot_root = Path(cleaned).expanduser().resolve(strict=False)
+            if robot_root.name.lower() == "robots":
+                roots.append(_norm_path_for_compare(robot_root.parent / "motions"))
+    return any(resolved.is_relative_to(root) for root in roots)
+
+
+def _user_analysis_cache_root() -> Path:
+    from platformdirs import user_cache_dir
+
+    override = os.environ.get("HHTOOLS_CACHE_DIR")
+    return Path(override) if override else Path(user_cache_dir("hhtools", "hhtools"))
+
+
+def _source_cache_key(source_root: Path) -> str:
+    resolved = source_root.expanduser().resolve(strict=False)
+    return hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
+
+
+def _bundled_cache_dir(source_root: Path, fallback: Path) -> Path:
+    """Return a per-user cache directory for bundled motion roots without touching them."""
+    resolved_source = source_root.expanduser().resolve(strict=False)
+    resolved_fallback = fallback.expanduser().resolve(strict=False)
+    use_fallback = not resolved_fallback.is_relative_to(
+        resolved_source
+    ) and not _is_bundled_source_root(resolved_fallback)
+    base = (
+        resolved_fallback / ".hhtools_analysis"
+        if use_fallback
+        else _user_analysis_cache_root() / "dataset_analysis"
+    )
+    return base / _source_cache_key(source_root)
+
+
 def _cache_dir(source_root: Path, fallback: Path) -> Path:
-    """Prefer ``{source_root}/.hhtools_analysis`` if writable, else ``fallback``."""
+    """Prefer ``{source_root}/.hhtools_analysis`` if writable, else ``fallback``.
+
+    Packaged/bundled motion roots are never modified or probed; their analysis
+    cache always lives under the per-user fallback/cache directory.
+    """
+    if _is_bundled_source_root(source_root):
+        d = _bundled_cache_dir(source_root, fallback)
+        d.mkdir(parents=True, exist_ok=True)
+        return d
     candidate = source_root / ".hhtools_analysis"
     try:
         candidate.mkdir(parents=True, exist_ok=True)
@@ -68,6 +147,19 @@ def _cache_dir(source_root: Path, fallback: Path) -> Path:
 
 def _manifest_path(source_root: Path, fallback: Path, embedding: str) -> Path:
     return _cache_dir(source_root, fallback) / f"manifest_{embedding}.json"
+
+
+def _existing_manifest_path(source_root: Path, fallback: Path, embedding: str) -> Path | None:
+    """Locate an existing cache manifest without creating directories or write probes."""
+    filename = f"manifest_{embedding}.json"
+    if _is_bundled_source_root(source_root):
+        candidate = _bundled_cache_dir(source_root, fallback) / filename
+        return candidate if candidate.is_file() else None
+    for base in (source_root / ".hhtools_analysis", fallback / ".hhtools_analysis"):
+        candidate = base / filename
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _fingerprint(
@@ -135,8 +227,8 @@ def load_cached(
     *, cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Return a cached result if present and still fresh, else ``None``."""
-    path = _manifest_path(source_root, fallback, embedding)
-    if not path.is_file():
+    path = _existing_manifest_path(source_root, fallback, embedding)
+    if path is None or not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))

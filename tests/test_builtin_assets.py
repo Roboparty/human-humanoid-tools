@@ -194,3 +194,61 @@ def test_baseline_changes_accept_the_audited_baseline(tmp_path: Path, monkeypatc
     baseline = _audited_baseline(payload) | {"assets/motions/mimic/GVHMR/hmr4d_results.pt"}
 
     assert _validate_with_baseline(tmp_path, monkeypatch, payload, baseline)["motion_files"] == 62
+
+
+def test_validate_robot_bundles_requires_all_seven_default_calibrations(tmp_path: Path) -> None:
+    import hashlib
+
+    from scripts.verify_builtin_assets import REQUIRED_ROBOT_CALIBRATIONS, validate_robot_bundles
+
+    payload = json.loads(DEFAULT_MANIFEST.read_text(encoding="utf-8"))
+    robot_root = tmp_path / "release-robots"
+    for robot in payload["robots"]:
+        preset_dir = robot_root / robot["preset"]
+        preset_dir.mkdir(parents=True)
+        files = {"robot.yaml": f"name: {robot['preset']}\n"}
+        for cal in REQUIRED_ROBOT_CALIBRATIONS:
+            files[cal] = f"robot: {robot['preset']}\n"
+        records = []
+        for name, text in files.items():
+            data = text.encode("utf-8")
+            (preset_dir / name).write_bytes(data)
+            records.append(
+                {
+                    "path": name,
+                    "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+            )
+        (preset_dir / "SOURCE.json").write_text(
+            json.dumps(
+                {
+                    "preset": robot["preset"],
+                    "display_name": robot["display_name"],
+                    "source": {
+                        "repository": robot["repository"],
+                        "commit": robot["commit"],
+                        "main_urdf": robot["main_urdf"],
+                        "license_paths": robot["license_paths"],
+                    },
+                    "installed_files": records,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    summary = validate_robot_bundles(payload, robot_root)
+    assert summary["files"] == 7 * (1 + len(REQUIRED_ROBOT_CALIBRATIONS))
+
+    # Removing one declared calibration from rp1 SOURCE.json must fail validation.
+    rp1_manifest_path = robot_root / "rp1" / "SOURCE.json"
+    rp1_manifest = json.loads(rp1_manifest_path.read_text(encoding="utf-8"))
+    rp1_manifest["installed_files"] = [
+        rec
+        for rec in rp1_manifest["installed_files"]
+        if rec["path"] != "retarget_calibration_lafan_bvh.yaml"
+    ]
+    rp1_manifest_path.write_text(json.dumps(rp1_manifest), encoding="utf-8")
+
+    with pytest.raises(BuiltinAssetManifestError, match="missing default calibrations.*lafan_bvh"):
+        validate_robot_bundles(payload, robot_root)

@@ -83,7 +83,8 @@ def test_install_rp1_preserves_dofs_and_records_actual_public_provenance(
     assert preset["name"] == "rp1"
     assert preset["display_name"] == "ROBOTO 01"
     assert preset["dof_order"] == [f"joint_{index}" for index in range(28)]
-    model = ET.parse(installed / "rp1.urdf").getroot()
+    urdf_name = Path(source.main_urdf).name
+    model = ET.parse(installed / urdf_name).getroot()
     assert len(model.findall("link")) == 29
     assert [ET.tostring(joint) for joint in model.findall("joint")] == [
         ET.tostring(joint) for joint in ET.fromstring(source_urdf).findall("joint")
@@ -95,10 +96,10 @@ def test_install_rp1_preserves_dofs_and_records_actual_public_provenance(
     manifest = json.loads((installed / "SOURCE.json").read_text())
     assert manifest["source"]["repository"] == "https://github.com/Roboparty/rp1_description.git"
     assert manifest["source"]["commit"] == source.commit
-    assert manifest["source"]["main_urdf"] == "urdf/rp1.urdf"
+    assert manifest["source"]["main_urdf"] == "urdf/rp1_hand.urdf"
     assert manifest["source"]["license_paths"] == []
     assert {record["source_path"] for record in manifest["source_files"]} == {
-        "urdf/rp1.urdf", "meshes/shared.STL",
+        source.main_urdf, "meshes/shared.STL",
     }
     assert installer._is_up_to_date(source, installed)
     assert installer._install(source, library, replace=False) == "up to date: rp1"
@@ -185,3 +186,88 @@ def test_preset_with_stale_invalid_ik_slot_is_not_up_to_date(
     reinstalled = yaml.safe_load(robot_yaml.read_text(encoding="utf-8"))
     assert "missing_link" not in reinstalled["ik_map"].values()
     assert installer._is_up_to_date(source, installed)
+
+
+def test_humanoid_preset_missing_default_calibrations_is_not_up_to_date(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rp1_archive: tuple[installer.RobotSource, Path, bytes, bytes],
+) -> None:
+    source, archive, _, _ = rp1_archive
+    _use_archive(monkeypatch, archive)
+    library = tmp_path / "robots"
+    library.mkdir()
+    installer._install(source, library, replace=False)
+    installed = library / "rp1"
+    monkeypatch.setattr(installer, "_installed_has_humanoid_ik_slots", lambda _target: True)
+
+    assert not installer._is_up_to_date(source, installed, require_calibrations=True)
+    assert installer._is_up_to_date(source, installed, require_calibrations=False)
+
+
+def test_generate_builtin_calibrations_raises_when_humanoid_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from hhtools.retarget.calibration import assistant
+
+    staged = tmp_path / "rp1"
+    staged.mkdir()
+    fake_preset = SimpleNamespace(
+        name="rp1",
+        ik_map={
+            "hips": "base",
+            "left_shoulder": "ls",
+            "left_wrist": "lw",
+            "right_shoulder": "rs",
+            "right_wrist": "rw",
+            "left_hip": "lh",
+            "left_ankle": "la",
+            "right_hip": "rh",
+            "right_ankle": "ra",
+        },
+    )
+    monkeypatch.setattr("hhtools.robot.registry.preset_from_dir", lambda _d: fake_preset)
+    monkeypatch.setattr("hhtools.robot.loader.load_robot", lambda *_a, **_kw: object())
+    monkeypatch.setattr(
+        assistant,
+        "generate_default_calibrations",
+        lambda *_a, **_kw: [
+            SimpleNamespace(
+                reference="lafan_bvh",
+                action="skipped_invalid",
+                valid=False,
+                alignment_errors=("left_arm misaligned",),
+            )
+        ],
+    )
+
+    with pytest.raises(RuntimeError, match="failed to generate all 7 default calibrations"):
+        installer._generate_builtin_calibrations(staged)
+
+
+def test_replace_refreshes_verified_local_assets_without_redownloading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rp1_archive: tuple[installer.RobotSource, Path, bytes, bytes],
+) -> None:
+    source, archive, _, _ = rp1_archive
+    downloads = _use_archive(monkeypatch, archive)
+    library = tmp_path / "robots"
+    library.mkdir()
+
+    installer._install(source, library, replace=False)
+    assert downloads == [source.commit]
+
+    # Running with --replace on intact pinned assets refreshes locally without re-downloading.
+    msg = installer._install(source, library, replace=True)
+    assert msg.startswith("refreshed: rp1")
+    assert downloads == [source.commit]
+
+    # Tampering with a mesh file invalidates local verification and forces a fresh download.
+    (library / "rp1" / "meshes" / "shared.STL").write_bytes(b"corrupt")
+    msg2 = installer._install(source, library, replace=True)
+    assert msg2.startswith("installed: rp1")
+    assert downloads == [source.commit, source.commit]

@@ -829,7 +829,11 @@ class CalibrationGenerationResult:
     alignment_errors: tuple[str, ...] = ()
 
 
-def _archive_existing_calibration(existing_path: Path) -> Path:
+def _archive_existing_calibration(existing_path: Path) -> Path | None:
+    from hhtools.utils.paths import HHTOOLS_BUNDLED_ROBOT_PATH_ENV, is_bundled_asset_path
+
+    if is_bundled_asset_path(existing_path, env_var=HHTOOLS_BUNDLED_ROBOT_PATH_ENV):
+        return None
     data = existing_path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()[:12]
     archive_dir = existing_path.parent / ".calibration-archive"

@@ -32,7 +32,7 @@ __all__ = [
 ]
 
 #: A body or semantic is a hand when its (lower-case) name contains one of these.
-HAND_TAGS = ("hand", "wrist", "palm", "finger", "thumb")
+HAND_TAGS = ("hand", "wrist", "palm", "finger", "thumb", "lh_base", "rh_base")
 #: Newton steps of the surface projection of a target (the field is exact in free space).
 _PROJECT_STEPS = 3
 

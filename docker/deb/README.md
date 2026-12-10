@@ -1,6 +1,6 @@
 # Build the Linux amd64 desktop package on Ubuntu 22.04
 
-From the repository root, point the build at the **seven curated robots**, not a user's calibration directory. If needed, provision this input with `python3 scripts/install_builtin_robots.py --destination /path/to/release-robots`. The staging step checks each preset and its file hashes.
+From the repository root, point the build at the **seven curated robots**, not a user's calibration directory. Provision (or refresh) this input using the project environment so all 7 × 7 = 49 validated default calibrations are generated: `uv run python scripts/install_builtin_robots.py --destination /path/to/release-robots --replace` (each robot must report `7 default calibrations`). The staging step checks each preset, its file hashes, and all 49 default calibration files.
 
 ```sh
 HHTOOLS_BUNDLED_ROBOT_DIR=/path/to/release-robots \

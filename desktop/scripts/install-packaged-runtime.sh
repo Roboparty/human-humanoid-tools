@@ -134,9 +134,8 @@ say "[1/5] Verifying bundled HHTools $version installation files..."
 say '[2/5] Preparing the isolated runtime directories...'
 mkdir -p "$install_root" "$bin_dir" "$cache_dir"
 runtime_marker="$install_root/runtime-version"
-rm -f -- "$runtime_marker"
 temporary_parent=${TMPDIR:-/tmp}
-work_dir=$(mktemp -d "$temporary_parent/hhtools-desktop-install.XXXXXX")
+work_dir=$(mktemp -d "${temporary_parent%/}/hhtools-desktop-install.XXXXXX")
 cleanup() {
     rm -rf -- "$work_dir"
 }
@@ -146,17 +145,24 @@ cp "$asset_dir/requirements-all.txt" "$work_dir/requirements-all.txt"
 cp "$asset_dir/installer-uv.toml" "$work_dir/installer-uv.toml"
 
 say "[3/5] Installing Python $python_request and locked dependencies with bundled uv..."
-UV_TOOL_DIR="$install_root/tools" \
-UV_TOOL_BIN_DIR="$bin_dir" \
-UV_PYTHON_INSTALL_DIR="$install_root/python" \
-UV_PYTHON_BIN_DIR="$install_root/python-bin" \
-UV_CACHE_DIR="$cache_dir" \
-    "$uv_bin" tool install \
-        --force \
-        --python "$python_request" \
-        --config-file "$work_dir/installer-uv.toml" \
-        --with-requirements "$work_dir/requirements-all.txt" \
-        "hhtools @ file://$work_dir/$wheel_name"
+# Clear the existing runtime marker only after staging succeeds and right before
+# uv modifies the managed runtime, so early preparation failures stay non-destructive.
+rm -f -- "$runtime_marker"
+(
+    cd "$work_dir"
+    UV_TOOL_DIR="$install_root/tools" \
+    UV_TOOL_BIN_DIR="$bin_dir" \
+    UV_PYTHON_INSTALL_DIR="$install_root/python" \
+    UV_PYTHON_BIN_DIR="$install_root/python-bin" \
+    UV_CACHE_DIR="$cache_dir" \
+        "$uv_bin" tool install \
+            --force \
+            --reinstall-package hhtools \
+            --python "$python_request" \
+            --config-file ./installer-uv.toml \
+            --with-requirements ./requirements-all.txt \
+            "./$wheel_name"
+)
 
 say '[4/5] Verifying the installed CLI, WebUI, retargeting, and Agent runtime...'
 hhtools_bin="$bin_dir/hhtools"

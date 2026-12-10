@@ -257,3 +257,76 @@ def test_web_calibration_enforces_geometric_alignment_and_allows_explicit_overri
     )
     assert good_status.status_code == 200
     assert good_status.json()["validation"]["valid"] is True
+
+
+def test_writable_signed_app_bundle_stays_untouched_by_calibration_and_dataset_lookup(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Writable copies of a macOS .app must stay byte-identical on save/lookup."""
+    resources = tmp_path / "Human-Humanoid Tools.app" / "Contents" / "Resources"
+    bundled_robots = resources / "builtin" / "robots"
+    bundled_robot = bundled_robots / "rp1"
+    bundled_robot.mkdir(parents=True)
+    urdf = bundled_robot / "rp1.urdf"
+    urdf.write_text('<robot name="rp1"/>', encoding="utf-8")
+    bundled_motions = resources / "builtin" / "motions"
+    bundled_motions.mkdir(parents=True)
+    (bundled_motions / "demo.bvh").write_text("HIERARCHY\n", encoding="utf-8")
+    user_robot_root = tmp_path / "user-config" / "robots"
+    preset = SimpleNamespace(
+        name="rp1",
+        root_dir=bundled_robot,
+        urdf_path=urdf,
+    )
+
+    monkeypatch.setenv("HHTOOLS_ROBOT_DIR", str(user_robot_root))
+    monkeypatch.setenv("HHTOOLS_BUNDLED_ROBOT_PATH", str(bundled_robots))
+    monkeypatch.setenv("HHTOOLS_BUNDLED_MOTION_PATH", str(bundled_motions))
+    monkeypatch.setattr(registry, "get", lambda _name: preset)
+    monkeypatch.setattr(
+        calibration_api,
+        "derive_calibration_params",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(retarget_profile, "bundled_scaler_path", lambda *_args: None)
+
+    app = server.create_app(
+        source_root=bundled_motions,
+        save_dir=tmp_path / "save",
+        cache_dir=tmp_path / "cache",
+    )
+    fake_model = SimpleNamespace(preset=preset)
+    app.state.session_state.robots[preset.name] = fake_model
+    client = TestClient(app)
+
+    before = sorted(p.relative_to(resources).as_posix() for p in resources.rglob("*"))
+
+    h2r_res = client.post(
+        "/api/calibration/save",
+        json={
+            "robot": preset.name,
+            "reference": "lafan_bvh",
+            "joint_q": {"left_knee_joint": 0.25},
+        },
+    )
+    assert h2r_res.status_code == 200, h2r_res.text
+    assert Path(h2r_res.json()["path"]).resolve().is_relative_to(user_robot_root.resolve())
+
+    r2r_res = client.post(
+        "/api/r2r/calibration/save",
+        json={
+            "target": preset.name,
+            "source": "g1_29dof",
+            "joint_q": {"left_knee_joint": 0.15},
+        },
+    )
+    assert r2r_res.status_code == 200, r2r_res.text
+    assert Path(r2r_res.json()["path"]).resolve().is_relative_to(user_robot_root.resolve())
+
+    ds_res = client.get("/api/dataset/result")
+    assert ds_res.status_code == 200, ds_res.text
+    assert ds_res.json()["available"] is False
+
+    after = sorted(p.relative_to(resources).as_posix() for p in resources.rglob("*"))
+    assert after == before

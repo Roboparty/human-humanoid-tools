@@ -17,6 +17,16 @@ afterEach(() => {
   for (const root of temporaryRoots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
+const REQUIRED_CALIBRATIONS = [
+  'retarget_calibration_smplx.yaml',
+  'retarget_calibration_smpl.yaml',
+  'retarget_calibration_gvhmr.yaml',
+  'retarget_calibration_soma_bvh.yaml',
+  'retarget_calibration_lafan_bvh.yaml',
+  'retarget_calibration_mocap_bvh.yaml',
+  'retarget_calibration_xsens_mocap.yaml',
+]
+
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'hhtools-builtin-assets-'))
   temporaryRoots.push(root)
@@ -39,9 +49,12 @@ function fixture() {
   for (const robot of manifest.robots) {
     const directory = join(robotRoot, robot.preset)
     mkdirSync(directory, { recursive: true })
-    const files = {
+    const files: Record<string, string> = {
       'robot.yaml': `name: ${robot.preset}\nurdf: model.urdf\n`,
       'model.urdf': `<robot name="${robot.preset}"><link name="base"/></robot>\n`
+    }
+    for (const cal of REQUIRED_CALIBRATIONS) {
+      files[cal] = `robot: ${robot.preset}\ncalibrated_joint_q: {}\n`
     }
     const installedFiles = Object.entries(files).map(([path, content]) => {
       writeFileSync(join(directory, path), content)
@@ -67,10 +80,10 @@ function fixture() {
 }
 
 describe('standard built-in asset staging', () => {
-  it('includes RP1 and the original six through the standard manifest, excluding user files', () => {
+  it('includes RP1 and the original six with declared calibrations, excluding unlisted user files', () => {
     const data = fixture()
-    const privateCalibration = join(data.robotRoot, 'rp1', 'retarget_calibration_lafan_bvh.yaml')
-    writeFileSync(privateCalibration, 'private calibration\n')
+    const privateNote = join(data.robotRoot, 'rp1', 'retarget_calibration_private.yaml')
+    writeFileSync(privateNote, 'private calibration\n')
     mkdirSync(join(data.robotRoot, 'my_custom_robot'))
     writeFileSync(join(data.robotRoot, 'my_custom_robot', 'robot.yaml'), 'private robot\n')
 
@@ -85,8 +98,25 @@ describe('standard built-in asset staging', () => {
     expect(readFileSync(join(staged, 'robots', 'rp1', 'SOURCE.json'), 'utf8')).toBe(
       readFileSync(join(data.robotRoot, 'rp1', 'SOURCE.json'), 'utf8')
     )
-    expect(existsSync(join(staged, 'robots', 'rp1', 'retarget_calibration_lafan_bvh.yaml'))).toBe(false)
-    expect(readFileSync(privateCalibration, 'utf8')).toBe('private calibration\n')
+    expect(existsSync(join(staged, 'robots', 'rp1', 'retarget_calibration_lafan_bvh.yaml'))).toBe(true)
+    expect(existsSync(join(staged, 'robots', 'rp1', 'retarget_calibration_private.yaml'))).toBe(false)
+    expect(readFileSync(privateNote, 'utf8')).toBe('private calibration\n')
+  })
+
+  it('rejects a robot bundle missing required default calibrations', () => {
+    const data = fixture()
+    const sourcePath = join(data.robotRoot, 'rp1', 'SOURCE.json')
+    const source = JSON.parse(readFileSync(sourcePath, 'utf8'))
+    source.installed_files = source.installed_files.filter(
+      (record: { path: string }) => record.path !== 'retarget_calibration_lafan_bvh.yaml'
+    )
+    writeFileSync(sourcePath, JSON.stringify(source))
+
+    const result = data.stage()
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain('installed robot is missing default calibrations')
+    expect(result.stderr).toContain('retarget_calibration_lafan_bvh.yaml')
+    expect(existsSync(join(data.desktop, '.builtin'))).toBe(false)
   })
 
   it('rejects a modified RP1 file while preserving the previous staged bundle', () => {

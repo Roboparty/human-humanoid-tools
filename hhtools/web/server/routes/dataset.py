@@ -15,6 +15,17 @@ from hhtools.application.state import Job
 _log = logging.getLogger(__name__)
 
 
+def _analysis_cache_fallback(state) -> Path:
+    """Return a persistent per-user cache root for read-only/bundled dataset analysis."""
+    from hhtools.utils.paths import hhtools_cache_dir
+
+    cache = getattr(state, "cache", None)
+    cache_dir = getattr(cache, "cache_dir", None)
+    if cache_dir is not None and not getattr(cache, "owns_cache_dir", False):
+        return Path(cache_dir)
+    return hhtools_cache_dir()
+
+
 def register_dataset_routes(app, *, state, jobs, uploads) -> None:
     _schedule_job = jobs.schedule
     _store_uploads = uploads.store
@@ -34,7 +45,7 @@ def register_dataset_routes(app, *, state, jobs, uploads) -> None:
             job.message = "扫描数据集…"
             payload = _da.run_analysis(
                 root,
-                state.save_dir,
+                _analysis_cache_fallback(state),
                 embedding=embedding,
                 force=force,
                 progress=cb,
@@ -63,7 +74,7 @@ def register_dataset_routes(app, *, state, jobs, uploads) -> None:
 
         root = Path(source) if source else state.source_root
         entries = _da.build_entries(root)
-        cached = _da.load_cached(root, state.save_dir, embedding, entries)
+        cached = _da.load_cached(root, _analysis_cache_fallback(state), embedding, entries)
         if cached is None:
             return {"available": False, "source_root": str(root)}
         return {"available": True, **cached}

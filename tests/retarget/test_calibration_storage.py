@@ -278,3 +278,50 @@ def test_save_rejects_calibration_for_another_robot(tmp_path: Path) -> None:
             preset,
             user_robot_root=tmp_path / "user-robots",
         )
+
+
+@pytest.mark.parametrize("mode", ["env", "app_bundle"])
+def test_bundled_robot_forces_user_overlay_even_when_writable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    if mode == "app_bundle":
+        bundle_root = (
+            tmp_path
+            / "Human-Humanoid Tools.app"
+            / "Contents"
+            / "Resources"
+            / "builtin"
+            / "robots"
+        )
+        monkeypatch.delenv("HHTOOLS_BUNDLED_ROBOT_PATH", raising=False)
+    else:
+        bundle_root = tmp_path / "packaged" / "builtin" / "robots"
+        monkeypatch.setenv("HHTOOLS_BUNDLED_ROBOT_PATH", str(bundle_root))
+    robot_dir = bundle_root / "rp1"
+    description = robot_dir / "description"
+    description.mkdir(parents=True)
+    urdf = description / "rp1.urdf"
+    urdf.write_text("<robot name='rp1'/>", encoding="utf-8")
+    preset = RobotPreset(
+        name="rp1",
+        display_name="rp1",
+        root_dir=robot_dir,
+        urdf_path=urdf,
+        dof_order=("hip_joint",),
+    )
+    user_root = tmp_path / "user-robots"
+    before = sorted(p.relative_to(bundle_root).as_posix() for p in bundle_root.rglob("*"))
+
+    saved = save_calibration_for_preset(
+        _calibration(preset),
+        preset,
+        user_robot_root=user_root,
+    )
+
+    assert saved == (user_root / "rp1" / "retarget_calibration_smpl.yaml").resolve()
+    assert saved.is_file()
+    assert not (description / saved.name).exists()
+    assert sorted(p.relative_to(bundle_root).as_posix() for p in bundle_root.rglob("*")) == before
+    assert resolve_preset_calibration_file(preset, "smpl", user_root) == saved

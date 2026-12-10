@@ -630,10 +630,10 @@ def _urdf_link_geometry_in_mj_bodies(
 ]:
     """Collect union(collision + visual) points for each representative URDF link.
 
-    Because MuJoCo merges fixed-joint children into their nearest moving
-    ancestor body (and fixed root links into body 0), each MuJoCo body carrying
-    geometry maps cleanly to its canonical URDF link name so proxies attach to
-    the exact same merged bodies ``frax`` uses.
+    Maps each geometry-bearing MuJoCo body to its canonical URDF link name.
+    Candidate pair filtering collapses rigidly welded bodies by ``body_weldid``
+    so proxy pairs remain invariant whether static URDF links are fused or kept
+    as distinct bodies (``fusestatic=False``).
     """
     import mujoco
 
@@ -717,51 +717,66 @@ def _collapsed_candidate_pairs(
     active_bids = sorted(bid_to_link)
     if len(active_bids) < 2:
         return [], {}
-    active_set = set(active_bids)
 
-    # 1. Collapsed active-body graph (with virtual root -1 linking root-level active bodies).
+    # Collapse rigidly welded bodies (fixed-joint children when compiled with
+    # fusestatic=False) onto their MuJoCo weld group so welded links never pair
+    # with each other or inflate kinematic tree distances.
+    weld_of = {b: int(mj_model.body_weldid[b]) for b in active_bids}
+    active_welds = sorted(set(weld_of.values()))
+    if len(active_welds) < 2:
+        return [], {}
+    active_weld_set = set(active_welds)
+
+    def _weld_parent(wid: int) -> int:
+        p = int(mj_model.body_parentid[wid])
+        return int(mj_model.body_weldid[p])
+
+    # 1. Collapsed active weld-group graph (virtual root -1 links root-level groups).
     virtual_root = -1
-    adj_col: dict[int, set[int]] = {b: set() for b in active_bids}
+    adj_col: dict[int, set[int]] = {w: set() for w in active_welds}
     adj_col[virtual_root] = set()
-    parent_active: dict[int, int | None] = {b: None for b in active_bids}
-    for b in active_bids:
-        cur = int(mj_model.body_parentid[b])
+    parent_active: dict[int, int | None] = {w: None for w in active_welds}
+    for w in active_welds:
+        cur = _weld_parent(w)
         hops = 0
-        while cur != b and hops < 64:
-            if cur in active_set:
-                adj_col[b].add(cur)
-                adj_col[cur].add(b)
-                parent_active[b] = cur
+        while cur != w and hops < 64:
+            if cur in active_weld_set:
+                adj_col[w].add(cur)
+                adj_col[cur].add(w)
+                parent_active[w] = cur
                 break
-            nxt = int(mj_model.body_parentid[cur])
+            nxt = _weld_parent(cur)
             if nxt == cur:
                 break
             cur = nxt
             hops += 1
-        if parent_active[b] is None:
-            adj_col[b].add(virtual_root)
-            adj_col[virtual_root].add(b)
+        if parent_active[w] is None:
+            adj_col[w].add(virtual_root)
+            adj_col[virtual_root].add(w)
 
-    # 2. Full uncollapsed MuJoCo body tree for EMR same-chain tree_distance >= 3 check.
+    # 2. Full weld-group kinematic tree for EMR same-chain tree_distance >= 3 check.
     nbody = int(mj_model.nbody)
-    adj_full: dict[int, set[int]] = {b: set() for b in range(nbody)}
-    for b in range(1, nbody):
-        p = int(mj_model.body_parentid[b])
-        if 0 <= p < nbody and p != b:
-            adj_full[b].add(p)
-            adj_full[p].add(b)
+    all_welds = sorted({int(mj_model.body_weldid[b]) for b in range(nbody)})
+    adj_full: dict[int, set[int]] = {w: set() for w in all_welds}
+    for w in all_welds:
+        if w == 0:
+            continue
+        p = _weld_parent(w)
+        if p != w and p in adj_full:
+            adj_full[w].add(p)
+            adj_full[p].add(w)
 
-    # Precompute ancestor sets on the collapsed active-body tree.
+    # Precompute ancestor sets on the collapsed active weld-group tree.
     ancestors: dict[int, set[int]] = {}
-    for b in active_bids:
+    for w in active_welds:
         anc: set[int] = set()
-        cur_p = parent_active[b]
+        cur_p = parent_active[w]
         for _ in range(64):
             if cur_p is None:
                 break
             anc.add(cur_p)
             cur_p = parent_active[cur_p]
-        ancestors[b] = anc
+        ancestors[w] = anc
 
     def _bfs(adj_map: dict[int, set[int]], start: int) -> dict[int, int]:
         dist = {start: 0}
@@ -774,17 +789,24 @@ def _collapsed_candidate_pairs(
                     queue.append(v)
         return dist
 
+    d_col_by_weld = {w: _bfs(adj_col, w) for w in active_welds}
+    d_full_by_weld = {w: _bfs(adj_full, w) for w in active_welds}
+
     pairs: list[tuple[str, str]] = []
     pair_dist: dict[tuple[str, str], int] = {}
     for i, ba in enumerate(active_bids):
-        d_col_map = _bfs(adj_col, ba)
-        d_full_map = _bfs(adj_full, ba)
+        wa = weld_of[ba]
+        d_col_map = d_col_by_weld[wa]
+        d_full_map = d_full_by_weld[wa]
         for bb in active_bids[i + 1 :]:
-            d_col = d_col_map.get(bb, 999)
+            wb = weld_of[bb]
+            if wa == wb:
+                continue
+            d_col = d_col_map.get(wb, 999)
             if d_col < 2:
                 continue
-            same_chain = (ba in ancestors[bb]) or (bb in ancestors[ba])
-            if same_chain and d_full_map.get(bb, 999) < 3:
+            same_chain = (wa in ancestors[wb]) or (wb in ancestors[wa])
+            if same_chain and d_full_map.get(wb, 999) < 3:
                 continue
             la, lb = bid_to_link[ba], bid_to_link[bb]
             pair = (la, lb) if la < lb else (lb, la)
