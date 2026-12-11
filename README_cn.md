@@ -27,25 +27,26 @@
 
 | 工作流 | 流程 |
 |--------|------|
-| **人&#8288;体&nbsp;→&nbsp;机&#8288;器&#8288;人** | 加载动作 → 选择机器人 → 首次标定 → 重映射 → 导出。平坦动作用 Newton IK，地形与物体交互用 MPC-SQP 交互网格。 |
-| **机&#8288;器&#8288;人&nbsp;→&nbsp;机&#8288;器&#8288;人** | 把已有的机器人轨迹（CSV、PKL、IsaacLab NPZ）重映射到新的 URDF。 |
+| **人&#8288;体&nbsp;→&nbsp;机&#8288;器&#8288;人** | 加载动作 → 选择预标定机器人 → 重映射 → 导出。默认采用 **FRAX（EMR 配置）**，支持胶囊/SDF 碰撞保护、`--window-repair` 单帧跳变修复、地形与物体交互（HOI/HSI）及灵巧手重定向；同时保留经典 FRAX、Newton IK 与 MPC-SQP 交互网格可选。 |
+| **机&#8288;器&#8288;人&nbsp;→&nbsp;机&#8288;器&#8288;人** | 把已有的机器人轨迹（CSV、PKL、IsaacLab NPZ）重映射到新的 URDF，并支持交互片段的精修物体轨迹导出。 |
+| **实&#8288;时&#8288;遥&#8288;操** | 通过 `hhtools teleop` 或 `/ws/teleop` 流式接入人体姿态，亚毫秒级因果微分 IK 求解并支持灵巧手联动。 |
 | **视&#8288;频&nbsp;→&nbsp;动&#8288;作** | 用官方 [GVHMR](docs/gvhmr_cn.md) 从视频生成动作，并登记到动作库（可选，需要 CUDA）。 |
 | **数&#8288;据&#8288;集&#8288;分&#8288;析** | 选择文件夹 → 扫描、打标、嵌入与聚类 → 导出子集。 |
 
-- **任意机器人**：拖入 URDF 和 mesh，自动识别关节。
+- **任意机器人**：拖入 URDF 和 mesh，自动识别关节并生成通过几何校验的默认标定。
 - **多种数据**：BVH、GLB 与 SMPL 系，并适配 AMASS、LAFAN、100STYLE、OMOMO、OmniContact、PHUMA [等数据集](docs/datasets_cn.md)。
 - **结果可信**：诊断以 IK 实际跟踪的目标计算误差，并按机器人身高评级。
 - **可自动化**：用 [CLI](docs/cli_cn.md) 批量处理，或让 Agent 通过 [JSON CLI 或 MCP](docs/agent.md) 调度任务。
 
 ## 下载
 
-桌面版是最快的上手方式，内置 30 个动作和 7 款机器人：ROBOTO 01、Unitree G1、ROBOTO_ORIGIN、AgiBot X2、Asimov 1、Fourier GR-2 和 Berkeley Humanoid Lite。
+桌面版是最快的上手方式，内置 30 个动作和 7 款预标定机器人（内置全部 **49 份经校验的默认标定**，开箱即可直接跑 LAFAN/SMPL/SMPL-X，无需手动标定）：**ROBOTO 01**（50-DoF 带灵巧手）、Unitree G1、ROBOTO_ORIGIN、AgiBot X2、Asimov 1、Fourier GR-2 和 Berkeley Humanoid Lite。
 
-| 平台 | 下载（0.1.6） | 须知 |
+| 平台 | 下载（0.1.7） | 须知 |
 |------|---------------|------|
-| **Windows** x64 | [EXE](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-x64-setup.exe) | 安装即用，无需 Python。使用自签名证书，SmartScreen 可能提示。 |
-| **Linux** amd64 | [DEB](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-linux-amd64.deb) | 首次启动会安装独立的 Python 环境（需要联网）。 |
-| **macOS** 12+，Apple Silicon | [DMG](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-mac-arm64.dmg) | 首次启动同样需要安装。未经公证，需在“隐私与安全性”中允许。使用 CPU 重映射，不含视频转动作。 |
+| **Windows** x64 | [EXE](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-x64-setup.exe) | 安装即用，无需 Python（545 MiB）。使用自签名证书，SmartScreen 可能提示。 |
+| **Linux** amd64 | [DEB](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-linux-amd64.deb) | 已在 Ubuntu 22.04 / 24.04 / 26.04 验证通过（240 MiB）。首次启动会安装独立 Python 环境（需联网）。 |
+| **macOS** 12+，Apple Silicon | [DMG](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-mac-arm64.dmg) | 首次启动同样需要安装（293 MiB）。未经公证，需在“隐私与安全性”中允许。使用 CPU 重映射，不含视频转动作。 |
 
 分步安装说明和校验值见[安装指南](docs/install_cn.md)，或浏览[全部版本](https://github.com/Roboparty/human-humanoid-tools/releases)。
 

@@ -25,25 +25,26 @@
 
 | Workflow | How it works |
 |----------|--------------|
-| **Motion&nbsp;→&nbsp;Robot** | Load a clip → pick a robot → calibrate once → retarget → export. FRAX by default for every clip (its scene solver handles terrain and objects); Newton IK and the MPC-SQP interaction mesh are the alternatives. |
-| **Robot&nbsp;→&nbsp;Robot** | Retarget existing robot trajectories (CSV, PKL, IsaacLab NPZ) onto a new URDF. |
+| **Motion&nbsp;→&nbsp;Robot** | Load a clip → pick a pre-calibrated robot → retarget → export. Uses **FRAX (EMR profile)** by default with analytical capsule/SDF collision barriers, `--window-repair` pop elimination, terrain & object (HOI/HSI) solving, and dexterous hands; legacy FRAX, Newton IK, and the MPC-SQP interaction mesh remain available. |
+| **Robot&nbsp;→&nbsp;Robot** | Retarget existing robot trajectories (CSV, PKL, IsaacLab NPZ) onto a new URDF, including refined object tracks for interaction clips. |
+| **Real-time&nbsp;Teleop** | Stream live human poses over `hhtools teleop` or `/ws/teleop` with sub-millisecond causal differential IK and optional dexterous hands. |
 | **Video&nbsp;→&nbsp;Motion** | Run official [GVHMR](docs/gvhmr.md) on a video and add the result to your Motion Library (optional, needs CUDA). |
 | **Dataset&nbsp;analysis** | Point at a folder → scan, tag, embed, and cluster → export a subset. |
 
-- **Bring any robot.** Drag in a URDF and its meshes; joints are detected automatically.
+- **Bring any robot.** Drag in a URDF and its meshes; joints and validated default calibrations are generated automatically.
 - **Bring your data.** BVH, GLB, and the SMPL family, with adapters for AMASS, LAFAN, 100STYLE, OMOMO, OmniContact, PHUMA, and [more](docs/datasets.md).
 - **Trust the result.** Diagnostics compare the robot with the IK targets it tracked and grade the error relative to robot height.
 - **Automate it.** Batch from the [CLI](docs/cli.md), or drive jobs from an agent over [JSON CLI or MCP](docs/agent.md).
 
 ## Download
 
-The desktop app is the quickest way to start. It includes 30 motions and seven robots: ROBOTO 01, Unitree G1, ROBOTO_ORIGIN, AgiBot X2, Asimov 1, Fourier GR-2, and Berkeley Humanoid Lite.
+The desktop app is the quickest way to start. It includes 30 motions and seven pre-calibrated robots (**49 validated default calibrations** across all 7 motion references, ready to run without manual calibration): **ROBOTO 01** (50-DoF with dexterous hands), Unitree G1, ROBOTO_ORIGIN, AgiBot X2, Asimov 1, Fourier GR-2, and Berkeley Humanoid Lite.
 
-| Platform | Download (0.1.6) | Good to know |
+| Platform | Download (0.1.7) | Good to know |
 |----------|------------------|--------------|
-| **Windows** x64 | [EXE installer](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-x64-setup.exe) | Ready to run, no Python needed. Self-signed, so SmartScreen may warn. |
-| **Linux** amd64 | [Debian package](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-linux-amd64.deb) | First launch sets up a private Python environment (needs internet). |
-| **macOS** 12+, Apple Silicon | [DMG installer](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.6%28beta%29/hhtools-0.1.6-mac-arm64.dmg) | Same first-launch setup. Not notarized; allow it under Privacy & Security. Retargets on CPU, no Video → Motion. |
+| **Windows** x64 | [EXE installer](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-x64-setup.exe) | Ready to run, no Python needed (545 MiB). Self-signed, so SmartScreen may warn. |
+| **Linux** amd64 | [Debian package](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-linux-amd64.deb) | Verified on Ubuntu 22.04 / 24.04 / 26.04 (240 MiB). First launch sets up a private Python environment (needs internet). |
+| **macOS** 12+, Apple Silicon | [DMG installer](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-mac-arm64.dmg) | Same first-launch setup (293 MiB). Not notarized; allow it under Privacy & Security. Retargets on CPU, no Video → Motion. |
 
 See the [installation guide](docs/install.md) for step-by-step instructions and checksums, or browse [all releases](https://github.com/Roboparty/human-humanoid-tools/releases).
 

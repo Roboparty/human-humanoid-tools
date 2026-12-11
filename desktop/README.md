@@ -79,27 +79,24 @@ a screenshot, closes the app, and verifies that the supervised Python process ex
 
 ## Desktop packages
 
-The [0.1.6 release](https://github.com/Eleanor1018/human-humanoid-tools/releases/tag/0.1.6) includes Windows x64, Linux amd64, and macOS Apple Silicon packages.
-The HHTools code bundled in all three packages matches `release/0.1.6` (`ee04b87`).
+The [0.1.7 release](https://github.com/Roboparty/human-humanoid-tools/releases/tag/0.1.7) includes Windows x64, Linux amd64, and macOS Apple Silicon packages.
+All three installers bundle 30 motions (62 files) and 7 pre-calibrated robots (319 curated asset files + manifests, **49 validated default calibrations**, including 50-DoF dexterous-hand `rp1`).
 
-For Windows, download the [EXE installer](https://github.com/Eleanor1018/human-humanoid-tools/releases/download/0.1.6/hhtools-0.1.6-x64-setup.exe) and its [SHA-256 checksum](https://github.com/Eleanor1018/human-humanoid-tools/releases/download/0.1.6/hhtools-0.1.6-x64-setup.exe.sha256).
-The installer is 453,923,264 bytes (about 433 MiB), with SHA-256
-`50b57519bfe0cce1df110385198fb9f7a795cada808794d220e65a739212f8c9`.
+For Windows, download the [EXE installer](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-x64-setup.exe) and its [SHA-256 checksum](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-x64-setup.exe.sha256).
+The installer is 571,387,596 bytes (about 545 MiB), with SHA-256
+`ac21ded899f0e4db2b785692917306d48c592fe6abff870239294ee11bff60ae`.
 It includes Python 3.12, the application dependencies, Microsoft x64 CRT/OpenMP libraries,
-30 motions and seven robot bundles. Core use needs no system Python or first-run downloads;
+30 motions and seven pre-calibrated robot bundles. Core use needs no system Python or first-run downloads;
 the default current-user installation requires no administrator privileges. Windows may show a
 SmartScreen or untrusted-publisher warning because this preview uses a self-signed certificate.
 The package uses CPU Torch; optional GVHMR needs a separate NVIDIA-capable Docker environment
 and model assets. GPU inference was not validated for this installer.
 
-The 0.1.6 installer was installed and launched on Windows x64 before release; it is self-signed
-with an RFC 3161 timestamp.
-
 To build the 0.1.7 Linux amd64 package locally in Ubuntu 22.04 Docker and check the same artifact on Ubuntu 22.04/24.04/26.04, see the [Debian build and verification guide](../docker/deb/README.md).
 
-For Linux, [download the Debian package](https://github.com/Eleanor1018/human-humanoid-tools/releases/download/0.1.6/hhtools-0.1.6-linux-amd64.deb) and its [SHA-256 checksum](https://github.com/Eleanor1018/human-humanoid-tools/releases/download/0.1.6/hhtools-0.1.6-linux-amd64.deb.sha256).
-The 0.1.6 package was installed and launched on Linux before release.
-For macOS 12+ on Apple Silicon, [download the DMG](https://github.com/Eleanor1018/human-humanoid-tools/releases/download/0.1.6/hhtools-0.1.6-mac-arm64.dmg),
+For Linux, [download the Debian package](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-linux-amd64.deb) and its [SHA-256 checksum](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-linux-amd64.deb.sha256) (251,400,528 bytes, about 240 MiB, SHA-256 `f344829e4ed9aa018bea48404cd80e6919ee112fdd96b77a973a138596f30f58`).
+The 0.1.7 package was verified end-to-end on Ubuntu 22.04, 24.04, and 26.04 before release.
+For macOS 12+ on Apple Silicon, [download the DMG](https://github.com/Roboparty/human-humanoid-tools/releases/download/0.1.7/hhtools-0.1.7-mac-arm64.dmg) (306,753,622 bytes, about 293 MiB, SHA-256 `f59b882f04f6b4d869fc42b30f86348d418aae92dd01219e84f2205d210d3145`),
 drag **Human-Humanoid Tools** into **Applications**, and launch it to complete the online first-run setup.
 See the signing and compatibility notes below before installing this preview.
 
@@ -134,7 +131,7 @@ export HHTOOLS_BUNDLED_ROBOT_DIR=/path/to/release-robots
 
 Each robot must report `7 default calibrations` (49 validated default calibrations across all 7 built-in robots); `prepare-builtin-assets.mjs` refuses to stage a robot library missing any default calibration file.
 
-The 0.1.6 packages are built from `release/0.1.6` (`ee04b87`); source tag `0.1.6` contains the same code.
+The 0.1.7 packages are built from source tag `0.1.7` (`main`).
 Build the shared frontend first:
 
 ```bash
@@ -148,9 +145,9 @@ npm ci
 Then invoke electron-builder through the package scripts:
 
 ```bash
-npm run dist:linux   # release/hhtools-0.1.6-amd64.deb
-npm run dist:win     # release/hhtools-0.1.6-x64-setup.exe
-npm run dist:mac     # release/hhtools-0.1.6-mac-arm64.dmg (and .zip)
+npm run dist:linux   # release/hhtools-0.1.7-linux-amd64.deb
+npm run dist:win     # release/hhtools-0.1.7-x64-setup.exe
+npm run dist:mac     # release/hhtools-0.1.7-mac-arm64.dmg (and .zip)
 ```
 
 All seven robots use the same installer and staging path. Staging verifies each pinned
@@ -202,8 +199,8 @@ SMPL-family model files and GVHMR weights are not part of the default distributa
 `npm run prepare:models` command exists only for a locally authorized build; a user checkbox cannot
 grant redistribution rights for a model file.
 
-Verify the downloaded package with `sha256sum -c hhtools-0.1.6-linux-amd64.deb.sha256`.
-Install it with `sudo apt install ./hhtools-0.1.6-linux-amd64.deb`, then launch
+Verify the downloaded package with `sha256sum -c hhtools-0.1.7-linux-amd64.deb.sha256`.
+Install it with `sudo apt install ./hhtools-0.1.7-linux-amd64.deb`, then launch
 `hhtools-desktop`. The first-run setup may download several gigabytes, shows live output, verifies
 the bundled checksums, and restarts the app only after `hhtools doctor` succeeds. Network access is
 still required for uv to acquire Python and the third-party packages named by the bundled lock. The
