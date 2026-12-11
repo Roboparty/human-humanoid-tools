@@ -221,6 +221,7 @@ def fps_scale_smoothing_weights(
     root_smooth_weight: float = 0.0,
     sca_smooth_weight: float = 0.0,
     accel_weight: float = 0.0,
+    scale_with_fps: bool = False,
 ) -> tuple[float, float, float]:
     """Return fps-safe smoothing weights without ``(fps/30)^2`` damping collapse.
 
@@ -228,10 +229,20 @@ def fps_scale_smoothing_weights(
     with per-substep ``v_prev[k]`` semantics on ``k >= 1``), keeping smoothing weights
     constant across frame rates preserves overdamped closed-loop response across
     30 / 60 / 90 / 120 / 239 Hz without collapsing the damping ratio as ``1/fps``.
+
+    When ``scale_with_fps=True`` (explicit backwards-compatibility opt-in for legacy
+    unnormalized configs with non-zero smoothing), scales by ``(gain/30)`` / ``(gain/30)^2``.
     """
     safe_gain = float(gain)
     if not math.isfinite(safe_gain) or safe_gain <= 0.0:
         raise ValueError(f"gain must be positive and finite, got {gain!r}")
+    if scale_with_fps:
+        ratio = safe_gain / 30.0
+        return (
+            float(root_smooth_weight) * ratio,
+            float(sca_smooth_weight) * (ratio**2),
+            float(accel_weight) * (ratio**2),
+        )
     return (
         float(root_smooth_weight),
         float(sca_smooth_weight),
@@ -948,13 +959,15 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             (fb0 == 0) & jnp.all(jnp.isfinite(v0)) & _ws_is_finite(ws0) & jnp.isfinite(info0.cost)
         )
         dt_min = min_step_ratio * float(dt_max)
+        cost_init = jnp.where(step0_ok, info0.cost, jnp.asarray(1.0, dtype=state.q.dtype))
+        cost_floor = jnp.abs(cost_init) * 1e-12 + 1e-30
 
         def cond(carry):
-            *_, i, done, any_fb, _max_ov = carry
+            *_, i, done, any_fb, _max_ov, _p_streak = carry
             return (~done) & (~any_fb) & (i < max_iters)
 
         def body(carry):
-            q, v, qp_warm_start, cost, dt, i, _, any_fb, max_ov = carry
+            q, v, qp_warm_start, cost, dt, i, _, any_fb, max_ov, p_streak = carry
             q_new = robot.integrate(q, v, dt)
             v_new, qp_warm_start_new, info = solver.solve(q_new, ref, qp_warm_start)
             ov_new = (
@@ -971,9 +984,20 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 & jnp.isfinite(info.cost)
             )
             accept = step_ok & (info.cost < cost)
-            step_mag = jnp.max(jnp.abs(v_new)) * dt
-            rel_cost_drop = (cost - info.cost) / jnp.maximum(jnp.abs(cost), 1.0)
-            hit_plateau = accept & (step_mag <= 2e-4) & (rel_cost_drop <= 1e-6)
+            # Measure tangent displacement of the actually accepted step (v * dt) and
+            # normalize cost decrease against a scale-invariant floor so Invariant 1
+            # (overall weight scaling) leaves stopping iterations identical.
+            step_mag = jnp.max(jnp.abs(v)) * dt
+            rel_cost_drop = (cost - info.cost) / jnp.maximum(jnp.abs(cost), cost_floor)
+            is_plateau_step = (
+                (dt >= 0.25 * float(dt_max)) & (step_mag <= 2e-4) & (rel_cost_drop <= 1e-6)
+            )
+            p_streak_new = jnp.where(
+                accept,
+                jnp.where(is_plateau_step, p_streak + 1, jnp.asarray(0, dtype=jnp.int32)),
+                p_streak,
+            )
+            hit_plateau = accept & (p_streak_new >= 2)
             q, v, qp_warm_start, cost = jax.tree.map(
                 lambda new, old: jnp.where(accept, new, old),
                 (q_new, v_new, qp_warm_start_new, info.cost),
@@ -996,6 +1020,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 done,
                 any_fb | (~step_ok),
                 jnp.maximum(max_ov, ov_new),
+                p_streak_new,
             )
 
         carry0 = (
@@ -1008,8 +1033,11 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             (~step0_ok) | (jnp.max(jnp.abs(v0)) <= tol),
             ~step0_ok,
             ov0,
+            jnp.asarray(0, dtype=jnp.int32),
         )
-        q, _, qp_warm_start, _, _, iters, _, any_fb, max_ov = jax.lax.while_loop(cond, body, carry0)
+        q, _, qp_warm_start, _, _, iters, _, any_fb, max_ov, _ = jax.lax.while_loop(
+            cond, body, carry0
+        )
         conv_ok = (~any_fb) & jnp.all(jnp.isfinite(q)) & _ws_is_finite(qp_warm_start)
         q_out = jnp.where(conv_ok, q, state.q)
         ws_out = jax.tree.map(lambda a, z: jnp.where(conv_ok, a, z), qp_warm_start, zero_ws)
@@ -1059,7 +1087,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 fg = float(cg)
                 if math.isfinite(fg) and fg > 0.0:
                     all_gains.append(fg)
-        dt_corr = jnp.asarray(1.0 / max(max(all_gains), 1e-6), dtype=jnp.float64)
+        dt_corr = jnp.asarray(1.0 / max(*all_gains, 1e-6), dtype=jnp.float64)
         if dt is not None:
             dt_arr = jnp.asarray(dt, dtype=jnp.float64)
             dt_corr = jnp.where(
@@ -1573,7 +1601,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
 
             # EMR per-substep velocity-smoothing semantics:
             # * k == 0: root tracks source root_vel_0; actuated DOFs use baseline accel_weight
-            #   only (no SCA second-order inertia on substep 0 when K >= 2).
+            #   only (never apply SCA second-order inertia on substep 0, even for K == 1).
             # * k >= 1: root eases toward 0; actuated DOFs apply accel_weight + SCA-local
             #   smoothing toward the previous frame's same substep velocity v_prev[k].
             vs_step: list[Any] = []
@@ -1588,7 +1616,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
 
             ov_start = jnp.asarray(0, dtype=jnp.int32)
             for k_idx in range(self.steps_per_frame):
-                apply_sca_k = (k_idx > 0) or (self.steps_per_frame == 1)
+                apply_sca_k = k_idx > 0
                 w_acc_k = jnp.zeros((nv,), dtype=jnp.float64)
                 w_acc_k = w_acc_k.at[:3].set(self.solver.root_smooth_weight)
                 act_w_k = self.solver.accel_weight + (

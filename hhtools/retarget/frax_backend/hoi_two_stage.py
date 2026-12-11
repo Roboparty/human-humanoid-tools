@@ -424,6 +424,7 @@ def make_two_stage_body_terms(
     fps: float,
     config: TwoStageHOIConfig,
     ik_map: Mapping[str, Any] | None = None,
+    barrier_gain: float | None = None,
 ) -> tuple[list[Any], list[Any], list[str], dict[str, Any]]:
     """Build Stage 2 ``frax.ik`` tasks, constraints, and per-frame target arrays for ``plan``.
 
@@ -897,6 +898,7 @@ def make_two_stage_body_terms(
                         out[t0:t1] = best_c
                     return out[:, None]
 
+            eff_barrier_gain = float(gain if barrier_gain is None else barrier_gain)
             extra_constraints.append(
                 HandSpheresBodyConstraint(
                     robot,
@@ -905,7 +907,7 @@ def make_two_stage_body_terms(
                     body_local,
                     body_rad,
                     n_rows,
-                    gain,
+                    eff_barrier_gain,
                     config.hand_body_margin_m,
                     DEFAULT_PENALTY,
                 )

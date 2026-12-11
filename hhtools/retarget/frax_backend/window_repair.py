@@ -1122,16 +1122,16 @@ class _WindowRepairKernels:
         d2 = d1[1:] - d1[:-1]
         d3 = d2[1:] - d2[:-1]
 
-        # Physical-time derivative scaling relative to 30 Hz (bounded for conditioning):
-        # d2_phys = r^2 * d2, d3_phys = r^3 * d3, normalized by 1/sqrt(r) for sample density.
+        # Continuous-time integral scaling relative to 30 Hz (r = fps / 30):
+        # Tracking/step sums scale by 1/r, velocity sums by r, acceleration by r^3, jerk by r^5
+        # so P and g stay O(1) well-conditioned AND share the exact same objective at all fps.
         r_fps = max(1.0, float(s.fps_ref_scale))
-        d2_phys = d2 * (r_fps ** 1.5)
-        d3_phys = d3 * (r_fps ** 2.5)
-        w_acc = float(s.accel_weight) * self.scale_sq
-        w_jrk = float(s.jerk_weight) * self.scale_sq
-        w_stp = float(s.step_weight) * self.scale_sq
+        inv_r = 1.0 / r_fps
+        w_acc_eff = float(s.accel_weight) * self.scale_sq * (r_fps**3)
+        w_jrk_eff = float(s.jerk_weight) * self.scale_sq * (r_fps**5)
+        w_stp_eff = float(s.step_weight) * self.scale_sq * inv_r
         eff_pen = float(s.penalty) * self.scale_sq
-        m_smooth = w_acc * (d2_phys.T @ d2_phys) + w_jrk * (d3_phys.T @ d3_phys)
+        m_smooth = w_acc_eff * (d2.T @ d2) + w_jrk_eff * (d3.T @ d3)
         n_steps, n_var = length - 1, k_b * m
 
         reg_j = jnp.asarray(self.reg, dtype=jnp.float64)
@@ -1358,8 +1358,8 @@ class _WindowRepairKernels:
                 )
                 dbar = jax.vmap(robot.difference)(q_cur[:-1], q_cur[1:])  # [L-1, nv]
 
-                P = jnp.einsum("tk,tl,tij->kilj", xb_j, xb_j, ft["H"])
-                g = jnp.einsum("tk,ti->ki", xb_j, ft["g"])
+                P = inv_r * jnp.einsum("tk,tl,tij->kilj", xb_j, xb_j, ft["H"])
+                g = inv_r * jnp.einsum("tk,ti->ki", xb_j, ft["g"])
 
                 qv = ft["Qv"][1:]
                 bv_step = ft["bv"][1:]
@@ -1374,19 +1374,19 @@ class _WindowRepairKernels:
                     d_root_ref = refs["pos"][1:, pelvis_idx] - refs["pos"][:-1, pelvis_idx]
                     bv_step = bv_step.at[:, :3].add(root_w * d_root_ref)
                 qv_s = jnp.einsum("ai,tij,bj->tab", e_sel, qv, e_sel)
-                P = P + jnp.einsum("tk,tl,tij->kilj", d1_j, d1_j, qv_s)
+                P = P + r_fps * jnp.einsum("tk,tl,tij->kilj", d1_j, d1_j, qv_s)
                 g = (
                     g
-                    + jnp.einsum("tk,ai,tij,tj->ka", d1_j, e_sel, qv, dbar)
-                    - jnp.einsum("tk,ai,ti->ka", d1_j, e_sel, bv_step)
+                    + r_fps * jnp.einsum("tk,ai,tij,tj->ka", d1_j, e_sel, qv, dbar)
+                    - r_fps * jnp.einsum("tk,ai,ti->ka", d1_j, e_sel, bv_step)
                 )
 
                 a_bar = (dbar[1:] - dbar[:-1]) @ e_sel.T
                 j_bar = a_bar[1:] - a_bar[:-1]
                 eye_m = jnp.eye(m, dtype=P.dtype)[None, :, None, :]
                 P = P + m_smooth_j[:, None, :, None] * eye_m
-                g = g + w_acc * (d2_j.T @ a_bar) + w_jrk * (d3_j.T @ j_bar)
-                P = P + w_stp * xb_gram_j[:, None, :, None] * eye_m
+                g = g + w_acc_eff * (d2_j.T @ a_bar) + w_jrk_eff * (d3_j.T @ j_bar)
+                P = P + w_stp_eff * xb_gram_j[:, None, :, None] * eye_m
                 P_flat = P.reshape(n_var, n_var)
                 g_flat = g.reshape(n_var)
 

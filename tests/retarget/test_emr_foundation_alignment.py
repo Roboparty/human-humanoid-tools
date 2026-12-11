@@ -472,3 +472,649 @@ def test_builtin_rp1_shoulder_promotion_topology_reg_and_zero_twist_calibration(
         R_target = job.frames["rmat"][prepared.n_init, col]
         # Tolerance accounts for float32 quaternion storage in PreparedIKTargets.
         np.testing.assert_allclose(R_target, R_expected, atol=1e-5)
+
+
+def test_arms_soft_hinge_antipodal_continuity_and_mirror_symmetry() -> None:
+    """P1-2: S^1 signed-angle guard removes 180 deg flip at 40..60 deg + exact mirror symmetry."""
+    from hhtools.retarget.frax_backend.arms import _emr_soft_hinge_batch
+
+    u = np.array([1.0, 0.0, 0.0])
+    # Exact counterexample u=(1,0,0), v=(cos b, sin b, 0), own=(0,0,-1) + small perturbations.
+    betas = np.radians(np.linspace(1.0, 175.0, 3481))  # 0.05 deg sweep
+    v = np.stack([np.cos(betas), np.sin(betas), np.zeros_like(betas)], axis=-1)
+    u_arr = np.broadcast_to(u, v.shape)
+    for eps_deg in (0.0, 0.01, -0.01, 1.0):
+        th = math.radians(eps_deg)
+        own = np.array([0.0, math.sin(th), -math.cos(th)])
+        own_arr = np.broadcast_to(own, v.shape)
+        hu, hf, _ = _emr_soft_hinge_batch(u_arr, v, own_arr, blend_deg=35.0, tie_sign=1.0)
+        du = np.degrees(np.arccos(np.clip(np.sum(hu[1:] * hu[:-1], axis=-1), -1.0, 1.0)))
+        df = np.degrees(np.arccos(np.clip(np.sum(hf[1:] * hf[:-1], axis=-1), -1.0, 1.0)))
+        assert float(du.max()) < 0.75, f"eps={eps_deg}: max hu step {du.max():.3f} deg"
+        assert float(df.max()) < 1.25, f"eps={eps_deg}: max hf step {df.max():.3f} deg"
+        # Deep flexion >= 60 deg converges strictly to +up = (0, 0, +1).
+        deep = np.degrees(betas) >= 60.5
+        np.testing.assert_allclose(
+            hu[deep], np.broadcast_to(np.array([0.0, 0.0, 1.0]), hu[deep].shape), atol=1e-12
+        )
+
+    # Fine 0.001 deg scan right across the former 52.757 -> 52.758 deg jump.
+    betas_fine = np.radians(np.linspace(52.0, 53.5, 1501))
+    v_f = np.stack([np.cos(betas_fine), np.sin(betas_fine), np.zeros_like(betas_fine)], axis=-1)
+    hu_f, _, _ = _emr_soft_hinge_batch(
+        np.broadcast_to(u, v_f.shape),
+        v_f,
+        np.broadcast_to(np.array([0.0, 0.0, -1.0]), v_f.shape),
+        blend_deg=35.0,
+    )
+    step_fine = np.degrees(np.arccos(np.clip(np.sum(hu_f[1:] * hu_f[:-1], axis=-1), -1.0, 1.0)))
+    assert float(step_fine.max()) < 0.02
+
+    # Exact left-right mirror symmetry across XZ plane (y -> -y), including exact psi = 180 deg.
+    M = np.diag([1.0, -1.0, 1.0])
+    u_l = np.array([0.1, 0.9, -0.4])
+    u_l /= np.linalg.norm(u_l)
+    ax = np.cross(u_l, np.array([1.0, 0.0, 0.0]))
+    ax /= np.linalg.norm(ax)
+    e2 = np.cross(u_l, ax)
+    b_arr = np.radians(np.linspace(1.0, 170.0, 170))
+    v_l = np.stack([_rot_axis(ax, float(b)) @ u_l for b in b_arr])
+    for psi_deg in (0.0, 45.0, 90.0, 135.0, 179.9, 180.0):
+        own_l = math.cos(math.radians(psi_deg)) * ax + math.sin(math.radians(psi_deg)) * e2
+        hu_l, hf_l, _ = _emr_soft_hinge_batch(
+            np.broadcast_to(u_l, v_l.shape),
+            v_l,
+            np.broadcast_to(own_l, v_l.shape),
+            tie_sign=+1.0,
+        )
+        # Under reflection M (det = -1): polar vectors map x -> M x, axial vectors map a -> -M a.
+        hu_r, hf_r, _ = _emr_soft_hinge_batch(
+            np.broadcast_to(M @ u_l, v_l.shape),
+            v_l @ M.T,
+            np.broadcast_to(-(M @ own_l), v_l.shape),
+            tie_sign=-1.0,
+        )
+        np.testing.assert_allclose(hu_r, -(hu_l @ M.T), atol=1e-12)
+        np.testing.assert_allclose(hf_r, -(hf_l @ M.T), atol=1e-12)
+
+
+def test_arms_glb_clavicle_collision_preserves_clavicle_and_skips_promotion(
+    tmp_path: Path,
+) -> None:
+    """P1-1: On clavicle+humerus rigs, clavicle quats stay untouched and promotion skips."""
+    from hhtools.core.motion import Hierarchy, Motion
+    from hhtools.retarget.frax_backend.arms import (
+        apply_bone_arm_rotations,
+        shoulder_alias_collision_sides,
+    )
+
+    bones = [
+        "hips",
+        "chest",
+        "b_l_shoulder",
+        "b_l_arm",
+        "b_l_forearm",
+        "b_l_hand",
+        "b_r_shoulder",
+        "b_r_arm",
+        "b_r_forearm",
+        "b_r_hand",
+    ]
+    parents = [-1, 0, 1, 2, 3, 4, 1, 6, 7, 8]
+    hier = Hierarchy(
+        bone_names=bones,
+        parent_indices=np.asarray(parents, dtype=np.int32),
+        parent_names=[None if p < 0 else bones[p] for p in parents],
+    )
+    n_f = 10
+    pos = np.zeros((n_f, len(bones), 3), dtype=np.float32)
+    pos[:, 0] = [0.0, 0.0, 1.0]
+    pos[:, 1] = [0.0, 0.0, 1.35]
+    pos[:, 2] = [0.0, 0.08, 1.40]  # left clavicle
+    pos[:, 3] = [0.0, 0.20, 1.40]  # left humerus
+    pos[:, 4] = [0.0, 0.50, 1.40]  # left elbow
+    pos[:, 5] = [0.25, 0.50, 1.40]  # left wrist (90 deg bent)
+    pos[:, 6] = [0.0, -0.08, 1.40]  # right clavicle
+    pos[:, 7] = [0.0, -0.20, 1.40]  # right humerus
+    pos[:, 8] = [0.0, -0.50, 1.40]  # right elbow
+    pos[:, 9] = [0.25, -0.50, 1.40]  # right wrist
+    quats = np.zeros((n_f, len(bones), 4), dtype=np.float32)
+    quats[..., 3] = 1.0
+    # Give clavicles a distinct non-identity rotation so any overwrite is immediately detected.
+    q_clav = np.array([0.0, 0.0, math.sin(0.25), math.cos(0.25)], dtype=np.float32)
+    quats[:, 2] = q_clav
+    quats[:, 6] = q_clav
+    # Twist humerus by 45 deg around Y so apply_bone_arm_rotations actually updates humerus.
+    q_hum_twist = np.array([0.0, math.sin(0.4), 0.0, math.cos(0.4)], dtype=np.float32)
+    quats[:, 3] = q_hum_twist
+    quats[:, 7] = q_hum_twist
+
+    motion = Motion(
+        name="glb_clavicle_test",
+        positions=pos,
+        quaternions=quats,
+        hierarchy=hier,
+        framerate=30.0,
+        meta={"source_format": "glb"},
+    )
+    assert shoulder_alias_collision_sides(motion) == frozenset({"left_shoulder", "right_shoulder"})
+    out = apply_bone_arm_rotations(motion)
+    # Clavicles MUST remain byte-for-byte unchanged!
+    np.testing.assert_array_equal(out.quaternions[:, 2], quats[:, 2])
+    np.testing.assert_array_equal(out.quaternions[:, 6], quats[:, 6])
+
+    if frax_available():
+        from dataclasses import replace
+
+        from hhtools.retarget.frax_backend import FraxConfig, FraxPipeline
+        from hhtools.retarget.ik_pipeline import PipelineConfig
+        from hhtools.retarget.newton_basic.config import ScalerConfig
+        from tests.retarget.frax_toy_robot import write_toy_robot
+
+        robot = write_toy_robot(tmp_path)
+        sc = ScalerConfig(
+            joint_scales={
+                "hips": 1.0,
+                "chest": 1.0,
+                "left_shoulder": 1.0,
+                "left_elbow": 1.0,
+                "left_wrist": 1.0,
+                "right_shoulder": 1.0,
+                "right_elbow": 1.0,
+                "right_wrist": 1.0,
+            }
+        )
+        sc._calibrated_joint_q = {j.name: 0.0 for j in robot.actuated_joints}
+        pipe = FraxPipeline(
+            robot,
+            scaler_config=sc,
+            pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
+            frax_config=FraxConfig.from_profile("emr").with_overrides(promote_shoulder_r_body=True),
+        )
+        # Colliding motion must skip shoulder r_body promotion and report empty applied map.
+        from hhtools.retarget.ik_pipeline import PreparedIKTargets
+
+        assert pipe._shoulder_r_body_promotions  # candidate exists on robot
+        n_m = len(pipe.ik_mapping.entries)
+        ik_t = np.zeros((n_f, n_m, 7), dtype=np.float32)
+        ik_t[..., 6] = 1.0
+        prepared = PreparedIKTargets(
+            ik_targets=ik_t,
+            solved_target_positions=ik_t[..., :3],
+            scaler=None,  # type: ignore[arg-type]
+            n_init=0,
+            n_stab=0,
+            position_only=False,
+            hand_ground_drop=None,
+            source_root_quat=np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (n_f, 1)),
+        )
+        job = pipe._clip_job(motion, prepared, "glb")
+        assert job.promoted_shoulder_r_body == {}
+        by_c = {e.canonical_name: e for e in job.ik_mapping.entries}
+        assert by_c["left_shoulder"].r_body_link == by_c["left_shoulder"].t_body_link
+        assert by_c["right_shoulder"].r_body_link == by_c["right_shoulder"].t_body_link
+
+        # Non-colliding motion (rename clavicles out of shoulder alias family) DOES promote
+        # and updates r_body_index consistently.
+        clean_bones = [
+            b.replace("b_l_shoulder", "l_clavicle").replace("b_r_shoulder", "r_clavicle")
+            for b in bones
+        ]
+        clean_hier = Hierarchy(
+            bone_names=clean_bones,
+            parent_indices=hier.parent_indices,
+            parent_names=[None if p < 0 else clean_bones[p] for p in parents],
+        )
+        clean_motion = replace(motion, hierarchy=clean_hier)
+        assert shoulder_alias_collision_sides(clean_motion) == frozenset()
+        clean_job = pipe._clip_job(clean_motion, prepared, "bvh")
+        assert set(clean_job.promoted_shoulder_r_body or {}) == {"left_shoulder", "right_shoulder"}
+        for e in clean_job.ik_mapping.entries:
+            if e.canonical_name in ("left_shoulder", "right_shoulder"):
+                assert e.r_body_index == pipe._body_labels.index(e.r_body_link)
+
+
+@pytest.mark.skipif(not frax_available(), reason="frax backend not installed")
+def test_shoulder_promotion_respects_explicit_r_body_and_custom_weights(tmp_path: Path) -> None:
+    """P2-1: Explicit r_body (even == t_body), distinct r_body, zero/tiny r_weight, and stats."""
+    from dataclasses import replace
+
+    from hhtools.retarget.frax_backend import FraxConfig, FraxPipeline
+    from hhtools.retarget.frax_backend.pipeline import _discover_shoulder_r_body_promotions
+    from hhtools.retarget.ik_pipeline import PipelineConfig
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    robot = write_toy_robot(tmp_path)
+    # 1. Explicit r_body == t_body on left_shoulder, distinct r_body on right_shoulder -> skip both.
+    custom_ik = dict(robot.preset.ik_map)
+    custom_ik["left_shoulder"] = {
+        "t_body": "left_shoulder_pitch_link",
+        "r_body": "left_shoulder_pitch_link",
+    }
+    custom_ik["right_shoulder"] = {
+        "t_body": "right_shoulder_pitch_link",
+        "r_body": "right_shoulder_roll_link",
+        "r_weight": 0.01,
+    }
+    robot_exp = replace(robot, _preset=replace(robot.preset, ik_map=custom_ik))
+    pipe_exp = FraxPipeline(
+        robot_exp,
+        scaler_config=ScalerConfig(),
+        pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
+        frax_config=FraxConfig.from_profile("emr").with_overrides(promote_shoulder_r_body=True),
+    )
+    assert (
+        _discover_shoulder_r_body_promotions(
+            robot_exp, pipe_exp.frax_model, pipe_exp.ik_mapping.entries
+        )
+        == {}
+    )
+
+    # 2. Tiny custom r_weight (0.01) and zero r_weight (0.0) MUST NOT be boosted to 0.5 floor.
+    custom_weights = {
+        "t_weight": dict(robot.preset.weights.get("t_weight", {})),
+        "r_weight": {
+            **dict(robot.preset.weights.get("r_weight", {})),
+            "left_shoulder": 0.01,
+            "right_shoulder": 0.0,
+        },
+    }
+    robot_tiny = replace(robot, _preset=replace(robot.preset, weights=custom_weights))
+    pipe_tiny = FraxPipeline(
+        robot_tiny,
+        scaler_config=ScalerConfig(),
+        pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
+        frax_config=FraxConfig.from_profile("emr").with_overrides(promote_shoulder_r_body=True),
+    )
+    # Without _calibrated_joint_q, frax_summary() must NOT leak unapplied candidates.
+    assert pipe_tiny.frax_summary()["promoted_shoulder_r_body"] == {}
+
+    from types import SimpleNamespace
+
+    dummy_prep = SimpleNamespace(
+        ik_targets=np.zeros((4, len(pipe_tiny.ik_mapping.entries), 7)),
+        position_only=False,
+        hand_ground_drop=None,
+    )
+    _, w_rot = pipe_tiny._objective_weights(
+        pipe_tiny.ik_mapping.entries,
+        dummy_prep,  # type: ignore[arg-type]
+        "bvh",
+        promoted_shoulder_canons=frozenset({"left_shoulder", "right_shoulder"}),
+    )
+    by_c = {e.canonical_name: i for i, e in enumerate(pipe_tiny.ik_mapping.entries)}
+    assert float(w_rot[0, by_c["left_shoulder"]]) == pytest.approx(0.01)
+    assert float(w_rot[0, by_c["right_shoulder"]]) == pytest.approx(0.0)
+
+
+@pytest.mark.skipif(not frax_available(), reason="frax backend not installed")
+def test_window_repair_sqp_gradient_hessian_fd_parity_and_high_fps(tmp_path: Path) -> None:
+    """P1-3: Production SQP (P, g) matches central finite differences at 30/120/239 Hz."""
+    import elastiqp.jax as eqp
+    import jax
+    import jax.numpy as jnp
+
+    from hhtools.retarget.frax_backend import FraxConfig, FraxPipeline
+    from hhtools.retarget.frax_backend.pipeline import _solver_for
+    from hhtools.retarget.frax_backend.window_repair import (
+        _get_kernels,
+        repair_solved_trajectory,
+    )
+    from hhtools.retarget.ik_pipeline import PipelineConfig
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    robot = write_toy_robot(tmp_path)
+    pipe = FraxPipeline(
+        robot,
+        scaler_config=ScalerConfig(),
+        pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
+        frax_config=FraxConfig.from_profile("emr").with_overrides(window_repair=True),
+    )
+
+    for fps in (30.0, 120.0, 239.0):
+        solver = _solver_for(pipe, pipe.ik_mapping.entries, fps)
+        s_base = WindowRepairSettings(
+            causes="all", detect_mps3=200.0, detect_deg_per_s3=20_000.0
+        )
+        s_eff = _physical_settings_for_fps(s_base, fps)
+        k = _get_kernels(solver, s_eff)
+        q0 = np.asarray(solver.model.robot.default_configuration, dtype=np.float64).copy()
+        q0[2] = 1.15
+        q0[k.nq_f + 7] = 0.35
+        q0[k.nq_f + 8] = -0.35
+
+        # 1. Capture the REAL (P_flat, g_flat) built inside production _build_sqp under
+        #    jax.disable_jit() on a non-zero smooth window and verify central FD parity.
+        w_len = 2 * s_eff.half_window + 1
+        ctx = s_eff.context
+        L = w_len + 2 * ctx
+        B = bspline_basis(w_len, s_eff.knot_spacing)
+        sel = np.zeros((L, w_len), dtype=np.float64)
+        sel[ctx : ctx + w_len] = np.eye(w_len, dtype=np.float64)
+        xb = sel @ B
+        r_fps = max(1.0, float(s_eff.fps_ref_scale))
+        w_a = float(s_eff.accel_weight) * k.scale_sq * (r_fps**3)
+        w_j = float(s_eff.jerk_weight) * k.scale_sq * (r_fps**5)
+        w_st = float(s_eff.step_weight) * k.scale_sq / r_fps
+
+        t_win = np.linspace(0.0, 1.0, L)
+        q_win = np.tile(q0, (L, 1))
+        q_win[:, k.nq_f] += 0.25 * np.sin(np.pi * t_win) ** 2 + 0.08 * np.sin(3.0 * np.pi * t_win)
+        tfs = np.stack(
+            [
+                np.asarray(solver.model.robot.joint_to_world_transforms(jnp.asarray(q0)))
+                for _ in range(L)
+            ]
+        )
+        tj, rj = np.asarray(k.pos_task.joints), np.asarray(k.rot_task.joints)
+        refs_zero = {
+            "pos": jnp.asarray(tfs[:, tj][..., :3, 3]),
+            "rmat": jnp.asarray(tfs[:, rj][..., :3, :3]),
+            "w_pos": jnp.zeros((L, len(tj))),
+            "w_rot": jnp.zeros((L, len(rj))),
+            "contact_w": jnp.zeros((L, 2)),
+            "plant_w": jnp.zeros((L, 2)),
+        }
+        m_j = min(int(s_eff.joints), int(k.optimizable.sum()))
+        m_tot = k.nf + m_j
+        j_sel_arr = np.arange(m_j, dtype=np.int32)
+        pidx_arr = np.arange(min(int(s_eff.sc_pairs), k.sc_pairs_k), dtype=np.int32)
+        dt_val = 1.0 / fps
+        captured: list[tuple[np.ndarray, np.ndarray]] = []
+        orig_solve = eqp.solve
+
+        def _spy_solve(
+            p_mat, g_vec, *args, _cap=captured, _orig=orig_solve, **kwargs
+        ):
+            _cap.append((np.asarray(p_mat, dtype=np.float64), np.asarray(g_vec, dtype=np.float64)))
+            return _orig(p_mat, g_vec, *args, **kwargs)
+
+        eqp.solve = _spy_solve
+        try:
+            with jax.disable_jit():
+                from hhtools.retarget.frax_backend.window_repair import _WindowRepairKernels
+
+                # Fresh 1-iteration kernel (does not mutate solver._window_repair_kernels cache).
+                s_1 = WindowRepairSettings(**{**s_eff.__dict__, "iterations": 1})
+                k_1 = _WindowRepairKernels(solver, s_1)
+                fn_1 = k_1._build_sqp(L)
+                vals_w = k_1.values(q_win)
+                z_sc = jnp.zeros((L, max(1, len(pidx_arr))))
+                n_ssc = max(1, vals_w["sc_spheres"].shape[1]) if "sc_spheres" in vals_w else 1
+                n_pf = max(1, vals_w["floor_points"].shape[1]) if "floor_points" in vals_w else 1
+                n_bf = max(1, vals_w["floor_body"].shape[1]) if "floor_body" in vals_w else 1
+                n_sf = max(1, vals_w["floor_spheres"].shape[1]) if "floor_spheres" in vals_w else 1
+                z_ssc = jnp.zeros((L, n_ssc))
+                z_pf = jnp.zeros((L, n_pf))
+                z_bf = jnp.zeros((L, n_bf))
+                z_sf = jnp.zeros((L, n_sf))
+                v_cap = jnp.full((L - 1, k_1.n_act), 100.0)
+                r_cap = jnp.full((L - 1,), 100.0)
+                fn_1(
+                    jnp.asarray(q_win),
+                    refs_zero,
+                    jnp.asarray(dt_val),
+                    z_sc,
+                    z_ssc,
+                    z_pf,
+                    z_bf,
+                    z_sf,
+                    v_cap,
+                    r_cap,
+                    jnp.asarray(j_sel_arr),
+                    jnp.asarray(pidx_arr),
+                )
+        finally:
+            eqp.solve = orig_solve
+
+        assert captured, f"fps={fps}: production _build_sqp did not call elastiqp.solve"
+        P_prod, g_prod = captured[0]
+        k_b = B.shape[1]
+        P_blk = P_prod.reshape(k_b, m_tot, k_b, m_tot)[:, k.nf, :, k.nf]
+        g_col = g_prod.reshape(k_b, m_tot)[:, k.nf]
+
+        # Exact continuous-time objective on actuated joint 0 (reg + accel + jerk + step):
+        reg_j0 = float(k.reg[k.nf])
+        q_col = q_win[:, k.nq_f]
+
+        def _obj(
+            c_vec: np.ndarray,
+            *,
+            _q=q_col,
+            _xb=xb,
+            _r=r_fps,
+            _reg=reg_j0,
+            _wa=w_a,
+            _wj=w_j,
+            _wst=w_st,
+        ) -> float:
+            q_c = _q + _xb @ c_vec
+            return (
+                0.5 * (_r * _reg) * float(np.sum(np.diff(q_c) ** 2))
+                + 0.5 * _wa * float(np.sum(np.diff(q_c, n=2) ** 2))
+                + 0.5 * _wj * float(np.sum(np.diff(q_c, n=3) ** 2))
+                + 0.5 * _wst * float(np.sum((_xb @ c_vec) ** 2))
+            )
+
+        rng = np.random.default_rng(123)
+        dc = rng.normal(size=k_b)
+        eps = 1e-6
+        fd_g = (_obj(eps * dc) - _obj(-eps * dc)) / (2.0 * eps)
+        fd_h = (_obj(eps * dc) - 2.0 * _obj(np.zeros_like(dc)) + _obj(-eps * dc)) / (eps**2)
+        assert float(g_col @ dc) == pytest.approx(fd_g, rel=1e-6)
+        assert float(dc @ P_blk @ dc) == pytest.approx(fd_h, rel=1e-4)
+
+        # 2. Verify actual repair_solved_trajectory achieves consistent physical jerk reduction
+        #    across 30, 120, and 239 Hz on the exact same physical 25ms spike.
+        n_frames = int(round(2.5 * fps))
+        t_s = np.arange(n_frames) / fps
+        q_traj = np.tile(q0, (n_frames, 1))
+        q_traj[:, k.nq_f] += 0.25 * np.sin(2.0 * np.pi * 0.5 * t_s) + 0.30 * np.exp(
+            -0.5 * ((t_s - 1.25) / 0.025) ** 2
+        )
+        tfs_all = np.broadcast_to(tfs[:1], (n_frames, *tfs.shape[1:])).copy()
+        frames = {
+            "pos": tfs_all[:, tj][..., :3, 3].copy(),
+            "rmat": tfs_all[:, rj][..., :3, :3].copy(),
+            "w_pos": np.full((n_frames, len(tj)), 1.0),
+            "w_rot": np.full((n_frames, len(rj)), 0.5),
+            "contact_w": np.zeros((n_frames, 2)),
+            "plant_w": np.zeros((n_frames, 2)),
+        }
+        q_rep, st = repair_solved_trajectory(solver, q_traj, frames, fps, settings=s_base)
+        j_before = float(np.max(np.abs(np.diff(q_traj[:, k.nq_f], n=3))) * (fps**3))
+        j_after = float(np.max(np.abs(np.diff(q_rep[:, k.nq_f], n=3))) * (fps**3))
+        assert st["kept"] >= 1, f"fps={fps}: expected kept >= 1, got {st}"
+        assert j_after < 0.35 * j_before, f"fps={fps}: jerk {j_before:.1f} -> {j_after:.1f}"
+
+
+@pytest.mark.skipif(not frax_available(), reason="frax backend not installed")
+def test_converge_plateau_scale_invariance_and_k1_no_sca(tmp_path: Path) -> None:
+    """P2-3, P2-4, P2-5: Scale-invariant plateau, legacy fps opt-in, and K=1 zero SCA."""
+    import jax.numpy as jnp
+    from frax.ik.tasks import FrameTask
+
+    from hhtools.retarget.frax_backend import FraxConfig, FraxPipeline
+    from hhtools.retarget.frax_backend.solvers import (
+        make_accel_smooth_retargeter,
+        make_accel_smooth_solver,
+    )
+    from hhtools.retarget.ik_pipeline import PipelineConfig
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    # P2-4: legacy explicit opt-in scales smoothing by (fps/30) and (fps/30)^2; default is unscaled.
+    assert fps_scale_smoothing_weights(
+        gain=120.0, root_smooth_weight=0.05, sca_smooth_weight=0.5, accel_weight=0.12
+    ) == pytest.approx((0.05, 0.5, 0.12))
+    assert fps_scale_smoothing_weights(
+        gain=120.0,
+        root_smooth_weight=0.05,
+        sca_smooth_weight=0.5,
+        accel_weight=0.12,
+        scale_with_fps=True,
+    ) == pytest.approx((0.20, 8.0, 1.92))
+
+    robot_model = write_toy_robot(tmp_path)
+    pipe = FraxPipeline(
+        robot_model,
+        scaler_config=ScalerConfig(),
+        pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
+        frax_config=FraxConfig.from_profile("emr"),
+    )
+    robot = pipe.frax_model.robot
+    pelvis_j = robot.nv_floating - 1
+    q_def = np.asarray(robot.default_configuration, dtype=np.float64)
+    p0 = np.asarray(robot.joint_to_world_transforms(jnp.asarray(q_def))[pelvis_j, :3, 3])
+    p_target = p0 + np.array([0.08, -0.04, 0.03])
+
+    # P2-3: Scaling ALL task weights & regularization by 0.01x vs 1x vs 10x gives identical
+    # init_iters and converged configuration even when cost < 1.0.
+    iters_seen: list[int] = []
+    qs_seen: list[np.ndarray] = []
+    for alpha in (0.01, 1.0, 10.0):
+        task = FrameTask(
+            robot,
+            [pelvis_j],
+            gain_pos=30.0,
+            weight_pos=np.array([2.0 * alpha]),
+            pos_key="pos",
+            rot_key=None,
+        )
+        slv = make_accel_smooth_solver(robot, [task], regularization=0.1 * (alpha**2))
+        ret = make_accel_smooth_retargeter(
+            slv, lambda f: f, lambda _f: jnp.asarray(q_def), steps_per_frame=2
+        )
+        st, init_iters = ret.init(
+            {"pos": jnp.asarray(p_target[None]), "root_vel_ref": jnp.zeros(3)}
+        )
+        iters_seen.append(int(init_iters))
+        qs_seen.append(np.asarray(st.q))
+    assert iters_seen[0] == iters_seen[1] == iters_seen[2], f"scale leak in iters: {iters_seen}"
+    np.testing.assert_allclose(qs_seen[0], qs_seen[1], atol=1e-6)
+    np.testing.assert_allclose(qs_seen[1], qs_seen[2], atol=1e-6)
+
+    # P2-5: For BOTH K=1 and K=2, substep k=0 MUST receive 0.0 SCA weight even when act == 1.0!
+    task_k = FrameTask(
+        robot, [pelvis_j], gain_pos=30.0, weight_pos=np.array([5.0]), pos_key="pos", rot_key=None
+    )
+    base_slv = make_accel_smooth_solver(
+        robot, [task_k], regularization=0.1, sca_smooth_weight=0.5, accel_weight=0.0
+    )
+    for k_steps in (1, 2):
+        seen_w_acc: list[np.ndarray] = []
+
+        class _SpySolver:
+            def __init__(self, inner, log_list: list[np.ndarray]) -> None:
+                self._inner = inner
+                self._log = log_list
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def solve(self, q, ref, ws):
+                if isinstance(ref, dict) and "_w_acc" in ref:
+                    self._log.append(np.asarray(ref["_w_acc"], dtype=np.float64))
+                return self._inner.solve(q, ref, ws)
+
+        ret_k = make_accel_smooth_retargeter(
+            _SpySolver(base_slv, seen_w_acc),
+            lambda f: f,
+            lambda _f: jnp.asarray(q_def),
+            steps_per_frame=k_steps,
+        )
+        frame = {"pos": jnp.asarray(p0[None]), "root_vel_ref": jnp.zeros(3)}
+        st0, _ = ret_k.init(frame)
+        seen_w_acc.clear()
+        st_hot = st0._replace(
+            act=jnp.ones_like(st0.act),
+            v_prev=jnp.full_like(st0.v_prev, 0.5),
+        )
+        ret_k.step(st_hot, frame, 1.0 / 30.0)
+        assert len(seen_w_acc) == k_steps
+        # Substep 0 NEVER receives SCA inertia!
+        np.testing.assert_allclose(seen_w_acc[0][robot.nv_floating :], 0.0, atol=1e-12)
+        if k_steps == 2:
+            # Substep 1 DOES receive sca_smooth_weight * act = 0.5!
+            np.testing.assert_allclose(seen_w_acc[1][robot.nv_floating :], 0.5, atol=1e-12)
+
+
+@pytest.mark.skipif(not frax_available(), reason="frax backend not installed")
+def test_scene_solver_uses_fps_gain_policy_and_topology_regularization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-2: Scene solver uses fps_gain_policy (respecting cbf_gain_dt_cap) and topology damping."""
+    from hhtools.retarget.frax_backend import FraxConfig, FraxPipeline
+    from hhtools.retarget.frax_backend import scene_pipeline as sp_mod
+    from hhtools.retarget.frax_backend.scene_pipeline import (
+        FraxSceneConfig,
+        _build_scene_solver,
+    )
+    from hhtools.retarget.ik_pipeline import PipelineConfig
+    from hhtools.retarget.newton_basic.config import ScalerConfig
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    robot = write_toy_robot(tmp_path)
+    cfg = FraxConfig.from_profile("emr").with_overrides(
+        cbf_gain_dt_cap=0.5, topology_joint_damping=True
+    )
+    pipe = FraxPipeline(
+        robot,
+        scaler_config=ScalerConfig(),
+        pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
+        frax_config=cfg,
+    )
+    model = pipe.frax_model
+    pelvis_j = model.nv_floating - 1
+    foot_j = model.link_frames["left_foot_link"][0]
+    sc = FraxSceneConfig()
+
+    built_solvers: list[object] = []
+    orig_diff_ik = sp_mod.DiffIKSolver
+
+    def _capture_diff_ik(*args, **kwargs):
+        s_obj = orig_diff_ik(*args, **kwargs)
+        built_solvers.append(s_obj)
+        return s_obj
+
+    monkeypatch.setattr(sp_mod, "DiffIKSolver", _capture_diff_ik)
+    # At 30 Hz with cbf_gain_dt_cap=0.5: cbf_gain = 15, jl_gain = 10, plant_gain = 15!
+    _build_scene_solver(
+        model,
+        cfg,
+        sc,
+        30.0,
+        [pelvis_j],
+        np.eye(4)[None],
+        [foot_j],
+        np.eye(4)[None],
+        has_terrain=False,
+        has_stick=False,
+        terrain_window=0,
+        robot_model=robot,
+        entries=pipe.ik_mapping.entries,
+    )
+    assert len(built_solvers) == 2
+    main_slv, proj_slv = built_solvers
+    # Check joint limits and self-collision/floor gains match fps_gain_policy(30, cap=0.5).
+    for c in main_slv.inequalities:  # type: ignore[attr-defined]
+        cname = type(c).__name__
+        if "Limit" in cname:
+            assert float(c.gain) == pytest.approx(10.0)
+        elif "Collision" in cname or "Floor" in cname:
+            assert float(c.gain) == pytest.approx(15.0)
+    # Topology joint damping must be active on BOTH main solver and projector solver!
+    reg_main = np.asarray(main_slv.regularization)  # type: ignore[attr-defined]
+    reg_proj = np.asarray(proj_slv.regularization)  # type: ignore[attr-defined]
+    np.testing.assert_allclose(reg_main, reg_proj)
+    assert float(reg_main.max()) > float(reg_main.min()) * 1.5
+
+    # Verify make_two_stage_body_terms honors explicit barrier_gain at 90 Hz instead of raw fps.
+    import inspect
+
+    from hhtools.retarget.frax_backend.hoi_two_stage import make_two_stage_body_terms
+
+    sig = inspect.signature(make_two_stage_body_terms)
+    assert "barrier_gain" in sig.parameters

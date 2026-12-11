@@ -437,30 +437,31 @@ def _elbow_hinge_spec(
     Zero hardcoded joint names or sign conventions: flexion sign is inferred directly from
     URDF limits and forward kinematics.
     """
-    if group not in ("left_arm", "right_arm"):
-        return None, None, None, None, None
+    empty = (None, None, None, None, None)
     urdf_path = model.preset.urdf_path
-    if urdf_path is None:
-        return None, None, None, None, None
+    if group not in ("left_arm", "right_arm") or urdf_path is None:
+        return empty
 
     side = "left" if group == "left_arm" else "right"
     s_link = links.get(f"{side}_shoulder")
     e_link = links.get(f"{side}_elbow")
     w_link = links.get(f"{side}_wrist")
     if not (s_link and e_link and w_link):
-        return None, None, None, None, None
+        return empty
 
     kinematics = KinematicModel.from_urdf(urdf_path)
     elbow_joint = kinematics.joint_for_child.get(e_link)
-    if elbow_joint is None or elbow_joint not in bounds_by_name:
-        return None, None, None, None, None
-    joint_obj = model.urdf.joint_map.get(elbow_joint)
-    if joint_obj is None or joint_obj.axis is None:
-        return None, None, None, None, None
+    joint_obj = (
+        model.urdf.joint_map.get(elbow_joint)
+        if elbow_joint is not None and elbow_joint in bounds_by_name
+        else None
+    )
+    if elbow_joint is None or joint_obj is None or joint_obj.axis is None:
+        return empty
     axis_loc = np.asarray(joint_obj.axis, dtype=np.float64)
     axis_norm = float(np.linalg.norm(axis_loc))
     if not np.isfinite(axis_norm) or axis_norm < 1e-8:
-        return None, None, None, None, None
+        return empty
     axis_loc = axis_loc / axis_norm
 
     lo, hi = bounds_by_name[elbow_joint]
@@ -509,26 +510,24 @@ def _elbow_hinge_spec(
 
     u_ref = baseline_geometry.reference_vectors.get(f"{side}_upper_arm")
     v_ref = baseline_geometry.reference_vectors.get(f"{side}_forearm")
-    if u_ref is None or v_ref is None:
-        return elbow_joint, e_link, q_straight, hinge_axis_loc, None
-    u_n = float(np.linalg.norm(u_ref))
-    v_n = float(np.linalg.norm(v_ref))
-    if u_n < 1e-8 or v_n < 1e-8:
-        return elbow_joint, e_link, q_straight, hinge_axis_loc, None
-    u_hat = u_ref / u_n
-    v_hat = v_ref / v_n
-    cross_uv = np.cross(u_hat, v_hat)
-    sin_bend = float(np.linalg.norm(cross_uv))
     h_target: NDArray[np.float64] | None = None
-    if sin_bend > math.sin(math.radians(15.0)):
-        h_target = cross_uv / sin_bend
-    else:
-        fwd_ref = _forward_from_shoulders(baseline_geometry.reference_points)
-        if fwd_ref is not None:
-            cross_uf = np.cross(u_hat, fwd_ref)
-            cn = float(np.linalg.norm(cross_uf))
-            if cn > 0.15:
-                h_target = cross_uf / cn
+    if u_ref is not None and v_ref is not None:
+        u_n = float(np.linalg.norm(u_ref))
+        v_n = float(np.linalg.norm(v_ref))
+        if u_n >= 1e-8 and v_n >= 1e-8:
+            u_hat = u_ref / u_n
+            v_hat = v_ref / v_n
+            cross_uv = np.cross(u_hat, v_hat)
+            sin_bend = float(np.linalg.norm(cross_uv))
+            if sin_bend > math.sin(math.radians(15.0)):
+                h_target = cross_uv / sin_bend
+            else:
+                fwd_ref = _forward_from_shoulders(baseline_geometry.reference_points)
+                if fwd_ref is not None:
+                    cross_uf = np.cross(u_hat, fwd_ref)
+                    cn = float(np.linalg.norm(cross_uf))
+                    if cn > 0.15:
+                        h_target = cross_uf / cn
     return elbow_joint, e_link, q_straight, hinge_axis_loc, h_target
 
 
