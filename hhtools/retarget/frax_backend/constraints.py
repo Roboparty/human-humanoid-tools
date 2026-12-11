@@ -387,6 +387,20 @@ class CapsuleSelfCollision(InequalityConstraint):
         h, _, _ = self.distances(joint_tfs)
         return self.active_dof_mask_from_h(h, dist_thresh=dist_thresh)
 
+    def active_dof_activity_from_h(self, h: jax.Array, dist_thresh: float = 0.015) -> jax.Array:
+        """Graded ``(nv,)`` proximity activity in ``[0, 1]`` from pair clearances ``h``."""
+        thresh = float(dist_thresh)
+        if thresh <= 0.0:
+            return self.active_dof_mask_from_h(h, dist_thresh=0.0).astype(jnp.float64)
+        prox = jnp.clip(1.0 - h / thresh, 0.0, 1.0)
+        mask = jnp.asarray(self.pair_chain_mask, dtype=jnp.float64)
+        return jnp.max(prox[:, None] * mask, axis=0)
+
+    def active_dof_activity(self, joint_tfs: jax.Array, dist_thresh: float = 0.015) -> jax.Array:
+        """Graded ``(nv,)`` proximity activity in ``[0, 1]`` for pairs within ``dist_thresh``."""
+        h, _, _ = self.distances(joint_tfs)
+        return self.active_dof_activity_from_h(h, dist_thresh=dist_thresh)
+
     def rows_and_overflow_with_fk(
         self, joint_tfs: jax.Array, jv: jax.Array, jw: jax.Array, ref: Any
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -644,6 +658,19 @@ class LinkPairSelfCollision(SelfCollisionConstraint):
         h_lp = jnp.min(h_val, axis=1) if self.pairs_per_link > 1 else h_val
         near = h_lp <= float(dist_thresh)
         return jnp.any(near[:, None] & jnp.asarray(self.pair_chain_mask), axis=0)
+
+    def active_dof_activity(self, joint_tfs: jax.Array, dist_thresh: float = 0.015) -> jax.Array:
+        """Graded ``(nv,)`` proximity activity in ``[0, 1]`` for pairs within ``dist_thresh``."""
+        h_val, _, _ = self.closest_per_link_pair(joint_tfs)
+        h_lp = jnp.min(h_val, axis=1) if self.pairs_per_link > 1 else h_val
+        thresh = float(dist_thresh)
+        if thresh <= 0.0:
+            return (h_lp <= 0.0).any() * jnp.any(
+                (h_lp <= 0.0)[:, None] & jnp.asarray(self.pair_chain_mask), axis=0
+            ).astype(jnp.float64)
+        prox = jnp.clip(1.0 - h_lp / thresh, 0.0, 1.0)
+        mask = jnp.asarray(self.pair_chain_mask, dtype=jnp.float64)
+        return jnp.max(prox[:, None] * mask, axis=0)
 
     def rows_and_overflow_with_fk(
         self, joint_tfs: jax.Array, jv: jax.Array, jw: jax.Array, ref: Any

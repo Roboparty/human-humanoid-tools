@@ -33,8 +33,11 @@ def _rot_axis(axis: np.ndarray, angle_rad: float) -> np.ndarray:
 
 
 def _geodesic_angle_rad(r1: np.ndarray, r2: np.ndarray) -> float:
-    tr = float(np.trace(r1.T @ r2))
-    return math.acos(min(max((tr - 1.0) * 0.5, -1.0), 1.0))
+    rel = r1.T @ r2
+    cos_t = (float(np.trace(rel)) - 1.0) * 0.5
+    skew = rel - rel.T
+    sin_t = 0.5 * math.sqrt(float(skew[2, 1] ** 2 + skew[0, 2] ** 2 + skew[1, 0] ** 2))
+    return math.atan2(sin_t, cos_t)
 
 
 def test_dual_rest_frame_identity_with_distinct_shoulder_elbow_axes():

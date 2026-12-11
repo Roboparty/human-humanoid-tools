@@ -2196,7 +2196,7 @@ def build_scaler_config_soma_style(
     # closure and can flip soles backward on RP1.
     _lafan_toe = False if _ref_key == "lafan_bvh" else None
 
-    return ScalerConfig(
+    scaler_cfg = ScalerConfig(
         human_height_assumption=human_height_assumption,
         model_height=float(robot_height),
         joint_scales=joint_scales,
@@ -2209,6 +2209,11 @@ def build_scaler_config_soma_style(
         lafan_foot_mod_use_toe_orientation=_lafan_toe,
         source_rest_pose=rest_pose,
     )
+    # Record calibration pose & rot-link provenance for downstream FRAX EMR r_body promotion
+    # without altering the protected newton_basic ScalerConfig schema.
+    scaler_cfg._calibrated_joint_q = dict(calibration.calibrated_joint_q)  # type: ignore[attr-defined]
+    scaler_cfg._calibration_rot_links = dict(rot_links)  # type: ignore[attr-defined]
+    return scaler_cfg
 
 
 def _robot_scale_anchor(

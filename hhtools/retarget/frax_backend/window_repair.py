@@ -78,6 +78,7 @@ class WindowRepairSettings:
     batch: int = 1  # windows solved per vmap call (1 compiles once)
     joints: int = 12  # actuated DOFs optimized per window alongside floating base
     sc_pairs: int = 24  # closest capsule pairs over window included in SQP
+    fps_ref_scale: float = 1.0  # physical fps/30 derivative scale (1.0 at <=35 Hz)
 
     def __post_init__(self) -> None:
         if self.causes not in ("constraint", "all"):
@@ -128,6 +129,65 @@ def _kernel_settings_key(s: WindowRepairSettings) -> tuple[Any, ...]:
         int(s.batch),
         int(s.joints),
         int(s.sc_pairs),
+        round(float(s.fps_ref_scale), 6),
+    )
+
+
+def _physical_settings_for_fps(s: WindowRepairSettings, fps: float) -> WindowRepairSettings:
+    """Scale frame-unit window & knot counts to physical time for high-fps clips (> 35 Hz).
+
+    At 30 Hz (``fps <= 35``), returns ``s`` verbatim. Above 35 Hz, scales ``half_window``,
+    ``lead``, ``knot_spacing``, and ``smooth_start`` proportionally to ``fps / 30`` (capped
+    so B-spline knot count ``K_b`` stays bounded and compile/solve time stays constant) and
+    records ``fps_ref_scale = fps / 30`` for physical-unit ``d2``/``d3`` derivative weighting.
+    """
+    fps_f = float(fps)
+    if fps_f <= 35.0 or float(s.fps_ref_scale) != 1.0:
+        return s
+    r = fps_f / 30.0
+    # Scale window & knot stride together so K_b (~2*half_window/knot_spacing) stays ~11 knots.
+    r_win = min(r, 8.0)
+    hw = max(int(s.half_window), int(round(int(s.half_window) * r_win)))
+    lead = min(2 * hw, max(int(s.lead), int(round(int(s.lead) * r_win))))
+    ks = max(int(s.knot_spacing), int(round(int(s.knot_spacing) * r_win)))
+    ctx = max(int(s.context), 3)
+    sm = int(s.smooth_start)
+    if sm > 0:
+        sm = max(sm, int(round(sm * r_win)))
+        if sm % 2 == 0:
+            sm += 1
+    return WindowRepairSettings(
+        causes=s.causes,
+        detect_mps3=s.detect_mps3,
+        detect_deg_per_s3=s.detect_deg_per_s3,
+        detect_ratio=s.detect_ratio,
+        near_mm=s.near_mm,
+        half_window=hw,
+        lead=lead,
+        context=ctx,
+        knot_spacing=ks,
+        smooth_start=sm,
+        accel_weight=s.accel_weight,
+        jerk_weight=s.jerk_weight,
+        step_weight=s.step_weight,
+        penalty=s.penalty,
+        iterations=s.iterations,
+        floor_rows=s.floor_rows,
+        sc_rows=s.sc_rows,
+        limit_rows=s.limit_rows,
+        window_floor_rows=s.window_floor_rows,
+        window_sc_rows=s.window_sc_rows,
+        window_limit_rows=s.window_limit_rows,
+        window_speed_rows=s.window_speed_rows,
+        qp_margin_mm=s.qp_margin_mm,
+        qp_ruiz=s.qp_ruiz,
+        qp_eps=s.qp_eps,
+        qp_max_iter=s.qp_max_iter,
+        max_rounds=s.max_rounds,
+        batch=s.batch,
+        joints=s.joints,
+        sc_pairs=s.sc_pairs,
+        fps_ref_scale=r,
     )
 
 
@@ -1062,11 +1122,16 @@ class _WindowRepairKernels:
         d2 = d1[1:] - d1[:-1]
         d3 = d2[1:] - d2[:-1]
 
+        # Physical-time derivative scaling relative to 30 Hz (bounded for conditioning):
+        # d2_phys = r^2 * d2, d3_phys = r^3 * d3, normalized by 1/sqrt(r) for sample density.
+        r_fps = max(1.0, float(s.fps_ref_scale))
+        d2_phys = d2 * (r_fps ** 1.5)
+        d3_phys = d3 * (r_fps ** 2.5)
         w_acc = float(s.accel_weight) * self.scale_sq
         w_jrk = float(s.jerk_weight) * self.scale_sq
         w_stp = float(s.step_weight) * self.scale_sq
         eff_pen = float(s.penalty) * self.scale_sq
-        m_smooth = w_acc * (d2.T @ d2) + w_jrk * (d3.T @ d3)
+        m_smooth = w_acc * (d2_phys.T @ d2_phys) + w_jrk * (d3_phys.T @ d3_phys)
         n_steps, n_var = length - 1, k_b * m
 
         reg_j = jnp.asarray(self.reg, dtype=jnp.float64)
@@ -1833,11 +1898,12 @@ def repair_solved_trajectory(
     """
     import jax.numpy as jnp
 
-    s = settings or WindowRepairSettings()
+    s_in = settings or WindowRepairSettings()
     t0 = time.perf_counter()
     q_orig = np.asarray(q_sol, dtype=np.float64)
     n = len(q_orig)
     fps_f = float(fps)
+    s = _physical_settings_for_fps(s_in, fps_f)
     v_lo = 0 if valid_range is None else max(0, int(valid_range[0]))
     v_hi = n if valid_range is None else min(n, int(valid_range[1]))
 

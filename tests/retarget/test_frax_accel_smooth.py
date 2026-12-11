@@ -312,15 +312,10 @@ def test_accel_smooth_fps_consistency_scale_invariance_and_offline_vmap(tmp_path
             rel_sca_smooth=0.2,
             rel_accel_smooth=0.15,
         )
-        assert resolved.root_smooth_weight == pytest.approx(
-            0.05 * (resolved.task_scale / resolved.reference_scale) ** 2 * (fps / 30.0)
-        )
-        assert resolved.sca_smooth_weight == pytest.approx(
-            0.2 * (resolved.task_scale / resolved.reference_scale) ** 2 * (fps / 30.0) ** 2
-        )
-        assert resolved.accel_weight == pytest.approx(
-            0.15 * (resolved.task_scale / resolved.reference_scale) ** 2 * (fps / 30.0) ** 2
-        )
+        scale_sq = (resolved.task_scale / resolved.reference_scale) ** 2
+        assert resolved.root_smooth_weight == pytest.approx(0.05 * scale_sq)
+        assert resolved.sca_smooth_weight == pytest.approx(0.2 * scale_sq)
+        assert resolved.accel_weight == pytest.approx(0.15 * scale_sq)
         task = FrameTask(
             robot, [pelvis_j, lhand_j], gain_pos=fps, weight_pos=w_pos, pos_key="pos", rot_key=None
         )
