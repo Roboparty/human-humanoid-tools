@@ -1724,3 +1724,45 @@ def test_r2r_flat_whitespace_frax_profile_normalizes_to_none(monkeypatch, tmp_pa
         frax_profile="   ",
     )
     assert captured["frax_config"] is explicit_cfg
+
+
+@pytest.mark.parametrize("backend", ["newton", "frax"])
+def test_replay_resolves_backend_before_recording_disabled_repair(
+    tmp_path: Path, monkeypatch, backend: str
+) -> None:
+    from hhtools.application.state import Job
+    from hhtools.web.server.routes import h2r
+
+    motion = _scene_motion_with_object(4)
+    motion.terrain = None
+    motion.objects = []
+    state = SimpleNamespace(
+        motions={"loaded": {"motion": motion}},
+        robots={"toy": SimpleNamespace(mujoco_model=object())},
+        export_root=tmp_path,
+    )
+    ops = register_h2r_routes(FastAPI(), state=state, jobs=_RecordingJobs())
+    monkeypatch.setattr("hhtools.robot.registry.get", lambda name: SimpleNamespace())
+    monkeypatch.setattr(h2r, "default_backend_for_motion", lambda has_scene: backend)
+    monkeypatch.setattr(
+        h2r,
+        "_retarget_single",
+        lambda *a, **kw: SimpleNamespace(meta={}, sample_rate=30.0, num_frames=4),
+    )
+    monkeypatch.setattr(
+        h2r, "_build_h2r_result_preview_bundle", lambda *a, **kw: (None, {}, None, None)
+    )
+    monkeypatch.setattr(h2r, "_write_export", lambda *a, **kw: tmp_path / "output.csv")
+    job = Job(id="replay", kind="retarget")
+    ops.run_retarget_job(
+        job,
+        {"robot": "toy", "motion_token": "loaded", "window_repair": False, "human_height": 1.7},
+    )
+    if backend == "newton":
+        assert job.status == "error"
+        assert job.error == "window_repair requires backend='frax', got 'newton'"
+        assert "backend" not in job.request
+    else:
+        assert job.status == "done", job.error
+        assert job.request["window_repair"] is False
+        assert job.result["window_repair"] is False

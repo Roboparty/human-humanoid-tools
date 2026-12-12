@@ -393,7 +393,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                         f"hand_retarget_mode={hand_retarget_mode!r} requires backend='frax', "
                         f"got {backend!r}"
                     )
-                if window_repair:
+                if window_repair is not None:
                     raise ValueError(f"window_repair requires backend='frax', got {backend!r}")
             source_entry = rec.get("library_entry")
             snap_req = {
@@ -540,10 +540,8 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 and wr_meta.get("enabled")
                 and not wr_meta.get("skipped_reason")
             )
-            if effective_window_repair:
-                job.result["window_repair"] = True
-            elif window_repair:
-                job.result["window_repair"] = False
+            if effective_window_repair or window_repair is not None:
+                job.result["window_repair"] = effective_window_repair
             if isinstance(ret_meta, dict) and isinstance(ret_meta.get("hand_retarget"), dict):
                 job.result["hand_retarget"] = ret_meta["hand_retarget"]
             job.progress = 1.0

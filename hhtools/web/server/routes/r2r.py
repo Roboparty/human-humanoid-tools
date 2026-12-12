@@ -473,10 +473,8 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             }
             if frax_profile is not None:
                 job.result["frax_profile"] = frax_profile
-            if effective_window_repair:
-                job.result["window_repair"] = True
-            elif window_repair:
-                job.result["window_repair"] = False
+            if effective_window_repair or window_repair is not None:
+                job.result["window_repair"] = effective_window_repair
             job.progress = 1.0
             job.message = "done"
             job.mark_terminal("done")
