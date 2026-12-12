@@ -1574,7 +1574,7 @@ class FraxScenePipeline:
                     )
                 self.frax_config = frax_config
             else:
-                preset_cfg = frax_config_for_preset(robot.preset)
+                preset_cfg = frax_config_for_preset(robot.preset, scene=True)
                 self.frax_config = (
                     preset_cfg.with_overrides(hand_retarget_mode="off")
                     if preset_cfg.hand_retarget_mode != "off"
@@ -1582,7 +1582,9 @@ class FraxScenePipeline:
                 )
         else:
             self.frax_config = (
-                frax_config if frax_config is not None else frax_config_for_preset(robot.preset)
+                frax_config
+                if frax_config is not None
+                else frax_config_for_preset(robot.preset, scene=True)
             )
         if scene_config is not None:
             self.scene_config = scene_config

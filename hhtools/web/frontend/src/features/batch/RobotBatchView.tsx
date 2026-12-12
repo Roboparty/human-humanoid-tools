@@ -267,7 +267,7 @@ export function RobotBatchView({
                 ...(settings.fraxProfile !== "legacy" && settings.useRefinedObjectPoses
                   ? { use_refined_object_poses: true }
                   : {}),
-                ...(settings.windowRepair ? { window_repair: true } : {}),
+                window_repair: settings.windowRepair,
               }
             : {}),
         },

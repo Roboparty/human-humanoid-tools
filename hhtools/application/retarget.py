@@ -143,7 +143,7 @@ def _retarget_scene_clip(
         if hand_retarget_mode is not None:
             frax_overrides["hand_retarget_mode"] = hand_retarget_mode
         if frax_overrides:
-            frax_cfg = frax_config_for_preset(preset, **frax_overrides)
+            frax_cfg = frax_config_for_preset(preset, scene=True, **frax_overrides)
 
         if cal_path is not None:
             pipe = FraxScenePipeline.from_calibration(

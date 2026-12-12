@@ -802,8 +802,8 @@ export function RobotToRobotView({
           useRefinedObjectPoses
             ? { useRefinedObjectPoses: true }
             : {}),
-          ...(backend === "frax" && !sourceResult.has_scene && windowRepair
-            ? { windowRepair: true }
+          ...(backend === "frax" && !sourceResult.has_scene
+            ? { windowRepair }
             : {}),
         },
         {

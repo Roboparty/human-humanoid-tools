@@ -575,10 +575,9 @@ def fit_link_capsules(
 
 def _foot_descendant_links(robot: URDFRobotModel) -> tuple[str, ...]:
     """Foot links: declared contact/ankle links plus all kinematic descendants."""
+    from .sole_capability import foot_seed_links
+
     preset = robot.preset
-    raw_feet = getattr(preset, "feet", None)
-    feet = raw_feet if isinstance(raw_feet, Mapping) else {}
-    ik_map = dict(preset.ik_map or {})
     children: dict[str, list[str]] = {}
     if preset.urdf_path is not None and Path(preset.urdf_path).is_file():
         try:
@@ -593,21 +592,9 @@ def _foot_descendant_links(robot: URDFRobotModel) -> tuple[str, ...]:
                 if p is not None and c is not None:
                     children.setdefault(str(p.get("link")), []).append(str(c.get("link")))
 
-    def _ik_link(slot: str) -> str | None:
-        spec = ik_map.get(slot)
-        if isinstance(spec, str):
-            return spec
-        if isinstance(spec, Mapping):
-            v = spec.get("t_body") or spec.get("link") or spec.get("body")
-            return str(v) if v is not None else None
-        return None
-
     out: list[str] = []
     seen: set[str] = set()
-    for side in ("left", "right"):
-        seed = feet.get(f"{side}_contact_link") or _ik_link(f"{side}_ankle")
-        if not seed:
-            continue
+    for seed in foot_seed_links(preset):
         stack = [str(seed)]
         while stack:
             cur = stack.pop()

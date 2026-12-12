@@ -366,7 +366,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
 
                 window_repair = parse_strict_bool(body["window_repair"], name="window_repair")
             else:
-                window_repair = False
+                window_repair = None
             from hhtools.robot.registry import get as _get_preset
 
             human_height = _request_human_height(body, _get_preset(robot), reference)
@@ -393,7 +393,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                         f"hand_retarget_mode={hand_retarget_mode!r} requires backend='frax', "
                         f"got {backend!r}"
                     )
-                if window_repair:
+                if window_repair is not None:
                     raise ValueError(f"window_repair requires backend='frax', got {backend!r}")
             source_entry = rec.get("library_entry")
             snap_req = {
@@ -415,8 +415,8 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 snap_req["use_refined_object_poses"] = True
             if hand_retarget_mode is not None:
                 snap_req["hand_retarget_mode"] = hand_retarget_mode
-            if window_repair:
-                snap_req["window_repair"] = True
+            if window_repair is not None:
+                snap_req["window_repair"] = window_repair
             job.request = _snapshot_job_request(snap_req)
             motion_src = rec["motion"]
             motion_source_fps = float(motion_src.framerate)
@@ -540,10 +540,8 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
                 and wr_meta.get("enabled")
                 and not wr_meta.get("skipped_reason")
             )
-            if effective_window_repair:
-                job.result["window_repair"] = True
-            elif window_repair:
-                job.result["window_repair"] = False
+            if effective_window_repair or window_repair is not None:
+                job.result["window_repair"] = effective_window_repair
             if isinstance(ret_meta, dict) and isinstance(ret_meta.get("hand_retarget"), dict):
                 job.result["hand_retarget"] = ret_meta["hand_retarget"]
             job.progress = 1.0
@@ -607,7 +605,7 @@ def register_h2r_routes(app, *, state, jobs) -> H2RRouteOperations:
             body.pop("use_refined_object_poses", None)
         if body.get("hand_retarget_mode") is None:
             body.pop("hand_retarget_mode", None)
-        if not body.get("window_repair"):
+        if "window_repair" not in request.model_fields_set:
             body.pop("window_repair", None)
         job = _schedule_job("retarget", body, _run_retarget_job, args=(body,))
         return {"job_id": job.id}

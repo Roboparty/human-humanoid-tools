@@ -199,8 +199,8 @@ export async function runHumanBatch(
     ...(request.backend === "frax" && hand_retarget_mode !== undefined
       ? { hand_retarget_mode }
       : {}),
-    ...(request.backend === "frax" && window_repair
-      ? { window_repair: true }
+    ...(request.backend === "frax" && window_repair !== undefined
+      ? { window_repair }
       : {}),
   };
   return postJob("/api/batch/retarget", "batch", payload, options);
@@ -238,8 +238,8 @@ export async function runR2rBatch(
     ...(request.backend === "frax" && use_refined_object_poses
       ? { use_refined_object_poses: true }
       : {}),
-    ...(request.backend === "frax" && window_repair
-      ? { window_repair: true }
+    ...(request.backend === "frax" && window_repair !== undefined
+      ? { window_repair }
       : {}),
   };
   return postJob("/api/r2r/batch/retarget", "r2r_batch", payload, options);

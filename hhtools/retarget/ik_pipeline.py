@@ -1442,6 +1442,10 @@ class IKPipelineBase:
         """Optional back-half policy object (``None`` = use ``PipelineConfig`` as-is)."""
         return None
 
+    def _clip_floor_snap_enabled(self, motion: Motion) -> bool:
+        """Whether this clip can use the pipeline's single ground plane."""
+        return bool(getattr(self.config, "clip_floor_snap", True))
+
     def _apply_clip_floor_snap(self, joint_q_out: NDArray) -> tuple[NDArray, float, bool]:
         """Apply clip-wide constant Z floor snap (overrideable by geometry-aware backends)."""
         from hhtools.retarget.clip_ground_snap import snap_joint_q_clip_floor_with_status
@@ -1698,7 +1702,7 @@ class IKPipelineBase:
 
         clip_floor_snap_m = 0.0
         clip_floor_snap_applied = False
-        if bool(getattr(self.config, "clip_floor_snap", True)) and (
+        if self._clip_floor_snap_enabled(motion) and (
             post_policy is None or bool(post_policy.enable_clip_floor_snap)
         ):
             joint_q_out, clip_floor_snap_m, clip_floor_snap_applied = self._apply_clip_floor_snap(

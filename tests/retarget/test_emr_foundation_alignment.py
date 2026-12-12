@@ -770,7 +770,8 @@ def test_window_repair_sqp_gradient_hessian_fd_parity_and_high_fps(tmp_path: Pat
         robot,
         scaler_config=ScalerConfig(),
         pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
-        frax_config=FraxConfig.from_profile("emr").with_overrides(window_repair=True),
+        # This finite-difference test calls the no-contact kernel signature directly.
+        frax_config=FraxConfig.from_profile("emr", contact_mode="off", window_repair=True),
     )
 
     for fps in (30.0, 120.0, 239.0):
@@ -1057,7 +1058,7 @@ def test_scene_solver_uses_fps_gain_policy_and_topology_regularization(
     from tests.retarget.frax_toy_robot import write_toy_robot
 
     robot = write_toy_robot(tmp_path)
-    cfg = FraxConfig.from_profile("emr").with_overrides(
+    cfg = FraxConfig.from_profile("emr", contact_mode="off").with_overrides(
         cbf_gain_dt_cap=0.5, topology_joint_damping=True
     )
     pipe = FraxPipeline(

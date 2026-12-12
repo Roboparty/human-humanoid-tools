@@ -610,8 +610,8 @@ def _normalize_parameters(
         normalized["use_refined_object_poses"] = True
     if hand_retarget_mode is not None:
         normalized["hand_retarget_mode"] = hand_retarget_mode
-    if window_repair:
-        normalized["window_repair"] = True
+    if window_repair_present:
+        normalized["window_repair"] = window_repair
     return normalized
 
 

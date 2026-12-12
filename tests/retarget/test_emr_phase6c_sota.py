@@ -54,7 +54,9 @@ def test_h2_teleop_default_qp_budget_and_config_validation() -> None:
     assert cfg.fast_qp is True
 
     fcfg = FraxConfig.from_profile("emr")
-    assert fcfg.window_repair is False
+    assert fcfg.window_repair is True
+    assert fcfg.with_overrides(window_repair=False).window_repair is False
+    assert FraxConfig.from_profile("legacy").window_repair is False
     assert fcfg.window_repair_causes == "constraint"
     assert fcfg.window_repair_detect_mps3 == DEFAULT_DETECT_MPS3
     assert fcfg.window_repair_detect_deg_per_s3 == DEFAULT_DETECT_DEG_PER_S3

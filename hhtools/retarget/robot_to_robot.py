@@ -2080,7 +2080,7 @@ def retarget_robot_to_robot(
                 r2r_overrides["profile"] = norm_profile
             if window_repair is not None:
                 r2r_overrides["window_repair"] = bool(window_repair)
-            eff_frax_cfg = frax_config_for_preset(target_model.preset, **r2r_overrides)
+            eff_frax_cfg = frax_config_for_preset(target_model.preset, scene=True, **r2r_overrides)
             if getattr(eff_frax_cfg, "hand_retarget_mode", "off") != "off":
                 eff_frax_cfg = eff_frax_cfg.with_overrides(hand_retarget_mode="off")
         if norm_profile is not None:

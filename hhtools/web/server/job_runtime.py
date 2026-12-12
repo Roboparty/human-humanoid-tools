@@ -418,8 +418,8 @@ class WebJobRuntime:
                 args.extend(["--frax-profile", frax_profile])
             if backend == "frax" and hand_retarget_mode is not None:
                 args.extend(["--hand-retarget-mode", hand_retarget_mode])
-            if backend == "frax" and window_repair:
-                args.append("--window-repair")
+            if backend == "frax" and window_repair_present:
+                args.append("--window-repair" if window_repair else "--no-window-repair")
             if backend == "newton":
                 args.extend(["--ik-iterations", str(ik_iterations)])
             args.extend(

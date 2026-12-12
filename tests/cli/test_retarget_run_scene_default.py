@@ -177,3 +177,39 @@ def test_expand_inputs_scans_bvh_npz_glb_and_ignores_sidecars(
     assert loaded == ["walk.bvh"]
     assert solver_runs == ["walk"]
     assert "--calibration-reference" in unstyle(res_bvh.output)
+
+
+def test_mixed_frax_run_keeps_flat_defaults_out_of_scenes(
+    tmp_path, monkeypatch, synthetic_terrain_motion
+) -> None:
+    from hhtools.retarget import frax_backend
+
+    flat = dataclasses.replace(synthetic_terrain_motion, name="plain", terrain=None)
+    configs = []
+
+    def load(path):
+        return synthetic_terrain_motion if "scene" in Path(path).stem else flat
+
+    class StubPipeline:
+        def __init__(self, *args, frax_config, **kwargs):
+            configs.append(frax_config)
+
+        @classmethod
+        def from_calibration(cls, *args, **kwargs):
+            return cls(*args, **kwargs)
+
+        def run(self, *args, **kwargs):
+            raise RuntimeError("stop after configuration")
+
+    _install_toy_robot(tmp_path, monkeypatch, load, [])
+    monkeypatch.setattr(frax_backend, "frax_available", lambda: True)
+    monkeypatch.setattr(frax_backend, "missing_frax_dependencies", lambda: ())
+    for name in ("FraxPipeline", "FraxScenePipeline"):
+        monkeypatch.setitem(vars(frax_backend), name, StubPipeline)
+    result = _invoke(tmp_path, "--backend", "frax", clips=("a_scene.npz", "b_flat.npz"))
+    assert len(configs) == 2, result.output
+    scene, plain = configs
+    assert scene.profile == "legacy" and scene.contact_mode == "off"
+    assert not scene.window_repair and scene.flat_shank_axis_blend == 0
+    assert plain.profile == "emr" and plain.contact_mode == "support"
+    assert plain.window_repair and plain.flat_shank_axis_blend == 0.5

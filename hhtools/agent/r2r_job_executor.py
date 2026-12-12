@@ -106,7 +106,7 @@ class RunR2R(Protocol):
         ik_iterations: int,
         progress_callback: Callable[[int, int], None],
         frax_profile: str | None = None,
-        window_repair: bool = False,
+        window_repair: bool | None = None,
     ) -> Any: ...
 
 
@@ -306,8 +306,8 @@ class R2RJobExecutor:
             r2r_extra: dict[str, Any] = {}
             if parameters.frax_profile is not None:
                 r2r_extra["frax_profile"] = parameters.frax_profile
-            if parameters.window_repair:
-                r2r_extra["window_repair"] = True
+            if "window_repair" in parameters.model_fields_set:
+                r2r_extra["window_repair"] = parameters.window_repair
             retargeted = self._bindings.run_r2r(
                 source_model,
                 target_model,

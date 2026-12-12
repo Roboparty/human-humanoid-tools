@@ -32,13 +32,14 @@ def _preset_with_yaml(tmp_path: Path, frax_block: dict) -> RobotPreset:
 
 
 def test_frax_config_profile_expansion_precedence_and_validation(tmp_path: Path):
-    # Default legacy config is unchanged and matches an empty preset field-for-field.
+    # Direct construction retains legacy. Empty robot presets use EMR.
     cfg_default = FraxConfig()
     assert cfg_default.profile == "legacy"
     assert cfg_default.floor_mode == "spheres"
     assert cfg_default.self_collision_mode == "spheres"
     assert cfg_default.cbf_gain_dt_cap == 1.0
-    assert frax_config_for_preset(_preset_with_yaml(tmp_path, {})) == cfg_default
+    assert frax_config_for_preset(_preset_with_yaml(tmp_path, {})) == FraxConfig.from_profile("emr")
+    assert frax_config_for_preset(_preset_with_yaml(tmp_path, {"profile": "legacy"})) == cfg_default
 
     # Profile expansion via from_profile and with_overrides stay 100% consistent in both directions.
     cfg_emr = FraxConfig.from_profile("emr")

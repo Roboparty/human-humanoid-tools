@@ -77,6 +77,18 @@ DEFAULT_CBF_GAIN_DT_CAP: float = 0.8
 DEFAULT_SCA_DECAY: float = 0.85
 #: Default self-collision proximity threshold (m) that activates SCA local-chain damping.
 DEFAULT_SCA_DIST_THRESH: float = 0.015
+#: Weak quadratic metric weight ``P1 = _HIER_STAGE1_REG * I`` for hierarchical Stage 1.
+_HIER_STAGE1_REG: float = 0.01
+#: Per-row feasibility margin added to Stage 2 protected bounds ``h2 = max(h, G @ x1) + margin``.
+_HIER_H2_MARGIN: float = 1e-5
+#: Maximum ``eps_abs`` used for protected Stage 1 / Stage 2 solves.
+_HIER_MAX_EPS_ABS: float = 1e-6
+#: Maximum allowed Stage 2 excess over ``h2`` before falling back to single-level ElastiQP.
+_HIER_STAGE2_EXCESS_TOL: float = 3e-5
+#: Maximum allowed equality residual ``||A x - b||_inf`` in Stage 1 / Stage 2 before fallback.
+_HIER_EQ_RESIDUAL_TOL: float = 3e-5
+#: Nonzero Jacobian threshold on final support normal rows that activates hierarchical mode.
+_HIER_ACTIVE_G_TOL: float = 1e-12
 
 
 @dataclass(frozen=True)
@@ -523,6 +535,21 @@ def make_capped_gain_constraint(
 _PHASE2_SOLVER_CLASSES: dict[str, Any] | None = None
 
 
+def _initial_contact_ref(ref: Any) -> Any:
+    """Allow free XY convergence from rest, keeping active support normals."""
+    if not isinstance(ref, dict):
+        return ref
+    import jax.numpy as jnp
+
+    out = dict(ref)
+    for key in ("contact_w", "support_tangent_w", "plant_w"):
+        if key == "plant_w" and "support_mode" in ref:
+            continue
+        if key in ref:
+            out[key] = jnp.zeros_like(ref[key])
+    return out
+
+
 def _get_phase2_solver_classes() -> dict[str, Any]:
     global _PHASE2_SOLVER_CLASSES  # noqa: PLW0603 - single JAX pytree class registration
     if _PHASE2_SOLVER_CLASSES is not None:
@@ -563,6 +590,10 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
         nonfinite_fallback: Any
         overflow_count: Any
         qp_ruiz_fallback: Any = 0
+        qp_hierarchy_attempts: Any = np.int32(0)
+        qp_hierarchy_fallbacks: Any = np.int32(0)
+        safety_max_slack: Any = np.float64(0)
+        contact_max_slack: Any = np.float64(0)
 
     def _dummy_smooth_info() -> SmoothSolverInfo:
         return SmoothSolverInfo(
@@ -574,6 +605,8 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             nonfinite_fallback=jnp.asarray(0, dtype=jnp.int32),
             overflow_count=jnp.asarray(0, dtype=jnp.int32),
             qp_ruiz_fallback=jnp.asarray(0, dtype=jnp.int32),
+            qp_hierarchy_attempts=jnp.asarray(0, dtype=jnp.int32),
+            qp_hierarchy_fallbacks=jnp.asarray(0, dtype=jnp.int32),
         )
 
     def _zero_warm_start(solver: Any) -> tuple[Any, Any, Any]:
@@ -616,16 +649,6 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
         inner = getattr(obj, "inner", obj)
         return hasattr(obj, method) and hasattr(inner, method)
 
-    def _strip_init_noslip(ref: Any) -> Any:
-        if isinstance(ref, dict) and ("contact_w" in ref or "plant_w" in ref):
-            out = dict(ref)
-            if "contact_w" in out:
-                out["contact_w"] = jnp.zeros_like(jnp.asarray(out["contact_w"], dtype=jnp.float64))
-            if "plant_w" in out:
-                out["plant_w"] = jnp.zeros_like(jnp.asarray(out["plant_w"], dtype=jnp.float64))
-            return out
-        return ref
-
     @jax.tree_util.register_static
     class AccelSmoothSolver(DiffIKSolver):
         """``DiffIKSolver`` subclass with shared-FK QP assembly, smoothing, and fast QP.
@@ -640,6 +663,13 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
         target_kappa=0.0)`` with a ``jax.lax.cond`` fallback to
         ``ruiz=True, target_kappa=0.0, warm_start=None`` whenever the primary
         solve fails to converge or returns non-finite values.
+
+        When the final inequality constraint sets ``hierarchical=True`` (e.g.
+        ``SupportContactConstraint`` with ``len(con.slices)`` trailing normal
+        rows), activates a compiled two-level ElastiQP solve on steps where any
+        trailing normal row of ``G`` is nonzero, falling back to the original
+        single-level solve on numerical, convergence, equality, or excess
+        violations.
         """
 
         def __init__(
@@ -686,6 +716,24 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 or hasattr(getattr(c, "inner", c), "overflow_count")
                 for c in (*self.inequalities, *self.equalities)
             )
+            self._contact_rows = 0
+            hier_normal_rows = 0
+            self._hier_tangent_rows = 0
+            self._hier_scale_sq = 1.0
+            if self.inequalities:
+                last_con = self.inequalities[-1]
+                if hasattr(last_con, "num_tangent_rows") and hasattr(last_con, "normal_slice"):
+                    self._contact_rows = int(last_con.num_rows)
+                if bool(getattr(last_con, "hierarchical", False)):
+                    slices = getattr(last_con, "slices", None)
+                    n_con_rows = int(getattr(last_con, "num_rows", 0))
+                    n_normal = len(slices) if slices is not None else n_con_rows
+                    if 0 < n_normal <= n_con_rows and n_normal <= int(self.n_ineq):
+                        hier_normal_rows = int(n_normal)
+                        self._hier_tangent_rows = int(getattr(last_con, "num_tangent_rows", 0))
+                        self._hier_scale_sq = float(getattr(last_con, "scale_sq", 1.0))
+            self._hier_normal_rows = hier_normal_rows
+            self.hierarchical_qp = hier_normal_rows > 0
 
         def _qp_internal(self, q: Any, ref: Any, *, compute_overflow: bool = False):
             robot = self.robot
@@ -817,35 +865,23 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 else None
             )
 
-            if self.fast_qp:
-                result = elastiqp.jax.solve(
-                    P_safe,
-                    c_safe,
-                    G_safe,
-                    h_safe,
-                    penalty=self.penalty,
-                    A=A_safe,
-                    b=b_safe,
-                    eps_abs=self.solver_tol,
-                    ruiz=False,
-                    target_kappa=0.0,
-                    warm_start=ws_in,
+            zero_i32 = jnp.asarray(0, dtype=jnp.int32)
+            one_i32 = jnp.asarray(1, dtype=jnp.int32)
+            false_b = jnp.asarray(False, dtype=jnp.bool_)
+            true_b = jnp.asarray(True, dtype=jnp.bool_)
+
+            def _pack_stage(r: Any) -> tuple[Any, Any, Any, Any, Any]:
+                return (
+                    jnp.asarray(r.x, dtype=P_safe.dtype),
+                    jnp.asarray(r.y, dtype=P_safe.dtype),
+                    jnp.asarray(r.z, dtype=P_safe.dtype),
+                    jnp.asarray(r.converged > 0, dtype=jnp.bool_),
+                    jnp.asarray(r.iters, dtype=jnp.int32),
                 )
-                prim_finite = _ws_is_finite((result.x, result.y, result.z))
-                need_fb = qp_ok & (~(prim_finite & (result.converged > 0)))
 
-                def _keep_primary(_):
-                    return (
-                        result.x,
-                        result.y,
-                        result.z,
-                        result.converged,
-                        result.iters,
-                        jnp.asarray(0, dtype=jnp.int32),
-                    )
-
-                def _run_ruiz_fb(_):
-                    r_fb = elastiqp.jax.solve(
+            def _solve_single_level(ws_arg: Any) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+                if self.fast_qp:
+                    result = elastiqp.jax.solve(
                         P_safe,
                         c_safe,
                         G_safe,
@@ -854,33 +890,63 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                         A=A_safe,
                         b=b_safe,
                         eps_abs=self.solver_tol,
-                        ruiz=True,
+                        ruiz=False,
                         target_kappa=0.0,
-                        warm_start=None,
+                        warm_start=ws_arg,
                     )
-                    fb_finite = _ws_is_finite((r_fb.x, r_fb.y, r_fb.z))
-                    if self.n_ineq > 0:
-                        s_p = jnp.max(jnp.maximum(G_safe @ result.x - h_safe, 0.0))
-                        s_fb = jnp.max(jnp.maximum(G_safe @ r_fb.x - h_safe, 0.0))
-                        better_slack = s_fb <= s_p
-                    else:
-                        better_slack = jnp.asarray(True)
-                    pick_fb = fb_finite & ((~prim_finite) | (r_fb.converged > 0) | better_slack)
-                    return (
-                        jnp.where(pick_fb, r_fb.x, result.x),
-                        jnp.where(pick_fb, r_fb.y, result.y),
-                        jnp.where(pick_fb, r_fb.z, result.z),
-                        jnp.where(pick_fb, r_fb.converged, result.converged),
-                        result.iters + r_fb.iters,
-                        jnp.asarray(1, dtype=jnp.int32),
-                    )
+                    r_x, r_y, r_z, r_conv, r_iters = _pack_stage(result)
+                    prim_finite = _ws_is_finite((r_x, r_y, r_z))
+                    need_fb = qp_ok & (~(prim_finite & r_conv))
 
-                res_x, res_y, res_z, res_conv, res_iters, ruiz_fb = jax.lax.cond(
-                    need_fb, _run_ruiz_fb, _keep_primary, None
-                )
-                sol_ok = qp_ok & _ws_is_finite((res_x, res_y, res_z))
-                ws_carry_ok = sol_ok & (res_conv > 0)
-            else:
+                    def _keep_primary(_):
+                        return (
+                            r_x,
+                            r_y,
+                            r_z,
+                            r_conv,
+                            r_iters,
+                            zero_i32,
+                        )
+
+                    def _run_ruiz_fb(_):
+                        r_fb = elastiqp.jax.solve(
+                            P_safe,
+                            c_safe,
+                            G_safe,
+                            h_safe,
+                            penalty=self.penalty,
+                            A=A_safe,
+                            b=b_safe,
+                            eps_abs=self.solver_tol,
+                            ruiz=True,
+                            target_kappa=0.0,
+                            warm_start=None,
+                        )
+                        fb_x, fb_y, fb_z, fb_conv, fb_iters = _pack_stage(r_fb)
+                        fb_finite = _ws_is_finite((fb_x, fb_y, fb_z))
+                        if self.n_ineq > 0:
+                            s_p = jnp.max(jnp.maximum(G_safe @ r_x - h_safe, 0.0))
+                            s_fb = jnp.max(jnp.maximum(G_safe @ fb_x - h_safe, 0.0))
+                            better_slack = s_fb <= s_p
+                        else:
+                            better_slack = true_b
+                        pick_fb = fb_finite & ((~prim_finite) | fb_conv | better_slack)
+                        return (
+                            jnp.where(pick_fb, fb_x, r_x),
+                            jnp.where(pick_fb, fb_y, r_y),
+                            jnp.where(pick_fb, fb_z, r_z),
+                            jnp.where(pick_fb, fb_conv, r_conv),
+                            r_iters + fb_iters,
+                            one_i32,
+                        )
+
+                    sx, sy, sz, sconv, siters, sruiz = jax.lax.cond(
+                        need_fb, _run_ruiz_fb, _keep_primary, None
+                    )
+                    sol_ok_s = qp_ok & _ws_is_finite((sx, sy, sz))
+                    ws_carry_s = jnp.asarray(sol_ok_s & sconv, dtype=jnp.bool_)
+                    return sx, sy, sz, sconv, siters, sruiz, ws_carry_s
+
                 result = elastiqp.jax.solve(
                     P_safe,
                     c_safe,
@@ -890,19 +956,252 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                     A=A_safe,
                     b=b_safe,
                     eps_abs=self.solver_tol,
-                    warm_start=ws_in,
+                    warm_start=ws_arg,
                 )
-                res_x, res_y, res_z = result.x, result.y, result.z
-                res_conv = result.converged
-                res_iters = result.iters
-                ruiz_fb = jnp.asarray(0, dtype=jnp.int32)
-                sol_ok = qp_ok & _ws_is_finite((res_x, res_y, res_z))
-                ws_carry_ok = sol_ok
+                sx, sy, sz, sconv, siters = _pack_stage(result)
+                sol_ok_s = qp_ok & _ws_is_finite((sx, sy, sz))
+                ws_carry_s = jnp.asarray(sol_ok_s, dtype=jnp.bool_)
+                return sx, sy, sz, sconv, siters, zero_i32, ws_carry_s
+
+            if self._hier_normal_rows <= 0:
+                res_x, res_y, res_z, res_conv, res_iters, ruiz_fb, ws_carry_ok = (
+                    _solve_single_level(ws_in)
+                )
+                hier_att = zero_i32
+                hier_fb = zero_i32
+            else:
+                hier_tol = min(float(self.solver_tol), _HIER_MAX_EPS_ABS)
+                zero_x = jnp.zeros((self.robot.nv,), dtype=P_safe.dtype)
+                zero_y = jnp.zeros((self.n_eq,), dtype=P_safe.dtype)
+                zero_z = jnp.zeros((self.n_ineq,), dtype=P_safe.dtype)
+                hier_rows = G_safe[-self._hier_normal_rows :]
+                hier_active = qp_ok & jnp.any(jnp.abs(hier_rows) > _HIER_ACTIVE_G_TOL)
+                # Keep finite-penalty single-level dual warm starts within [0, penalty]
+                # after unbounded (penalty=inf) Stage 2 solves.
+                ws_single = (
+                    None
+                    if ws_in is None
+                    else (
+                        ws_in[0],
+                        ws_in[1],
+                        jnp.clip(
+                            ws_in[2],
+                            jnp.asarray(0.0, dtype=ws_in[2].dtype),
+                            jnp.asarray(self.penalty, dtype=ws_in[2].dtype),
+                        ),
+                    )
+                )
+
+                def _eq_ok(x_val: Any) -> Any:
+                    if A_safe is None or self.n_eq <= 0:
+                        return true_b
+                    eq_err = jnp.max(jnp.abs(A_safe @ x_val - b_safe))
+                    return jnp.asarray(
+                        jnp.isfinite(eq_err)
+                        & (eq_err <= jnp.asarray(_HIER_EQ_RESIDUAL_TOL, dtype=x_val.dtype)),
+                        dtype=jnp.bool_,
+                    )
+
+                def _solve_protected(
+                    p_m: Any,
+                    c_v: Any,
+                    g_m: Any,
+                    h_v: Any,
+                    penalty_val: Any,
+                    ws_val: Any,
+                    check_fn: Callable[[Any, Any, Any, Any], Any],
+                ) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+                    if self.fast_qp:
+                        r_prim = elastiqp.jax.solve(
+                            p_m,
+                            c_v,
+                            g_m,
+                            h_v,
+                            penalty=penalty_val,
+                            A=A_safe,
+                            b=b_safe,
+                            eps_abs=hier_tol,
+                            ruiz=False,
+                            target_kappa=0.0,
+                            warm_start=ws_val,
+                        )
+                        px, py, pz, pconv, piters = _pack_stage(r_prim)
+                        p_ok = jnp.asarray(check_fn(px, py, pz, pconv), dtype=jnp.bool_)
+
+                        def _keep_p(_):
+                            return px, py, pz, pconv, piters, zero_i32, p_ok
+
+                        def _retry_ruiz(_):
+                            r_fb = elastiqp.jax.solve(
+                                p_m,
+                                c_v,
+                                g_m,
+                                h_v,
+                                penalty=penalty_val,
+                                A=A_safe,
+                                b=b_safe,
+                                eps_abs=hier_tol,
+                                ruiz=True,
+                                target_kappa=0.0,
+                                warm_start=None,
+                            )
+                            fx, fy, fz, fconv, fiters = _pack_stage(r_fb)
+                            f_ok = jnp.asarray(check_fn(fx, fy, fz, fconv), dtype=jnp.bool_)
+                            return fx, fy, fz, fconv, piters + fiters, one_i32, f_ok
+
+                        return jax.lax.cond(p_ok, _keep_p, _retry_ruiz, None)
+
+                    r_std = elastiqp.jax.solve(
+                        p_m,
+                        c_v,
+                        g_m,
+                        h_v,
+                        penalty=penalty_val,
+                        A=A_safe,
+                        b=b_safe,
+                        eps_abs=hier_tol,
+                        warm_start=ws_val,
+                    )
+                    sx, sy, sz, sconv, siters = _pack_stage(r_std)
+                    s_ok = jnp.asarray(check_fn(sx, sy, sz, sconv), dtype=jnp.bool_)
+                    return sx, sy, sz, sconv, siters, zero_i32, s_ok
+
+                def _skip_hierarchy_stages(_):
+                    return (
+                        false_b,
+                        zero_x,
+                        zero_y,
+                        zero_z,
+                        false_b,
+                        zero_i32,
+                        zero_i32,
+                        zero_i32,
+                    )
+
+                def _run_hierarchy_stages(_):
+                    # Only safety and normal rows are protected. Keep the same
+                    # dimensions for both stages; disable soft slip rows in stage 1.
+                    n = self._hier_normal_rows
+                    t = self._hier_tangent_rows
+                    protected = jnp.ones_like(h_safe, dtype=jnp.bool_)
+                    if t:
+                        protected = protected.at[-n - t : -n].set(False)
+                    G1 = jnp.where(protected[:, None], G_safe, 0.0)
+                    h1 = jnp.where(protected, h_safe, 1.0)
+                    P1 = (_HIER_STAGE1_REG * self._hier_scale_sq) * eye_nv
+                    c1 = jnp.zeros_like(c_safe)
+
+                    def _check_s1(x1: Any, y1: Any, z1: Any, conv1: Any) -> Any:
+                        finite1 = _ws_is_finite((x1, y1, z1))
+                        h2_cand = jnp.maximum(h_safe, G_safe @ x1) + jnp.asarray(
+                            _HIER_H2_MARGIN, dtype=h_safe.dtype
+                        )
+                        return finite1 & conv1 & _eq_ok(x1) & jnp.all(jnp.isfinite(h2_cand))
+
+                    x1, _y1, _z1, _conv1, iters1, ruiz1, s1_ok = _solve_protected(
+                        P1, c1, G1, h1, self.penalty, None, _check_s1
+                    )
+
+                    def _skip_stage2(_):
+                        return (
+                            false_b,
+                            zero_x,
+                            zero_y,
+                            zero_z,
+                            false_b,
+                            iters1,
+                            ruiz1,
+                            one_i32,
+                        )
+
+                    def _run_stage2(_):
+                        # Stage 2: optimize original (P, c) on the same linearization while
+                        # preserving finite slip penalties alongside the hard protected bounds.
+                        x1_safe = jnp.where(s1_ok, x1, zero_x)
+                        h2_raw = jnp.maximum(h_safe, G_safe @ x1_safe) + jnp.asarray(
+                            _HIER_H2_MARGIN, dtype=h_safe.dtype
+                        )
+                        h2 = jnp.where(protected & jnp.isfinite(h2_raw), h2_raw, h_safe)
+                        pen2 = jnp.where(protected, jnp.inf, self.penalty) if t else jnp.inf
+
+                        def _check_s2(x2: Any, y2: Any, z2: Any, conv2: Any) -> Any:
+                            finite2 = _ws_is_finite((x2, y2, z2))
+                            excess2 = jnp.max(jnp.where(protected, G_safe @ x2 - h2, 0.0))
+                            excess_ok = jnp.isfinite(excess2) & (
+                                excess2 <= jnp.asarray(_HIER_STAGE2_EXCESS_TOL, dtype=h2.dtype)
+                            )
+                            return finite2 & conv2 & _eq_ok(x2) & excess_ok
+
+                        x2, y2, z2, conv2, iters2, ruiz2, s2_ok = _solve_protected(
+                            P_safe, c_safe, G_safe, h2, pen2, ws_in, _check_s2
+                        )
+                        return (
+                            s2_ok,
+                            x2,
+                            y2,
+                            z2,
+                            conv2,
+                            iters1 + iters2,
+                            ruiz1 + ruiz2,
+                            one_i32,
+                        )
+
+                    return jax.lax.cond(s1_ok, _run_stage2, _skip_stage2, None)
+
+                h_ok, hx, hy, hz, hconv, hiters, hruiz, hier_att = jax.lax.cond(
+                    hier_active, _run_hierarchy_stages, _skip_hierarchy_stages, None
+                )
+
+                def _accept_hierarchy(_):
+                    return (
+                        hx,
+                        hy,
+                        hz,
+                        hconv,
+                        hiters,
+                        hruiz,
+                        true_b,
+                        hier_att,
+                        zero_i32,
+                    )
+
+                def _run_single_or_fallback(_):
+                    sx, sy, sz, sconv, siters, sruiz, sw_ok = _solve_single_level(ws_single)
+                    return (
+                        sx,
+                        sy,
+                        sz,
+                        sconv,
+                        hiters + siters,
+                        hruiz + sruiz,
+                        sw_ok,
+                        hier_att,
+                        hier_att,
+                    )
+
+                (
+                    res_x,
+                    res_y,
+                    res_z,
+                    res_conv,
+                    res_iters,
+                    ruiz_fb,
+                    ws_carry_ok,
+                    hier_att,
+                    hier_fb,
+                ) = jax.lax.cond(h_ok, _accept_hierarchy, _run_single_or_fallback, None)
+
+            sol_ok = qp_ok & _ws_is_finite((res_x, res_y, res_z))
 
             v = res_x
+            safety_slack = contact_slack = jnp.asarray(0.0, dtype=v.dtype)
             if self.n_ineq > 0:
-                slack = jnp.maximum(G_safe @ v - h_safe, 0.0)
-                max_slack = jnp.where(sol_ok, jnp.max(slack), jnp.asarray(0.0, dtype=v.dtype))
+                # These are velocity inequality residuals, not geometric distances.
+                slack = jnp.where(sol_ok, jnp.maximum(G_safe @ v - h_safe, 0.0), 0.0)
+                split = self.n_ineq - self._contact_rows
+                safety_slack = jnp.max(slack[:split], initial=0.0)
+                contact_slack = jnp.max(slack[split:], initial=0.0)
+                max_slack = jnp.maximum(safety_slack, contact_slack)
                 active_rows = jnp.where(
                     sol_ok,
                     jnp.sum(res_z > 1e-6).astype(jnp.int32),
@@ -919,15 +1218,19 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             )
             info = SmoothSolverInfo(
                 qp_iters=jnp.asarray(res_iters, dtype=jnp.int32),
-                qp_converged=jnp.asarray((res_conv > 0) & sol_ok, dtype=jnp.bool_),
+                qp_converged=jnp.asarray(res_conv & sol_ok, dtype=jnp.bool_),
                 cost=jnp.where(sol_ok, cost, jnp.asarray(jnp.inf, dtype=v.dtype)),
                 max_slack=max_slack,
+                safety_max_slack=safety_slack,
+                contact_max_slack=contact_slack,
                 active_rows=active_rows,
                 nonfinite_fallback=jnp.where(
                     sol_ok, jnp.asarray(0, dtype=jnp.int32), jnp.asarray(1, dtype=jnp.int32)
                 ),
                 overflow_count=jnp.where(sol_ok, ov, jnp.asarray(0, dtype=jnp.int32)),
-                qp_ruiz_fallback=ruiz_fb,
+                qp_ruiz_fallback=jnp.asarray(ruiz_fb, dtype=jnp.int32),
+                qp_hierarchy_attempts=jnp.asarray(hier_att, dtype=jnp.int32),
+                qp_hierarchy_fallbacks=jnp.asarray(hier_fb, dtype=jnp.int32),
             )
             return v_out, ws_out, info
 
@@ -1005,10 +1308,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             )
             dt = jnp.where(accept, jnp.minimum(2.0 * dt, dt_max), 0.5 * dt)
             done = (
-                (accept & (jnp.max(jnp.abs(v)) <= tol))
-                | hit_plateau
-                | (dt < dt_min)
-                | (~step_ok)
+                (accept & (jnp.max(jnp.abs(v)) <= tol)) | hit_plateau | (dt < dt_min) | (~step_ok)
             )
             return (
                 q,
@@ -1095,7 +1395,13 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 jnp.minimum(dt_corr, dt_arr),
                 dt_corr,
             )
-        stripped = _strip_init_noslip(ref_base)
+        # Correction drops the tracking drive, but a planted foot must still
+        # resist separation and slip while the collision is being resolved.
+        stripped = (
+            ref_base
+            if isinstance(ref_base, dict) and "support_mode" in ref_base
+            else _initial_contact_ref(ref_base)
+        )
         ref_corr = (
             {**stripped, "_hold_in_place": True}
             if isinstance(stripped, dict)
@@ -1207,7 +1513,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             q_guess = jnp.asarray(self.initial_q(frame), dtype=jnp.float64)
             guess_ok = jnp.all(jnp.isfinite(q_guess))
             q_safe = jnp.where(guess_ok, q_guess, q_def)
-            ref = _strip_init_noslip(self.preprocess(frame))
+            ref = _initial_contact_ref(self.preprocess(frame))
             gik_ok = jnp.asarray(True)
             if self.global_ik_init is not None:
                 key = jax.random.key(self.global_ik_seed)
@@ -1246,9 +1552,12 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             all_conv = jnp.asarray(True)
             last_cost = jnp.asarray(0.0, dtype=jnp.float64)
             max_slack = jnp.asarray(0.0, dtype=jnp.float64)
+            safety_slack = contact_slack = max_slack
             last_active = jnp.asarray(0, dtype=jnp.int32)
             max_ov = jnp.asarray(0, dtype=jnp.int32)
             ruiz_fb_total = jnp.asarray(0, dtype=jnp.int32)
+            hier_att_total = jnp.asarray(0, dtype=jnp.int32)
+            hier_fb_total = jnp.asarray(0, dtype=jnp.int32)
             frame_ok = jnp.asarray(True)
 
             ov_start = jnp.asarray(0, dtype=jnp.int32)
@@ -1279,6 +1588,12 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 last_cost = jnp.asarray(info_k.cost, dtype=jnp.float64)
                 slack_k = getattr(info_k, "max_slack", jnp.asarray(0.0, dtype=jnp.float64))
                 max_slack = jnp.maximum(max_slack, jnp.asarray(slack_k, dtype=jnp.float64))
+                safety_slack = jnp.maximum(
+                    safety_slack, getattr(info_k, "safety_max_slack", slack_k)
+                )
+                contact_slack = jnp.maximum(
+                    contact_slack, getattr(info_k, "contact_max_slack", 0.0)
+                )
                 last_active = jnp.asarray(
                     getattr(
                         info_k,
@@ -1291,6 +1606,12 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                     max_ov = jnp.maximum(max_ov, ov_k)
                 ruiz_fb_total = ruiz_fb_total + jnp.asarray(
                     getattr(info_k, "qp_ruiz_fallback", 0), dtype=jnp.int32
+                )
+                hier_att_total = hier_att_total + jnp.asarray(
+                    getattr(info_k, "qp_hierarchy_attempts", 0), dtype=jnp.int32
+                )
+                hier_fb_total = hier_fb_total + jnp.asarray(
+                    getattr(info_k, "qp_hierarchy_fallbacks", 0), dtype=jnp.int32
                 )
 
             need_end_tfs = (
@@ -1325,6 +1646,8 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 qp_iters=max_iters,
                 qp_converged=all_conv & frame_ok,
                 cost=jnp.where(frame_ok, last_cost, jnp.asarray(jnp.inf, dtype=jnp.float64)),
+                safety_max_slack=jnp.where(frame_ok, safety_slack, 0.0),
+                contact_max_slack=jnp.where(frame_ok, contact_slack, 0.0),
                 max_slack=jnp.where(frame_ok, max_slack, jnp.asarray(0.0, dtype=jnp.float64)),
                 active_rows=jnp.where(frame_ok, last_active, jnp.asarray(0, dtype=jnp.int32)),
                 nonfinite_fallback=jnp.where(
@@ -1332,6 +1655,8 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 ),
                 overflow_count=max_ov,
                 qp_ruiz_fallback=ruiz_fb_total,
+                qp_hierarchy_attempts=hier_att_total,
+                qp_hierarchy_fallbacks=hier_fb_total,
             )
             return type(state)(q=q_out, qp_warm_start=ws_out), agg
 
@@ -1499,7 +1824,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             q_guess = jnp.asarray(self.initial_q(frame), dtype=jnp.float64)
             guess_ok = jnp.all(jnp.isfinite(q_guess))
             q_safe = jnp.where(guess_ok, q_guess, q_def)
-            ref = _strip_init_noslip(self.preprocess(frame))
+            ref = _initial_contact_ref(self.preprocess(frame))
             gik_ok = jnp.asarray(True)
             if self.global_ik_init is not None:
                 key = jax.random.key(self.global_ik_seed)
@@ -1609,9 +1934,12 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             all_conv = jnp.asarray(True)
             last_cost = jnp.asarray(0.0, dtype=jnp.float64)
             max_slack = jnp.asarray(0.0, dtype=jnp.float64)
+            safety_slack = contact_slack = max_slack
             last_active = jnp.asarray(0, dtype=jnp.int32)
             max_ov = jnp.asarray(0, dtype=jnp.int32)
             ruiz_fb_total = jnp.asarray(0, dtype=jnp.int32)
+            hier_att_total = jnp.asarray(0, dtype=jnp.int32)
+            hier_fb_total = jnp.asarray(0, dtype=jnp.int32)
             frame_ok = jnp.asarray(True)
 
             ov_start = jnp.asarray(0, dtype=jnp.int32)
@@ -1661,6 +1989,12 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 last_cost = jnp.asarray(info_k.cost, dtype=jnp.float64)
                 slack_k = getattr(info_k, "max_slack", jnp.asarray(0.0, dtype=jnp.float64))
                 max_slack = jnp.maximum(max_slack, jnp.asarray(slack_k, dtype=jnp.float64))
+                safety_slack = jnp.maximum(
+                    safety_slack, getattr(info_k, "safety_max_slack", slack_k)
+                )
+                contact_slack = jnp.maximum(
+                    contact_slack, getattr(info_k, "contact_max_slack", 0.0)
+                )
                 last_active = jnp.asarray(
                     getattr(info_k, "active_rows", jnp.sum(ws_cur[2] > 1e-6).astype(jnp.int32)),
                     dtype=jnp.int32,
@@ -1669,6 +2003,12 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                     max_ov = jnp.maximum(max_ov, ov_k)
                 ruiz_fb_total = ruiz_fb_total + jnp.asarray(
                     getattr(info_k, "qp_ruiz_fallback", 0), dtype=jnp.int32
+                )
+                hier_att_total = hier_att_total + jnp.asarray(
+                    getattr(info_k, "qp_hierarchy_attempts", 0), dtype=jnp.int32
+                )
+                hier_fb_total = hier_fb_total + jnp.asarray(
+                    getattr(info_k, "qp_hierarchy_fallbacks", 0), dtype=jnp.int32
                 )
 
             v_stack = jnp.stack(vs_step, axis=0)
@@ -1732,6 +2072,8 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 qp_iters=max_iters,
                 qp_converged=all_conv & frame_ok,
                 cost=jnp.where(frame_ok, last_cost, jnp.asarray(jnp.inf, dtype=jnp.float64)),
+                safety_max_slack=jnp.where(frame_ok, safety_slack, 0.0),
+                contact_max_slack=jnp.where(frame_ok, contact_slack, 0.0),
                 max_slack=jnp.where(frame_ok, max_slack, jnp.asarray(0.0, dtype=jnp.float64)),
                 active_rows=jnp.where(frame_ok, last_active, jnp.asarray(0, dtype=jnp.int32)),
                 nonfinite_fallback=jnp.where(
@@ -1739,6 +2081,8 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 ),
                 overflow_count=max_ov,
                 qp_ruiz_fallback=ruiz_fb_total,
+                qp_hierarchy_attempts=hier_att_total,
+                qp_hierarchy_fallbacks=hier_fb_total,
             )
             return next_state, agg
 

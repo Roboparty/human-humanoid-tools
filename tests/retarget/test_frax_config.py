@@ -70,6 +70,10 @@ def test_yaml_block_overrides_defaults_and_cli_overrides_win(tmp_path: Path) -> 
         ({"regularization": -1}, "regularization"),
         ({"floor": "yes"}, "floor"),
         ({"frame_bucket": 0}, "frame_bucket"),
+        ({"window_repair_weak_support": 1}, "window_repair_weak_support"),
+        ({"window_repair_lazy_qp": "true"}, "window_repair_lazy_qp"),
+        ({"support_liftoff_velocity_weight": -1}, "support_liftoff_velocity_weight"),
+        ({"window_repair_ankle_jerk_weight": -1}, "window_repair_ankle_jerk_weight"),
         ({"joint_limit_overrides": {"j": [1.0, 0.5]}}, "lower < upper"),
         ({"joint_regularization": ["j"]}, "joint_regularization"),
     ],
@@ -79,10 +83,37 @@ def test_invalid_yaml_values_name_the_key(tmp_path: Path, block, message: str) -
         frax_config_for_preset(_preset(tmp_path, block))
 
 
+def test_flat_support_defaults_and_explicit_opt_out(tmp_path: Path) -> None:
+    base = frax_config_for_preset(None)
+    assert base == FraxConfig.from_profile("emr")
+    assert base.window_repair and base.window_repair_weak_support and base.window_repair_lazy_qp
+    assert base.support_liftoff_velocity_weight == 4
+    assert base.window_repair_ankle_jerk_weight == 12
+    assert base.contact_speed_fade_mps == 0
+    assert base.flat_shank_axis_blend == 0.5
+    for disabled in (
+        base.with_overrides(floor=False),
+        base.with_overrides(profile="legacy"),
+        base.with_overrides(contact_mode="off"),
+        base.with_overrides(contact_mode="hierarchical"),
+    ):
+        assert not disabled.window_repair and not disabled.window_repair_weak_support
+        assert disabled.flat_shank_axis_blend == disabled.support_liftoff_velocity_weight == 0
+    assert base.with_overrides(floor=False).with_overrides(floor=True) == base
+    assert base.with_overrides(profile="legacy").with_overrides(profile="emr") == base
+    cfg = frax_config_for_preset(
+        _preset(tmp_path, {"window_repair": False, "flat_shank_axis_blend": 0}),
+        support_liftoff_velocity_weight=0,
+    )
+    assert not cfg.window_repair and cfg.flat_shank_axis_blend == 0
+    assert cfg.support_liftoff_velocity_weight == 0
+    assert cfg.with_overrides(floor=False).with_overrides(floor=True) == cfg
+
+
 def test_unknown_yaml_keys_are_logged(tmp_path: Path, caplog) -> None:
     with caplog.at_level(logging.WARNING):
         config = frax_config_for_preset(_preset(tmp_path, {"regularisation": 0.2}))
-    assert config == FraxConfig()
+    assert config == FraxConfig.from_profile("emr")
     assert "regularisation" in caplog.text
 
 

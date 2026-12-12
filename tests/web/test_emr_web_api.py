@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -140,7 +141,9 @@ def test_retarget_single_scene_forwards_frax_profile(monkeypatch, tmp_path: Path
     monkeypatch.setitem(
         vars(frax_backend),
         "frax_config_for_preset",
-        lambda preset, *, profile="legacy": SimpleNamespace(profile=profile),
+        lambda preset, *, profile="legacy", scene=False: SimpleNamespace(
+            profile=profile, scene=scene
+        ),
     )
 
     motion = _scene_motion_with_object(4)
@@ -164,6 +167,7 @@ def test_retarget_single_scene_forwards_frax_profile(monkeypatch, tmp_path: Path
     kw = captured["from_calibration"]
     assert isinstance(kw, dict)
     assert kw["frax_config"].profile == "emr"
+    assert kw["frax_config"].scene is True
     assert kw["scene_config"].object_feedback is True
     assert kw["scene_config"].sole_edge_points is True
     assert kw["scene_config"].object_convex_parts is True
@@ -196,6 +200,13 @@ def test_h2r_route_accepts_and_rejects_emr_options(tmp_path: Path, monkeypatch) 
         assert ok.status_code == 200
         assert jobs.calls[-1][1]["frax_profile"] == "emr"
         assert jobs.calls[-1][1]["use_refined_object_poses"] is True
+
+        assert "window_repair" not in jobs.calls[-1][1]
+        for toggle in (False, True):
+            body = json.loads(ok.request.content)
+            body["window_repair"] = toggle
+            assert client.post(ok.request.url.path, json=body).status_code == 200
+            assert jobs.calls[-1][1]["window_repair"] is toggle
 
         bad_backend = client.post(
             "/api/retarget",
@@ -261,6 +272,13 @@ def test_r2r_routes_accept_and_reject_frax_profile(tmp_path: Path, monkeypatch) 
         assert ok.status_code == 200
         assert jobs.calls[-1][1]["frax_profile"] == "emr"
 
+        assert "window_repair" not in jobs.calls[-1][1]
+        for toggle in (False, True):
+            body = json.loads(ok.request.content)
+            body["window_repair"] = toggle
+            assert client.post(ok.request.url.path, json=body).status_code == 200
+            assert jobs.calls[-1][1]["window_repair"] is toggle
+
         bad = client.post(
             "/api/r2r/retarget",
             json={
@@ -279,10 +297,12 @@ def test_r2r_routes_accept_and_reject_frax_profile(tmp_path: Path, monkeypatch) 
                 "source": "source",
                 "target": "target",
                 "backend": " FRAX ",
+                "window_repair": False,
                 "frax_profile": "EMR",
             },
         )
         assert ok_batch.status_code == 200
+        assert jobs.calls[-1][1]["window_repair"] is False
         assert jobs.calls[-1][1]["backend"] == "frax"
         assert jobs.calls[-1][1]["frax_profile"] == "emr"
 
@@ -366,11 +386,13 @@ def test_batch_and_export_routes_handle_emr_options(tmp_path: Path, monkeypatch)
             json={
                 "robot": "rp1",
                 "backend": " FRAX ",
+                "window_repair": False,
                 "frax_profile": "EMR",
                 "use_refined_object_poses": True,
             },
         )
         assert ok.status_code == 200
+        assert jobs.calls[-1][1]["window_repair"] is False
         assert jobs.calls[-1][1]["backend"] == "frax"
         assert jobs.calls[-1][1]["frax_profile"] == "emr"
         assert jobs.calls[-1][1]["use_refined_object_poses"] is True
@@ -888,6 +910,13 @@ def test_cli_reproduction_includes_emr_flags(tmp_path: Path) -> None:
     )
     assert flat["available"] is True
     assert "--backend frax --frax-profile emr" in str(flat["command"])
+    assert "--window-repair" not in str(flat["command"])
+    for toggle, flag in [(False, "--no-window-repair"), (True, "--window-repair")]:
+        replay = runtime.cli_reproduction(
+            "retarget",
+            {"robot": "rp1", "backend": "frax", "source_path": str(clip), "window_repair": toggle},
+        )
+        assert flag in str(replay["command"])
 
     scene = runtime.cli_reproduction(
         "retarget",
@@ -1069,7 +1098,9 @@ def test_r2r_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setitem(
         vars(frax_backend),
         "frax_config_for_preset",
-        lambda preset, *, profile="legacy": SimpleNamespace(profile=profile),
+        lambda preset, *, profile="legacy", scene=False: SimpleNamespace(
+            profile=profile, scene=scene
+        ),
     )
     from hhtools.retarget.newton_basic.config import ScalerConfig
 
@@ -1109,6 +1140,7 @@ def test_r2r_scene_forwards_frax_profile(monkeypatch, tmp_path: Path) -> None:
     kw = captured["kwargs"]
     assert isinstance(kw, dict)
     assert kw["frax_config"].profile == "emr"
+    assert kw["frax_config"].scene is True
     assert kw["scene_config"].object_feedback is True
 
 
@@ -1692,3 +1724,45 @@ def test_r2r_flat_whitespace_frax_profile_normalizes_to_none(monkeypatch, tmp_pa
         frax_profile="   ",
     )
     assert captured["frax_config"] is explicit_cfg
+
+
+@pytest.mark.parametrize("backend", ["newton", "frax"])
+def test_replay_resolves_backend_before_recording_disabled_repair(
+    tmp_path: Path, monkeypatch, backend: str
+) -> None:
+    from hhtools.application.state import Job
+    from hhtools.web.server.routes import h2r
+
+    motion = _scene_motion_with_object(4)
+    motion.terrain = None
+    motion.objects = []
+    state = SimpleNamespace(
+        motions={"loaded": {"motion": motion}},
+        robots={"toy": SimpleNamespace(mujoco_model=object())},
+        export_root=tmp_path,
+    )
+    ops = register_h2r_routes(FastAPI(), state=state, jobs=_RecordingJobs())
+    monkeypatch.setattr("hhtools.robot.registry.get", lambda name: SimpleNamespace())
+    monkeypatch.setattr(h2r, "default_backend_for_motion", lambda has_scene: backend)
+    monkeypatch.setattr(
+        h2r,
+        "_retarget_single",
+        lambda *a, **kw: SimpleNamespace(meta={}, sample_rate=30.0, num_frames=4),
+    )
+    monkeypatch.setattr(
+        h2r, "_build_h2r_result_preview_bundle", lambda *a, **kw: (None, {}, None, None)
+    )
+    monkeypatch.setattr(h2r, "_write_export", lambda *a, **kw: tmp_path / "output.csv")
+    job = Job(id="replay", kind="retarget")
+    ops.run_retarget_job(
+        job,
+        {"robot": "toy", "motion_token": "loaded", "window_repair": False, "human_height": 1.7},
+    )
+    if backend == "newton":
+        assert job.status == "error"
+        assert job.error == "window_repair requires backend='frax', got 'newton'"
+        assert "backend" not in job.request
+    else:
+        assert job.status == "done", job.error
+        assert job.request["window_repair"] is False
+        assert job.result["window_repair"] is False

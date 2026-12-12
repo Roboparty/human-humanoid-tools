@@ -250,7 +250,7 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
 
                 window_repair = parse_strict_bool(body["window_repair"], name="window_repair")
             else:
-                window_repair = False
+                window_repair = None
             rec = state.r2r_sources.get(token)
             if rec is None:
                 raise ValueError("source trajectory expired; re-upload the clip")
@@ -282,8 +282,8 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
                 r2r_req["frax_profile"] = frax_profile
             if use_refined_object_poses:
                 r2r_req["use_refined_object_poses"] = True
-            if window_repair:
-                r2r_req["window_repair"] = True
+            if window_repair is not None:
+                r2r_req["window_repair"] = window_repair
             job.request = _snapshot_job_request(r2r_req)
 
             from hhtools.retarget import robot_to_robot as r2r
@@ -473,10 +473,8 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             }
             if frax_profile is not None:
                 job.result["frax_profile"] = frax_profile
-            if effective_window_repair:
-                job.result["window_repair"] = True
-            elif window_repair:
-                job.result["window_repair"] = False
+            if effective_window_repair or window_repair is not None:
+                job.result["window_repair"] = effective_window_repair
             job.progress = 1.0
             job.message = "done"
             job.mark_terminal("done")
@@ -548,7 +546,7 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             body.pop("frax_profile", None)
         if not body.get("use_refined_object_poses"):
             body.pop("use_refined_object_poses", None)
-        if not body.get("window_repair"):
+        if "window_repair" not in request.model_fields_set:
             body.pop("window_repair", None)
         job = _schedule_job(
             "r2r_retarget",
@@ -649,7 +647,7 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             except ValueError as err:
                 raise HTTPException(status_code=422, detail=str(err)) from err
         else:
-            window_repair = False
+            window_repair = None
         raw_backend = str(request.get("backend") or "").strip().lower()
         if raw_backend:
             request["backend"] = raw_backend
@@ -678,8 +676,8 @@ def register_r2r_routes(app, *, state, jobs, uploads) -> None:
             request["use_refined_object_poses"] = True
         else:
             request.pop("use_refined_object_poses", None)
-        if window_repair:
-            request["window_repair"] = True
+        if window_repair_present:
+            request["window_repair"] = window_repair
         else:
             request.pop("window_repair", None)
         job = _schedule_job(
