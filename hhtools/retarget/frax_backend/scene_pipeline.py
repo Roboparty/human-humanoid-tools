@@ -80,6 +80,7 @@ from hhtools.retarget.frax_backend.pipeline import (  # noqa: E402
     _regularization,
     _release_evicted_executables,
     _rotation_matrices,
+    _smooth_target_rotations_so3,
     _WeightedFrameTask,
 )
 from hhtools.retarget.frax_backend.proxies import foot_sole_edge_points  # noqa: E402
@@ -87,6 +88,7 @@ from hhtools.retarget.frax_backend.smoother import (  # noqa: E402
     gate_and_project_violated_windows,
     smooth_trajectory_banded,
 )
+from hhtools.retarget.frax_backend.solvers import fps_gain_policy  # noqa: E402
 from hhtools.retarget.frax_backend.stance import contact_weights, make_no_slip_task  # noqa: E402
 from hhtools.retarget.frax_backend.terrain import (  # noqa: E402
     FootStickConstraint,
@@ -1063,12 +1065,24 @@ def _build_scene_solver(
     extra_tasks: Sequence[Any] = (),
     extra_constraints: Sequence[Any] = (),
     extra_term_names: Sequence[str] = (),
+    robot_model: URDFRobotModel | None = None,
+    entries: Sequence[Any] | None = None,
 ) -> _SceneSolver:
     if has_stick and has_no_slip:
         raise ValueError("FootStickConstraint and NoSlipTask are mutually exclusive")
     robot = model.robot
+    # Route scene barrier, joint-limit, and plant gains through the shared EMR gain policy
+    # (honoring cbf_gain_dt_cap and high-fps caps); scene tracking retains its calibrated fps clock.
+    gp = fps_gain_policy(
+        fps,
+        profile=frax_config.profile,
+        cbf_gain_dt_cap=float(frax_config.cbf_gain_dt_cap),
+    )
     gain = float(fps)
-    dt = 1.0 / gain
+    dt = gp.dt
+    cbf_gain = gp.cbf_gain
+    jl_gain = gp.joint_limit_gain
+    plant_gain = gp.plant_gain
     tasks: list[Task] = [
         _WeightedFrameTask(
             robot,
@@ -1114,7 +1128,7 @@ def _build_scene_solver(
                 no_slip_feet_support,
                 weight=float(scene_config.terrain_no_slip_weight),
                 plant_weight=float(scene_config.terrain_plant_weight),
-                gain_plant=gain,
+                gain_plant=plant_gain,
                 floor_z=(
                     float(scene_config.terrain_margin)
                     if has_terrain
@@ -1156,7 +1170,7 @@ def _build_scene_solver(
             q_max=upper,
             v_max=v_max,
             v_min=None if v_max is None else -v_max,
-            gain=gain,
+            gain=jl_gain,
         )
     ]
     names = ["joint_limits" + ("" if v_max is None else "+velocity")]
@@ -1189,7 +1203,7 @@ def _build_scene_solver(
                 robot,
                 sphere_idxs=np.asarray(model.floor_sphere_idxs),
                 max_rows=int(scene_config.terrain_rows),
-                gain=gain,
+                gain=cbf_gain,
                 margin=float(scene_config.terrain_margin),
                 window=terrain_window,
                 **terrain_extra_kwargs,
@@ -1202,7 +1216,7 @@ def _build_scene_solver(
                 robot,
                 sphere_idxs=np.asarray(model.floor_sphere_idxs),
                 max_rows=_FLOOR_MAX_ROWS,
-                gain=gain,
+                gain=cbf_gain,
                 margin=float(frax_config.floor_margin),
             )
         )
@@ -1236,7 +1250,7 @@ def _build_scene_solver(
                         robot,
                         index=k,
                         max_rows=int(scene_config.object_rows),
-                        gain=gain,
+                        gain=cbf_gain,
                         margin=float(scene_config.object_margin),
                         contact_tolerance=float(scene_config.object_convex_contact_tolerance),
                         point_contact_tolerance=pts_tol,
@@ -1249,7 +1263,7 @@ def _build_scene_solver(
                         robot,
                         index=k,
                         max_rows=int(scene_config.object_rows),
-                        gain=gain,
+                        gain=cbf_gain,
                         margin=float(scene_config.object_margin),
                         **hand_kwargs,
                     )
@@ -1318,7 +1332,7 @@ def _build_scene_solver(
                     radius=cap_r,
                     pairs=pair_idxs,
                     max_rows=int(frax_config.self_collision_rows),
-                    gain=gain,
+                    gain=cbf_gain,
                     margin=sc_margin,
                 )
                 constraints.append(sc_cap)
@@ -1331,7 +1345,7 @@ def _build_scene_solver(
                 sc_gap_fn = jax.jit(jax.vmap(_sc_cap_gap))
         if not added_sc:
             sc_sph = SelfCollisionConstraint(
-                robot, max_rows=int(frax_config.self_collision_rows), gain=gain
+                robot, max_rows=int(frax_config.self_collision_rows), gain=cbf_gain
             )
             constraints.append(sc_sph)
             names.append("self_collision")
@@ -1347,11 +1361,12 @@ def _build_scene_solver(
         if "hand_spheres_body" in extra_term_names:
             names.append("hand_spheres_body")
 
+    eff_reg = _regularization(model, frax_config, robot=robot_model, entries=entries)
     solver = DiffIKSolver(
         robot,
         tasks,
         constraints,
-        regularization=_regularization(model, frax_config),
+        regularization=eff_reg,
         damping=float(frax_config.damping),
         solver_tol=float(frax_config.solver_tol),
     )
@@ -1415,7 +1430,7 @@ def _build_scene_solver(
         robot,
         proj_tasks,
         proj_constraints,
-        regularization=_regularization(model, frax_config),
+        regularization=eff_reg,
         damping=float(frax_config.damping),
         solver_tol=float(frax_config.solver_tol),
     )
@@ -1704,6 +1719,11 @@ class FraxScenePipeline:
             if solver is not None:
                 _SCENE_SOLVER_CACHE.move_to_end(key)
                 return solver
+            from hhtools.retarget.ik_mapping import resolve_ik_map
+
+            scene_entries = resolve_ik_map(
+                self.robot.preset, [link.name for link in self.robot.links]
+            ).entries
             solver = _build_scene_solver(
                 model,
                 self.frax_config,
@@ -1734,6 +1754,8 @@ class FraxScenePipeline:
                 extra_tasks=extra_tasks,
                 extra_constraints=extra_constraints,
                 extra_term_names=extra_term_names,
+                robot_model=self.robot,
+                entries=scene_entries,
             )
             _SCENE_SOLVER_CACHE[key] = solver
             while len(_SCENE_SOLVER_CACHE) > _MAX_CACHED_SCENE_SOLVERS:
@@ -2144,6 +2166,11 @@ class FraxScenePipeline:
                     self.frax_config.with_overrides(floor=True),
                     active_hand_sides=active_hand_sides,
                 )
+                gp_hand = fps_gain_policy(
+                    fps,
+                    profile=self.frax_config.profile,
+                    cbf_gain_dt_cap=float(self.frax_config.cbf_gain_dt_cap),
+                )
                 (
                     hand_extra_tasks,
                     hand_extra_constraints,
@@ -2155,6 +2182,7 @@ class FraxScenePipeline:
                     fps=fps,
                     config=self._hand_stage.config,
                     ik_map=self.robot.preset.ik_map,
+                    barrier_gain=gp_hand.cbf_gain,
                 )
                 sph_s = (
                     int(hand_extra_frames["hand_sph_c"].shape[2])
@@ -2165,6 +2193,7 @@ class FraxScenePipeline:
                     tuple(hand_plan.sides),
                     tuple(hand_extra_names),
                     sph_s,
+                    round(float(gp_hand.cbf_gain), 6),
                 )
         self._last_active_frax_model = model
         hand_body_constraint = next(
@@ -2392,6 +2421,15 @@ class FraxScenePipeline:
                 points, point_joints, point_offsets, targets
             )
             if arm_joints and arm_rmat is not None:
+                if float(self.frax_config.input_rot_smooth_sigma_s) > 0.0 and T >= 5:
+                    arm_rmat = _smooth_target_rotations_so3(
+                        arm_rmat,
+                        fps=float(fps),
+                        sigma_s=float(self.frax_config.input_rot_smooth_sigma_s),
+                        n_init=0,
+                        n_real=T,
+                        pelvis_col=None,
+                    )
                 frames["arm_rmat"] = arm_rmat
                 frames["w_arm"] = np.full(
                     (T, len(arm_joints)), float(cfg.arm_rotation_weight), dtype=np.float64

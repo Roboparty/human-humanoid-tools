@@ -31,6 +31,9 @@ _WORLD_UP = np.array([0.0, 0.0, 1.0], dtype=np.float64)
 _ALIGNMENT_ERROR_DEG = 30.0
 _ALIGNMENT_WARNING_DEG = 20.0
 _PROPOSAL_TARGET_DEG = 15.0
+_PROPOSAL_HINGE_WEIGHT = 0.25
+_PROPOSAL_REG_WEIGHT = 0.015
+_PROPOSAL_SKIP_DEG = 1.0
 
 _EDGE_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("hips_spine", "hips", "spine", "trunk"),
@@ -414,6 +417,120 @@ def _chain_joint_names(
     return []
 
 
+def _elbow_hinge_spec(
+    model: URDFRobotModel,
+    group: str,
+    links: Mapping[str, str],
+    baseline_geometry: _GeometrySnapshot,
+    joint_q: Mapping[str, float],
+    bounds_by_name: Mapping[str, tuple[float, float]],
+) -> tuple[
+    str | None,
+    str | None,
+    float | None,
+    NDArray[np.float64] | None,
+    NDArray[np.float64] | None,
+]:
+    """Discover the elbow joint, straight-arm angle, and anatomical flexion axis from URDF FK.
+
+    Returns ``(elbow_joint, elbow_link, q_straight, hinge_axis_local, target_hinge_world)``.
+    Zero hardcoded joint names or sign conventions: flexion sign is inferred directly from
+    URDF limits and forward kinematics.
+    """
+    empty = (None, None, None, None, None)
+    urdf_path = model.preset.urdf_path
+    if group not in ("left_arm", "right_arm") or urdf_path is None:
+        return empty
+
+    side = "left" if group == "left_arm" else "right"
+    s_link = links.get(f"{side}_shoulder")
+    e_link = links.get(f"{side}_elbow")
+    w_link = links.get(f"{side}_wrist")
+    if not (s_link and e_link and w_link):
+        return empty
+
+    kinematics = KinematicModel.from_urdf(urdf_path)
+    elbow_joint = kinematics.joint_for_child.get(e_link)
+    joint_obj = (
+        model.urdf.joint_map.get(elbow_joint)
+        if elbow_joint is not None and elbow_joint in bounds_by_name
+        else None
+    )
+    if elbow_joint is None or joint_obj is None or joint_obj.axis is None:
+        return empty
+    axis_loc = np.asarray(joint_obj.axis, dtype=np.float64)
+    axis_norm = float(np.linalg.norm(axis_loc))
+    if not np.isfinite(axis_norm) or axis_norm < 1e-8:
+        return empty
+    axis_loc = axis_loc / axis_norm
+
+    lo, hi = bounds_by_name[elbow_joint]
+    grid = np.linspace(lo, hi, 33)
+    from hhtools.robot.foot_geometry import model_pose_lock
+
+    bends = np.empty(len(grid), dtype=np.float64)
+    straight_idx = 0
+    best_bend = math.inf
+    t_e_straight: NDArray[np.float64] | None = None
+    v_straight: NDArray[np.float64] | None = None
+    with model_pose_lock(model):
+        probe_q = dict(joint_q)
+        for idx_g, qv in enumerate(grid):
+            probe_q[elbow_joint] = float(qv)
+            model.apply_configuration(probe_q)
+            ps = np.asarray(model.urdf.get_transform(s_link), dtype=np.float64)[:3, 3]
+            te = np.asarray(model.urdf.get_transform(e_link), dtype=np.float64)
+            pe = te[:3, 3]
+            pw = np.asarray(model.urdf.get_transform(w_link), dtype=np.float64)[:3, 3]
+            u_vec = pe - ps
+            v_vec = pw - pe
+            ang = _angle_degrees(u_vec, v_vec)
+            bends[idx_g] = ang
+            if ang < best_bend:
+                best_bend = ang
+                straight_idx = idx_g
+                t_e_straight = te.copy()
+                v_straight = v_vec.copy()
+        model.apply_configuration(dict(joint_q))
+
+    q_straight = float(grid[straight_idx])
+    max_bend_pos = float(np.max(bends[straight_idx:])) if straight_idx < len(grid) else best_bend
+    max_bend_neg = float(np.max(bends[: straight_idx + 1]))
+    if abs(max_bend_pos - max_bend_neg) > 15.0:
+        flex_sign = 1.0 if max_bend_pos > max_bend_neg else -1.0
+    else:
+        robot_fwd = _forward_from_shoulders(baseline_geometry.robot_points)
+        if t_e_straight is not None and v_straight is not None and robot_fwd is not None:
+            axis_w0 = t_e_straight[:3, :3] @ axis_loc
+            proj = float(np.dot(np.cross(axis_w0, v_straight), robot_fwd))
+            flex_sign = 1.0 if proj >= 0.0 else -1.0
+        else:
+            flex_sign = 1.0
+    hinge_axis_loc = flex_sign * axis_loc
+
+    u_ref = baseline_geometry.reference_vectors.get(f"{side}_upper_arm")
+    v_ref = baseline_geometry.reference_vectors.get(f"{side}_forearm")
+    h_target: NDArray[np.float64] | None = None
+    if u_ref is not None and v_ref is not None:
+        u_n = float(np.linalg.norm(u_ref))
+        v_n = float(np.linalg.norm(v_ref))
+        if u_n >= 1e-8 and v_n >= 1e-8:
+            u_hat = u_ref / u_n
+            v_hat = v_ref / v_n
+            cross_uv = np.cross(u_hat, v_hat)
+            sin_bend = float(np.linalg.norm(cross_uv))
+            if sin_bend > math.sin(math.radians(15.0)):
+                h_target = cross_uv / sin_bend
+            else:
+                fwd_ref = _forward_from_shoulders(baseline_geometry.reference_points)
+                if fwd_ref is not None:
+                    cross_uf = np.cross(u_hat, fwd_ref)
+                    cn = float(np.linalg.norm(cross_uf))
+                    if cn > 0.15:
+                        h_target = cross_uf / cn
+    return elbow_joint, e_link, q_straight, hinge_axis_loc, h_target
+
+
 def _solve_group(
     model: URDFRobotModel,
     reference: HumanReferencePose,
@@ -427,32 +544,58 @@ def _solve_group(
     links = _mapped_links(model)
     proximal_name, distal_name = _GROUP_ENDPOINTS[group]
     proximal_link = links.get(proximal_name)
-    distal_link = links.get(distal_name)
-    if proximal_link is None or distal_link is None:
+    # For arms, optimize only shoulder + elbow joints (up to elbow_link) so wrist joints
+    # stay strictly neutral at 0 deg instead of twisting to chase millimeter wrist offsets.
+    if group in ("left_arm", "right_arm"):
+        side = "left" if group == "left_arm" else "right"
+        chain_end_link = links.get(f"{side}_elbow") or links.get(distal_name)
+    else:
+        chain_end_link = links.get(distal_name)
+    if proximal_link is None or chain_end_link is None:
         return joint_q
     variable_names = [
         name
-        for name in _chain_joint_names(model, proximal_link, distal_link)
+        for name in _chain_joint_names(model, proximal_link, chain_end_link)
         if name not in locked_joints
     ]
     if not variable_names:
         return joint_q
 
     baseline_geometry = _aligned_geometry(model, reference, joint_q)
-    edge_keys = [spec[0] for spec in _EDGE_SPECS if spec[3] == group]
-    targets = {
-        key: baseline_geometry.reference_vectors[key]
-        for key in edge_keys
-        if key in baseline_geometry.reference_vectors
-    }
-    if len(targets) != len(edge_keys):
-        return joint_q
+    edge_specs_g = [spec for spec in _EDGE_SPECS if spec[3] == group]
+    edge_keys = [spec[0] for spec in edge_specs_g]
+    targets_unit: dict[str, NDArray[np.float64]] = {}
+    for key in edge_keys:
+        vec = baseline_geometry.reference_vectors.get(key)
+        if vec is None:
+            return joint_q
+        norm = float(np.linalg.norm(vec))
+        if norm <= 1e-8:
+            return joint_q
+        targets_unit[key] = vec / norm
 
     bounds_by_name = _joint_bounds(model)
     bounds = [bounds_by_name[name] for name in variable_names]
-    spans = np.asarray([max(upper - lower, 0.25) for lower, upper in bounds])
     baseline = np.asarray([joint_q[name] for name in variable_names], dtype=np.float64)
-    threshold = math.cos(math.radians(_PROPOSAL_TARGET_DEG))
+
+    elbow_joint, elbow_link, q_straight, hinge_axis_loc, h_target = _elbow_hinge_spec(
+        model,
+        group,
+        links,
+        baseline_geometry,
+        joint_q,
+        bounds_by_name,
+    )
+    use_hinge = (
+        elbow_link is not None
+        and hinge_axis_loc is not None
+        and h_target is not None
+    )
+    needed_canons = sorted({spec[1] for spec in edge_specs_g} | {spec[2] for spec in edge_specs_g})
+    needed_links = {c: links[c] for c in needed_canons if c in links}
+    available_links = set(model.link_names())
+
+    from hhtools.robot.foot_geometry import model_pose_lock
 
     def candidate(values: NDArray) -> dict[str, float]:
         result = dict(joint_q)
@@ -461,99 +604,134 @@ def _solve_group(
         )
         return result
 
-    def dots(values: NDArray) -> tuple[float, ...]:
-        geometry = _aligned_geometry(model, reference, candidate(values))
-        output = []
-        for key in edge_keys:
-            robot_vector = geometry.robot_vectors.get(key)
-            target = targets[key]
-            if robot_vector is None:
-                output.append(-1.0)
+    def evaluate(values: NDArray) -> tuple[float, float, float]:
+        """Return ``(total_loss, dir_loss, hinge_loss)`` for candidate joint values."""
+        cfg = candidate(values)
+        with model_pose_lock(model):
+            model.apply_configuration(cfg)
+            pts: dict[str, NDArray[np.float64]] = {}
+            for canon, link in needed_links.items():
+                if link in available_links:
+                    tf = np.asarray(model.urdf.get_transform(link), dtype=np.float64)
+                    if tf.shape == (4, 4) and np.isfinite(tf).all():
+                        pts[canon] = tf[:3, 3]
+            hinge_loss = 0.0
+            if use_hinge and elbow_link in available_links:
+                tf_e = np.asarray(model.urdf.get_transform(elbow_link), dtype=np.float64)
+                if tf_e.shape == (4, 4) and np.isfinite(tf_e).all():
+                    axis_w = tf_e[:3, :3] @ hinge_axis_loc  # type: ignore[operator]
+                    an = float(np.linalg.norm(axis_w))
+                    if an > 1e-8:
+                        dot_h = float(np.clip(np.dot(axis_w / an, h_target), -1.0, 1.0))  # type: ignore[arg-type]
+                        hinge_loss = 1.0 - dot_h
+                    else:
+                        hinge_loss = 2.0
+
+        dir_loss = 0.0
+        for key, parent, child, _grp in edge_specs_g:
+            p_par = pts.get(parent)
+            p_ch = pts.get(child)
+            if p_par is None or p_ch is None:
+                dir_loss += 2.0
                 continue
-            denominator = float(np.linalg.norm(robot_vector) * np.linalg.norm(target))
-            output.append(
-                -1.0
-                if denominator <= 1e-10
-                else float(np.clip(np.dot(robot_vector, target) / denominator, -1.0, 1.0))
-            )
-        return tuple(output)
+            r_vec = p_ch - p_par
+            r_norm = float(np.linalg.norm(r_vec))
+            if r_norm <= 1e-8:
+                dir_loss += 2.0
+                continue
+            dot_d = float(np.clip(np.dot(r_vec / r_norm, targets_unit[key]), -1.0, 1.0))
+            dir_loss += 1.0 - dot_d
 
-    constraints = [
-        {
-            "type": "ineq",
-            "fun": lambda values, index=index: dots(values)[index] - threshold,
-        }
-        for index in range(len(edge_keys))
-    ]
+        # Radian-squared regularization prevents Euler gimbal-lock excursions
+        # (e.g. spinning wide-limit pitch/yaw by +-100 deg at roll=+-90 deg).
+        reg = float(np.sum((values - baseline) ** 2))
+        total = dir_loss + _PROPOSAL_HINGE_WEIGHT * hinge_loss + _PROPOSAL_REG_WEIGHT * reg
+        return total, dir_loss, hinge_loss
 
-    starts = [baseline]
+    def objective(values: NDArray) -> float:
+        return evaluate(values)[0]
+
+    # Build URDF-agnostic multi-start seeds anchored at the FK-scanned straight-elbow pose.
+    starts: list[NDArray[np.float64]] = [baseline]
+    elbow_var_idx = (
+        variable_names.index(elbow_joint)
+        if elbow_joint is not None and elbow_joint in variable_names
+        else None
+    )
+    straight_base = baseline.copy()
+    if elbow_var_idx is not None and q_straight is not None:
+        lo_e, hi_e = bounds[elbow_var_idx]
+        straight_base[elbow_var_idx] = min(hi_e, max(lo_e, q_straight))
+        starts.append(straight_base)
+
     preferred_sign = 1.0 if group.startswith("left") else -1.0
-    for amplitude in (0.85, 1.2, -1.0):
-        proposal = baseline.copy()
+    for amplitude in (0.85, 1.2, 1.5, -1.0):
+        proposal = straight_base.copy()
+        changed_any = False
         for index, name in enumerate(variable_names):
-            if "shoulder_roll" in name or "hip_roll" in name:
+            if "shoulder_roll" in name or "arm_roll" in name or "hip_roll" in name:
                 lower, upper = bounds[index]
                 proposal[index] = min(upper, max(lower, preferred_sign * amplitude))
-        starts.append(proposal)
-    for elbow_value in (-0.6, 0.6):
-        proposal = starts[2].copy()
-        for index, name in enumerate(variable_names):
-            if "elbow" in name or "knee" in name:
-                lower, upper = bounds[index]
-                proposal[index] = min(upper, max(lower, elbow_value))
-        starts.append(proposal)
+                changed_any = True
+        if changed_any:
+            starts.append(proposal)
+    # Also try perturbing each proximal joint slightly for non-standard joint naming.
+    if len(variable_names) >= 2 and elbow_var_idx is not None:
+        for idx_p in range(min(2, len(variable_names))):
+            if idx_p == elbow_var_idx:
+                continue
+            lo_p, hi_p = bounds[idx_p]
+            for amp in (preferred_sign * 1.2, -preferred_sign * 1.2):
+                proposal = straight_base.copy()
+                proposal[idx_p] = min(hi_p, max(lo_p, amp))
+                starts.append(proposal)
 
-    # Deterministic interior starts keep unusual joint naming/topology from
-    # making the zero-pose Jacobian the only path the optimizer sees.
     random = np.random.default_rng(
         int.from_bytes(hashlib.sha256(f"{model.preset.name}:{group}".encode()).digest()[:8])
     )
-    for _ in range(2):
-        starts.append(
-            np.asarray(
-                [
-                    random.uniform(lower + 0.15 * (upper - lower), upper - 0.15 * (upper - lower))
-                    for lower, upper in bounds
-                ],
-                dtype=np.float64,
-            )
+    for k_rand in range(2):
+        r_start = np.asarray(
+            [
+                random.uniform(lower + 0.15 * (upper - lower), upper - 0.15 * (upper - lower))
+                for lower, upper in bounds
+            ],
+            dtype=np.float64,
         )
+        if k_rand == 0 and elbow_var_idx is not None and q_straight is not None:
+            lo_e, hi_e = bounds[elbow_var_idx]
+            r_start[elbow_var_idx] = min(hi_e, max(lo_e, q_straight))
+        starts.append(r_start)
 
+    baseline_total, _base_dir, _base_hinge = evaluate(baseline)
     best_values = baseline
-    best_score = math.inf
+    best_score = baseline_total
     for start in starts:
         interior = np.asarray(
             [
                 min(upper - 1e-7, max(lower + 1e-7, value))
+                if upper - lower > 2e-6
+                else 0.5 * (lower + upper)
                 for value, (lower, upper) in zip(start, bounds, strict=True)
             ],
             dtype=np.float64,
         )
         try:
             result = minimize(
-                lambda values: float(np.sum(((values - baseline) / spans) ** 2)),
+                objective,
                 interior,
-                method="SLSQP",
+                method="L-BFGS-B",
                 bounds=bounds,
-                constraints=constraints,
-                options={"maxiter": 160, "ftol": 1e-9},
+                options={"maxiter": 160, "ftol": 1e-11},
             )
             values = np.asarray(result.x, dtype=np.float64)
-            similarities = dots(values)
+            score = evaluate(values)[0]
         except Exception:  # noqa: BLE001 - retain the best deterministic fallback
             continue
-        violation = sum(max(0.0, threshold - value) ** 2 for value in similarities)
-        movement = float(np.sum(((values - baseline) / spans) ** 2))
-        score = violation * 1_000_000.0 + movement
-        if score < best_score:
+        if score < best_score - 1e-9:
             best_score = score
             best_values = values
 
-    baseline_dots = dots(baseline)
-    best_dots = dots(best_values)
-    baseline_violation = sum(max(0.0, threshold - value) ** 2 for value in baseline_dots)
-    best_violation = sum(max(0.0, threshold - value) ** 2 for value in best_dots)
-    if best_violation >= baseline_violation - 1e-10:
+    if best_score >= baseline_total - 1e-7:
         return joint_q
     return candidate(best_values)
 
@@ -597,7 +775,10 @@ def propose_calibration_pose(
                     and key in geometry.robot_vectors
                     and key in geometry.reference_vectors
                 ]
-                if errors and max(errors) > _PROPOSAL_TARGET_DEG:
+                # Always refine arms (to align elbow hinge plane & eliminate shoulder_yaw twist);
+                # keep already-standing legs untouched when within _PROPOSAL_TARGET_DEG.
+                is_arm = group in ("left_arm", "right_arm")
+                if errors and (is_arm or max(errors) > _PROPOSAL_TARGET_DEG):
                     joint_q = _solve_group(
                         model,
                         ref,

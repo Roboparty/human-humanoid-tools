@@ -15,8 +15,8 @@ Implements Section 3 Invariant 4 of the EMR-in-hhtools architecture:
 * Blends between the raw shoulder twist fallback and the kinematic elbow-plane
   hinge axis via exact **spherical geodesic (angular) interpolation** on the
   unit circle orthogonal to the upper-arm axis ``u`` (never linear matrix
-  blending), paired with **temporal sign hysteresis** to prevent 180° flips
-  near full elbow extension or slight hyperextension.
+  blending). Resolve opposite hinge directions symmetrically and keep the
+  interpolation arc continuous inside each deep-bend transition.
 * Pure NumPy (zero JAX / MuJoCo / frax imports) so it stays safe on all
   supported Python versions.
 """
@@ -46,6 +46,120 @@ __all__ = [
 _EPS = 1e-9
 _DEFAULT_STRAIGHT_LO_DEG = 8.0
 _DEFAULT_STRAIGHT_LO_SIN = math.sin(math.radians(_DEFAULT_STRAIGHT_LO_DEG))
+_DEFAULT_BLEND_DEG = 35.0
+_DEEP_BEND_GUARD_LO_RAD = math.radians(40.0)
+_DEEP_BEND_GUARD_HI_RAD = math.radians(60.0)
+
+
+def _emr_soft_hinge_batch(
+    u: NDArray[np.float64],
+    v: NDArray[np.float64],
+    own: NDArray[np.float64],
+    *,
+    blend_deg: float = _DEFAULT_BLEND_DEG,
+    tie_sign: float = 1.0,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """EMR soft signed-angle blend for the elbow hinge axis ``(F, 3)``.
+
+    Returns ``(h_upper, h_fore, up)`` where ``h_upper`` is strictly unit and
+    orthogonal to ``u``, and ``h_fore`` is guarded orthogonal to ``v`` (falling
+    back to ``up = unit(u × v)`` when ``h_upper`` aligns with ``v``). Uses the
+    monotonic bend angle ``beta = atan2(||u × v||, u · v)`` so deep flexion
+    ``> 145°`` never re-enters the straight-arm blend band, and interpolates the
+    hinge angle directly on ``S^1 ⟂ u`` across the ``40–60°`` deep-bend guard so
+    the unit hinge vector never crosses zero even when ``own ≈ -up``.
+    """
+    cross = np.cross(u, v)
+    s = np.linalg.norm(cross, axis=-1, keepdims=True)
+    dot_uv = np.sum(u * v, axis=-1, keepdims=True)
+    beta = np.arctan2(s, dot_uv)
+
+    has_plane = s > 1e-6
+    up = np.where(has_plane, cross / np.where(has_plane, s, 1.0), own)
+
+    # Orthonormal circle basis (own_u, e_perp) in the plane orthogonal to u.
+    own_raw = own - np.sum(own * u, axis=-1, keepdims=True) * u
+    own_n = np.linalg.norm(own_raw, axis=-1, keepdims=True)
+    own_ok = np.isfinite(own_n) & (own_n >= 1e-6)
+    own_u = np.where(own_ok, own_raw / np.where(own_ok, own_n, 1.0), up)
+    e_perp_raw = np.cross(u, own_u)
+    e_perp_n = np.linalg.norm(e_perp_raw, axis=-1, keepdims=True)
+    e_perp_ok = np.isfinite(e_perp_n) & (e_perp_n >= 1e-6)
+    e_perp = np.where(e_perp_ok, e_perp_raw / np.where(e_perp_ok, e_perp_n, 1.0), 0.0)
+
+    k = max(math.sin(math.radians(max(1e-3, min(89.0, float(blend_deg))))), 1e-4)
+    # Match sin(beta) identically for 0..90 deg and saturate at 1.0 for 90..175 deg so
+    # deep elbow flexion never re-enters the straight-arm blend band.
+    p_mag = np.where(s < 1e-4, s, np.sin(np.minimum(beta, 0.5 * math.pi)))
+    t_bend = np.clip(p_mag / k, 0.0, 1.0)
+    w_bend = t_bend / np.maximum(t_bend + (1.0 - t_bend) ** 2, _EPS)
+
+    cos_c = np.clip(np.sum(up * own_u, axis=-1, keepdims=True), -1.0, 1.0)
+    sin_c = np.sum(up * e_perp, axis=-1, keepdims=True)
+    delta_pos = np.arctan2(sin_c, cos_c)
+
+    # EMR nearest-plane signed angle in [-pi/2, +pi/2], scaled by trust = clip(|cos|/0.5, 0, 1)
+    # so it stays smooth across cos == 0 (90 deg) and immune to straight-arm hyperextension flips.
+    trust = np.clip(np.abs(cos_c) / 0.5, 0.0, 1.0)
+    delta_nearest = np.where(
+        cos_c >= 0.0,
+        np.arctan2(sin_c, cos_c),
+        np.arctan2(-sin_c, -cos_c),
+    )
+    theta_emr = w_bend * (trust * delta_nearest)
+
+    # Above 40..60 deg flexion a human elbow cannot hyperextend; smoothly rotate on S^1 ⟂ u
+    # from theta_emr to delta_pos (+up) with unit norm everywhere (zero-crossing impossible).
+    u_deep = np.where(
+        s >= 1e-4,
+        np.clip(
+            (beta - _DEEP_BEND_GUARD_LO_RAD) / (_DEEP_BEND_GUARD_HI_RAD - _DEEP_BEND_GUARD_LO_RAD),
+            0.0,
+            1.0,
+        ),
+        0.0,
+    )
+    g_deep = u_deep * u_deep * (3.0 - 2.0 * u_deep)
+    # Resolve antipodal ties between the two *interpolated endpoints*. With a
+    # trusted nearest plane, theta_emr points exactly opposite +up even when
+    # the raw shoulder axis is only nearly antipodal. Choosing the arc from
+    # the raw twist then turns a harmless ±π wrap into a π flip at 50°.
+    turn = delta_pos - theta_emr
+    tied = np.abs(np.abs(turn) - math.pi) < 1e-12
+    turn = np.where(tied, math.copysign(math.pi, tie_sign), turn)
+
+    # At the edge of the tied region the chosen arc can differ from its
+    # neighbour by a full turn. Unwrap only within a continuous blend and
+    # anchor at the least ambiguous frame. Neither endpoint carries history.
+    blending = (g_deep[:, 0] > 0.0) & (g_deep[:, 0] < 1.0)
+    wraps = np.abs(np.diff(turn[:, 0])) > math.pi
+    if np.any(blending[1:] & blending[:-1] & wraps):
+        edges = np.flatnonzero(np.diff(blending, prepend=False, append=False))
+        for start, stop in edges.reshape(-1, 2):
+            arc = turn[start:stop, 0]
+            anchor = np.argmin(np.abs(arc))
+            continuous = np.unwrap(arc)
+            arc[:] = continuous + (arc[anchor] - continuous[anchor])
+    theta = theta_emr + g_deep * turn
+
+    hinge = np.cos(theta) * own_u + np.sin(theta) * e_perp
+
+    # Guard upper-arm projection orthogonal to u.
+    hu_raw = hinge - np.sum(hinge * u, axis=-1, keepdims=True) * u
+    hu_norm = np.linalg.norm(hu_raw, axis=-1, keepdims=True)
+    hu_ok = np.isfinite(hu_norm) & (hu_norm >= 1e-3)
+    h_upper = np.where(hu_ok, hu_raw / np.where(hu_ok, hu_norm, 1.0), own_u)
+
+    # Guard forearm projection orthogonal to v (when hinge || v, fall back to up).
+    hf_raw = h_upper - np.sum(h_upper * v, axis=-1, keepdims=True) * v
+    hf_norm = np.linalg.norm(hf_raw, axis=-1, keepdims=True)
+    hf_ok = np.isfinite(hf_norm) & (hf_norm >= 1e-3)
+    up_perp_v = up - np.sum(up * v, axis=-1, keepdims=True) * v
+    up_v_norm = np.linalg.norm(up_perp_v, axis=-1, keepdims=True)
+    up_v_ok = has_plane & np.isfinite(up_v_norm) & (up_v_norm >= 1e-3)
+    up_v_unit = np.where(up_v_ok, up_perp_v / np.where(up_v_ok, up_v_norm, 1.0), h_upper)
+    h_fore = np.where(hf_ok, hf_raw / np.where(hf_ok, hf_norm, 1.0), up_v_unit)
+    return h_upper, h_fore, up
 
 
 @dataclass(frozen=True)
@@ -183,11 +297,6 @@ def orthonormal_frame(primary: ArrayLike, secondary: ArrayLike) -> NDArray[np.fl
     return np.column_stack((e1, e2, e3))
 
 
-def _quintic_smoothstep(x: float) -> float:
-    t = min(max(float(x), 0.0), 1.0)
-    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
-
-
 def _orthonormal_frame_batch(
     primary: NDArray[np.float64],
     secondary: NDArray[np.float64],
@@ -285,13 +394,16 @@ def compute_dual_arm_rest_basis(
     r_elbow_0: ArrayLike,
     *,
     forward_world_0: ArrayLike = (1.0, 0.0, 0.0),
+    blend_deg: float = _DEFAULT_BLEND_DEG,
+    tie_sign: float = 1.0,
 ) -> DualArmRestBasis:
     """Compute dual shoulder/elbow rest bases preserving native local frames (Invariant 4).
 
-    At the rest pose ``(p_s0, p_e0, p_w0, R_{s,0}, R_{e,0})`` with hinge axis
-    ``h_0``, this guarantees ``frame(u_0, h_0) @ B_s^T == R_{s,0}`` and
-    ``frame(v_0, h_0) @ B_e^T == R_{e,0}`` even when shoulder and elbow joints
-    use completely different local coordinate axes.
+    Evaluates the exact runtime EMR soft-hinge blend at the rest pose so that
+    ``frame(u_0, h_upper_0) @ B_s^T == R_{s,0}`` and
+    ``frame(v_0, h_fore_0) @ B_e^T == R_{e,0}`` to machine precision across straight,
+    slightly bent (e.g. SMPL-X), and bent rest poses even when shoulder and elbow
+    joints use different local coordinate conventions.
     """
     ps0 = np.asarray(p_shoulder_0, dtype=np.float64).reshape(3)
     pe0 = np.asarray(p_elbow_0, dtype=np.float64).reshape(3)
@@ -309,31 +421,39 @@ def compute_dual_arm_rest_basis(
     if nv < _EPS:
         raise ValueError("rest forearm bone (wrist - elbow) has zero length")
 
-    # Prefer actual rest bend plane when the rest pose itself has a clear bend;
-    # otherwise use anatomical forward elbow flexion u_0 × f_world_0.
+    # Define shoulder-local fallback hinge axis n_s: prefer actual rest bend plane when
+    # the rest pose has a clear bend; otherwise anatomical forward flexion u_0 × fwd_0.
     bend_cross, bend_sin = _unit3(np.cross(u0, v0))
     if bend_sin >= _DEFAULT_STRAIGHT_LO_SIN:
-        h0 = bend_cross
+        h0_fb = bend_cross
     else:
-        h0, nh = _unit3(np.cross(u0, fwd0))
+        h0_fb, nh = _unit3(np.cross(u0, fwd0))
         if nh < 1e-4:
-            h0 = _arbitrary_perp(u0)
+            h0_fb = _arbitrary_perp(u0)
 
     d_s = rs0.T @ u0
     d_s, _ = _unit3(d_s)
-    n_s = rs0.T @ h0
+    n_s = rs0.T @ h0_fb
     n_s, _ = _project_perp(n_s, d_s)
 
     d_e = re0.T @ v0
     d_e, _ = _unit3(d_e)
-    # Same world hinge axis expressed in elbow native coordinates: R_{e,0}^T (R_{s,0} n_{0,s}).
-    n_e_raw = re0.T @ (rs0 @ n_s)
-    n_e, ne_norm = _project_perp(n_e_raw, d_e)
+
+    # Evaluate the EXACT runtime soft-hinge blend at rest so rest-pose closure is exact.
+    own0, _ = _project_perp(rs0 @ n_s, u0)
+    hu0_arr, hf0_arr, _ = _emr_soft_hinge_batch(
+        u0[None, :], v0[None, :], own0[None, :], blend_deg=blend_deg, tie_sign=tie_sign
+    )
+    hu0 = hu0_arr[0]
+    hf0 = hf0_arr[0]
+
+    # Exact rest-pose bases: frame(u0, hu0) @ B_s^T == R_{s,0} <=> B_s = R_{s,0}^T @ frame(u0, hu0)
+    b_s = rs0.T @ orthonormal_frame(u0, hu0)
+    b_e = re0.T @ orthonormal_frame(v0, hf0)
+    n_e, ne_norm = _project_perp(re0.T @ hf0, d_e)
     if ne_norm < _EPS:
         n_e = _arbitrary_perp(d_e)
 
-    b_s = orthonormal_frame(d_s, n_s)
-    b_e = orthonormal_frame(d_e, n_e)
     return DualArmRestBasis(
         b_upper=b_s,
         b_fore=b_e,
@@ -451,10 +571,16 @@ def bone_arm_rotations_for_side(
     *,
     basis: DualArmRestBasis,
     forward_world: ArrayLike | None = None,
-    straight_blend_lo_deg: float = 8.0,
-    straight_blend_hi_deg: float = 22.0,
+    blend_deg: float = _DEFAULT_BLEND_DEG,
+    straight_blend_lo_deg: float | None = None,
+    straight_blend_hi_deg: float | None = None,
+    tie_sign: float = 1.0,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Compute elbow-plane upper-arm and forearm rotation matrices for one arm.
+    """Compute EMR soft-blended upper-arm and forearm rotation matrices.
+
+    Pass frames in temporal order. If the signed arc wraps within a continuous
+    40–60° elbow-bend transition, adjacent frames disambiguate the turn. Splitting
+    a clip inside that transition can therefore select a different arc.
 
     Args:
         p_shoulder, p_elbow, p_wrist: ``(F, 3)`` world positions.
@@ -463,10 +589,11 @@ def bone_arm_rotations_for_side(
             or :func:`estimate_dual_arm_rest_basis_from_clip`.
         forward_world: Optional ``(F, 3)`` or ``(3,)`` torso forward vectors used
             only as a secondary fallback if the raw shoulder axis is degenerate.
-        straight_blend_lo_deg: Bend angle (deg) below which the hinge axis is
-            100% raw shoulder fallback (``alpha == 0``).
-        straight_blend_hi_deg: Bend angle (deg) above which the hinge axis is
-            100% kinematic ``u × v`` plane normal (``alpha == 1``).
+        blend_deg: Elbow bend angle (deg) below which the hinge axis smoothly blends
+            into the shoulder's own implied hinge axis (EMR default: ``35.0`` deg).
+        straight_blend_lo_deg, straight_blend_hi_deg: Deprecated legacy keyword
+            arguments accepted for backwards compatibility (if ``straight_blend_hi_deg``
+            is explicitly supplied without ``blend_deg``, it sets the blend angle).
 
     Returns:
         ``(R_upper, R_fore)`` each ``(F, 3, 3)`` float64 ``SO(3)`` matrices.
@@ -480,10 +607,10 @@ def bone_arm_rotations_for_side(
     if n_frames == 0:
         return np.empty((0, 3, 3), dtype=np.float64), np.empty((0, 3, 3), dtype=np.float64)
 
-    sin_lo = math.sin(math.radians(max(0.0, float(straight_blend_lo_deg))))
-    sin_hi = math.sin(
-        math.radians(max(float(straight_blend_lo_deg) + 1e-3, float(straight_blend_hi_deg)))
-    )
+    eff_blend_deg = float(blend_deg)
+    if straight_blend_hi_deg is not None and blend_deg == _DEFAULT_BLEND_DEG:
+        eff_blend_deg = max(float(straight_blend_hi_deg), 1.0)
+    _ = straight_blend_lo_deg  # retained for signature backwards compatibility
 
     fwd_arr: NDArray[np.float64] | None = None
     if forward_world is not None:
@@ -503,144 +630,34 @@ def bone_arm_rotations_for_side(
     u = np.where(valid[:, None], du / np.where(valid, lu, 1.0)[:, None], 0.0)
     v = np.where(valid[:, None], dv / np.where(valid, lv, 1.0)[:, None], 0.0)
 
-    # Vectorized primary fallback hinge axis: raw shoulder twist projected orthogonal to u.
+    # Primary fallback hinge axis: raw shoulder twist projected orthogonal to u.
     raw_n = np.einsum("fij,j->fi", rs, n_upper_local)
     fb_proj = raw_n - np.sum(raw_n * u, axis=-1, keepdims=True) * u
     nh_fb = np.linalg.norm(fb_proj, axis=-1)
     fb_ok = valid & np.isfinite(nh_fb) & (nh_fb >= 1e-4)
-
-    # Rare degenerate frames (raw shoulder axis nearly parallel to humerus) may chain via h_prev;
-    # fall back to the exact sequential loop only when such a frame occurs.
-    if np.any(valid & (~fb_ok)):
-        return _bone_arm_rotations_sequential(
-            ps, pe, pw, rs, re, b_s_t, b_e_t, n_upper_local, fwd_arr, sin_lo, sin_hi
-        )
-
     h_fb = np.where(fb_ok[:, None], fb_proj / np.where(fb_ok, nh_fb, 1.0)[:, None], 0.0)
 
-    cross = np.cross(u, v)
-    s = np.linalg.norm(cross, axis=-1)
-    x_clamped = np.clip((s - sin_lo) / (sin_hi - sin_lo), 0.0, 1.0)
-    alpha = x_clamped * x_clamped * x_clamped * (x_clamped * (x_clamped * 6.0 - 15.0) + 10.0)
+    # Stateless fallback for rare degenerate frames where raw shoulder axis is parallel to u.
+    degen_idxs = np.flatnonzero(valid & (~fb_ok))
+    for t_idx in degen_idxs.tolist():
+        ut = u[t_idx]
+        ht = np.zeros(3, dtype=np.float64)
+        nh = 0.0
+        if fwd_arr is not None:
+            ht, nh = _unit3(np.cross(ut, fwd_arr[t_idx]))
+        if nh < 1e-4:
+            ht = _arbitrary_perp(ut)
+        h_fb[t_idx] = ht
 
-    straight = (~valid) | (alpha <= 0.0) | (s <= 1e-6)
-    full_bend = valid & (~straight) & (alpha >= 1.0)
-    in_blend = valid & (~straight) & (~full_bend)
-    h_bend = np.where((~straight)[:, None], cross / np.where(~straight, s, 1.0)[:, None], 0.0)
+    h_upper, h_fore, _ = _emr_soft_hinge_batch(
+        u, v, h_fb, blend_deg=eff_blend_deg, tie_sign=tie_sign
+    )
 
-    h_out = np.where(full_bend[:, None], h_bend, h_fb)
-
-    blend_idxs = np.flatnonzero(in_blend)
-    if blend_idxs.size > 0:
-        # Only frames in the straight-to-bent transition band (and any immediately preceding
-        # full-bend frame) participate in S^1 geodesic phase unwrapping.
-        e_b_all = np.cross(u, h_fb)
-        dot_b = np.sum(h_bend * e_b_all, axis=-1)
-        dot_a = np.sum(h_bend * h_fb, axis=-1)
-        phi_raw = np.arctan2(dot_b, dot_a)
-
-        phi_vals = np.empty(blend_idxs.size, dtype=np.float64)
-        two_pi = 2.0 * math.pi
-        inv_two_pi = 1.0 / two_pi
-        prev_t = -2
-        phi_prev: float | None = None
-        for k, t_idx in enumerate(blend_idxs.tolist()):
-            if t_idx != prev_t + 1:
-                phi_prev = (
-                    float(phi_raw[t_idx - 1]) if (t_idx > 0 and full_bend[t_idx - 1]) else None
-                )
-            pr = float(phi_raw[t_idx])
-            if phi_prev is not None:
-                phi = pr + two_pi * round((phi_prev - pr) * inv_two_pi)
-            else:
-                phi = pr
-            phi_prev = phi
-            prev_t = t_idx
-            phi_vals[k] = phi
-
-        ang = alpha[blend_idxs] * phi_vals
-        hb = np.cos(ang)[:, None] * h_fb[blend_idxs] + np.sin(ang)[:, None] * e_b_all[blend_idxs]
-        nh_b = np.linalg.norm(hb, axis=-1)
-        hb_ok = np.isfinite(nh_b) & (nh_b >= _EPS)
-        h_out[blend_idxs] = np.where(
-            hb_ok[:, None], hb / np.where(hb_ok, nh_b, 1.0)[:, None], h_fb[blend_idxs]
-        )
-
-    r_upper = np.einsum("fij,jk->fik", _orthonormal_frame_batch(u, h_out), b_s_t)
-    r_fore = np.einsum("fij,jk->fik", _orthonormal_frame_batch(v, h_out), b_e_t)
+    r_upper = np.einsum("fij,jk->fik", _orthonormal_frame_batch(u, h_upper), b_s_t)
+    r_fore = np.einsum("fij,jk->fik", _orthonormal_frame_batch(v, h_fore), b_e_t)
     if not np.all(valid):
         r_upper[~valid] = rs[~valid]
         r_fore[~valid] = re[~valid]
-    return r_upper, r_fore
-
-
-def _bone_arm_rotations_sequential(
-    ps: NDArray[np.float64],
-    pe: NDArray[np.float64],
-    pw: NDArray[np.float64],
-    rs: NDArray[np.float64],
-    re: NDArray[np.float64],
-    b_s_t: NDArray[np.float64],
-    b_e_t: NDArray[np.float64],
-    n_upper_local: NDArray[np.float64],
-    fwd_arr: NDArray[np.float64] | None,
-    sin_lo: float,
-    sin_hi: float,
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    n_frames = ps.shape[0]
-    r_upper = np.empty((n_frames, 3, 3), dtype=np.float64)
-    r_fore = np.empty((n_frames, 3, 3), dtype=np.float64)
-
-    h_prev: NDArray[np.float64] | None = None
-    phi_prev: float | None = None
-
-    for t in range(n_frames):
-        u, lu = _unit3(pe[t] - ps[t])
-        v, lv = _unit3(pw[t] - pe[t])
-        if lu < 1e-6 or lv < 1e-6:
-            r_upper[t] = rs[t]
-            r_fore[t] = re[t]
-            phi_prev = None
-            continue
-
-        h_fb, nh_fb = _project_perp(rs[t] @ n_upper_local, u)
-        if nh_fb < 1e-4 and h_prev is not None:
-            h_fb, nh_fb = _project_perp(h_prev, u)
-        if nh_fb < 1e-4 and fwd_arr is not None:
-            h_fb, nh_fb = _unit3(np.cross(u, fwd_arr[t]))
-        if nh_fb < 1e-4:
-            h_fb = _arbitrary_perp(u)
-
-        cross = np.cross(u, v)
-        s = float(np.linalg.norm(cross))
-        alpha = _quintic_smoothstep((s - sin_lo) / (sin_hi - sin_lo))
-
-        if alpha <= 0.0 or s <= 1e-6:
-            h_out = h_fb
-            phi_prev = None
-        else:
-            h_bend = cross / s
-            e_a = h_fb
-            e_b = np.cross(u, e_a)
-            phi_raw = math.atan2(float(np.dot(h_bend, e_b)), float(np.dot(h_bend, e_a)))
-            if alpha >= 1.0:
-                h_out = h_bend
-                phi_prev = phi_raw
-            else:
-                if phi_prev is not None:
-                    phi = phi_raw + 2.0 * math.pi * round((phi_prev - phi_raw) / (2.0 * math.pi))
-                else:
-                    phi = phi_raw
-                phi_prev = phi
-                h_out = math.cos(alpha * phi) * e_a + math.sin(alpha * phi) * e_b
-                h_out, nh_out = _unit3(h_out)
-                if nh_out < _EPS:
-                    h_out = h_fb
-
-        h_prev = h_out
-        r_upper[t] = orthonormal_frame(u, h_out) @ b_s_t
-        r_fore[t] = orthonormal_frame(v, h_out) @ b_e_t
-
     return r_upper, r_fore
 
 
@@ -693,6 +710,7 @@ def resolve_canonical_bone_indices(
     source_to_canonical: Mapping[str, str] | None = None,
     *,
     allow_fallback_aliases: bool = True,
+    hierarchy: object | None = None,
 ) -> dict[str, int]:
     """Resolve ``canonical_name -> bone_index`` with exact scaler alias precedence.
 
@@ -706,6 +724,10 @@ def resolve_canonical_bone_indices(
     3. Exact canonical name matches (``bone == canon``) win first; for
        ``left_foot`` / ``right_foot`` the last matching row wins (toe after toe
        base); all other canonicals take first-seen.
+    4. When ``hierarchy`` is provided and auto-aliasing produces multiple candidates
+       for ``left_shoulder`` / ``right_shoulder`` (e.g. GLB rigs with both clavicle
+       ``b_l_shoulder`` and humerus ``b_l_arm``), prefer the candidate that is the
+       direct parent of the same-side elbow bone.
     """
     from hhtools.retarget.newton_basic.human_aliases import auto_source_to_canonical
 
@@ -716,9 +738,11 @@ def resolve_canonical_bone_indices(
         rename = dict(auto_source_to_canonical(bone_names))
 
     canon_to_idx: dict[str, int] = {}
+    candidates_by_canon: dict[str, list[int]] = {}
     # Pass 1: exact canonical names win.
     for idx, bname in enumerate(bone_names):
         cname = rename.get(bname, bname)
+        candidates_by_canon.setdefault(cname, []).append(idx)
         if bname == cname:
             canon_to_idx[cname] = idx
     # Pass 2: aliases (last-row wins for toes, first-seen for everything else).
@@ -745,14 +769,30 @@ def resolve_canonical_bone_indices(
                     canon_to_idx[fb] = idx
             elif fb not in canon_to_idx:
                 canon_to_idx[fb] = idx
+
+    # Pass 4: disambiguate clavicle vs humerus shoulder aliases using skeleton hierarchy
+    # (only on auto-aliased rigs where no exact canonical name existed).
+    parent_indices = getattr(hierarchy, "parent_indices", None)
+    if source_to_canonical is None and parent_indices is not None:
+        for side in ("left", "right"):
+            sk, ek = f"{side}_shoulder", f"{side}_elbow"
+            cands = candidates_by_canon.get(sk, [])
+            if len(cands) > 1 and ek in canon_to_idx and sk not in bone_names:
+                elbow_idx = canon_to_idx[ek]
+                if 0 <= elbow_idx < len(parent_indices):
+                    p_elbow = int(parent_indices[elbow_idx])
+                    if p_elbow in cands:
+                        canon_to_idx[sk] = p_elbow
     return canon_to_idx
 
 
 def _resolve_canonical_indices(
     bone_names: tuple[str, ...],
     source_to_canonical: Mapping[str, str] | None = None,
+    *,
+    hierarchy: object | None = None,
 ) -> dict[str, int]:
-    return resolve_canonical_bone_indices(bone_names, source_to_canonical)
+    return resolve_canonical_bone_indices(bone_names, source_to_canonical, hierarchy=hierarchy)
 
 
 def _is_position_only_quats(quats: NDArray) -> bool:
@@ -763,14 +803,37 @@ def _is_position_only_quats(quats: NDArray) -> bool:
     return bool(np.all(np.abs(arr[:, :3]) < 1e-5))
 
 
+def shoulder_alias_collision_sides(
+    motion: Motion,
+    *,
+    source_to_canonical: Mapping[str, str] | None = None,
+) -> frozenset[str]:
+    """Return canonical shoulders where first-wins scaler aliases differ from humerus hierarchy.
+
+    On rigs with both clavicle (``b_l_shoulder``) and humerus (``b_l_arm``) matching the
+    ``left_shoulder`` alias family, first-wins scaler mapping resolves the clavicle while
+    hierarchy disambiguation resolves the humerus parent of the elbow.
+    """
+    bones = tuple(motion.hierarchy.bone_names)
+    hier_c2i = _resolve_canonical_indices(bones, source_to_canonical, hierarchy=motion.hierarchy)
+    scaler_c2i = _resolve_canonical_indices(bones, source_to_canonical, hierarchy=None)
+    colliding: list[str] = []
+    for side in ("left", "right"):
+        sk = f"{side}_shoulder"
+        if sk in hier_c2i and sk in scaler_c2i and hier_c2i[sk] != scaler_c2i[sk]:
+            colliding.append(sk)
+    return frozenset(colliding)
+
+
 def apply_bone_arm_rotations(
     motion: Motion,
     *,
     source_to_canonical: Mapping[str, str] | None = None,
     rest_motion: Motion | None = None,
     rest_pose: object | None = None,
-    straight_blend_lo_deg: float = 8.0,
-    straight_blend_hi_deg: float = 22.0,
+    blend_deg: float = _DEFAULT_BLEND_DEG,
+    straight_blend_lo_deg: float | None = None,
+    straight_blend_hi_deg: float | None = None,
 ) -> Motion:
     """Return a copy of ``motion`` with elbow-plane shoulder & elbow rotations.
 
@@ -786,8 +849,12 @@ def apply_bone_arm_rotations(
     if motion.num_frames == 0 or _is_position_only_quats(motion.quaternions):
         return motion
 
+    eff_blend_deg = float(blend_deg)
+    if straight_blend_hi_deg is not None and blend_deg == _DEFAULT_BLEND_DEG:
+        eff_blend_deg = max(float(straight_blend_hi_deg), 1.0)
+
     bones = tuple(motion.hierarchy.bone_names)
-    c2i = _resolve_canonical_indices(bones, source_to_canonical)
+    c2i = _resolve_canonical_indices(bones, source_to_canonical, hierarchy=motion.hierarchy)
 
     has_left = all(k in c2i for k in ("left_shoulder", "left_elbow", "left_wrist"))
     has_right = all(k in c2i for k in ("right_shoulder", "right_elbow", "right_wrist"))
@@ -809,12 +876,14 @@ def apply_bone_arm_rotations(
         fwd_world = _infer_torso_forward_batch(pos[:, ils], pos[:, irs], pos[:, ihip], pos[:, ich])
 
     rest_c2i: dict[str, int] | None = None
+    rest_bones_t: tuple[str, ...] = ()
     rest_pos0: NDArray[np.float64] | None = None
     rest_q0: NDArray[np.float64] | None = None
     rest_fwd0: NDArray[np.float64] | None = None
     if rest_motion is not None and rest_motion.num_frames > 0:
+        rest_bones_t = tuple(rest_motion.hierarchy.bone_names)
         rest_c2i = _resolve_canonical_indices(
-            tuple(rest_motion.hierarchy.bone_names), source_to_canonical
+            rest_bones_t, source_to_canonical, hierarchy=rest_motion.hierarchy
         )
         rest_pos0 = np.asarray(rest_motion.positions[0], dtype=np.float64)
         rest_q0 = np.asarray(rest_motion.quaternions[0], dtype=np.float64)
@@ -823,9 +892,11 @@ def apply_bone_arm_rotations(
         rp_pos = getattr(rest_pose, "positions", None)
         rp_q = getattr(rest_pose, "quaternions", None)
         if rp_bones is not None and rp_pos is not None and rp_q is not None:
-            rest_c2i = _resolve_canonical_indices(tuple(rp_bones), source_to_canonical)
+            rest_bones_t = tuple(rp_bones)
+            rest_c2i = _resolve_canonical_indices(rest_bones_t, source_to_canonical)
             rest_pos0 = np.asarray(rp_pos, dtype=np.float64)
             rest_q0 = np.asarray(rp_q, dtype=np.float64)
+    rest_name_to_idx = {name: idx for idx, name in enumerate(rest_bones_t)}
     if rest_c2i is not None and rest_pos0 is not None:
         rest_fwd0 = _infer_torso_forward(
             rest_pos0[rest_c2i["left_shoulder"]] if "left_shoulder" in rest_c2i else None,
@@ -843,6 +914,7 @@ def apply_bone_arm_rotations(
         if not (sk in c2i and ek in c2i and wk in c2i):
             continue
         is_, ie, iw = c2i[sk], c2i[ek], c2i[wk]
+        tie_sign = 1.0 if side == "left" else -1.0
         ps = pos[:, is_, :]
         pe = pos[:, ie, :]
         pw = pos[:, iw, :]
@@ -858,14 +930,21 @@ def apply_bone_arm_rotations(
             and ek in rest_c2i
             and wk in rest_c2i
         ):
+            # When rest_pose lacks hierarchy (SourceRestPose snapshot) and the motion has
+            # clavicle+humerus alias collisions, match the exact humerus bone name if present.
+            r_s_idx = rest_name_to_idx.get(bones[is_], rest_c2i[sk])
+            r_e_idx = rest_name_to_idx.get(bones[ie], rest_c2i[ek])
+            r_w_idx = rest_name_to_idx.get(bones[iw], rest_c2i[wk])
             try:
                 basis = compute_dual_arm_rest_basis(
-                    rest_pos0[rest_c2i[sk]],
-                    rest_pos0[rest_c2i[ek]],
-                    rest_pos0[rest_c2i[wk]],
-                    _quat_xyzw_to_mat64(rest_q0[rest_c2i[sk]]),
-                    _quat_xyzw_to_mat64(rest_q0[rest_c2i[ek]]),
+                    rest_pos0[r_s_idx],
+                    rest_pos0[r_e_idx],
+                    rest_pos0[r_w_idx],
+                    _quat_xyzw_to_mat64(rest_q0[r_s_idx]),
+                    _quat_xyzw_to_mat64(rest_q0[r_e_idx]),
                     forward_world_0=rest_fwd0 if rest_fwd0 is not None else (1.0, 0.0, 0.0),
+                    blend_deg=eff_blend_deg,
+                    tie_sign=tie_sign,
                 )
             except ValueError:
                 basis = None
@@ -885,8 +964,10 @@ def apply_bone_arm_rotations(
             re,
             basis=basis,
             forward_world=fwd_world,
+            blend_deg=eff_blend_deg,
             straight_blend_lo_deg=straight_blend_lo_deg,
             straight_blend_hi_deg=straight_blend_hi_deg,
+            tie_sign=tie_sign,
         )
         q_up = _mat64_to_quat_xyzw(r_up)
         q_fo = _mat64_to_quat_xyzw(r_fo)
@@ -897,6 +978,8 @@ def apply_bone_arm_rotations(
             q_fo[0] *= -1.0
         q_up = Q.ensure_continuous(q_up)
         q_fo = Q.ensure_continuous(q_fo)
+        # Write strictly back to the true humerus (is_) and forearm (ie) bones; never
+        # overwrite a distinct clavicle slot on rigs with clavicle+humerus alias collisions.
         quats_out[:, is_, :] = q_up.astype(out_dtype)
         quats_out[:, ie, :] = q_fo.astype(out_dtype)
         changed = True

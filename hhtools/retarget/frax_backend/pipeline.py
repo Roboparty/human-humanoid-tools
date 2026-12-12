@@ -57,7 +57,10 @@ from frax.utils.rotation_utils import rmat_to_quat_wxyz  # noqa: E402
 from frax.utils.spatial_utils import offset_transforms_and_jacobians  # noqa: E402
 
 from hhtools.core.motion import Motion  # noqa: E402
-from hhtools.retarget.frax_backend.arms import apply_bone_arm_rotations  # noqa: E402
+from hhtools.retarget.frax_backend.arms import (  # noqa: E402
+    apply_bone_arm_rotations,
+    shoulder_alias_collision_sides,
+)
 from hhtools.retarget.frax_backend.block_programs import (  # noqa: E402
     MAP_RESERVE,
     ProgramCache,
@@ -91,6 +94,7 @@ from hhtools.retarget.frax_backend.proxies import (  # noqa: E402
 from hhtools.retarget.frax_backend.solvers import (  # noqa: E402
     ResolvedQPWeights,
     compute_active_position_scale,
+    fps_gain_policy,
     fps_scale_smoothing_weights,
     make_accel_smooth_retargeter,
     make_accel_smooth_solver,
@@ -1114,9 +1118,249 @@ def _velocity_limit(pipeline: FraxPipeline, model: FraxRobotModel) -> NDArray | 
     return limit
 
 
-def _regularization(model: FraxRobotModel, config: FraxConfig, *, scale_sq: float = 1.0) -> NDArray:
-    reg = np.full(model.nv, float(config.regularization) * float(scale_sq))
+def _urdf_actuated_chain_links(
+    kin: Any,
+    actuated: set[str],
+    proximal_link: str,
+    distal_link: str,
+    *,
+    include_proximal_joint: bool,
+    include_distal_joint: bool,
+) -> list[tuple[str, str]]:
+    """Return ``[(link_name, joint_name), ...]`` of actuated joints from proximal to distal."""
+    chain: list[tuple[str, str]] = []
+    cur: str | None = distal_link
+    seen: set[str] = set()
+    reached = False
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        is_distal = cur == distal_link
+        is_proximal = cur == proximal_link
+        j_name = kin.joint_for_child.get(cur)
+        if (
+            j_name in actuated
+            and (not is_distal or include_distal_joint)
+            and (not is_proximal or include_proximal_joint)
+        ):
+            chain.append((cur, j_name))
+        if is_proximal:
+            reached = True
+            break
+        cur = kin.parent_of.get(cur)
+    if not reached:
+        return []
+    chain.reverse()
+    return chain
+
+
+def _discover_shoulder_r_body_promotions(
+    robot: URDFRobotModel,
+    model: FraxRobotModel,
+    entries: tuple[IKMappingEntry, ...],
+) -> dict[str, tuple[str, str]]:
+    """Find ``{canonical_shoulder: (old_r_body, distal_humerus_r_body)}`` from URDF topology.
+
+    Most humanoid ``robot.yaml`` files map ``left_shoulder.r_body`` to the proximal 1-DoF
+    ``shoulder_pitch_link``, leaving ``shoulder_roll`` and ``shoulder_yaw`` completely
+    unconstrained by the humerus orientation target.  Promoting ``r_body`` to the most distal
+    actuated humerus link strictly upstream of ``*_elbow`` restores full 3-DoF shoulder
+    orientation tracking (upstream EMR parity) without mutating ``robot.yaml`` or protected
+    Newton configs.
+    """
+    urdf_path = robot.preset.urdf_path
+    if urdf_path is None or not Path(urdf_path).is_file():
+        return {}
+    from hhtools.robot.kinematics import KinematicModel
+
+    kin = KinematicModel.from_urdf(urdf_path)
+    actuated = {j.name for j in robot.actuated_joints}
+    by_canon = {e.canonical_name: e for e in entries}
+    raw_ik_map = getattr(robot.preset, "ik_map", None) or {}
+    promotions: dict[str, tuple[str, str]] = {}
+    for side in ("left", "right"):
+        s_canon = f"{side}_shoulder"
+        e_canon = f"{side}_elbow"
+        se = by_canon.get(s_canon)
+        ee = by_canon.get(e_canon)
+        if se is None or ee is None:
+            continue
+        # Respect explicit user r_body selections (both distinct r_body != t_body and
+        # explicit nested dict {"r_body": ...} entries even when r_body == t_body).
+        if se.r_body_link != se.t_body_link:
+            continue
+        raw_spec = raw_ik_map.get(s_canon)
+        if isinstance(raw_spec, dict) and raw_spec.get("r_body"):
+            continue
+        # Walk from elbow's parent upward to se.r_body_link; find the most distal actuated link.
+        chain = _urdf_actuated_chain_links(
+            kin,
+            actuated,
+            se.r_body_link,
+            ee.t_body_link,
+            include_proximal_joint=False,
+            include_distal_joint=False,
+        )
+        if not chain:
+            continue
+        distal_link = chain[-1][0]
+        if distal_link != se.r_body_link and distal_link in model.link_frames:
+            promotions[s_canon] = (se.r_body_link, distal_link)
+    return promotions
+
+
+def _urdf_lca(kin: Any, link_a: str, link_b: str) -> str | None:
+    """Return the lowest common ancestor link of ``link_a`` and ``link_b`` in ``kin``."""
+    anc_a: set[str] = set()
+    cur: str | None = link_a
+    while cur is not None and cur not in anc_a:
+        anc_a.add(cur)
+        cur = kin.parent_of.get(cur)
+    cur = link_b
+    seen_b: set[str] = set()
+    while cur is not None and cur not in seen_b:
+        if cur in anc_a:
+            return cur
+        seen_b.add(cur)
+        cur = kin.parent_of.get(cur)
+    return None
+
+
+def _topology_joint_reg_multipliers(
+    robot: URDFRobotModel,
+    model: FraxRobotModel,
+    entries: tuple[IKMappingEntry, ...],
+) -> dict[str, float]:
+    """Derive EMR per-joint regularization multipliers purely from URDF kinematic chains.
+
+    * Distal shoulder axial twist joint (immediately upstream of elbow): ``4.0x``
+    * Remaining shoulder spherical joints (pitch/roll): ``2.5x``
+    * Hip cluster (between left/right-knee LCA and knee): ``3.0x``
+    * Ankle cluster (after knee down to ankle): ``3.0x``
+    * Wrist cluster (after elbow down to wrist): ``2.0x``
+    """
+    urdf_path = robot.preset.urdf_path
+    if urdf_path is None or not Path(urdf_path).is_file() or not entries:
+        return {}
+    from hhtools.robot.kinematics import KinematicModel
+
+    kin = KinematicModel.from_urdf(urdf_path)
+    actuated = {j.name for j in robot.actuated_joints}
+    by_canon = {e.canonical_name: e for e in entries}
+    mults: dict[str, float] = {}
+
+    def _set_max(joint_name: str, factor: float) -> None:
+        if joint_name in model.robot.joint_name_to_index:
+            prev = mults.get(joint_name, 1.0)
+            if factor > prev:
+                mults[joint_name] = factor
+
+    le, re = by_canon.get("left_elbow"), by_canon.get("right_elbow")
+    shoulder_lca = _urdf_lca(kin, le.t_body_link, re.t_body_link) if (le and re) else None
+    lk, rk = by_canon.get("left_knee"), by_canon.get("right_knee")
+    hip_lca = _urdf_lca(kin, lk.t_body_link, rk.t_body_link) if (lk and rk) else None
+    hips_entry = by_canon.get("hips") or by_canon.get("pelvis")
+
+    for side in ("left", "right"):
+        se = by_canon.get(f"{side}_shoulder")
+        ee = by_canon.get(f"{side}_elbow")
+        we = by_canon.get(f"{side}_wrist")
+        if ee is not None:
+            if shoulder_lca is not None:
+                sh_chain = _urdf_actuated_chain_links(
+                    kin,
+                    actuated,
+                    shoulder_lca,
+                    ee.t_body_link,
+                    include_proximal_joint=False,
+                    include_distal_joint=False,
+                )
+            elif se is not None:
+                sh_chain = _urdf_actuated_chain_links(
+                    kin,
+                    actuated,
+                    se.t_body_link,
+                    ee.t_body_link,
+                    include_proximal_joint=True,
+                    include_distal_joint=False,
+                )
+            else:
+                sh_chain = []
+            if len(sh_chain) >= 2:
+                for _ln, jn in sh_chain[:-1]:
+                    _set_max(jn, 2.5)
+                _set_max(sh_chain[-1][1], 4.0)
+            elif len(sh_chain) == 1:
+                _set_max(sh_chain[0][1], 2.5)
+        if ee is not None and we is not None:
+            wr_chain = _urdf_actuated_chain_links(
+                kin,
+                actuated,
+                ee.t_body_link,
+                we.t_body_link,
+                include_proximal_joint=False,
+                include_distal_joint=True,
+            )
+            for _ln, jn in wr_chain:
+                _set_max(jn, 2.0)
+
+        he = by_canon.get(f"{side}_hip")
+        ke = by_canon.get(f"{side}_knee")
+        ae = by_canon.get(f"{side}_ankle")
+        if ke is not None:
+            hip_root = hip_lca or (hips_entry.t_body_link if hips_entry is not None else None)
+            if hip_root is not None:
+                hip_chain = _urdf_actuated_chain_links(
+                    kin,
+                    actuated,
+                    hip_root,
+                    ke.t_body_link,
+                    include_proximal_joint=False,
+                    include_distal_joint=False,
+                )
+            elif he is not None:
+                hip_chain = _urdf_actuated_chain_links(
+                    kin,
+                    actuated,
+                    he.t_body_link,
+                    ke.t_body_link,
+                    include_proximal_joint=True,
+                    include_distal_joint=False,
+                )
+            else:
+                hip_chain = []
+            for _ln, jn in hip_chain:
+                _set_max(jn, 3.0)
+        if ke is not None and ae is not None:
+            ank_chain = _urdf_actuated_chain_links(
+                kin,
+                actuated,
+                ke.t_body_link,
+                ae.t_body_link,
+                include_proximal_joint=False,
+                include_distal_joint=True,
+            )
+            for _ln, jn in ank_chain:
+                _set_max(jn, 3.0)
+
+    return mults
+
+
+def _regularization(
+    model: FraxRobotModel,
+    config: FraxConfig,
+    *,
+    scale_sq: float = 1.0,
+    robot: URDFRobotModel | None = None,
+    entries: tuple[IKMappingEntry, ...] = (),
+) -> NDArray:
+    base = float(config.regularization) * float(scale_sq)
+    reg = np.full(model.nv, base, dtype=np.float64)
     index = model.robot.joint_name_to_index
+    if config.topology_joint_damping and robot is not None and entries:
+        for name, mult in _topology_joint_reg_multipliers(robot, model, entries).items():
+            idx = index.get(name)
+            if idx is not None and idx >= model.nv_floating:
+                reg[idx] = base * float(mult)
     for name, value in config.joint_regularization:
         if name not in index:
             raise ValueError(f"retarget.frax.joint_regularization: unknown joint {name!r}")
@@ -1277,10 +1521,14 @@ def _build_solver(
 ) -> _Solver:
     config = pipeline.frax_config
     robot = model.robot
-    gain = float(fps)
-    dt = 1.0 / float(fps)
     k_steps = int(config.steps_per_frame)
     cap_eta = float(config.cbf_gain_dt_cap)
+    gp = fps_gain_policy(fps, profile=config.profile, cbf_gain_dt_cap=cap_eta)
+    dt = gp.dt
+    gain = gp.tracking_gain
+    cbf_gain = gp.cbf_gain
+    jl_gain = gp.joint_limit_gain
+    plant_gain = gp.plant_gain
 
     # Resolve QP weights & elastic penalties (Invariant 1).
     auto_canons = {e.canonical_name for e in getattr(pipeline, "_endpoint_entries", ())}
@@ -1306,7 +1554,9 @@ def _build_solver(
         )
         scale_ratio = resolved_weights.task_scale / resolved_weights.reference_scale
         scale_sq = scale_ratio * scale_ratio
-        eff_reg = _regularization(model, config, scale_sq=scale_sq)
+        eff_reg = _regularization(
+            model, config, scale_sq=scale_sq, robot=pipeline.robot, entries=entries
+        )
         eff_damping = float(resolved_weights.damping)
         eff_penalty = float(resolved_weights.penalty)
         eff_no_slip = float(resolved_weights.no_slip_weight)
@@ -1316,7 +1566,9 @@ def _build_solver(
         eff_accel = float(resolved_weights.accel_weight)
         eff_smooth_weight = float(smooth_weight) * scale_ratio
     else:
-        eff_reg = _regularization(model, config, scale_sq=1.0)
+        eff_reg = _regularization(
+            model, config, scale_sq=1.0, robot=pipeline.robot, entries=entries
+        )
         eff_damping = float(config.damping)
         eff_penalty = float(DEFAULT_PENALTY)
         eff_no_slip = float(config.no_slip_weight)
@@ -1326,6 +1578,7 @@ def _build_solver(
             root_smooth_weight=float(config.root_smooth_weight),
             sca_smooth_weight=float(config.sca_smooth_weight),
             accel_weight=float(config.accel_weight),
+            scale_with_fps=(config.profile == "legacy"),
         )
         eff_smooth_weight = float(smooth_weight)
 
@@ -1368,7 +1621,7 @@ def _build_solver(
                     active_support,
                     weight=eff_no_slip,
                     plant_weight=eff_plant,
-                    gain_plant=cap_eta * gain,
+                    gain_plant=plant_gain,
                     sigma=0.015,
                     floor_z=float(config.floor_margin),
                     side_indices=active_side_idxs,
@@ -1389,8 +1642,8 @@ def _build_solver(
         if smooth.num_rows:
             tasks.append(smooth)
 
-    # Constraint gains of 1/dt let a joint (or sphere) reach its limit within
-    # one frame without overshooting (frax: keep gain * dt <= 1).
+    # Constraint gains are decoupled from sampling fps under EMR (<= 10 s^-1 joint limits,
+    # <= 30 s^-1 CBF barriers) while legacy preserves 1/dt (frax: keep gain * dt <= 1).
     # Semantic B (Invariant 3): divide velocity caps by steps_per_frame.
     v_max_raw = _velocity_limit(pipeline, model)
     if v_max_raw is not None and k_steps > 1:
@@ -1410,7 +1663,7 @@ def _build_solver(
             q_max=upper,
             v_max=v_max,
             v_min=None if v_max is None else -v_max,
-            gain=gain,
+            gain=jl_gain,
             penalty=eff_penalty,
         )
     ]
@@ -1457,7 +1710,7 @@ def _build_solver(
                     joint_idx=np.asarray(foot_joints, dtype=np.int64),
                     points=np.vstack(foot_pts_list),
                     max_rows=None,
-                    gain=gain,
+                    gain=cbf_gain,
                     penalty=eff_penalty,
                     margin=float(config.floor_margin),
                 )
@@ -1483,7 +1736,7 @@ def _build_solver(
                         joint_idx=np.asarray(body_j_list, dtype=np.int64),
                         points=body_p_list,
                         rows_per_link=int(config.floor_body_rows_per_link),
-                        gain=gain,
+                        gain=cbf_gain,
                         penalty=eff_penalty,
                         margin=float(config.floor_margin),
                     )
@@ -1507,7 +1760,7 @@ def _build_solver(
                                 robot,
                                 sphere_idxs=np.asarray(rem),
                                 max_rows=_FLOOR_MAX_ROWS,
-                                gain=gain,
+                                gain=cbf_gain,
                                 penalty=eff_penalty,
                                 margin=float(config.floor_margin),
                             )
@@ -1521,7 +1774,7 @@ def _build_solver(
                         robot,
                         sphere_idxs=np.asarray(model.floor_sphere_idxs),
                         max_rows=_FLOOR_MAX_ROWS,
-                        gain=gain,
+                        gain=cbf_gain,
                         penalty=eff_penalty,
                         margin=float(config.floor_margin),
                     )
@@ -1576,7 +1829,7 @@ def _build_solver(
                     radius=cap_r,
                     pairs=pair_idxs,
                     max_rows=int(config.self_collision_rows),
-                    gain=gain,
+                    gain=cbf_gain,
                     penalty=eff_penalty,
                     margin=sc_margin,
                 )
@@ -1592,7 +1845,7 @@ def _build_solver(
             lpsc = LinkPairSelfCollision(
                 robot,
                 max_rows=int(config.self_collision_rows),
-                gain=gain,
+                gain=cbf_gain,
                 penalty=eff_penalty,
                 margin=sc_margin,
             )
@@ -1605,7 +1858,7 @@ def _build_solver(
                     SelfCollisionConstraint(
                         robot,
                         max_rows=int(config.self_collision_rows),
-                        gain=gain,
+                        gain=cbf_gain,
                         penalty=eff_penalty,
                         margin=float(config.self_collision_margin),
                     )
@@ -1688,6 +1941,7 @@ def _build_solver(
             sc_correction_steps=sc_corr_steps,
             sc_correction_tol=sc_corr_tol,
             converge_max_iters=int(config.converge_max_iters),
+            converge_dt=gp.converge_dt,
             global_ik_init=global_ik,
         )
     elif use_accel_solver:
@@ -1699,6 +1953,7 @@ def _build_solver(
             sc_correction_steps=sc_corr_steps,
             sc_correction_tol=sc_corr_tol,
             converge_max_iters=int(config.converge_max_iters),
+            converge_dt=gp.converge_dt,
             global_ik_init=global_ik,
         )
     else:
@@ -1765,10 +2020,11 @@ def _solver_for(pipeline: FraxPipeline, entries: tuple[IKMappingEntry, ...], fps
         if pipeline.frax_config.stance_contact
         else None
     )
-    # Post-solve window_repair does not change the compiled per-frame solver; exclude it from
-    # _SOLVER_CACHE key so toggling window_repair reuses the compiled solver without recompiling.
+    # Post-solve window_repair and pre-solve target smoothing do not change the compiled
+    # per-frame solver; exclude them from _SOLVER_CACHE key to avoid needless recompilation.
     solver_cfg_key = replace(
         pipeline.frax_config,
+        input_rot_smooth_sigma_s=0.0,
         window_repair=False,
         window_repair_causes="constraint",
         window_repair_detect_mps3=1350.0,
@@ -1816,6 +2072,63 @@ def _rotation_matrices(quat_xyzw: NDArray) -> NDArray:
     return Rotation.from_quat(q).as_matrix().reshape(*quat_xyzw.shape[:-1], 3, 3)
 
 
+def _smooth_target_rotations_so3(
+    rmat: NDArray[np.float64],
+    *,
+    fps: float,
+    sigma_s: float,
+    n_init: int,
+    n_real: int,
+    pelvis_col: int | None,
+) -> NDArray[np.float64]:
+    """Zero-phase physical-time Gaussian filter on target orientations in SO(3).
+
+    Smooths only the real motion slice ``[n_init : n_init + n_real]`` in sign-continuous
+    quaternion space (with pelvis capped at ``0.015 s`` so fast flips/spins never lag),
+    then mirrors boundary frames into init/stabilization padding.
+    """
+    if sigma_s <= 0.0 or n_real < 5 or fps <= 0.0:
+        return rmat
+    sigma_body = float(sigma_s) * float(fps)
+    if sigma_body < 0.25:
+        return rmat
+    from scipy.ndimage import gaussian_filter1d
+    from scipy.spatial.transform import Rotation
+
+    from hhtools.core.math import quaternion as Q
+
+    out = np.asarray(rmat, dtype=np.float64).copy()
+    sl = slice(n_init, n_init + n_real)
+    n_joints = out.shape[1]
+    pelvis_sigma_s = min(float(sigma_s), 0.015)
+
+    for col in range(n_joints):
+        sig_f = (pelvis_sigma_s if col == pelvis_col else float(sigma_s)) * float(fps)
+        if sig_f < 0.25:
+            continue
+        mats = out[sl, col]
+        if not np.all(np.isfinite(mats)):
+            continue
+        quats = Rotation.from_matrix(mats).as_quat()  # (T, 4) xyzw
+        quats = np.asarray(Q.ensure_continuous(quats), dtype=np.float64)
+        sm = gaussian_filter1d(quats, sigma=sig_f, axis=0, mode="nearest")
+        norms = np.linalg.norm(sm, axis=1, keepdims=True)
+        good = np.isfinite(norms[:, 0]) & (norms[:, 0] > 1e-9)
+        if np.all(good):
+            sm = sm / norms
+            out[sl, col] = Rotation.from_quat(sm).as_matrix()
+        elif np.any(good):
+            sm_fixed = quats.copy()
+            sm_fixed[good] = sm[good] / norms[good]
+            out[sl, col] = Rotation.from_quat(sm_fixed).as_matrix()
+
+    if n_init > 0:
+        out[:n_init] = out[n_init : n_init + 1]
+    if n_init + n_real < out.shape[0]:
+        out[n_init + n_real :] = out[n_init + n_real - 1 : n_init + n_real]
+    return out
+
+
 def _pad_frames(frames: dict[str, NDArray], length: int) -> dict[str, NDArray]:
     n = next(iter(frames.values())).shape[0]
     if n >= length:
@@ -1836,6 +2149,7 @@ class _ClipJob:
     frames: dict[str, NDArray]
     pre_solve_datum_shift_m: float = 0.0
     has_credible_foot_stance: bool | None = None
+    promoted_shoulder_r_body: dict[str, tuple[str, str]] | None = None
 
 
 class FraxPipeline(IKPipelineBase):
@@ -1946,8 +2260,16 @@ class FraxPipeline(IKPipelineBase):
         self._last_active_frax_model = self.frax_model
         self._discovered_hand_specs: dict[str, Any] | None = None
         self._init_ik_mapping(mapping)
+        self._shoulder_r_body_promotions: dict[str, tuple[str, str]] = (
+            _discover_shoulder_r_body_promotions(
+                self.robot, self.frax_model, self.ik_mapping.entries
+            )
+            if (self.frax_config.promote_shoulder_r_body and not self._is_r2r)
+            else {}
+        )
         used = {e.t_body_link for e in self.ik_mapping.entries}
         used |= {e.r_body_link for e in self.ik_mapping.entries}
+        used |= {dst for _old, dst in self._shoulder_r_body_promotions.values()}
         missing = sorted(used - set(self.frax_model.link_frames))
         if missing:
             raise ValueError(
@@ -2229,6 +2551,10 @@ class FraxPipeline(IKPipelineBase):
             "accel_weight": cfg.accel_weight,
             "sca_decay": cfg.sca_decay,
             "scale_normalize_weights": cfg.scale_normalize_weights,
+            "input_rot_smooth_sigma_s": cfg.input_rot_smooth_sigma_s,
+            "promote_shoulder_r_body": cfg.promote_shoulder_r_body,
+            "topology_joint_damping": cfg.topology_joint_damping,
+            "promoted_shoulder_r_body": {},
             "fast_qp": cfg.fast_qp,
             "packed_tape": cfg.packed_tape,
             "hand_retarget_mode": cfg.hand_retarget_mode,
@@ -2256,6 +2582,8 @@ class FraxPipeline(IKPipelineBase):
         entries: tuple[IKMappingEntry, ...],
         prepared: PreparedIKTargets,
         source_format: str,
+        *,
+        promoted_shoulder_canons: frozenset[str] = frozenset(),
     ) -> tuple[NDArray, NDArray]:
         """Per-frame ``(T, M)`` position and rotation weights, with Newton's rules."""
         T = prepared.ik_targets.shape[0]
@@ -2263,16 +2591,31 @@ class FraxPipeline(IKPipelineBase):
         disable_rot = prepared.position_only or self.config.disable_rotation_objectives
         pelvis_rot_floor = _POSITION_ONLY_PELVIS_ROT_WEIGHT * derived_scale
         hips_reduced_target = _HIPS_REDUCED_WEIGHT * derived_scale
+        emr_shoulder_rot_floor = 0.5 * derived_scale
+        emr_shoulder_min_eligible = 0.05 * derived_scale
+        raw_ik_map = getattr(self.robot.preset, "ik_map", None) or {}
 
         w_rot = np.zeros(len(entries))
         for i, e in enumerate(entries):
             is_pelvis = e.canonical_name in ("hips", "pelvis")
+            raw_spec = raw_ik_map.get(e.canonical_name)
+            has_explicit_slot_r_weight = isinstance(raw_spec, dict) and "r_weight" in raw_spec
             if disable_rot:
                 # Position-only sources: heading tracking rests on the pelvis.
                 w_rot[i] = max(e.r_weight, pelvis_rot_floor) if is_pelvis else 0.0
             elif source_format == "glb" and e.canonical_name == "chest":
                 # GLB spine maps to hips + chest; two rotation targets over-twist the waist.
                 w_rot[i] = 0.0
+            elif (
+                e.canonical_name in promoted_shoulder_canons
+                and not has_explicit_slot_r_weight
+                and float(e.r_weight) >= emr_shoulder_min_eligible
+                and self.frax_config.arm_frames
+            ):
+                # Distal 3-DoF shoulder r_body tracks humerus roll+yaw at elbow-matched weight
+                # scaled by derived_scale to preserve Invariant 1 homogeneity, while respecting
+                # explicit per-slot r_weight and small custom weights (< 0.05 * derived_scale).
+                w_rot[i] = max(float(e.r_weight), emr_shoulder_rot_floor)
             else:
                 w_rot[i] = e.r_weight
         W_pos = np.tile(w_pos, (T, 1))
@@ -2297,8 +2640,72 @@ class FraxPipeline(IKPipelineBase):
         self, motion: Motion, prepared: PreparedIKTargets, source_format: str
     ) -> _ClipJob:
         entries = self.ik_mapping.entries
+        eff_mapping = self.ik_mapping
+        shoulder_rebase: dict[int, NDArray[np.float64]] = {}
+        promoted_canons: set[str] = set()
+        applied_promotions: dict[str, tuple[str, str]] = {}
+        cal_q = getattr(self.scaler_config, "_calibrated_joint_q", None)
+        if self._shoulder_r_body_promotions and isinstance(cal_q, dict):
+            # On rigs where first-wins scaler aliases map *_shoulder to a clavicle while the
+            # elbow's parent is a distinct humerus bone (e.g. GLB b_l_shoulder vs b_l_arm),
+            # skip distal r_body promotion on those colliding sides so the robot humerus does
+            # not chase a clavicle orientation target.
+            colliding_shoulders = shoulder_alias_collision_sides(
+                motion, source_to_canonical=self._source_to_canonical_override
+            )
+            cal_rot_links = getattr(self.scaler_config, "_calibration_rot_links", None)
+            if not isinstance(cal_rot_links, dict):
+                cal_rot_links = {}
+            body_to_idx = {name.split("/")[-1]: i for i, name in enumerate(self._body_labels)}
+            model = self.frax_model
+            robot_f = model.robot
+            q_cal = np.asarray(robot_f.default_configuration, dtype=np.float64).copy()
+            q_cal[:3] = 0.0
+            q_cal[3:7] = (1.0, 0.0, 0.0, 0.0)
+            for idx_a, jname in enumerate(robot_f.joint_names[model.nv_floating :]):
+                if jname in cal_q:
+                    val = float(cal_q[jname])
+                    if np.isfinite(val):
+                        q_cal[robot_f.nq_floating + idx_a] = val
+            tfs_cal = np.asarray(
+                robot_f.joint_to_world_transforms(jnp.asarray(q_cal, dtype=jnp.float64)),
+                dtype=np.float64,
+            )
+            new_entries: list[IKMappingEntry] = []
+            for col, entry in enumerate(entries):
+                promo = self._shoulder_r_body_promotions.get(entry.canonical_name)
+                if promo is None or entry.canonical_name in colliding_shoulders:
+                    new_entries.append(entry)
+                    continue
+                old_link, new_link = promo
+                src_link = str(cal_rot_links.get(entry.canonical_name) or old_link)
+                if src_link not in model.link_frames:
+                    src_link = old_link
+                if src_link in model.link_frames and new_link in model.link_frames:
+                    j_old, T_old = model.link_frames[src_link]
+                    j_new, T_new = model.link_frames[new_link]
+                    R_old = tfs_cal[j_old, :3, :3] @ T_old[:3, :3]
+                    R_new = tfs_cal[j_new, :3, :3] @ T_new[:3, :3]
+                    shoulder_rebase[col] = R_old.T @ R_new
+                    new_r_idx = body_to_idx.get(new_link, entry.r_body_index)
+                    new_entries.append(
+                        replace(entry, r_body_link=new_link, r_body_index=new_r_idx)
+                    )
+                    promoted_canons.add(entry.canonical_name)
+                    applied_promotions[entry.canonical_name] = (old_link, new_link)
+                else:
+                    new_entries.append(entry)
+            if promoted_canons:
+                entries = tuple(new_entries)
+                eff_mapping = replace(self.ik_mapping, entries=entries)
+
         targets = np.asarray(prepared.ik_targets, dtype=float).copy()
-        W_pos, W_rot = self._objective_weights(entries, prepared, source_format)
+        W_pos, W_rot = self._objective_weights(
+            entries,
+            prepared,
+            source_format,
+            promoted_shoulder_canons=frozenset(promoted_canons),
+        )
         n_total = targets.shape[0]
         n_init = int(prepared.n_init)
         n_stab = int(prepared.n_stab)
@@ -2487,9 +2894,22 @@ class FraxPipeline(IKPipelineBase):
                 ik_targets=targets,
                 solved_target_positions=lifted_trace,
             )
+        rmat = _rotation_matrices(targets[:, :, 3:7])
+        if shoulder_rebase:
+            for col, q_rebase in shoulder_rebase.items():
+                rmat[:, col] = rmat[:, col] @ q_rebase
+        if float(cfg.input_rot_smooth_sigma_s) > 0.0 and n_real >= 5:
+            rmat = _smooth_target_rotations_so3(
+                rmat,
+                fps=float(motion.framerate),
+                sigma_s=float(cfg.input_rot_smooth_sigma_s),
+                n_init=n_init,
+                n_real=n_real,
+                pelvis_col=pelvis_col,
+            )
         frames: dict[str, NDArray] = {
             "pos": pos,
-            "rmat": _rotation_matrices(targets[:, :, 3:7]),
+            "rmat": rmat,
             "w_pos": W_pos,
             "w_rot": W_rot,
             "root_cap": self._root_caps(motion, prepared, n_total),
@@ -2500,16 +2920,33 @@ class FraxPipeline(IKPipelineBase):
         if cfg.root_smooth_weight > 0.0 or cfg.sca_smooth_weight > 0.0 or cfg.accel_weight > 0.0:
             root_vel_ref = np.zeros((n_total, 3), dtype=np.float64)
             if pelvis_col is not None and n_total > 1:
-                root_vel_ref[1:] = np.diff(pos[:, pelvis_col, :], axis=0) * float(motion.framerate)
+                pelvis_pos = pos[:, pelvis_col, :].copy()
+                if cfg.profile == "emr" and n_real >= 5:
+                    sig_p = 0.03 * float(motion.framerate)
+                    if sig_p >= 0.25:
+                        from scipy.ndimage import gaussian_filter1d
+
+                        sl_real = slice(n_init, n_init + n_real)
+                        pelvis_pos[sl_real] = gaussian_filter1d(
+                            pelvis_pos[sl_real], sigma=sig_p, axis=0, mode="nearest"
+                        )
+                        if n_init > 0:
+                            pelvis_pos[:n_init] = pelvis_pos[n_init : n_init + 1]
+                        if n_init + n_real < n_total:
+                            pelvis_pos[n_init + n_real :] = pelvis_pos[
+                                n_init + n_real - 1 : n_init + n_real
+                            ]
+                root_vel_ref[1:] = np.diff(pelvis_pos, axis=0) * float(motion.framerate)
             frames["root_vel_ref"] = root_vel_ref
         return _ClipJob(
             motion=motion,
             prepared=eff_prepared,
-            ik_mapping=self.ik_mapping,
+            ik_mapping=eff_mapping,
             source_format=source_format,
             frames=frames,
             pre_solve_datum_shift_m=float(z_shift),
             has_credible_foot_stance=has_credible_foot_stance,
+            promoted_shoulder_r_body=applied_promotions,
         )
 
     def _root_caps(self, motion: Motion, prepared: PreparedIKTargets, n: int) -> NDArray:
@@ -2610,6 +3047,9 @@ class FraxPipeline(IKPipelineBase):
                 "nonfinite_fallback_frames": total_nonfinite_fb,
                 "pre_solve_datum_shift_m": round(float(job.pre_solve_datum_shift_m), 6),
                 "has_credible_foot_stance": job.has_credible_foot_stance,
+                "promoted_shoulder_r_body": {
+                    k: list(v) for k, v in sorted((job.promoted_shoulder_r_body or {}).items())
+                },
                 "max_slack": float(diag["max_slack"]),
                 "mean_active_rows": float(diag["mean_active_rows"]),
             }
@@ -2683,6 +3123,9 @@ class FraxPipeline(IKPipelineBase):
             "nonfinite_fallback_frames": total_nonfinite_fb,
             "pre_solve_datum_shift_m": round(float(job.pre_solve_datum_shift_m), 6),
             "has_credible_foot_stance": job.has_credible_foot_stance,
+            "promoted_shoulder_r_body": {
+                k: list(v) for k, v in sorted((job.promoted_shoulder_r_body or {}).items())
+            },
         }
         if hasattr(infos, "max_slack"):
             stats["max_slack"] = (
@@ -2838,7 +3281,7 @@ class FraxPipeline(IKPipelineBase):
         for i, job in jobs:
             active_sides = self._active_hand_sides_for_motion(job.motion)
             key = (
-                tuple(e.canonical_name for e in job.ik_mapping.entries),
+                tuple((e.canonical_name, e.r_body_link) for e in job.ik_mapping.entries),
                 round(job.motion.framerate, 6),
                 tuple(sorted(active_sides)),
             )
@@ -2885,6 +3328,10 @@ class FraxPipeline(IKPipelineBase):
                         "nonfinite_fallback_frames": total_fb,
                         "pre_solve_datum_shift_m": round(float(job.pre_solve_datum_shift_m), 6),
                         "has_credible_foot_stance": job.has_credible_foot_stance,
+                        "promoted_shoulder_r_body": {
+                            k: list(v)
+                            for k, v in sorted((job.promoted_shoulder_r_body or {}).items())
+                        },
                     }
                     if diag is not None:
                         batch_stats["padded_frames"] = diag["padded_frames"]

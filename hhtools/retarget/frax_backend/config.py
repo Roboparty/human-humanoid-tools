@@ -168,6 +168,9 @@ class FraxConfig:
     accel_weight: float = 0.0
     sca_decay: float = 0.85
     scale_normalize_weights: bool = False
+    input_rot_smooth_sigma_s: float = 0.0
+    promote_shoulder_r_body: bool = False
+    topology_joint_damping: bool = False
     fast_qp: bool = False
     packed_tape: bool = False
     window_repair: bool = False
@@ -232,6 +235,8 @@ class FraxConfig:
             "arm_frames",
             "stance_contact",
             "scale_normalize_weights",
+            "promote_shoulder_r_body",
+            "topology_joint_damping",
             "fast_qp",
             "packed_tape",
             "window_repair",
@@ -264,6 +269,7 @@ class FraxConfig:
             ("root_smooth_weight", True),
             ("sca_smooth_weight", True),
             ("accel_weight", True),
+            ("input_rot_smooth_sigma_s", True),
             ("window_repair_detect_mps3", False),
             ("window_repair_detect_deg_per_s3", False),
         ):
@@ -394,6 +400,7 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "root_smooth_weight": True,
         "sca_smooth_weight": True,
         "accel_weight": True,
+        "input_rot_smooth_sigma_s": True,
         "window_repair_detect_mps3": False,
         "window_repair_detect_deg_per_s3": False,
     }
@@ -430,6 +437,8 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "arm_frames",
         "stance_contact",
         "scale_normalize_weights",
+        "promote_shoulder_r_body",
+        "topology_joint_damping",
         "fast_qp",
         "packed_tape",
         "window_repair",
@@ -552,6 +561,8 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "arm_frames",
         "stance_contact",
         "scale_normalize_weights",
+        "promote_shoulder_r_body",
+        "topology_joint_damping",
         "fast_qp",
         "packed_tape",
         "window_repair",

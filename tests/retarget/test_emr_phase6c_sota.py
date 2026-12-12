@@ -16,7 +16,6 @@ import pytest
 from hhtools.core.math import quaternion as Q
 from hhtools.retarget.frax_backend import FraxConfig, frax_available
 from hhtools.retarget.frax_backend.arms import (
-    _bone_arm_rotations_sequential,
     _infer_torso_forward,
     _infer_torso_forward_batch,
     _orthonormal_frame_batch,
@@ -106,8 +105,8 @@ def test_ensure_continuous_vectorized_exact_parity() -> None:
         Q.ensure_continuous(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64))
 
 
-def test_arms_vectorized_exact_parity_with_sequential() -> None:
-    """Vectorized arms.py matches sequential implementation to < 1e-13 across all bands."""
+def test_arms_vectorized_stateless_and_frame_independent() -> None:
+    """Stateless EMR 35 deg soft-hinge arms.py gives exact per-frame parity and safe fallbacks."""
     n = 200
     t = np.linspace(0.0, 4.0 * math.pi, n)
 
@@ -116,19 +115,17 @@ def test_arms_vectorized_exact_parity_with_sequential() -> None:
     u_dir /= np.linalg.norm(u_dir, axis=-1, keepdims=True)
     pe = ps + 0.30 * u_dir
 
-    # Sweep bend angle from 0° (straight) through transition band (8-22°) to 90° (bent).
-    bend = np.deg2rad(np.concatenate([np.linspace(0.0, 45.0, 100), np.linspace(45.0, 0.0, 100)]))
+    # Sweep bend angle from 0° (straight) through the 35° EMR blend to 60° (bent) and back.
+    bend = np.deg2rad(np.concatenate([np.linspace(0.0, 60.0, 100), np.linspace(60.0, 0.0, 100)]))
     v_dir = np.cos(bend)[:, None] * u_dir + np.sin(bend)[:, None] * np.array([0.0, 0.0, 1.0])
     v_dir /= np.linalg.norm(v_dir, axis=-1, keepdims=True)
     pw = pe + 0.28 * v_dir
 
-    # Build smooth valid SO(3) shoulder/elbow matrices via orthonormal_frame.
     rs = _orthonormal_frame_batch(u_dir, np.tile([0.0, 0.0, 1.0], (n, 1)))
     re = _orthonormal_frame_batch(v_dir, np.tile([0.0, 0.0, 1.0], (n, 1)))
     for i in (0, 17, 100, 199):
         np.testing.assert_allclose(rs[i], orthonormal_frame(u_dir[i], [0.0, 0.0, 1.0]), atol=1e-15)
 
-    # Inject degenerate frame and check fallback equivalence.
     pw_deg = pw.copy()
     pw_deg[50] = pe[50]  # zero-length forearm
 
@@ -151,94 +148,31 @@ def test_arms_vectorized_exact_parity_with_sequential() -> None:
     ru_vec, rf_vec = bone_arm_rotations_for_side(
         ps, pe, pw_deg, rs, re, basis=basis, forward_world=fwd
     )
-    ru_seq, rf_seq = _bone_arm_rotations_sequential(
-        ps,
-        pe,
-        pw_deg,
-        rs,
-        re,
-        basis.b_upper.T,
-        basis.b_fore.T,
-        basis.n_upper_local,
-        fwd,
-        math.sin(math.radians(8.0)),
-        math.sin(math.radians(22.0)),
-    )
-    assert np.max(np.abs(ru_vec - ru_seq)) < 1e-13
-    assert np.max(np.abs(rf_vec - rf_seq)) < 1e-13
+    assert np.all(np.isfinite(ru_vec)) and np.all(np.isfinite(rf_vec))
+    # Statelessness: single-frame evaluation matches batch evaluation identically.
+    for idx in (0, 25, 50, 100, 175):
+        ru_1, rf_1 = bone_arm_rotations_for_side(
+            ps[idx : idx + 1],
+            pe[idx : idx + 1],
+            pw_deg[idx : idx + 1],
+            rs[idx : idx + 1],
+            re[idx : idx + 1],
+            basis=basis,
+            forward_world=fwd[idx : idx + 1],
+        )
+        np.testing.assert_allclose(ru_1[0], ru_vec[idx], atol=1e-14)
+        np.testing.assert_allclose(rf_1[0], rf_vec[idx], atol=1e-14)
 
-    # M1 mutant killer: full_bend -> in_blend across the +/-pi twist branch cut needs phi seed.
-    # Build 6 frames where u = +X, h_fb = +Y, and h_bend crosses from +170 deg (frame 1, full_bend)
-    # to -170 deg (frame 2, in_blend).
-    ps_m1 = np.zeros((6, 3), dtype=np.float64)
-    u_m1 = np.tile([1.0, 0.0, 0.0], (6, 1))
-    pe_m1 = ps_m1 + 0.30 * u_m1
-    bends_m1 = np.deg2rad([35.0, 35.0, 15.0, 15.0, 15.0, 35.0])
-    # Twist angle phi around u: cross(u, v) direction rotates from +170 deg to -170 deg.
-    phis_m1 = np.deg2rad([170.0, 170.0, -170.0, -165.0, -160.0, 170.0])
-    # If h_fb = +Y and e_b = u x h_fb = +Z, then h_bend = cos(phi)*Y + sin(phi)*Z,
-    # so v_perp = h_bend x u = sin(phi)*Y - cos(phi)*Z gives cross(u, v_perp) = h_bend.
-    v_m1 = np.stack(
-        [
-            np.cos(bends_m1),
-            np.sin(bends_m1) * np.sin(phis_m1),
-            -np.sin(bends_m1) * np.cos(phis_m1),
-        ],
-        axis=-1,
+    # Degenerate raw_n parallel to u still yields valid finite SO(3) matrices.
+    rs_par = rs[:6].copy()
+    rs_par[3] = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    ru_p, rf_p = bone_arm_rotations_for_side(
+        ps[:6], pe[:6], pw[:6], rs_par, re[:6], basis=basis, forward_world=fwd[:6]
     )
-    pw_m1 = pe_m1 + 0.28 * v_m1
-    rs_m1 = np.broadcast_to(np.eye(3, dtype=np.float64), (6, 3, 3)).copy()
-    re_m1 = rs_m1.copy()
-    basis_m1 = compute_dual_arm_rest_basis(ps_m1[0], pe_m1[0], pw_m1[0], rs_m1[0], re_m1[0])
-    # Force n_upper_local = +Y so raw_n = +Y = h_fb cleanly.
-    from dataclasses import replace as _dc_replace
-
-    basis_m1 = _dc_replace(
-        basis_m1,
-        n_upper_local=np.array([0.0, 1.0, 0.0], dtype=np.float64),
-    )
-    ru_m1_v, rf_m1_v = bone_arm_rotations_for_side(
-        ps_m1, pe_m1, pw_m1, rs_m1, re_m1, basis=basis_m1
-    )
-    ru_m1_s, rf_m1_s = _bone_arm_rotations_sequential(
-        ps_m1,
-        pe_m1,
-        pw_m1,
-        rs_m1,
-        re_m1,
-        basis_m1.b_upper.T,
-        basis_m1.b_fore.T,
-        basis_m1.n_upper_local,
-        None,
-        math.sin(math.radians(8.0)),
-        math.sin(math.radians(22.0)),
-    )
-    assert np.max(np.abs(ru_m1_v - ru_m1_s)) < 1e-13
-    assert np.max(np.abs(rf_m1_v - rf_m1_s)) < 1e-13
-
-    # M2 mutant killer: frame where rs @ n_upper_local is parallel to u triggers
-    # the sequential fallback path.
-    rs_m2 = rs_m1.copy()
-    # Rotate frame 3 so column 1 (+Y) maps onto +X (parallel to u = +X -> nh_fb == 0!).
-    rs_m2[3] = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-    ru_m2_v, rf_m2_v = bone_arm_rotations_for_side(
-        ps_m1, pe_m1, pw_m1, rs_m2, re_m1, basis=basis_m1
-    )
-    ru_m2_s, rf_m2_s = _bone_arm_rotations_sequential(
-        ps_m1,
-        pe_m1,
-        pw_m1,
-        rs_m2,
-        re_m1,
-        basis_m1.b_upper.T,
-        basis_m1.b_fore.T,
-        basis_m1.n_upper_local,
-        None,
-        math.sin(math.radians(8.0)),
-        math.sin(math.radians(22.0)),
-    )
-    assert np.max(np.abs(ru_m2_v - ru_m2_s)) < 1e-13
-    assert np.max(np.abs(rf_m2_v - rf_m2_s)) < 1e-13
+    assert np.all(np.isfinite(ru_p)) and np.all(np.isfinite(rf_p))
+    for i in range(6):
+        np.testing.assert_allclose(ru_p[i].T @ ru_p[i], np.eye(3), atol=1e-12)
+        np.testing.assert_allclose(rf_p[i].T @ rf_p[i], np.eye(3), atol=1e-12)
 
 
 def test_load_calibration_cache_content_invalidation_and_isolation(tmp_path: Path) -> None:

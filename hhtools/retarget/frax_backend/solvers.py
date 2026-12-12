@@ -52,9 +52,11 @@ __all__ = [
     "DEFAULT_SCA_DECAY",
     "DEFAULT_SCA_DIST_THRESH",
     "REFERENCE_TASK_SCALE",
+    "FraxGainPolicy",
     "ResolvedQPWeights",
     "SemanticBStepLimits",
     "compute_active_position_scale",
+    "fps_gain_policy",
     "fps_scale_smoothing_weights",
     "make_accel_smooth_retargeter",
     "make_accel_smooth_solver",
@@ -140,35 +142,111 @@ def compute_active_position_scale(
     return rms
 
 
+#: Physical-rate tracking gain cap (1/s) for EMR multi-substep DiffIK.
+#: With ``steps_per_frame = 2`` full-``dt`` substeps, ``gain = 30.0`` matches upstream
+#: EMR's ``smplx_to_roboparty_rp1`` / ``smplx_to_unitree_g1`` (~60 s^-1 effective bandwidth)
+#: and keeps 30 Hz identical while preventing high-fps noise pass-through at 60–240 Hz.
+EMR_TRACKING_GAIN_CAP: float = 30.0
+#: Physical CBF barrier gain cap (1/s) for floor & self-collision barriers (EMR: 30.0).
+EMR_CBF_GAIN_CAP: float = 30.0
+#: Physical joint-limit barrier gain cap (1/s) matching upstream EMR (10.0).
+EMR_JOINT_LIMIT_GAIN_CAP: float = 10.0
+#: Physical soft floor-planting gain cap (1/s).
+EMR_PLANT_GAIN_CAP: float = 24.0
+
+
+@dataclass(frozen=True)
+class FraxGainPolicy:
+    """Physical clock (``dt``) and control gains decoupled by profile and frame rate."""
+
+    fps: float
+    dt: float
+    tracking_gain: float
+    cbf_gain: float
+    joint_limit_gain: float
+    plant_gain: float
+    converge_dt: float
+
+
+def fps_gain_policy(
+    fps: float,
+    *,
+    profile: str = "legacy",
+    cbf_gain_dt_cap: float = DEFAULT_CBF_GAIN_DT_CAP,
+) -> FraxGainPolicy:
+    """Resolve physical tracking/barrier gains cleanly decoupled from sampling ``fps``.
+
+    * ``legacy`` preserves historical ``gain = fps`` (one full Gauss-Newton step per frame).
+    * ``emr`` caps physical tracking and barrier gains to upstream EMR's continuous-time
+      bandwidth (``tracking <= 30 s^-1``, ``cbf <= min(eta * fps, 30)``,
+      ``joint_limits <= min(eta * fps, 10)``, ``plant <= min(eta * fps, 24)``) and sets
+      ``converge_dt = 1 / tracking_gain`` so frame-0 convergence does not stall at 120–240 Hz.
+    """
+    safe_fps = float(fps)
+    if not math.isfinite(safe_fps) or safe_fps <= 0.0:
+        raise ValueError(f"fps must be positive and finite, got {fps!r}")
+    eta = float(cbf_gain_dt_cap)
+    if not math.isfinite(eta) or not (0.0 < eta <= 1.0):
+        raise ValueError(f"cbf_gain_dt_cap must lie in (0, 1], got {cbf_gain_dt_cap!r}")
+    dt = 1.0 / safe_fps
+    if str(profile).strip().lower() == "emr":
+        track_g = min(safe_fps, EMR_TRACKING_GAIN_CAP)
+        cbf_g = min(eta * safe_fps, EMR_CBF_GAIN_CAP)
+        jl_g = min(eta * safe_fps, EMR_JOINT_LIMIT_GAIN_CAP)
+        plant_g = min(eta * safe_fps, EMR_PLANT_GAIN_CAP)
+        conv_dt = 1.0 / max(track_g, 1.0)
+        return FraxGainPolicy(
+            fps=safe_fps,
+            dt=dt,
+            tracking_gain=track_g,
+            cbf_gain=cbf_g,
+            joint_limit_gain=jl_g,
+            plant_gain=plant_g,
+            converge_dt=conv_dt,
+        )
+    return FraxGainPolicy(
+        fps=safe_fps,
+        dt=dt,
+        tracking_gain=safe_fps,
+        cbf_gain=eta * safe_fps,
+        joint_limit_gain=safe_fps,
+        plant_gain=eta * safe_fps,
+        converge_dt=1.0 / max(safe_fps, 1.0),
+    )
+
+
 def fps_scale_smoothing_weights(
     *,
     gain: float,
     root_smooth_weight: float = 0.0,
     sca_smooth_weight: float = 0.0,
     accel_weight: float = 0.0,
+    scale_with_fps: bool = False,
 ) -> tuple[float, float, float]:
-    """Scale 30 Hz nominal smoothing weights to maintain physical time constants across fps.
+    """Return fps-safe smoothing weights without ``(fps/30)^2`` damping collapse.
 
-    For a unit-Jacobian tracking task ``0.5 * w^2 ||v - (r - q)/dt||^2`` paired with
-    a quadratic smoothing penalty ``0.5 * lam ||v - v_ref||^2``:
+    Under EMR's physical-gain capped multi-substep DiffIK (``tracking_gain <= 30 s^-1``
+    with per-substep ``v_prev[k]`` semantics on ``k >= 1``), keeping smoothing weights
+    constant across frame rates preserves overdamped closed-loop response across
+    30 / 60 / 90 / 120 / 239 Hz without collapsing the damping ratio as ``1/fps``.
 
-    * First-order velocity-reference tracking (``root_smooth_weight``, where
-      ``v_ref = dr/dt``) yields ``e + (lam * dt / w^2) * de/dt = 0``; preserving
-      physical time constant ``tau_1 = lam * dt / w^2`` requires ``lam ~ fps / 30``.
-    * Second-order acceleration smoothing (``accel_weight`` and ``sca_smooth_weight``,
-      where ``v_ref = v_prev``) yields ``q - r = -(lam * dt^2 / w^2) * a``; preserving
-      physical filter time constant ``tau_2^2 = lam * dt^2 / w^2`` requires
-      ``lam ~ (fps / 30)^2``.
+    When ``scale_with_fps=True`` (explicit backwards-compatibility opt-in for legacy
+    unnormalized configs with non-zero smoothing), scales by ``(gain/30)`` / ``(gain/30)^2``.
     """
     safe_gain = float(gain)
     if not math.isfinite(safe_gain) or safe_gain <= 0.0:
         raise ValueError(f"gain must be positive and finite, got {gain!r}")
-    fps_ratio = safe_gain / 30.0
-    fps_ratio2 = fps_ratio * fps_ratio
+    if scale_with_fps:
+        ratio = safe_gain / 30.0
+        return (
+            float(root_smooth_weight) * ratio,
+            float(sca_smooth_weight) * (ratio**2),
+            float(accel_weight) * (ratio**2),
+        )
     return (
-        float(root_smooth_weight) * fps_ratio,
-        float(sca_smooth_weight) * fps_ratio2,
-        float(accel_weight) * fps_ratio2,
+        float(root_smooth_weight),
+        float(sca_smooth_weight),
+        float(accel_weight),
     )
 
 
@@ -467,7 +545,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
 
         q: Any  # (nq,)
         qp_warm_start: tuple[Any, Any, Any]  # (x, y, z)
-        v_prev: Any  # (nv,) previous frame's net velocity sum_k v_k
+        v_prev: Any  # (steps_per_frame, nv) previous frame's per-substep velocities
         act: Any  # (nv,) per-DOF SCA decaying activity in [0, 1]
 
     class SmoothSolverInfo(NamedTuple):
@@ -881,13 +959,15 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             (fb0 == 0) & jnp.all(jnp.isfinite(v0)) & _ws_is_finite(ws0) & jnp.isfinite(info0.cost)
         )
         dt_min = min_step_ratio * float(dt_max)
+        cost_init = jnp.where(step0_ok, info0.cost, jnp.asarray(1.0, dtype=state.q.dtype))
+        cost_floor = jnp.abs(cost_init) * 1e-12 + 1e-30
 
         def cond(carry):
-            *_, i, done, any_fb, _max_ov = carry
+            *_, i, done, any_fb, _max_ov, _p_streak = carry
             return (~done) & (~any_fb) & (i < max_iters)
 
         def body(carry):
-            q, v, qp_warm_start, cost, dt, i, _, any_fb, max_ov = carry
+            q, v, qp_warm_start, cost, dt, i, _, any_fb, max_ov, p_streak = carry
             q_new = robot.integrate(q, v, dt)
             v_new, qp_warm_start_new, info = solver.solve(q_new, ref, qp_warm_start)
             ov_new = (
@@ -904,13 +984,32 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 & jnp.isfinite(info.cost)
             )
             accept = step_ok & (info.cost < cost)
+            # Measure tangent displacement of the actually accepted step (v * dt) and
+            # normalize cost decrease against a scale-invariant floor so Invariant 1
+            # (overall weight scaling) leaves stopping iterations identical.
+            step_mag = jnp.max(jnp.abs(v)) * dt
+            rel_cost_drop = (cost - info.cost) / jnp.maximum(jnp.abs(cost), cost_floor)
+            is_plateau_step = (
+                (dt >= 0.25 * float(dt_max)) & (step_mag <= 2e-4) & (rel_cost_drop <= 1e-6)
+            )
+            p_streak_new = jnp.where(
+                accept,
+                jnp.where(is_plateau_step, p_streak + 1, jnp.asarray(0, dtype=jnp.int32)),
+                p_streak,
+            )
+            hit_plateau = accept & (p_streak_new >= 2)
             q, v, qp_warm_start, cost = jax.tree.map(
                 lambda new, old: jnp.where(accept, new, old),
                 (q_new, v_new, qp_warm_start_new, info.cost),
                 (q, v, qp_warm_start, cost),
             )
             dt = jnp.where(accept, jnp.minimum(2.0 * dt, dt_max), 0.5 * dt)
-            done = (accept & (jnp.max(jnp.abs(v)) <= tol)) | (dt < dt_min) | (~step_ok)
+            done = (
+                (accept & (jnp.max(jnp.abs(v)) <= tol))
+                | hit_plateau
+                | (dt < dt_min)
+                | (~step_ok)
+            )
             return (
                 q,
                 v,
@@ -921,6 +1020,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 done,
                 any_fb | (~step_ok),
                 jnp.maximum(max_ov, ov_new),
+                p_streak_new,
             )
 
         carry0 = (
@@ -933,8 +1033,11 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             (~step0_ok) | (jnp.max(jnp.abs(v0)) <= tol),
             ~step0_ok,
             ov0,
+            jnp.asarray(0, dtype=jnp.int32),
         )
-        q, _, qp_warm_start, _, _, iters, _, any_fb, max_ov = jax.lax.while_loop(cond, body, carry0)
+        q, _, qp_warm_start, _, _, iters, _, any_fb, max_ov, _ = jax.lax.while_loop(
+            cond, body, carry0
+        )
         conv_ok = (~any_fb) & jnp.all(jnp.isfinite(q)) & _ws_is_finite(qp_warm_start)
         q_out = jnp.where(conv_ok, q, state.q)
         ws_out = jax.tree.map(lambda a, z: jnp.where(conv_ok, a, z), qp_warm_start, zero_ws)
@@ -961,14 +1064,16 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
         *,
         steps: int,
         tol: float,
+        dt: float | None = None,
         tfs_init: Any = None,
     ) -> tuple[Any, Any]:
         """Bounded ``lax.while_loop`` post-IK hold-in-place self-collision correction steps.
 
         Uses ``lax.while_loop`` rather than unrolled ``lax.cond`` so compile cost is
         independent of ``steps`` and ``vmap(batch=1)`` skips the QP on clear frames.
-        Steps integrate by ``dt_corr = 1 / max_constraint_gain`` so no higher-gain CBF
-        (e.g. floor or joint limits) is overshot. Returns ``(q_out, tfs_out)``.
+        Steps integrate by ``dt_corr = min(dt, 1 / max_constraint_gain)`` so no
+        higher-gain CBF is overshot and high-fps frames never jump across multiple
+        frame durations. Returns ``(q_out, tfs_out)``.
         """
         robot = solver.robot
         tfs0 = robot.joint_to_world_transforms(q_cur) if tfs_init is None else tfs_init
@@ -982,7 +1087,14 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 fg = float(cg)
                 if math.isfinite(fg) and fg > 0.0:
                     all_gains.append(fg)
-        dt_corr = 1.0 / max(max(all_gains), 1e-6)
+        dt_corr = jnp.asarray(1.0 / max(*all_gains, 1e-6), dtype=jnp.float64)
+        if dt is not None:
+            dt_arr = jnp.asarray(dt, dtype=jnp.float64)
+            dt_corr = jnp.where(
+                jnp.isfinite(dt_arr) & (dt_arr > 0.0),
+                jnp.minimum(dt_corr, dt_arr),
+                dt_corr,
+            )
         stripped = _strip_init_noslip(ref_base)
         ref_corr = (
             {**stripped, "_hold_in_place": True}
@@ -1195,6 +1307,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                     frame_ok,
                     steps=self.sc_correction_steps,
                     tol=self.sc_correction_tol,
+                    dt=dt,
                     tfs_init=tfs_end,
                 )
             if self._overflow_constraints and tfs_end is not None:
@@ -1407,7 +1520,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 init_ok, jnp.asarray(0, dtype=jnp.int32), jnp.asarray(1, dtype=jnp.int32)
             )
             end_ov = _count_pose_overflow(robot, self._overflow_constraints, base_state.q)
-            v_prev = jnp.zeros((robot.nv,), dtype=jnp.float64)
+            v_prev = jnp.zeros((self.steps_per_frame, robot.nv), dtype=jnp.float64)
             act = jnp.zeros((robot.nv,), dtype=jnp.float64)
             state0 = SmoothState(
                 q=base_state.q, qp_warm_start=base_state.qp_warm_start, v_prev=v_prev, act=act
@@ -1418,28 +1531,41 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             state0, iters, _init_fb, _init_ov = self._init_with_diagnostics(frame)
             return state0, iters
 
-        def _sca_trigger(
+        def _sca_activity(
             self, q: Any, ref: Any, ws: tuple[Any, Any, Any], *, joint_tfs: Any = None
         ) -> Any:
             robot = self.solver.robot
             nv = int(robot.nv)
             nv_f = int(robot.nv_floating)
-            trig = jnp.zeros((nv,), dtype=jnp.bool_)
+            act = jnp.zeros((nv,), dtype=jnp.float64)
             if self.sc_constraints:
                 tfs = robot.joint_to_world_transforms(q) if joint_tfs is None else joint_tfs
                 for c in self.sc_constraints:
-                    trig = trig | jnp.asarray(
-                        c.active_dof_mask(tfs, self.sca_dist_thresh), dtype=jnp.bool_
-                    )
+                    if hasattr(c, "active_dof_activity"):
+                        c_act = jnp.asarray(
+                            c.active_dof_activity(tfs, self.sca_dist_thresh), dtype=jnp.float64
+                        )
+                    else:
+                        c_act = jnp.asarray(
+                            c.active_dof_mask(tfs, self.sca_dist_thresh), dtype=jnp.float64
+                        )
+                    act = jnp.maximum(act, c_act)
             if self._legacy_sc_slices:
                 z_dual = ws[2]
                 for s0, s1, c in self._legacy_sc_slices:
                     g_sc, h_sc = c.rows(q, ref)
-                    active_row = (z_dual[s0:s1] > 1e-6) | (
-                        h_sc <= float(getattr(c, "gain", 1.0)) * self.sca_dist_thresh
+                    g_c = max(float(getattr(c, "gain", 1.0)), 1e-6)
+                    if self.sca_dist_thresh > 0.0:
+                        prox_row = jnp.clip(1.0 - h_sc / (g_c * self.sca_dist_thresh), 0.0, 1.0)
+                    else:
+                        prox_row = (h_sc <= 0.0).astype(jnp.float64)
+                    dual_row = (z_dual[s0:s1] > 1e-6).astype(jnp.float64)
+                    row_act = jnp.maximum(prox_row, dual_row)
+                    c_act = jnp.max(
+                        row_act[:, None] * (jnp.abs(g_sc) > 1e-9).astype(jnp.float64), axis=0
                     )
-                    trig = trig | jnp.any(active_row[:, None] & (jnp.abs(g_sc) > 1e-9), axis=0)
-            return trig.at[:nv_f].set(False)
+                    act = jnp.maximum(act, c_act)
+            return act.at[:nv_f].set(0.0)
 
         def step(
             self, state: SmoothState, frame: Any, dt: float
@@ -1452,8 +1578,13 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             ws_cur = state.qp_warm_start
             zero_ws = _zero_warm_start(self.solver)
             solver_tracks_ov = isinstance(self.solver, AccelSmoothSolver)
+            v_prev_raw = jnp.asarray(state.v_prev, dtype=jnp.float64)
+            if v_prev_raw.ndim == 1:
+                v_prev_raw = jnp.broadcast_to(v_prev_raw[None, :], (self.steps_per_frame, nv))
             v_prev_safe = jnp.where(
-                jnp.isfinite(state.v_prev), state.v_prev, jnp.zeros((nv,), dtype=jnp.float64)
+                jnp.isfinite(v_prev_raw),
+                v_prev_raw,
+                jnp.zeros((self.steps_per_frame, nv), dtype=jnp.float64),
             )
             act_safe = jnp.where(
                 jnp.isfinite(state.act), state.act, jnp.zeros((nv,), dtype=jnp.float64)
@@ -1463,19 +1594,17 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             root_vel_0 = (
                 jnp.asarray(ref_base["root_vel_ref"], dtype=jnp.float64)
                 if has_root_vel_ref
-                else v_prev_safe[:3]
+                else v_prev_safe[0, :3]
             )
             root_vel_0 = jnp.where(jnp.all(jnp.isfinite(root_vel_0)), root_vel_0, jnp.zeros(3))
-            act_dof_w = self.solver.accel_weight + self.solver.sca_smooth_weight * act_safe[nv_f:]
+            sca_dof_w = self.solver.sca_smooth_weight * act_safe[nv_f:]
 
-            w_acc_base = jnp.zeros((nv,), dtype=jnp.float64)
-            w_acc_base = w_acc_base.at[:3].set(self.solver.root_smooth_weight)
-            w_acc_base = w_acc_base.at[nv_f:].set(act_dof_w)
-
-            # Accumulate net frame velocity sum_k v_k so substep k penalizes
-            # ||(v_sum + v_k) - v_target||^2 (exact net-velocity acceleration smoothing
-            # independent of K, reducing to zero-correction on k >= 1 once k=0 matches).
-            v_sum = jnp.zeros((nv,), dtype=jnp.float64)
+            # EMR per-substep velocity-smoothing semantics:
+            # * k == 0: root tracks source root_vel_0; actuated DOFs use baseline accel_weight
+            #   only (never apply SCA second-order inertia on substep 0, even for K == 1).
+            # * k >= 1: root eases toward 0; actuated DOFs apply accel_weight + SCA-local
+            #   smoothing toward the previous frame's same substep velocity v_prev[k].
+            vs_step: list[Any] = []
             max_iters = jnp.asarray(0, dtype=jnp.int32)
             all_conv = jnp.asarray(True)
             last_cost = jnp.asarray(0.0, dtype=jnp.float64)
@@ -1487,13 +1616,22 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
 
             ov_start = jnp.asarray(0, dtype=jnp.int32)
             for k_idx in range(self.steps_per_frame):
+                apply_sca_k = k_idx > 0
+                w_acc_k = jnp.zeros((nv,), dtype=jnp.float64)
+                w_acc_k = w_acc_k.at[:3].set(self.solver.root_smooth_weight)
+                act_w_k = self.solver.accel_weight + (
+                    sca_dof_w if apply_sca_k else jnp.zeros_like(sca_dof_w)
+                )
+                w_acc_k = w_acc_k.at[nv_f:].set(act_w_k)
+
                 v_ref = jnp.zeros((nv,), dtype=jnp.float64)
-                v_ref = v_ref.at[:3].set(root_vel_0 - v_sum[:3])
-                v_ref = v_ref.at[nv_f:].set(v_prev_safe[nv_f:] - v_sum[nv_f:])
+                root_ref_k = root_vel_0 if k_idx == 0 else jnp.zeros(3, dtype=jnp.float64)
+                v_ref = v_ref.at[:3].set(root_ref_k)
+                v_ref = v_ref.at[nv_f:].set(v_prev_safe[k_idx, nv_f:])
                 ref_k = (
-                    {**ref_base, "_w_acc": w_acc_base, "_v_ref": v_ref}
+                    {**ref_base, "_w_acc": w_acc_k, "_v_ref": v_ref}
                     if isinstance(ref_base, dict)
-                    else {"_raw": ref_base, "_w_acc": w_acc_base, "_v_ref": v_ref}
+                    else {"_raw": ref_base, "_w_acc": w_acc_k, "_v_ref": v_ref}
                 )
                 v_k, ws_k, info_k = self.solver.solve(q_cur, ref_k, ws_cur)
                 ov_k = (
@@ -1516,7 +1654,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 frame_ok = frame_ok & step_ok
                 q_cur = jnp.where(step_ok, q_next, q_cur)
                 ws_cur = jax.tree.map(lambda a, z, ok=step_ok: jnp.where(ok, a, z), ws_k, zero_ws)
-                v_sum = v_sum + jnp.where(step_ok, v_k, jnp.zeros_like(v_k))
+                vs_step.append(jnp.where(step_ok, v_k, jnp.zeros_like(v_k)))
 
                 max_iters = jnp.maximum(max_iters, jnp.asarray(info_k.qp_iters, dtype=jnp.int32))
                 all_conv = all_conv & jnp.asarray(info_k.qp_converged, dtype=jnp.bool_) & step_ok
@@ -1532,6 +1670,8 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                 ruiz_fb_total = ruiz_fb_total + jnp.asarray(
                     getattr(info_k, "qp_ruiz_fallback", 0), dtype=jnp.int32
                 )
+
+            v_stack = jnp.stack(vs_step, axis=0)
 
             need_end_tfs = (
                 (self.sc_correction_steps > 0 and bool(self._cap_sc_constraints))
@@ -1549,23 +1689,24 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
                     frame_ok,
                     steps=self.sc_correction_steps,
                     tol=self.sc_correction_tol,
+                    dt=dt,
                     tfs_init=tfs_end,
                 )
 
-            # Update per-DOF SCA activity once per frame with fps-invariant decay.
+            # Update per-DOF graded SCA activity once per frame with fps-invariant decay.
             if self.solver.sca_smooth_weight > 0.0:
-                trig = self._sca_trigger(q_cur, ref_base, ws_cur, joint_tfs=tfs_end)
+                act_now = self._sca_activity(q_cur, ref_base, ws_cur, joint_tfs=tfs_end)
                 decay = (
                     jnp.asarray(self.sca_decay, dtype=jnp.float64) ** (30.0 * jnp.maximum(dt, 0.0))
                     if self.sca_decay > 0.0
                     else jnp.asarray(0.0, dtype=jnp.float64)
                 )
-                act_cand = jnp.maximum(trig.astype(jnp.float64), decay * act_safe)
+                act_cand = jnp.maximum(act_now, decay * act_safe)
                 act_cand = act_cand.at[:nv_f].set(0.0)
             else:
                 act_cand = jnp.zeros_like(act_safe)
 
-            frame_ok = frame_ok & jnp.all(jnp.isfinite(v_sum)) & jnp.all(jnp.isfinite(act_cand))
+            frame_ok = frame_ok & jnp.all(jnp.isfinite(v_stack)) & jnp.all(jnp.isfinite(act_cand))
             if self._overflow_constraints and tfs_end is not None:
                 end_ov = jnp.where(
                     frame_ok,
@@ -1578,7 +1719,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             # prior SCA activity, and clear warm start cleanly.
             q_out = jnp.where(frame_ok, q_cur, state.q)
             ws_out = jax.tree.map(lambda a, z: jnp.where(frame_ok, a, z), ws_cur, zero_ws)
-            v_prev_out = jnp.where(frame_ok, v_sum, v_prev_safe)
+            v_prev_out = jnp.where(frame_ok, v_stack, v_prev_safe)
             act_out = jnp.where(frame_ok, act_cand, act_safe)
 
             next_state = SmoothState(
