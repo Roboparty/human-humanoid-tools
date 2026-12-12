@@ -1291,9 +1291,7 @@ class _WindowRepairKernels:
             h_cat = h_cat[rr_idx]
         return g_cat, h_cat
 
-    def _support_points_and_min_jax(
-        self, tfs: Any, jv: Any, jw: Any
-    ) -> tuple[Any, Any, Any, Any]:
+    def _support_points_and_min_jax(self, tfs: Any, jv: Any, jw: Any) -> tuple[Any, Any, Any, Any]:
         """World support points, 3D point Jacobians, and exact per-foot min gap & z-Jacobian."""
         import jax.numpy as jnp
         from frax.utils.spatial_utils import point_jacobians
@@ -2151,9 +2149,7 @@ class _WindowRepairKernels:
                 # feasible fraction is retained instead of discarding the seed.
                 v_ref = violation(q_reference)
                 seed_tol = jnp.asarray(0.5 * GUARD_TOL, dtype=q_win.dtype)
-                v_seed_ok = jnp.where(
-                    jnp.isfinite(v_ref), jnp.maximum(v_ref, seed_tol), seed_tol
-                )
+                v_seed_ok = jnp.where(jnp.isfinite(v_ref), jnp.maximum(v_ref, seed_tol), seed_tol)
                 seed_finite = jnp.all(jnp.isfinite(q_win))
                 q_seed_init = jnp.where(seed_finite, q_win, q_reference)
                 v_seed_init = jnp.where(seed_finite, v_start, v_ref)
@@ -2186,9 +2182,7 @@ class _WindowRepairKernels:
                 )
                 q_win = jnp.where(feasible, q_try, q_reference)
                 v_start = jnp.where(feasible, v_try, v_ref)
-                seed_alpha = jnp.where(
-                    feasible, alpha_try, jnp.asarray(0.0, dtype=q_win.dtype)
-                )
+                seed_alpha = jnp.where(feasible, alpha_try, jnp.asarray(0.0, dtype=q_win.dtype))
             (q_out, _, _), hist = jax.lax.scan(
                 one_iter, (q_win, ws0, v_start), None, length=s.iterations
             )
@@ -2888,7 +2882,8 @@ def repair_solved_trajectory(
     # Velocity feedforward is a per-substep task. The window interprets the
     # position task as a geometric residual and must retain its original target.
     frame_keys = sorted(
-        kk for kk, arr in frames.items()
+        kk
+        for kk, arr in frames.items()
         if kk != "liftoff_xy" and isinstance(arr, np.ndarray) and arr.ndim >= 1
     )
 

@@ -6,6 +6,7 @@ import math
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -13,7 +14,6 @@ import pytest
 from hhtools.core.hierarchy import Hierarchy
 from hhtools.core.motion import Motion
 from hhtools.retarget.frax_backend.config import FraxConfig, frax_config_for_preset
-from hhtools.retarget.frax_backend.pipeline import FraxPipeline
 from hhtools.retarget.frax_backend.policies import preprocess_policy_for_profile
 from hhtools.retarget.frax_backend.stance import (
     SUPPORT_FLAT,
@@ -28,6 +28,9 @@ from hhtools.retarget.frax_backend.stance import (
 from hhtools.retarget.ik_mapping import IKMapping, IKMappingEntry
 from hhtools.retarget.ik_pipeline import PipelineConfig, PreparedIKTargets
 from hhtools.robot.base import RobotPreset
+
+if TYPE_CHECKING:
+    from hhtools.retarget.frax_backend.pipeline import FraxPipeline
 
 
 def _preset_with_frax(frax_block: dict[str, object]) -> RobotPreset:
@@ -73,6 +76,10 @@ def _make_dummy_pipeline(
     hip_leg_reach: tuple[float | None, float | None] = (0.85, 0.85),
     max_leg_reach: tuple[float | None, float | None] = (0.95, 0.95),
 ) -> FraxPipeline:
+    pytest.importorskip("frax")
+    pytest.importorskip("elastiqp")
+    from hhtools.retarget.frax_backend.pipeline import FraxPipeline
+
     pipe = object.__new__(FraxPipeline)
     entries = (
         IKMappingEntry("hips", "pelvis", "pelvis", 0, 0, 5.0, 2.0),
@@ -593,3 +600,45 @@ def test_pipeline_clip_job_handles_padding_and_missing_source_ankles() -> None:
     assert np.all(job_missing.frames["support_mode"] == SUPPORT_SWING)
     assert np.all(job_missing.frames["plant_w"] == 0.0)
     assert np.all(job_missing.frames["contact_w"] == 0.0)
+
+
+@pytest.mark.parametrize(
+    ("floor_declared", "height", "grounded"),
+    [(True, 0.09, True), (False, 0.09, False), (True, 0.21, False)],
+)
+def test_r2r_sliding_sole_can_set_floor_without_locking_xy(
+    floor_declared: bool, height: float, grounded: bool
+) -> None:
+    from hhtools.core.grounding import R2R_SOURCE_SOLE_THICKNESS_META_KEY, SOURCE_FLOOR_META_KEY
+
+    pipe = _make_dummy_pipeline(FraxConfig.from_profile(), is_r2r=True)
+    pipe._ankle_target_to_sole_z_by_side = (0.03, 0.03)
+    positions = np.zeros((12, 3, 3))
+    positions[..., 0] = np.arange(12)[:, None] * 0.02
+    positions[:, 0, 2] = 0.9
+    positions[:, 1:, 2] = height
+    # A single low outlier cannot establish a ground plane on its own.
+    positions[-1, 1:, 2] = 0.09
+    motion = _make_motion(["hips", "left_ankle", "right_ankle"], positions)
+    motion.meta[R2R_SOURCE_SOLE_THICKNESS_META_KEY] = 0.09
+    if floor_declared:
+        motion.meta[SOURCE_FLOOR_META_KEY] = 0.0
+
+    targets = np.zeros((12, 5, 7))
+    targets[..., 6] = 1.0
+    targets[:, 3:, :3] = positions[:, 1:]
+    prepared = PreparedIKTargets(
+        ik_targets=targets,
+        solved_target_positions=targets[..., :3].astype(np.float32),
+        source_root_quat=None,
+        hand_ground_drop=None,
+        n_init=0,
+        n_stab=0,
+        position_only=False,
+        scaler=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    job = pipe._clip_job(motion, prepared, "csv")
+    assert job.has_credible_foot_stance is grounded
+    assert np.all(job.frames["support_mode"] == SUPPORT_SWING)
+    assert not np.any(job.frames["contact_w"])
+    assert not np.any(job.frames["plant_w"])

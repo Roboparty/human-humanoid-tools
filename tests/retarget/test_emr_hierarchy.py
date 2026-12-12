@@ -612,14 +612,16 @@ def test_hierarchy_keeps_slip_elastic_while_protecting_normal(toy_robot, scale_s
     ref["g_sup"] = ref["g_sup"].at[0, 1].set(1.0)
     ref["h_sup"] = jnp.array([0.01, -0.3])
     ref["w_task"] *= np.sqrt(scale_sq)
-    con = _MockSupportContactConstraint(
-        toy_robot, 2, 1, penalty=0.1 * scale_sq, hierarchical=True
-    )
+    con = _MockSupportContactConstraint(toy_robot, 2, 1, penalty=0.1 * scale_sq, hierarchical=True)
     con.num_tangent_rows = 1
     con.scale_sq = scale_sq
     solver = make_accel_smooth_solver(
-        toy_robot, [_VelocityTargetTask(toy_robot)], constraints=[con],
-        regularization=0.1 * scale_sq, solver_tol=1e-6, fast_qp=True,
+        toy_robot,
+        [_VelocityTargetTask(toy_robot)],
+        constraints=[con],
+        regularization=0.1 * scale_sq,
+        solver_tol=1e-6,
+        fast_qp=True,
     )
     q = jnp.asarray(toy_robot.default_configuration)
     v, _, info = jax.jit(solver.solve)(q, ref, _zero_ws(solver))

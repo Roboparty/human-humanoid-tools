@@ -43,6 +43,7 @@ __all__ = [
     "lock_stance_targets",
     "make_no_slip_task",
     "pushoff_speed_gate",
+    "r2r_floor_samples",
 ]
 
 SUPPORT_SWING: int = 0
@@ -50,6 +51,7 @@ SUPPORT_HEEL: int = 1
 SUPPORT_FLAT: int = 2
 SUPPORT_TOE: int = 3
 SUPPORT_UNKNOWN: int = 4
+_DEFAULT_MIN_STANCE_S = 0.06
 
 
 @dataclass(frozen=True)
@@ -221,6 +223,25 @@ def _hysteresis_filter(
     return contacts
 
 
+def r2r_floor_samples(
+    ankle_pos: NDArray[np.float64], *, sole_depth: float, fps: float
+) -> NDArray[np.bool_]:
+    """Find sustained source sole heights at the declared, normalized floor.
+
+    A robot can glide without a stationary foot. These samples establish a
+    vertical datum only and must never generate a no-slip or plant constraint.
+    """
+    from hhtools.retarget.clip_ground_snap import FLOOR_TOL_M
+
+    near = np.abs(ankle_pos[..., 2] - sole_depth) <= FLOOR_TOL_M
+    return _hysteresis_filter(
+        near,
+        near,
+        max_gap_frames=0,
+        min_stance_frames=max(1, math.ceil(_DEFAULT_MIN_STANCE_S * fps - 1e-9)),
+    )
+
+
 def detect_foot_contact_modes(
     ankle_pos: ArrayLike,
     *,
@@ -230,7 +251,7 @@ def detect_foot_contact_modes(
     exit_vel: float = 0.25,
     enter_height: float = 0.04,
     exit_height: float = 0.07,
-    min_stance_s: float = 0.06,
+    min_stance_s: float = _DEFAULT_MIN_STANCE_S,
     max_gap_s: float = 0.05,
     ground_z_ankle: float | None = None,
     ground_z_toe: float | None = None,
@@ -356,7 +377,7 @@ def detect_foot_contacts(
     exit_vel: float = 0.25,
     enter_height: float = 0.04,
     exit_height: float = 0.07,
-    min_stance_s: float = 0.06,
+    min_stance_s: float = _DEFAULT_MIN_STANCE_S,
     max_gap_s: float = 0.05,
     ground_z_ankle: float | None = None,
     ground_z_toe: float | None = None,

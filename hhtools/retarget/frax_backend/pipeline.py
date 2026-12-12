@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
 import threading
 import time
@@ -114,6 +115,7 @@ from hhtools.retarget.frax_backend.stance import (  # noqa: E402
     lock_stance_targets,
     make_no_slip_task,
     pushoff_speed_gate,
+    r2r_floor_samples,
 )
 from hhtools.retarget.ik_mapping import IKMapping, IKMappingEntry, resolve_ik_map  # noqa: E402
 from hhtools.retarget.ik_pipeline import (  # noqa: E402
@@ -1952,9 +1954,7 @@ def _build_solver(
         constraint.hierarchical = contact_mode == "hierarchical"
         constraints.append(constraint)
         names.append(
-            "support_contact_hierarchical"
-            if contact_mode == "hierarchical"
-            else "support_contact"
+            "support_contact_hierarchical" if contact_mode == "hierarchical" else "support_contact"
         )
 
     eff_fast_qp = bool(config.fast_qp and config.packed_tape)
@@ -2118,6 +2118,7 @@ def _solver_for(pipeline: FraxPipeline, entries: tuple[IKMappingEntry, ...], fps
     solver_cfg_key = replace(
         pipeline.frax_config,
         input_rot_smooth_sigma_s=0.0,
+        flat_shank_axis_blend=0.0,
         support_liftoff_velocity_weight=float(
             pipeline.frax_config.support_liftoff_velocity_weight > 0
         ),
@@ -2169,6 +2170,92 @@ def _rotation_matrices(quat_xyzw: NDArray) -> NDArray:
     bad = ~np.isfinite(norms) | (norms < 1e-9)
     q[bad] = (0.0, 0.0, 0.0, 1.0)
     return Rotation.from_quat(q).as_matrix().reshape(*quat_xyzw.shape[:-1], 3, 3)
+
+
+def _has_scene(motion: Motion) -> bool:
+    return getattr(motion, "terrain", None) is not None or bool(getattr(motion, "objects", None))
+
+
+def _discover_robot_shank_axes(
+    robot: URDFRobotModel,
+    entries: tuple[IKMappingEntry, ...],
+) -> dict[str, NDArray[np.float64]]:
+    """Return ``{side: unit_shank_axis}`` in each knee ``r_body_link`` frame from URDF topology.
+
+    Walks the URDF actuated chain from each knee link to the **first** downstream actuated
+    ankle joint (e.g. ``ankle_pitch``, not ``ankle_roll``) so the axis is strictly rigid in
+    the knee link frame.
+    """
+    urdf_path = getattr(getattr(robot, "preset", None), "urdf_path", None)
+    if urdf_path is None or not Path(urdf_path).is_file():
+        return {}
+    from hhtools.retarget.frax_backend.flat_shank import _SHANK_AXIS_MIN_LENGTH_M
+    from hhtools.robot.kinematics import KinematicModel
+
+    kin = KinematicModel.from_urdf(Path(urdf_path))
+    actuated = {j.name for j in getattr(robot, "actuated_joints", ())}
+    by_canon: dict[str, list[IKMappingEntry]] = {}
+    for entry in entries:
+        by_canon.setdefault(entry.canonical_name, []).append(entry)
+
+    axes: dict[str, NDArray[np.float64]] = {}
+    for side in ("left", "right"):
+        k_entries = by_canon.get(f"{side}_knee", [])
+        a_entries = by_canon.get(f"{side}_ankle", [])
+        if len(k_entries) != 1 or len(a_entries) != 1:
+            continue
+        ke, ae = k_entries[0], a_entries[0]
+        knee_r_link = ke.r_body_link
+        knee_t_link = ke.t_body_link
+        ankle_link = ae.t_body_link
+        if not knee_r_link or not knee_t_link or not ankle_link:
+            continue
+        if ankle_link in (knee_r_link, knee_t_link):
+            continue
+        chain = _urdf_actuated_chain_links(
+            kin,
+            actuated,
+            knee_r_link,
+            ankle_link,
+            include_proximal_joint=False,
+            include_distal_joint=True,
+        )
+        if not chain:
+            continue
+        if knee_t_link != knee_r_link:
+            chain_t = _urdf_actuated_chain_links(
+                kin,
+                actuated,
+                knee_t_link,
+                ankle_link,
+                include_proximal_joint=False,
+                include_distal_joint=True,
+            )
+            if not chain_t or chain_t[0] != chain[0]:
+                continue
+        first_link, _first_joint = chain[0]
+        if kin.joint_type_for_child.get(first_link, "fixed") not in ("revolute", "continuous"):
+            continue
+        p_knee_raw = kin.rest_positions.get(knee_t_link)
+        p_first_raw = kin.rest_positions.get(first_link)
+        r_knee_raw = kin.rest_rotations.get(knee_r_link)
+        if p_knee_raw is None or p_first_raw is None or r_knee_raw is None:
+            continue
+        p_knee = np.asarray(p_knee_raw, dtype=np.float64)
+        p_first = np.asarray(p_first_raw, dtype=np.float64)
+        r_knee = np.asarray(r_knee_raw, dtype=np.float64)
+        if not (
+            np.all(np.isfinite(p_knee))
+            and np.all(np.isfinite(p_first))
+            and np.all(np.isfinite(r_knee))
+        ):
+            continue
+        v_local = r_knee.T @ (p_first - p_knee)
+        norm = float(np.linalg.norm(v_local))
+        if not math.isfinite(norm) or norm < _SHANK_AXIS_MIN_LENGTH_M:
+            continue
+        axes[side] = v_local / norm
+    return axes
 
 
 def _smooth_target_rotations_so3(
@@ -2258,6 +2345,7 @@ class _ClipJob:
     pre_solve_datum_shift_m: float = 0.0
     has_credible_foot_stance: bool | None = None
     promoted_shoulder_r_body: dict[str, tuple[str, str]] | None = None
+    flat_shank_axis_deg: dict[str, float] | None = None
 
 
 class FraxPipeline(IKPipelineBase):
@@ -2650,6 +2738,11 @@ class FraxPipeline(IKPipelineBase):
             "contact_mode": cfg.contact_mode,
             "contact_speed_fade_mps": cfg.contact_speed_fade_mps,
             "support_liftoff_velocity_weight": cfg.support_liftoff_velocity_weight,
+            "window_repair_weak_support": cfg.window_repair_weak_support,
+            "window_repair_lazy_qp": cfg.window_repair_lazy_qp,
+            "window_repair_ankle_jerk_weight": cfg.window_repair_ankle_jerk_weight,
+            "flat_shank_axis_blend": cfg.flat_shank_axis_blend,
+            "flat_shank_axis_deg": {},
             "contact_speed_thresh_mps": cfg.contact_speed_thresh_mps,
             "self_collision_correction_steps": cfg.self_collision_correction_steps,
             "self_collision_correction_tol": cfg.self_collision_correction_tol,
@@ -2798,9 +2891,7 @@ class FraxPipeline(IKPipelineBase):
                     R_new = tfs_cal[j_new, :3, :3] @ T_new[:3, :3]
                     shoulder_rebase[col] = R_old.T @ R_new
                     new_r_idx = body_to_idx.get(new_link, entry.r_body_index)
-                    new_entries.append(
-                        replace(entry, r_body_link=new_link, r_body_index=new_r_idx)
-                    )
+                    new_entries.append(replace(entry, r_body_link=new_link, r_body_index=new_r_idx))
                     promoted_canons.add(entry.canonical_name)
                     applied_promotions[entry.canonical_name] = (old_link, new_link)
                 else:
@@ -2834,6 +2925,7 @@ class FraxPipeline(IKPipelineBase):
         tangent_w_padded: NDArray[np.float64] | None = None
         any_contacts_real: NDArray[np.bool_] | None = None
         ankle_contacts_real: NDArray[np.bool_] | None = None
+        floor_samples: NDArray[np.bool_] | None = None
         targets_modified = False
         la_col = next(
             (i for i, e in enumerate(entries) if e.canonical_name == "left_ankle"),
@@ -2859,7 +2951,10 @@ class FraxPipeline(IKPipelineBase):
                 is_r2r=self._is_r2r,
             )
             if ankle_pos is not None and n_real > 0 and ankle_pos.shape[0] == n_real:
-                from hhtools.core.grounding import R2R_SOURCE_SOLE_THICKNESS_META_KEY
+                from hhtools.core.grounding import (
+                    R2R_SOURCE_SOLE_THICKNESS_META_KEY,
+                    declared_source_floor_z_world,
+                )
 
                 raw_d_src = (
                     motion.meta.get(R2R_SOURCE_SOLE_THICKNESS_META_KEY)
@@ -2867,6 +2962,7 @@ class FraxPipeline(IKPipelineBase):
                     else None
                 )
                 max_ank_cap = 0.11
+                source_sole_depth = None
                 if raw_d_src is not None:
                     try:
                         d_src_val = float(raw_d_src)
@@ -2875,6 +2971,7 @@ class FraxPipeline(IKPipelineBase):
                     if np.isfinite(d_src_val) and d_src_val >= 0.0:
                         # Respect measured source sole depth (e.g. tall-sole R2R robots)
                         # while retaining margin for legacy-floating source trajectories.
+                        source_sole_depth = d_src_val
                         max_ank_cap = max(max_ank_cap, d_src_val + 0.06)
                 modes = detect_foot_contact_modes(
                     ankle_pos,
@@ -2903,6 +3000,15 @@ class FraxPipeline(IKPipelineBase):
                     )
                     support_mode_padded = _pad_real_clip_array(
                         contact_plan.support_mode, n_init, n_stab
+                    )
+                if (
+                    self._is_r2r
+                    and source_sole_depth is not None
+                    and not np.any(any_contacts_real)
+                    and declared_source_floor_z_world(motion) is not None
+                ):
+                    floor_samples = r2r_floor_samples(
+                        ankle_pos, sole_depth=source_sole_depth, fps=float(motion.framerate)
                     )
                 pushoff_gate = (
                     pushoff_speed_gate(
@@ -2979,9 +3085,9 @@ class FraxPipeline(IKPipelineBase):
         ):
             real_slice = targets[n_init : n_init + n_real]
             sole_z_samples: list[NDArray[np.float64]] = []
-            # Prefer ankle-flat stance frames; fall back to any_contact (e.g. toe-only);
-            # NEVER fall back to all airborne/swing frames.
-            for mask_cand in (ankle_contacts_real, any_contacts_real):
+            # Stationary contacts take priority. A sliding R2R source may
+            # still have measured soles on the declared ground plane.
+            for mask_cand in (ankle_contacts_real, any_contacts_real, floor_samples):
                 if mask_cand is None:
                     continue
                 for side_idx, col in enumerate((la_col, ra_col)):
@@ -3031,6 +3137,30 @@ class FraxPipeline(IKPipelineBase):
         if shoulder_rebase:
             for col, q_rebase in shoulder_rebase.items():
                 rmat[:, col] = rmat[:, col] @ q_rebase
+        flat_shank_axis_deg = {}
+        if (
+            cfg.flat_shank_axis_blend > 0
+            and cfg.profile == "emr"
+            and cfg.contact_mode == "support"
+            and not _has_scene(motion)
+            and not prepared.position_only
+            and not self.config.disable_rotation_objectives
+        ):
+            from hhtools.retarget.frax_backend.flat_shank import align_shank_targets
+
+            rmat, flat_shank_axis_deg = align_shank_targets(
+                rmat,
+                targets=targets,
+                weights=W_rot,
+                entries=entries,
+                motion=motion,
+                n_init=n_init,
+                n_real=n_real,
+                source_quat=getattr(self.scaler_config, "source_body_quat", None),
+                aliases=self._source_to_canonical_override,
+                robot_axes=_discover_robot_shank_axes(self.robot, entries),
+                blend=cfg.flat_shank_axis_blend,
+            )
         if float(cfg.input_rot_smooth_sigma_s) > 0.0 and n_real >= 5:
             rmat = _smooth_target_rotations_so3(
                 rmat,
@@ -3049,9 +3179,7 @@ class FraxPipeline(IKPipelineBase):
         }
         if contact_w_padded is not None:
             frames["contact_w"] = contact_w_padded
-            frames["plant_w"] = (
-                plant_w_padded if plant_w_padded is not None else contact_w_padded
-            )
+            frames["plant_w"] = plant_w_padded if plant_w_padded is not None else contact_w_padded
         if support_mode_padded is not None:
             if cfg.support_liftoff_velocity_weight > 0:
                 real = slice(n_init, n_init + n_real)
@@ -3118,6 +3246,7 @@ class FraxPipeline(IKPipelineBase):
             pre_solve_datum_shift_m=float(z_shift),
             has_credible_foot_stance=has_credible_foot_stance,
             promoted_shoulder_r_body=applied_promotions,
+            flat_shank_axis_deg=flat_shank_axis_deg,
         )
 
     def _root_caps(self, motion: Motion, prepared: PreparedIKTargets, n: int) -> NDArray:
@@ -3237,6 +3366,7 @@ class FraxPipeline(IKPipelineBase):
                 "promoted_shoulder_r_body": {
                     k: list(v) for k, v in sorted((job.promoted_shoulder_r_body or {}).items())
                 },
+                "flat_shank_axis_deg": dict(sorted((job.flat_shank_axis_deg or {}).items())),
                 **{k: float(diag[k]) for k in _SLACK_KEYS},
                 "mean_active_rows": float(diag["mean_active_rows"]),
             }
@@ -3315,6 +3445,7 @@ class FraxPipeline(IKPipelineBase):
             "promoted_shoulder_r_body": {
                 k: list(v) for k, v in sorted((job.promoted_shoulder_r_body or {}).items())
             },
+            "flat_shank_axis_deg": dict(sorted((job.flat_shank_axis_deg or {}).items())),
         }
         if solver.contact_mode == "hierarchical":
             stats.update(_hierarchy_stats(_hierarchy_counts(infos)[:real_steps]))
@@ -3521,6 +3652,9 @@ class FraxPipeline(IKPipelineBase):
                             k: list(v)
                             for k, v in sorted((job.promoted_shoulder_r_body or {}).items())
                         },
+                        "flat_shank_axis_deg": dict(
+                            sorted((job.flat_shank_axis_deg or {}).items())
+                        ),
                     }
                     if diag is not None:
                         batch_stats["padded_frames"] = diag["padded_frames"]

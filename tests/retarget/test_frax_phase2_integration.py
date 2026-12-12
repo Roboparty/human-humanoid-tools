@@ -132,8 +132,9 @@ def test_window_experiments_preserve_main_solve_inputs_and_ankle_mapping(tmp_pat
         m = pipe._preprocess_source_motion(motion)
         return pipe, pipe._clip_job(m, pipe._prepare_solver_targets(m), "")
 
-    _, base = prepare()
+    _, base = prepare(window_repair=False, support_liftoff_velocity_weight=0)
     pipe, swing = prepare(
+        support_liftoff_velocity_weight=0,
         window_repair=True,
         window_repair_weak_support=True,
         window_repair_lazy_qp=True,
@@ -151,7 +152,7 @@ def test_window_experiments_preserve_main_solve_inputs_and_ankle_mapping(tmp_pat
     assert settings["lazy_qp"]
     assert {a[0] for a in settings["ankle_frames"]} == {0, 1}
 
-    pipe, lift = prepare(support_liftoff_velocity_weight=4.0)
+    pipe, lift = prepare()
     assert "liftoff_xy" not in base.frames
     for key, arr in base.frames.items():
         np.testing.assert_array_equal(arr, lift.frames[key])

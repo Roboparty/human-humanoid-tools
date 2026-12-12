@@ -575,7 +575,7 @@ def retarget(
         "--window-repair/--no-window-repair",
         help=(
             "Flat FRAX only: run 21-frame local B-spline SQP repair on detected single-frame "
-            "constraint pops before post-solve grounding (default: off)."
+            "constraint pops before post-solve grounding (default: on for EMR support)."
         ),
     ),
     hand_retarget_mode: str | None = typer.Option(
@@ -741,11 +741,10 @@ def retarget(
             model=robot_model,
         )
 
-    frax_config = None
+    overrides = {}
     if backend == "frax":
         from hhtools.retarget.frax_backend import frax_config_for_preset
 
-        overrides = {}
         if frax_profile is not None:
             overrides["profile"] = frax_profile
         if frax_floor is not None:
@@ -756,10 +755,6 @@ def retarget(
             overrides["window_repair"] = window_repair
         if hand_retarget_mode is not None:
             overrides["hand_retarget_mode"] = hand_retarget_mode
-        try:
-            frax_config = frax_config_for_preset(preset, **overrides)
-        except ValueError as err:
-            raise typer.BadParameter(str(err)) from err
 
     pipeline = None
     errors: list[tuple[Path, str]] = []
@@ -867,6 +862,12 @@ def retarget(
                 if backend == "frax":
                     from hhtools.retarget.frax_backend import FraxPipeline
 
+                    # Resolve support only for flat clips. A scene-only run
+                    # must not validate flat-only foot geometry.
+                    try:
+                        frax_config = frax_config_for_preset(preset, **overrides)
+                    except ValueError as err:
+                        raise typer.BadParameter(str(err)) from err
                     pipeline = FraxPipeline(
                         robot_model,
                         scaler_config=scaler_cfg,

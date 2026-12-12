@@ -452,9 +452,7 @@ def test_direct_constructors_validation_and_cache_equality() -> None:
     )
     assert direct_off.contact_mode == "off"
     assert direct_off.with_overrides(regularization=0.2).contact_mode == "off"
-    assert (
-        direct_off.with_overrides(floor=False).with_overrides(floor=True).contact_mode == "off"
-    )
+    assert direct_off.with_overrides(floor=False).with_overrides(floor=True).contact_mode == "off"
 
     # Private implicit-tracking metadata must not perturb equality or solver cache hashing.
     implicit_sup = FraxConfig.from_profile("emr")

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from hhtools.retarget.frax_backend.policies import (
     _NULLABLE_OVERRIDE_KEYS,
+    FLAT_SUPPORT_DEFAULTS,
     FraxProfileName,
     resolve_profile_settings,
 )
@@ -114,8 +115,11 @@ class FraxConfig:
             ``floor_mode="points"``, and ``stance_contact=True``.
         support_liftoff_velocity_weight: Relative cost of following the ankle
             target's horizontal displacement for 100 ms after lift-off.
-            Scales by (tracking_gain / fps)². Zero disables the experiment.
+            Scales by (tracking_gain / fps)². Zero disables this cost.
             Flat EMR support only.
+        flat_shank_axis_blend: Rotate each usable knee target toward the
+            calibrated source knee-to-ankle direction before smoothing.
+            Flat support uses 0.5. Zero disables the correction.
         window_repair_weak_support: Apply the weak stance acceptance envelope
             during window SQP and seed backtracking (flat EMR only).
         window_repair_lazy_qp: Keep the Ruiz retry conditional for single
@@ -211,6 +215,7 @@ class FraxConfig:
     window_repair_lazy_qp: bool = False
     support_liftoff_velocity_weight: float = 0.0
     window_repair_ankle_jerk_weight: float = 0.0
+    flat_shank_axis_blend: float = 0.0
     _explicit_fields: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
     _contact_mode_implicit: bool = field(default=False, repr=False, compare=False)
     _sole_proxy_fallback: bool = field(default=False, repr=False, compare=False)
@@ -375,15 +380,21 @@ class FraxConfig:
         object.__setattr__(
             self, "self_collision_correction_steps", int(self.self_collision_correction_steps)
         )
+        if (
+            isinstance(self.flat_shank_axis_blend, bool)
+            or not isinstance(self.flat_shank_axis_blend, numbers.Real)
+            or not math.isfinite(float(self.flat_shank_axis_blend))
+            or not (0.0 <= float(self.flat_shank_axis_blend) <= 1.0)
+        ):
+            raise ValueError("retarget.frax.flat_shank_axis_blend must lie in [0, 1]")
+        object.__setattr__(self, "flat_shank_axis_blend", float(self.flat_shank_axis_blend))
         if self.profile != "legacy":
             from hhtools.retarget.frax_backend.policies import PROFILE_EXPANSIONS
 
             legacy_exp = PROFILE_EXPANSIONS["legacy"]
             target_exp = PROFILE_EXPANSIONS[self.profile]
             diff_keys = [
-                k
-                for k, v in target_exp.items()
-                if k != "contact_mode" and legacy_exp.get(k) != v
+                k for k, v in target_exp.items() if k != "contact_mode" and legacy_exp.get(k) != v
             ]
             if diff_keys and all(getattr(self, k) == legacy_exp.get(k) for k in diff_keys):
                 raise ValueError(
@@ -455,13 +466,17 @@ class FraxConfig:
         if unknown:
             raise ValueError(f"unknown FRAX option(s): {', '.join(unknown)}")
         applied = {
-            k: v for k, v in overrides.items()
+            k: v
+            for k, v in overrides.items()
             if k != "profile" and (v is not None or k in _NULLABLE_OVERRIDE_KEYS)
         }
         explicit = self._explicit_fields | frozenset(applied)
         if overrides.get("profile") is not None:
             preserved = {k: getattr(self, k) for k in self._explicit_fields if k in known}
             resolved, expanded = resolve_profile_settings(yaml_block=preserved, overrides=overrides)
+            for f in fields(self):
+                if f.name in FLAT_SUPPORT_DEFAULTS:
+                    expanded.setdefault(f.name, f.default)
             return replace(
                 self,
                 profile=resolved,
@@ -477,9 +492,13 @@ class FraxConfig:
                 yaml_block=preserved, overrides=applied, default_profile=self.profile
             )
             applied["contact_mode"] = expanded["contact_mode"]
-        return replace(
-            self, _explicit_fields=explicit, _contact_mode_implicit=implicit, **applied
-        )
+        if applied.get("contact_mode", self.contact_mode) != self.contact_mode:
+            # Do not carry implicit flat defaults across contact-policy changes.
+            defaults = {f.name: f.default for f in fields(self)}
+            for key, value in FLAT_SUPPORT_DEFAULTS.items():
+                if key not in explicit:
+                    applied[key] = value if applied["contact_mode"] == "support" else defaults[key]
+        return replace(self, _explicit_fields=explicit, _contact_mode_implicit=implicit, **applied)
 
 
 def _positive(value: Any, name: str, *, allow_zero: bool = False) -> float:
@@ -537,6 +556,15 @@ def frax_config_for_preset(
     for key, allow_zero in scalar_floats.items():
         if key in block:
             values[key] = _positive(block[key], key, allow_zero=allow_zero)
+    if "flat_shank_axis_blend" in block:
+        raw_blend = block["flat_shank_axis_blend"]
+        if isinstance(raw_blend, bool) or not isinstance(raw_blend, numbers.Real):
+            raise ValueError(
+                f"retarget.frax.flat_shank_axis_blend must lie in [0, 1], got {raw_blend!r}"
+            )
+        values["flat_shank_axis_blend"] = _positive(
+            raw_blend, "flat_shank_axis_blend", allow_zero=True
+        )
     if "cbf_gain_dt_cap" in block:
         cap = float(block["cbf_gain_dt_cap"])
         if not math.isfinite(cap) or not (0.0 < cap <= 1.0):
@@ -718,6 +746,7 @@ def frax_config_for_preset(
         "window_repair_causes",
         "joint_regularization",
         "joint_damping",
+        "flat_shank_axis_blend",
         "joint_limit_overrides",
         "profile",
         "hand_retarget_mode",

@@ -1582,7 +1582,9 @@ class FraxScenePipeline:
                 )
         else:
             self.frax_config = (
-                frax_config if frax_config is not None else frax_config_for_preset(robot.preset, scene=True)
+                frax_config
+                if frax_config is not None
+                else frax_config_for_preset(robot.preset, scene=True)
             )
         if scene_config is not None:
             self.scene_config = scene_config

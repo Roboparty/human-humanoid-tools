@@ -32,6 +32,17 @@ __all__ = [
 
 FraxProfileName = Literal["legacy", "emr"]
 
+# Applied only after the effective support mode is known. Keep explicit zeros
+# and disabled switches from robot presets and per-request overrides.
+FLAT_SUPPORT_DEFAULTS: dict[str, Any] = {
+    "window_repair": True,
+    "window_repair_weak_support": True,
+    "window_repair_lazy_qp": True,
+    "window_repair_ankle_jerk_weight": 12.0,
+    "support_liftoff_velocity_weight": 4.0,
+    "flat_shank_axis_blend": 0.5,
+}
+
 #: Explicit expansion of each named FRAX profile into concrete FraxConfig fields.
 #: Includes Phase 1 geometry/collision switches, Phase 2 multi-step,
 #: stance no-slip, arm frames, and SCA-local smoothing switches, and
@@ -249,4 +260,7 @@ def resolve_profile_settings(
     ):
         merged["contact_mode"] = "off"
 
+    if merged["contact_mode"] == "support":
+        for key, value in FLAT_SUPPORT_DEFAULTS.items():
+            merged.setdefault(key, value)
     return profile, merged

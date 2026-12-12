@@ -45,7 +45,7 @@ _UPRIGHT_ROOT_ABOVE_SOLE_M = UPRIGHT_ROOT_ABOVE_SOLE_M
 _PENETRATION_FLOOR_PERCENTILE = 10.0
 _MAX_OUTLIER_DEPTH_M = 0.085
 _MAX_OUTLIER_FRAC = 0.06
-_FLOOR_TOL_M = 0.003
+FLOOR_TOL_M = 0.003
 _FLOOR_SUPPORT_BAND_M = 0.020
 _MIN_FLOOR_SUPPORT_FRAC = 0.20
 
@@ -141,7 +141,7 @@ def robust_floor_z_from_samples(
     lower_percentile: float = _PENETRATION_FLOOR_PERCENTILE,
     max_outlier_depth: float = _MAX_OUTLIER_DEPTH_M,
     max_outlier_frac: float = _MAX_OUTLIER_FRAC,
-    floor_tol_m: float = _FLOOR_TOL_M,
+    floor_tol_m: float = FLOOR_TOL_M,
     floor_support_band_m: float = _FLOOR_SUPPORT_BAND_M,
     min_floor_support_frac: float = _MIN_FLOOR_SUPPORT_FRAC,
     eps: float = 1e-4,

@@ -824,8 +824,11 @@ def test_substep_speed_budget_and_initial_contact(toy_model):
     }
     for k in (1, 2, 4):
         con = SupportContactConstraint(
-            toy_model.robot, _feet_support(toy_model), steps_per_frame=k,
-            contact_key="support_tangent_w", gain=24.0,
+            toy_model.robot,
+            _feet_support(toy_model),
+            steps_per_frame=k,
+            contact_key="support_tangent_w",
+            gain=24.0,
         )
         _, h = con.rows(jnp.asarray(q), ref)
         assert float(h[0]) * k == pytest.approx(0.01)

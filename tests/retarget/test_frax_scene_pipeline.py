@@ -448,7 +448,7 @@ def test_second_run_of_the_same_shapes_does_not_recompile(toy, calibration, base
     again = pipe.run(_walk(base_motion, frames=25, step=0.015))  # same padded bucket
     assert again.meta["frax"]["compile_s"] == 0
     assert again.joint_q.shape[0] == 25
-    other = _pipeline(toy, motion, calibration, frax=frax_config_for_preset(toy.preset))
+    other = _pipeline(toy, motion, calibration, frax=frax_config_for_preset(toy.preset, scene=True))
     assert other.run(motion).meta["frax"]["compile_s"] == 0
 
 

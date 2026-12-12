@@ -83,23 +83,31 @@ def test_invalid_yaml_values_name_the_key(tmp_path: Path, block, message: str) -
         frax_config_for_preset(_preset(tmp_path, block))
 
 
-def test_contact_experiments_are_independent_and_opt_in(tmp_path: Path) -> None:
-    base = FraxConfig.from_profile("emr")
-    assert not base.window_repair_weak_support
-    assert not base.window_repair_lazy_qp
-    assert base.support_liftoff_velocity_weight == 0.0
-    assert base.window_repair_ankle_jerk_weight == 0.0
-    opts = dict(
-        window_repair_weak_support=True,
-        window_repair_lazy_qp=True,
-        support_liftoff_velocity_weight=4.0,
-        window_repair_ankle_jerk_weight=12.0,
+def test_flat_support_defaults_and_explicit_opt_out(tmp_path: Path) -> None:
+    base = frax_config_for_preset(None)
+    assert base == FraxConfig.from_profile("emr")
+    assert base.window_repair and base.window_repair_weak_support and base.window_repair_lazy_qp
+    assert base.support_liftoff_velocity_weight == 4
+    assert base.window_repair_ankle_jerk_weight == 12
+    assert base.contact_speed_fade_mps == 0
+    assert base.flat_shank_axis_blend == 0.5
+    for disabled in (
+        base.with_overrides(floor=False),
+        base.with_overrides(profile="legacy"),
+        base.with_overrides(contact_mode="off"),
+        base.with_overrides(contact_mode="hierarchical"),
+    ):
+        assert not disabled.window_repair and not disabled.window_repair_weak_support
+        assert disabled.flat_shank_axis_blend == disabled.support_liftoff_velocity_weight == 0
+    assert base.with_overrides(floor=False).with_overrides(floor=True) == base
+    assert base.with_overrides(profile="legacy").with_overrides(profile="emr") == base
+    cfg = frax_config_for_preset(
+        _preset(tmp_path, {"window_repair": False, "flat_shank_axis_blend": 0}),
+        support_liftoff_velocity_weight=0,
     )
-    cfg = frax_config_for_preset(_preset(tmp_path, opts))
-    assert cfg == base.with_overrides(**opts)
-    assert not cfg.window_repair
-    no_weak = cfg.with_overrides(window_repair_weak_support=False)
-    assert no_weak.window_repair_ankle_jerk_weight == 12
+    assert not cfg.window_repair and cfg.flat_shank_axis_blend == 0
+    assert cfg.support_liftoff_velocity_weight == 0
+    assert cfg.with_overrides(floor=False).with_overrides(floor=True) == cfg
 
 
 def test_unknown_yaml_keys_are_logged(tmp_path: Path, caplog) -> None:

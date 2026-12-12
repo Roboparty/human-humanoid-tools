@@ -1308,10 +1308,7 @@ def _get_phase2_solver_classes() -> dict[str, Any]:
             )
             dt = jnp.where(accept, jnp.minimum(2.0 * dt, dt_max), 0.5 * dt)
             done = (
-                (accept & (jnp.max(jnp.abs(v)) <= tol))
-                | hit_plateau
-                | (dt < dt_min)
-                | (~step_ok)
+                (accept & (jnp.max(jnp.abs(v)) <= tol)) | hit_plateau | (dt < dt_min) | (~step_ok)
             )
             return (
                 q,
