@@ -6,6 +6,11 @@ alignment. The rule applies to human and robot sources, single clips and
 batches. Each clip in a mixed batch keeps its own route. Scene clips retain
 the scene solver's profile selection. Newton and interaction-mesh are unchanged.
 
+Use `FraxScenePipeline` for terrain and object constraints in Python. If a
+scene clip reaches the low-level `FraxPipeline` directly, its flat support
+rows stay inactive, including in mixed batches. It skips P2, flat window
+repair and floor snapping. This guard does not solve the scene geometry.
+
 ## What changed
 
 1. **Support.** Starting from the EMR alignment fixes, the PriMoRetarget-inspired

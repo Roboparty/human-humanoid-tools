@@ -122,15 +122,20 @@ def _contact_basis(normal: jax.Array) -> jax.Array:
     return jnp.stack([tangent, jnp.cross(n, tangent), n])
 
 
-def foot_forward(robot: Any, feet_support: Sequence, axis: str | None) -> NDArray | None:
-    """Convert the configured heading to each proxy joint frame at rest."""
+def support_heading(axis: str | None) -> tuple[float, float, float] | None:
+    """World heading baked into support rows and their compiled solver key."""
     world = {
         "X": (1.0, 0.0, 0.0),
         "-X": (-1.0, 0.0, 0.0),
         "Y": (0.0, 1.0, 0.0),
         "-Y": (0.0, -1.0, 0.0),
     }
-    direction = world.get(str(axis).strip().upper().removeprefix("+"))
+    return world.get(str(axis).strip().upper().removeprefix("+"))
+
+
+def foot_forward(robot: Any, feet_support: Sequence, axis: str | None) -> NDArray | None:
+    """Convert the configured heading to each proxy joint frame at rest."""
+    direction = support_heading(axis)
     if direction is None:
         return None
     ids = [_primary_joint_index(joints) for joints, _ in feet_support]

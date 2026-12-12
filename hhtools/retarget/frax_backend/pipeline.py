@@ -58,6 +58,7 @@ from frax.utils.rotation_utils import rmat_to_quat_wxyz  # noqa: E402
 from frax.utils.spatial_utils import offset_transforms_and_jacobians  # noqa: E402
 
 from hhtools.core.motion import Motion  # noqa: E402
+from hhtools.retarget.frax_backend import motion_has_scene  # noqa: E402
 from hhtools.retarget.frax_backend.arms import (  # noqa: E402
     apply_bone_arm_rotations,
     shoulder_alias_collision_sides,
@@ -2113,6 +2114,13 @@ def _solver_for(pipeline: FraxPipeline, entries: tuple[IKMappingEntry, ...], fps
         if pipeline.frax_config.stance_contact
         else None
     )
+    # Heel/toe selection bakes a world heading into each foot's rest frame.
+    # Presets sharing a URDF need not agree about that heading.
+    heading = None
+    if pipeline.frax_config.contact_mode != "off":
+        from .support import support_heading
+
+        heading = support_heading(pipeline.robot.preset.forward_axis)
     # Post-solve window_repair and pre-solve target smoothing do not change the compiled
     # per-frame solver; exclude them from _SOLVER_CACHE key to avoid needless recompilation.
     solver_cfg_key = replace(
@@ -2149,6 +2157,7 @@ def _solver_for(pipeline: FraxPipeline, entries: tuple[IKMappingEntry, ...], fps
         None if smooth_mask is None else tuple(round(float(x), 9) for x in smooth_mask),
         task_scale_key,
         foot_links_key,
+        heading,
     )
     with _CACHE_LOCK:
         solver = _SOLVER_CACHE.get(key)
@@ -2170,10 +2179,6 @@ def _rotation_matrices(quat_xyzw: NDArray) -> NDArray:
     bad = ~np.isfinite(norms) | (norms < 1e-9)
     q[bad] = (0.0, 0.0, 0.0, 1.0)
     return Rotation.from_quat(q).as_matrix().reshape(*quat_xyzw.shape[:-1], 3, 3)
-
-
-def _has_scene(motion: Motion) -> bool:
-    return getattr(motion, "terrain", None) is not None or bool(getattr(motion, "objects", None))
 
 
 def _discover_robot_shank_axes(
@@ -2556,6 +2561,14 @@ class FraxPipeline(IKPipelineBase):
 
     def _postprocess_policy(self):
         return self._frax_postprocess_policy
+
+    def _skip_flat_support(self, motion: Motion) -> bool:
+        # The low-level IK pipeline can be called directly with scene metadata.
+        # Only FraxScenePipeline has the geometry to plan contact on these clips.
+        return self.frax_config.contact_mode != "off" and motion_has_scene(motion)
+
+    def _clip_floor_snap_enabled(self, motion: Motion) -> bool:
+        return super()._clip_floor_snap_enabled(motion) and not self._skip_flat_support(motion)
 
     def _apply_clip_floor_snap(self, joint_q_out: NDArray) -> tuple[NDArray, float, bool]:
         """Snap whole clip by a constant Z shift using exact foot-descendant proxies."""
@@ -2943,7 +2956,14 @@ class FraxPipeline(IKPipelineBase):
             (i for i, e in enumerate(entries) if e.canonical_name == "right_hip"),
             None,
         )
-        if cfg.stance_contact:
+        skip_support = self._skip_flat_support(motion)
+        if skip_support:
+            # Keep the same frame fields as flat jobs in a packed batch, with
+            # no stance locks, no tangential/normal rows and no lift-off edges.
+            contact_w_padded = np.zeros((n_total, 2), dtype=np.float64)
+            plant_w_padded = np.zeros_like(contact_w_padded)
+            support_mode_padded = np.full((n_total, 2), SUPPORT_SWING, dtype=np.int32)
+        elif cfg.stance_contact:
             use_contact_plan = cfg.contact_mode != "off"
             ankle_pos, toe_pos = extract_source_foot_positions(
                 motion,
@@ -3078,7 +3098,8 @@ class FraxPipeline(IKPipelineBase):
         feet_stab_skipped = pre is not None and not pre.enable_feet_stabilizer
         sole_offsets = self._ankle_target_to_sole_z_by_side
         if (
-            feet_stab_skipped
+            not skip_support
+            and feet_stab_skipped
             and any(z is not None for z in sole_offsets)
             and n_real > 0
             and (la_col is not None or ra_col is not None)
@@ -3114,7 +3135,7 @@ class FraxPipeline(IKPipelineBase):
                     has_credible_foot_stance = False
             else:
                 has_credible_foot_stance = False
-        elif not feet_stab_skipped and self._foot_ground_deficit_m > 1e-3:
+        elif not skip_support and not feet_stab_skipped and self._foot_ground_deficit_m > 1e-3:
             z_shift = float(self._foot_ground_deficit_m)
 
         pos = np.ascontiguousarray(targets[:, :, 0:3]).copy()
@@ -3142,7 +3163,7 @@ class FraxPipeline(IKPipelineBase):
             cfg.flat_shank_axis_blend > 0
             and cfg.profile == "emr"
             and cfg.contact_mode == "support"
-            and not _has_scene(motion)
+            and not skip_support
             and not prepared.position_only
             and not self.config.disable_rotation_objectives
         ):
@@ -3277,6 +3298,11 @@ class FraxPipeline(IKPipelineBase):
         stats: dict[str, object],
     ) -> NDArray[np.float64]:
         """Run optional Phase 6C 21-frame B-spline SQP pop repair in solver space."""
+        if self._skip_flat_support(job.motion):
+            stats["contact_mode"] = "off"
+            stats["stance_contact"] = False
+            stats["window_repair"] = {"enabled": False, "skipped_reason": "scene"}
+            return q
         if not self.frax_config.window_repair:
             return q
         from hhtools.retarget.frax_backend.window_repair import (

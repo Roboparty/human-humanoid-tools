@@ -576,6 +576,10 @@ def test_clip_job_flat_shank_noops_on_excluded_modes_and_edge_cases(toy_robot) -
         (SimpleNamespace(**{**vars(motion), "objects": (object(),)}), prepared),
     ):
         job = pipe_on._clip_job(m_case, p_case, "bvh")
+        if m_case.terrain is not None or m_case.objects:
+            assert job.pre_solve_datum_shift_m == 0.0
+            for key in ("contact_w", "plant_w", "support_mode", "support_tangent_w", "liftoff_xy"):
+                assert not np.any(job.frames[key]), key
         assert job.flat_shank_axis_deg == {}
         np.testing.assert_array_equal(job.frames["rmat"], base_rmat)
 

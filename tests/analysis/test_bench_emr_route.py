@@ -526,15 +526,15 @@ def test_r2r_bench_rejects_scene_bearing_csv(monkeypatch, tmp_path: Path) -> Non
         assert bench._csv_has_scene_sidecars(w) is False, label
 
 
+@pytest.mark.parametrize(("label", "expected"), [("emr", "emr"), ("{}", "legacy")])
 def test_run_one_converts_y_up_scene_motion_before_pipeline_and_eval(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, label: str, expected: str
 ) -> None:
     import numpy as np
 
     from hhtools.core.hierarchy import Hierarchy
     from hhtools.core.motion import Motion
     from hhtools.core.scene import SceneObject
-    from hhtools.retarget import frax_backend as fb
     from hhtools.retarget.frax_backend import scene_pipeline as sp
     from hhtools.robot import loader as robot_loader
     from hhtools.robot import retarget_profile as rprof
@@ -565,6 +565,9 @@ def test_run_one_converts_y_up_scene_motion_before_pipeline_and_eval(
 
         @classmethod
         def from_calibration(cls, _robot, motion, *args, **kwargs):
+            assert kwargs["frax_config"].profile == expected
+            assert kwargs["frax_config"].contact_mode == "off"
+            assert kwargs["scene_config"].profile == expected
             seen["pipe_init"].append(motion)
             return cls()
 
@@ -595,10 +598,6 @@ def test_run_one_converts_y_up_scene_motion_before_pipeline_and_eval(
     monkeypatch.setattr(
         "hhtools.retarget.calibration.load_calibration", lambda *a, **kw: SimpleNamespace()
     )
-    monkeypatch.setattr(
-        "hhtools.retarget.frax_backend.config.frax_config_for_preset",
-        lambda *a, **kw: fb.FraxConfig.from_profile("emr"),
-    )
     monkeypatch.setattr(sp, "FraxScenePipeline", _FakePipe)
     monkeypatch.setattr(
         bench,
@@ -619,7 +618,7 @@ def test_run_one_converts_y_up_scene_motion_before_pipeline_and_eval(
     bench._run_one(
         "toy",
         tmp_path / "y_scene.pkl",
-        "emr",
+        label,
         max_frames=None,
         self_collision_stride=4,
     )
@@ -1056,3 +1055,34 @@ def test_omnicontact_missing_declared_object_track_is_recorded_and_rejected(tmp_
         )
     assert [(p.name, n) for p, n in entries_pref_order] == [("prop_Crate.csv", "Crate")]
     assert missing_pref_order == []
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"), [("{}", "legacy"), ("legacy", "legacy"), ("emr", "emr")]
+)
+def test_bench_r2r_scene_disables_preset_flat_support(monkeypatch, label, expected):
+    from hhtools.retarget import robot_to_robot as r2r
+
+    bench = _load_bench_module()
+    preset = SimpleNamespace(
+        name="target", urdf_path=None, meta={"retarget": {"frax": {"contact_mode": "support"}}}
+    )
+    target = SimpleNamespace(preset=preset, zero_configuration=lambda: {})
+    monkeypatch.setattr(bench, "_resolve_robot_preset", lambda *args: preset)
+    monkeypatch.setattr("hhtools.robot.loader.load_robot", lambda _: target)
+    source = SimpleNamespace(preset=SimpleNamespace(name="source"))
+    motion = SimpleNamespace(terrain=object(), objects=[])
+    seen = []
+
+    def solve(*args, frax_config, **kwargs):
+        seen.append((frax_config.profile, frax_config.contact_mode))
+        return SimpleNamespace(meta={}, ik_targets=None)
+
+    monkeypatch.setattr(r2r, "retarget_robot_to_robot", solve)
+    monkeypatch.setattr(
+        bench,
+        "evaluate_retargeted_motion",
+        lambda *args, **kwargs: EMREvalResult("clip", "target", 1, 30, "source_r2r", False),
+    )
+    bench._run_one_r2r(source, motion, "target", label, self_collision_stride=4)
+    assert seen == [(expected, "off")] * 2

@@ -1080,3 +1080,72 @@ def test_emr_without_sole_proxies_resolves_before_running(tmp_path: Path) -> Non
     result = pipe.run(motion)
     assert result.meta["frax"]["contact_mode"] == "off"
     assert np.all(np.isfinite(result.joint_q))
+
+
+@pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
+def test_support_solver_cache_separates_preset_forward_axes(tmp_path: Path):
+    from dataclasses import replace
+
+    from hhtools.retarget.frax_backend import FraxPipeline
+    from hhtools.retarget.frax_backend.pipeline import _solver_for
+    from hhtools.retarget.frax_backend.support import SupportContactConstraint
+    from hhtools.robot.loader import load_robot
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    robot = write_toy_robot(tmp_path)
+
+    def solve_for(axis):
+        preset = replace(robot.preset, forward_axis=axis)
+        pipe = FraxPipeline(load_robot(preset), scaler_config=ScalerConfig())
+        return _solver_for(pipe, pipe.ik_mapping.entries, 30.0)
+
+    x, y, neg_x = solve_for("X"), solve_for("Y"), solve_for("-X")
+    assert x is not y and x is not neg_x
+    assert solve_for("X") is x
+    for solver, direction in ((x, [1, 0, 0]), (y, [0, 1, 0]), (neg_x, [-1, 0, 0])):
+        support = next(
+            getattr(c, "inner", c)
+            for c in solver.retargeter.solver.inequalities
+            if isinstance(getattr(c, "inner", c), SupportContactConstraint)
+        )
+        np.testing.assert_allclose(support.forward_dirs, [direction, direction], atol=1e-8)
+
+
+@pytest.mark.skipif(not frax_available(), reason="retarget-frax extra not installed")
+def test_scene_frames_do_not_inherit_flat_support_in_mixed_batch(tmp_path: Path):
+    from dataclasses import replace
+
+    from hhtools.core.scene import SceneObject
+    from hhtools.retarget.frax_backend import FraxPipeline
+    from tests.retarget.frax_toy_robot import write_toy_robot
+
+    flat = _make_walking_motion(n_frames=20)
+    pipe = FraxPipeline(
+        write_toy_robot(tmp_path),
+        scaler_config=_scaler_for_walk(flat),
+        pipeline_config=PipelineConfig(num_initialization_frames=0, num_stabilization_frames=0),
+        frax_config=FraxConfig.from_profile(frame_bucket=32),
+    )
+    platform = SceneObject("platform", np.zeros((20, 3)), np.tile([0.0, 0.0, 0.0, 1.0], (20, 1)))
+    scene = replace(flat, objects=[platform], positions=flat.positions.copy())
+    scene.positions[10:, :, 2] += 0.025
+
+    def prepare(motion):
+        motion = pipe._normalize_input_motion(motion)
+        return pipe._clip_job(motion, pipe._prepare_solver_targets(motion), "")
+
+    job = prepare(scene)
+    assert prepare(flat).frames["plant_w"].any()
+    for key in ("contact_w", "plant_w", "support_mode", "support_tangent_w", "liftoff_xy"):
+        assert not job.frames[key].any(), key
+    assert job.pre_solve_datum_shift_m == 0
+    assert not job.flat_shank_axis_deg
+    single = pipe.run(scene)
+    scene_out, flat_out = pipe.run_batch([scene, flat])
+    np.testing.assert_allclose(scene_out.joint_q, single.joint_q, atol=1e-4)
+    for result in (single, scene_out):
+        assert not result.meta["clip_floor_snap_applied"]
+        assert result.meta["frax"]["contact_mode"] == "off"
+        assert result.meta["frax"]["window_repair"]["skipped_reason"] == "scene"
+    assert flat_out.meta["frax"]["contact_mode"] == "support"
+    np.testing.assert_allclose(flat_out.joint_q, pipe.run(flat).joint_q, atol=1e-4)

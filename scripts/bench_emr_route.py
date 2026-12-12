@@ -398,7 +398,7 @@ def _run_one(
         load_calibration,
         resolve_preset_calibration_file,
     )
-    from hhtools.retarget.frax_backend import FraxPipeline
+    from hhtools.retarget.frax_backend import FraxPipeline, motion_has_scene
     from hhtools.retarget.frax_backend.config import frax_config_for_preset
     from hhtools.retarget.frax_backend.scene_pipeline import FraxScenePipeline
     from hhtools.robot.loader import load_robot
@@ -435,9 +435,9 @@ def _run_one(
     feet_cfg = build_feet_stabilizer_config(preset, ref)
     pipe_cfg = build_pipeline_config_for_preset(preset, ref, ik_iterations=24)
     overrides = _preset_frax_overrides(profile_label)
-    frax_cfg = frax_config_for_preset(preset, **overrides)
+    has_scene = motion_has_scene(motion)
+    frax_cfg = frax_config_for_preset(preset, scene=has_scene, **overrides)
 
-    has_scene = bool(motion.terrain is not None or getattr(motion, "objects", None))
     scene_cfg_dict: dict[str, Any] | None = None
     if has_scene:
         from hhtools.retarget.interaction_mesh.config import InteractionMeshPipelineConfig
@@ -851,6 +851,7 @@ def _run_one_r2r(
 ) -> tuple[EMREvalResult, Any, dict[str, Any], str]:
     from hhtools.core.coord import to_up_axis
     from hhtools.retarget import robot_to_robot as r2r
+    from hhtools.retarget.frax_backend import motion_has_scene
     from hhtools.retarget.frax_backend.config import frax_config_for_preset
     from hhtools.robot.loader import load_robot
 
@@ -871,7 +872,7 @@ def _run_one_r2r(
         cal = tgt_robot.zero_configuration()
         cal_source = "zero_pose_fallback"
     overrides = _preset_frax_overrides(profile_label)
-    frax_cfg = frax_config_for_preset(tgt_preset, **overrides)
+    frax_cfg = frax_config_for_preset(tgt_preset, scene=motion_has_scene(src_motion), **overrides)
 
     t0 = time.perf_counter()
     first = r2r.retarget_robot_to_robot(
