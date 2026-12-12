@@ -272,8 +272,8 @@ export async function retarget(
   if (body.backend === "frax" && body.hand_retarget_mode !== undefined) {
     payload.hand_retarget_mode = body.hand_retarget_mode;
   }
-  if (body.backend === "frax" && body.window_repair) {
-    payload.window_repair = true;
+  if (body.backend === "frax" && body.window_repair !== undefined) {
+    payload.window_repair = body.window_repair;
   }
   const started = await jsonPost<{ job_id?: unknown }>(
     "/api/retarget",

@@ -135,7 +135,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
 
                 window_repair = parse_strict_bool(body["window_repair"], name="window_repair")
             else:
-                window_repair = False
+                window_repair = None
             if backend != "frax":
                 if frax_profile is not None:
                     raise ValueError(
@@ -204,8 +204,8 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
                 effective_request["use_refined_object_poses"] = True
             if hand_retarget_mode is not None:
                 effective_request["hand_retarget_mode"] = hand_retarget_mode
-            if window_repair:
-                effective_request["window_repair"] = True
+            if window_repair is not None:
+                effective_request["window_repair"] = window_repair
             if source_root is None:
                 effective_request["entries"] = entries
             else:
@@ -596,7 +596,7 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
             except ValueError as err:
                 raise HTTPException(status_code=422, detail=str(err)) from err
         else:
-            window_repair = False
+            window_repair = None
         raw_backend = str(request.get("backend") or "").strip().lower()
         if raw_backend:
             request["backend"] = raw_backend
@@ -624,8 +624,8 @@ def register_batch_routes(app, *, state, jobs) -> BatchRouteOperations:
             request.pop("hand_retarget_mode", None)
         if not use_refined:
             request.pop("use_refined_object_poses", None)
-        if window_repair:
-            request["window_repair"] = True
+        if window_repair_present:
+            request["window_repair"] = window_repair
         else:
             request.pop("window_repair", None)
         if "source" in request:

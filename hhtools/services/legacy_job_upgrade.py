@@ -817,8 +817,7 @@ def _parameters(
                 "window_repair is only supported by the FRAX backend.",
                 field="window_repair",
             )
-        if win_repair:
-            parameters["window_repair"] = True
+        parameters["window_repair"] = win_repair
     return parameters
 
 

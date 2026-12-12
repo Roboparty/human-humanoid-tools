@@ -232,7 +232,7 @@ def _run_batch_entries_sequential(
     frax_profile: str | None = None,
     use_refined_object_poses: bool = False,
     hand_retarget_mode: str | None = None,
-    window_repair: bool = False,
+    window_repair: bool | None = None,
 ) -> BatchFailureLog | None:
     """Run ``entries`` one after another through the single-clip path.
 

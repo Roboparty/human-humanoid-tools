@@ -396,7 +396,7 @@ def _r2r_retarget_from_path(
     source_fps: float | None = None,
     job: Job | None = None,
     frax_profile: str | None = None,
-    window_repair: bool = False,
+    window_repair: bool | None = None,
 ):
     from hhtools.retarget import robot_to_robot as r2r
 
@@ -473,7 +473,7 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
 
             window_repair = parse_strict_bool(body["window_repair"], name="window_repair")
         else:
-            window_repair = False
+            window_repair = None
         backend = (
             (
                 body.get("backend")
@@ -509,8 +509,8 @@ def _run_r2r_batch_job(job: Job, body: dict, state: SessionState) -> None:
             r2r_batch_req["frax_profile"] = frax_profile
         if use_refined_object_poses:
             r2r_batch_req["use_refined_object_poses"] = True
-        if window_repair:
-            r2r_batch_req["window_repair"] = True
+        if window_repair is not None:
+            r2r_batch_req["window_repair"] = window_repair
         job.request = _snapshot_job_request(r2r_batch_req)
 
         from hhtools.retarget import robot_to_robot as r2r

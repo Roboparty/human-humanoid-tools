@@ -173,6 +173,7 @@ def test_h2r_preflight_normalizes_and_validates_emr_parameters() -> None:
         default_human_height=1.7,
     )
     assert "frax_profile" not in norm_default
+    assert "window_repair" not in norm_default
     assert "use_refined_object_poses" not in norm_default
 
     req_emr = RetargetPreflightRequest(
@@ -183,6 +184,7 @@ def test_h2r_preflight_normalizes_and_validates_emr_parameters() -> None:
             "run_mode": "smoke",
             "limit_frames": 30,
             "frax_profile": "EMR",
+            "window_repair": False,
             "use_refined_object_poses": True,
         },
     )
@@ -195,6 +197,7 @@ def test_h2r_preflight_normalizes_and_validates_emr_parameters() -> None:
         default_human_height=1.7,
     )
     assert norm_emr["frax_profile"] == "emr"
+    assert norm_emr["window_repair"] is False
     assert norm_emr["use_refined_object_poses"] is True
 
     with pytest.raises(_PreflightFailureError) as exc_backend:
@@ -257,16 +260,23 @@ def test_r2r_preflight_normalizes_and_validates_frax_profile() -> None:
         backend_limits=limits,
     )
     assert "frax_profile" not in norm_default
+    assert "window_repair" not in norm_default
 
     norm_emr = normalize_r2r_parameters(
         SimpleNamespace(
-            parameters={"run_mode": "smoke", "limit_frames": 20, "frax_profile": "EMR"}
+            parameters={
+                "run_mode": "smoke",
+                "limit_frames": 20,
+                "frax_profile": "EMR",
+                "window_repair": False,
+            }
         ),  # type: ignore[arg-type]
         insp,
         backend_id="frax",
         backend_limits=limits,
     )
     assert norm_emr["frax_profile"] == "emr"
+    assert norm_emr["window_repair"] is False
 
     with pytest.raises(_PreflightFailureError):
         normalize_r2r_parameters(
@@ -289,11 +299,13 @@ def test_legacy_job_upgrade_preserves_emr_parameters_on_frax() -> None:
         {
             "limit_frames": 30,
             "frax_profile": "EMR",
+            "window_repair": False,
             "use_refined_object_poses": True,
         },
         "frax",
     )
     assert params["frax_profile"] == "emr"
+    assert params["window_repair"] is False
     assert params["use_refined_object_poses"] is True
 
     with pytest.raises(LegacyJobUpgradeError):
@@ -371,6 +383,7 @@ def test_h2r_executor_forwards_frax_profile_and_refined_object_poses(tmp_path: P
             "retarget_profile": "user_overlay",
             "output_format": "csv",
             "frax_profile": "emr",
+            "window_repair": False,
             "use_refined_object_poses": True,
         },
         output_policy=OutputPolicy.CREATE_NEW,
@@ -387,6 +400,7 @@ def test_h2r_executor_forwards_frax_profile_and_refined_object_poses(tmp_path: P
     )
     result = executor(spec, context)
     assert captured["retarget_kwargs"]["frax_profile"] == "emr"
+    assert captured["retarget_kwargs"]["window_repair"] is False
     assert captured["preview_kwargs"]["use_refined_object_poses"] is True
     assert captured["export_kwargs"]["use_refined_object_poses"] is True
     assert result.summary["frax_profile"] == "emr"
@@ -458,6 +472,7 @@ def test_r2r_executor_forwards_frax_profile(tmp_path: Path) -> None:
             "trajectory_profile": "mimic",
             "output_format": "csv",
             "frax_profile": "emr",
+            "window_repair": False,
         },
         output_policy=OutputPolicy.CREATE_NEW,
         provenance=JobSpecProvenance(hhtools_git_commit="test", hhtools_dirty=False, python="3.13"),
@@ -473,4 +488,5 @@ def test_r2r_executor_forwards_frax_profile(tmp_path: Path) -> None:
     )
     result = executor(spec, context)
     assert captured["r2r_kwargs"]["frax_profile"] == "emr"
+    assert captured["r2r_kwargs"]["window_repair"] is False
     assert result.summary["frax_profile"] == "emr"

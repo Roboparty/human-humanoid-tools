@@ -293,8 +293,8 @@ export async function runR2rRetarget(
       ...(request.backend === "frax" && request.useRefinedObjectPoses
         ? { use_refined_object_poses: true }
         : {}),
-      ...(request.backend === "frax" && request.windowRepair
-        ? { window_repair: true }
+      ...(request.backend === "frax" && request.windowRepair !== undefined
+        ? { window_repair: request.windowRepair }
         : {}),
     },
     options,

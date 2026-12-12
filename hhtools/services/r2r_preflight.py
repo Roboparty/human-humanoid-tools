@@ -314,8 +314,8 @@ def _normalize_parameters(
         del normalized["ik_iterations"]
     if frax_profile is not None:
         normalized["frax_profile"] = frax_profile
-    if window_repair:
-        normalized["window_repair"] = True
+    if window_repair_present:
+        normalized["window_repair"] = window_repair
     return normalized
 
 

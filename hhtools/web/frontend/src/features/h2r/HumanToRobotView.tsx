@@ -738,7 +738,7 @@ export function HumanToRobotView({
                 ...(fraxProfile !== "legacy" && hasObjects && useRefinedObjectPoses
                   ? { use_refined_object_poses: true }
                   : {}),
-                ...(!hasScene && windowRepair ? { window_repair: true } : {}),
+                ...(!hasScene ? { window_repair: windowRepair } : {}),
               }
             : {}),
         },

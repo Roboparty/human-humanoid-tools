@@ -376,3 +376,40 @@ test("H2R and Batch forward hand_retarget_mode only for FRAX and accept npz batc
   assert.equal("hand_retarget_mode" in (bodies[3] ?? {}), false);
   assert.equal(bodies[3]?.format, "npz");
 });
+
+test("Flat requests preserve explicit repair opt-out and leave absent values unset", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  function record(kind: string): typeof fetch {
+    return async (_input, init) => {
+      if (init?.body) {
+        bodies.push(JSON.parse(String(init.body)));
+        return Response.json({ job_id: "job" });
+      }
+      return Response.json({ id: "job", kind, status: "done", result: {} });
+    };
+  }
+  const human = {
+    robot: "rp1", motion_token: "m", reference: "smpl", backend: "frax" as const,
+  };
+  await runH2rRetarget(human, { fetcher: record("retarget") });
+  await runH2rRetarget({ ...human, window_repair: false }, { fetcher: record("retarget") });
+  await runR2rRetarget(
+    { target: "rp1", source: "g1", sourceToken: "m", backend: "frax", windowRepair: false },
+    { fetcher: record("r2r_retarget"), pollIntervalMs: 0 },
+  );
+  const flat = {
+    backend: "frax" as const, entries: [], out_dir: "out", format: "csv" as const,
+    csv_header: true, window_repair: false,
+  };
+  await runHumanBatch(
+    { ...flat, robot: "rp1", reference: "smpl", foot_clamp_anti_penetration: false },
+    { fetcher: record("batch"), pollIntervalMs: 0 },
+  );
+  await runR2rBatch(
+    { ...flat, source: "g1", target: "rp1" },
+    { fetcher: record("r2r_batch"), pollIntervalMs: 0 },
+  );
+  assert.equal(bodies.length, 5);
+  assert.equal("window_repair" in bodies[0]!, false);
+  for (const sent of bodies.slice(1)) assert.equal(sent.window_repair, false);
+});

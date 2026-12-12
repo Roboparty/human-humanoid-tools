@@ -95,7 +95,7 @@ class RunRetarget(Protocol):
         foot_clamp_anti_penetration: bool,
         frax_profile: str | None = None,
         hand_retarget_mode: str | None = None,
-        window_repair: bool = False,
+        window_repair: bool | None = None,
     ) -> Any: ...
 
 
@@ -487,8 +487,8 @@ class H2RJobExecutor:
                 retarget_extra["frax_profile"] = parameters.frax_profile
             if parameters.hand_retarget_mode is not None:
                 retarget_extra["hand_retarget_mode"] = parameters.hand_retarget_mode
-            if parameters.window_repair:
-                retarget_extra["window_repair"] = True
+            if "window_repair" in parameters.model_fields_set:
+                retarget_extra["window_repair"] = parameters.window_repair
             retargeted = self._bindings.run_retarget(
                 model,
                 spec.robot.robot_id,
