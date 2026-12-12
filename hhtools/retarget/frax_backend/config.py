@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from hhtools.retarget.frax_backend.policies import (
+    _NULLABLE_OVERRIDE_KEYS,
     FraxProfileName,
     resolve_profile_settings,
 )
@@ -18,12 +19,19 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-__all__ = ["FraxConfig", "HandRetargetMode", "frax_config_for_preset"]
+__all__ = ["ContactMode", "FraxConfig", "HandRetargetMode", "frax_config_for_preset"]
 
+
+class MissingSoleGeometryError(ValueError):
+    """Explicit support contact needs a usable foot proxy."""
+
+
+ContactMode = Literal["off", "support", "hierarchical"]
 FloorMode = Literal["spheres", "points"]
 SelfCollisionMode = Literal["spheres", "links", "capsules"]
 HandRetargetMode = Literal["off", "auto", "kp", "hm", "two_stage"]
 
+_VALID_CONTACT_MODES: frozenset[str] = frozenset({"off", "support", "hierarchical"})
 _VALID_FLOOR_MODES: frozenset[str] = frozenset({"spheres", "points"})
 _VALID_SC_MODES: frozenset[str] = frozenset({"spheres", "links", "capsules"})
 _VALID_PROFILES: frozenset[str] = frozenset({"legacy", "emr"})
@@ -71,7 +79,9 @@ class FraxConfig:
             converging (slower start, avoids a poor local solution).
         global_ik_samples: Samples for ``global_ik_init``.
         profile: Named preset expansion (``"legacy"`` | ``"emr"``). Defaults to
-            ``"legacy"`` for backwards compatibility.
+            ``"legacy"`` on direct :class:`FraxConfig` construction for
+            backwards compatibility; :meth:`from_profile` and
+            :func:`frax_config_for_preset` default to ``"emr"``.
         floor_mode: Floor barrier geometry: ``"spheres"`` (legacy) or
             ``"points"`` (EMR orientation-bounded convex-hull support points).
         floor_body_points: Also enforce per-link lowest-point floor barriers on
@@ -94,6 +104,24 @@ class FraxConfig:
             rotations in source space before scaling (auto-disabled for R2R).
         stance_contact: Enable foot contact detection, C^2 stance target
             locking with leg-reach attenuation, and QP ``NoSlipTask``.
+        contact_mode: Foot-contact solver mode (``"off"``, ``"support"``, or
+            ``"hierarchical"``). Defaults to ``"off"`` on direct
+            :class:`FraxConfig` construction and under ``profile="legacy"``, and
+            expands to ``"support"`` under ``profile="emr"`` (auto-disabled to
+            ``"off"`` when implicit and ``floor=False``,
+            ``stance_contact=False``, or ``floor_mode="spheres"``).
+            Non-``"off"`` modes require ``profile="emr"``, ``floor=True``,
+            ``floor_mode="points"``, and ``stance_contact=True``.
+        support_liftoff_velocity_weight: Relative cost of following the ankle
+            target's horizontal displacement for 100 ms after lift-off.
+            Scales by (tracking_gain / fps)². Zero disables the experiment.
+            Flat EMR support only.
+        window_repair_weak_support: Apply the weak stance acceptance envelope
+            during window SQP and seed backtracking (flat EMR only).
+        window_repair_lazy_qp: Keep the Ruiz retry conditional for single
+            windows instead of vectorizing a batch of one.
+        window_repair_ankle_jerk_weight: Optional horizontal ankle jerk cost
+            on four-frame differences that span a same-side lift-off.
         contact_speed_fade_mps: Push-off speed fade band (m/s) releasing foot
             stance target lock and ``NoSlipTask`` weights as a grounded foot
             accelerates into swing (``0.0`` disables push-off gating).
@@ -178,7 +206,29 @@ class FraxConfig:
     window_repair_detect_mps3: float = 1350.0
     window_repair_detect_deg_per_s3: float = 270_000.0
     hand_retarget_mode: HandRetargetMode = "off"
+    contact_mode: ContactMode = "off"
+    window_repair_weak_support: bool = False
+    window_repair_lazy_qp: bool = False
+    support_liftoff_velocity_weight: float = 0.0
+    window_repair_ankle_jerk_weight: float = 0.0
     _explicit_fields: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
+    _contact_mode_implicit: bool = field(default=False, repr=False, compare=False)
+    _sole_proxy_fallback: bool = field(default=False, repr=False, compare=False)
+
+    def without_sole_proxies(
+        self, robot_name: str, reason: str = "no mapped sole geometry"
+    ) -> FraxConfig:
+        """Resolve unavailable geometry consistently before freezing a plan or solver key."""
+        if self.contact_mode == "off":
+            return self
+        if not self._contact_mode_implicit:
+            raise MissingSoleGeometryError(
+                f"robot {robot_name!r}: contact_mode={self.contact_mode!r} requires real "
+                f"sole proxies ({reason}). Configure mapped foot geometry or select "
+                "contact_mode='off'."
+            )
+        _log.warning("robot %r: no usable sole proxies, disabling implicit support", robot_name)
+        return replace(self.with_overrides(contact_mode="off"), _sole_proxy_fallback=True)
 
     def __new__(cls, *args: Any, **kwargs: Any) -> FraxConfig:
         obj = super().__new__(cls)
@@ -202,6 +252,10 @@ class FraxConfig:
             object.__setattr__(self, "_explicit_fields", pending)
         if not isinstance(self.profile, str) or self.profile not in _VALID_PROFILES:
             raise ValueError(f"retarget.frax.profile must be one of {sorted(_VALID_PROFILES)}")
+        if not isinstance(self.contact_mode, str) or self.contact_mode not in _VALID_CONTACT_MODES:
+            raise ValueError(
+                f"retarget.frax.contact_mode must be one of {sorted(_VALID_CONTACT_MODES)}"
+            )
         if not isinstance(self.floor_mode, str) or self.floor_mode not in _VALID_FLOOR_MODES:
             raise ValueError(
                 f"retarget.frax.floor_mode must be one of {sorted(_VALID_FLOOR_MODES)}"
@@ -240,6 +294,8 @@ class FraxConfig:
             "fast_qp",
             "packed_tape",
             "window_repair",
+            "window_repair_weak_support",
+            "window_repair_lazy_qp",
         ):
             if not isinstance(getattr(self, bname), bool):
                 raise ValueError(f"retarget.frax.{bname} must be a boolean")
@@ -271,6 +327,8 @@ class FraxConfig:
             ("accel_weight", True),
             ("input_rot_smooth_sigma_s", True),
             ("window_repair_detect_mps3", False),
+            ("window_repair_ankle_jerk_weight", True),
+            ("support_liftoff_velocity_weight", True),
             ("window_repair_detect_deg_per_s3", False),
         ):
             raw = getattr(self, fname)
@@ -322,25 +380,60 @@ class FraxConfig:
 
             legacy_exp = PROFILE_EXPANSIONS["legacy"]
             target_exp = PROFILE_EXPANSIONS[self.profile]
-            diff_keys = [k for k, v in target_exp.items() if legacy_exp.get(k) != v]
+            diff_keys = [
+                k
+                for k, v in target_exp.items()
+                if k != "contact_mode" and legacy_exp.get(k) != v
+            ]
             if diff_keys and all(getattr(self, k) == legacy_exp.get(k) for k in diff_keys):
                 raise ValueError(
                     f"FraxConfig(profile={self.profile!r}) does not expand profile defaults; "
                     f"use FraxConfig.from_profile({self.profile!r})"
                 )
+        if self.contact_mode != "off":
+            missing_reqs: list[str] = []
+            if self.profile != "emr":
+                missing_reqs.append("profile='emr'")
+            if not self.floor:
+                missing_reqs.append("floor=True")
+            if self.floor_mode != "points":
+                missing_reqs.append("floor_mode='points'")
+            if not self.stance_contact:
+                missing_reqs.append("stance_contact=True")
+            if missing_reqs:
+                raise ValueError(
+                    f"retarget.frax.contact_mode={self.contact_mode!r} requires "
+                    + ", ".join(missing_reqs)
+                )
 
     @classmethod
-    def from_profile(cls, profile: FraxProfileName = "legacy", **overrides: Any) -> FraxConfig:
-        """Build a :class:`FraxConfig` expanding a named profile with explicit overrides."""
-        resolved, merged = resolve_profile_settings(
-            yaml_block={}, overrides={"profile": profile, **overrides}
-        )
+    def from_profile(cls, profile: FraxProfileName = "emr", **overrides: Any) -> FraxConfig:
+        """Build a :class:`FraxConfig` expanding a named profile with explicit overrides.
+
+        Defaults to ``profile="emr"``, which expands ``contact_mode="support"``
+        unless explicitly overridden or implicitly disabled by incompatible
+        floor/stance options.
+        """
         known = {f.name for f in fields(cls) if not f.name.startswith("_")}
-        unknown = sorted(set(merged) - known)
-        if unknown:
-            raise ValueError(f"unknown FRAX option(s): {', '.join(unknown)}")
-        explicit = frozenset(k for k in overrides if k != "profile")
-        return cls(profile=resolved, _explicit_fields=explicit, **merged)
+        unknown_overrides = sorted(set(overrides) - known)
+        if unknown_overrides:
+            raise ValueError(f"unknown FRAX option(s): {', '.join(unknown_overrides)}")
+        resolved, merged = resolve_profile_settings(
+            yaml_block={},
+            overrides={"profile": profile, **overrides},
+            default_profile="emr",
+        )
+        explicit = frozenset(
+            k
+            for k, v in overrides.items()
+            if k != "profile" and (v is not None or k in _NULLABLE_OVERRIDE_KEYS)
+        )
+        return cls(
+            profile=resolved,
+            _explicit_fields=explicit,
+            _contact_mode_implicit="contact_mode" not in explicit,
+            **merged,
+        )
 
     def with_overrides(self, **overrides: Any) -> FraxConfig:
         """Return a copy with ``overrides`` applied (unknown keys rejected).
@@ -349,18 +442,44 @@ class FraxConfig:
         preserving any fields explicitly configured on ``self`` (e.g. from
         ``robot.yaml``) unless overridden here, obeying
         ``CLI/override > robot.yaml/explicit > profile > legacy``.
+
+        When ``contact_mode`` is implicit (expanded from ``profile="emr"``
+        rather than explicitly pinned), setting ``floor=False``,
+        ``stance_contact=False``, or ``floor_mode="spheres"`` disables
+        ``contact_mode`` to ``"off"``, and restoring all prerequisites
+        re-enables ``"support"``.  Explicitly pinned ``contact_mode`` values are
+        never silently changed.
         """
         known = {f.name for f in fields(self) if not f.name.startswith("_")}
         unknown = sorted(set(overrides) - known)
         if unknown:
             raise ValueError(f"unknown FRAX option(s): {', '.join(unknown)}")
-        if "profile" in overrides:
+        applied = {
+            k: v for k, v in overrides.items()
+            if k != "profile" and (v is not None or k in _NULLABLE_OVERRIDE_KEYS)
+        }
+        explicit = self._explicit_fields | frozenset(applied)
+        if overrides.get("profile") is not None:
             preserved = {k: getattr(self, k) for k in self._explicit_fields if k in known}
             resolved, expanded = resolve_profile_settings(yaml_block=preserved, overrides=overrides)
-            new_explicit = self._explicit_fields | frozenset(k for k in overrides if k != "profile")
-            return replace(self, profile=resolved, _explicit_fields=new_explicit, **expanded)
-        new_explicit = self._explicit_fields | frozenset(overrides.keys())
-        return replace(self, _explicit_fields=new_explicit, **overrides)
+            return replace(
+                self,
+                profile=resolved,
+                _explicit_fields=explicit,
+                _contact_mode_implicit="contact_mode" not in explicit,
+                **expanded,
+            )
+        implicit = self._contact_mode_implicit and "contact_mode" not in explicit
+        if implicit and {"floor", "floor_mode", "stance_contact"}.intersection(applied):
+            # Reuse the same policy as YAML expansion, including re-enabling support.
+            preserved = {k: getattr(self, k) for k in ("floor", "floor_mode", "stance_contact")}
+            _, expanded = resolve_profile_settings(
+                yaml_block=preserved, overrides=applied, default_profile=self.profile
+            )
+            applied["contact_mode"] = expanded["contact_mode"]
+        return replace(
+            self, _explicit_fields=explicit, _contact_mode_implicit=implicit, **applied
+        )
 
 
 def _positive(value: Any, name: str, *, allow_zero: bool = False) -> float:
@@ -372,12 +491,21 @@ def _positive(value: Any, name: str, *, allow_zero: bool = False) -> float:
     return number
 
 
-def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> FraxConfig:
+def frax_config_for_preset(
+    preset: RobotPreset | None,
+    *,
+    default_profile: FraxProfileName | None = None,
+    scene: bool = False,
+    **overrides: Any,
+) -> FraxConfig:
     """Build a :class:`FraxConfig` from ``robot.yaml``'s ``retarget.frax`` block.
 
-    Malformed entries raise :class:`ValueError` naming the key, so a typo is
-    reported instead of silently ignored.  Keyword ``overrides`` (for example
-    from a CLI flag) win over the yaml.
+    Flat jobs default to EMR sole support. Scenes retain the legacy fallback
+    and their own contact model, including when their profile is EMR.  Malformed entries raise
+    :class:`ValueError` naming the key, so a typo is reported instead of
+    silently ignored.  Keyword ``overrides`` (for example from a CLI flag) win
+    over the yaml. An explicit scene policy can set the fallback
+    ``default_profile`` without replacing a robot's own profile.
     """
     block: dict[str, Any] = {}
     if preset is not None:
@@ -402,6 +530,8 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "accel_weight": True,
         "input_rot_smooth_sigma_s": True,
         "window_repair_detect_mps3": False,
+        "window_repair_ankle_jerk_weight": True,
+        "support_liftoff_velocity_weight": True,
         "window_repair_detect_deg_per_s3": False,
     }
     for key, allow_zero in scalar_floats.items():
@@ -442,6 +572,8 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "fast_qp",
         "packed_tape",
         "window_repair",
+        "window_repair_weak_support",
+        "window_repair_lazy_qp",
     ):
         if key in block:
             if not isinstance(block[key], bool):
@@ -475,6 +607,20 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
                 f"got {block['profile']!r}"
             )
         values["profile"] = prof
+    if "contact_mode" in block:
+        raw_cm = block["contact_mode"]
+        if not isinstance(raw_cm, str):
+            raise ValueError(
+                f"retarget.frax.contact_mode must be one of {sorted(_VALID_CONTACT_MODES)}, "
+                f"got {raw_cm!r}"
+            )
+        cm = raw_cm.strip().lower()
+        if cm not in _VALID_CONTACT_MODES:
+            raise ValueError(
+                f"retarget.frax.contact_mode must be one of {sorted(_VALID_CONTACT_MODES)}, "
+                f"got {raw_cm!r}"
+            )
+        values["contact_mode"] = cm
     if "floor_mode" in block:
         fm = str(block["floor_mode"]).strip().lower()
         if fm not in _VALID_FLOOR_MODES:
@@ -560,12 +706,15 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
         "steps_per_frame",
         "arm_frames",
         "stance_contact",
+        "contact_mode",
         "scale_normalize_weights",
         "promote_shoulder_r_body",
         "topology_joint_damping",
         "fast_qp",
         "packed_tape",
         "window_repair",
+        "window_repair_weak_support",
+        "window_repair_lazy_qp",
         "window_repair_causes",
         "joint_regularization",
         "joint_damping",
@@ -583,8 +732,32 @@ def frax_config_for_preset(preset: RobotPreset | None, **overrides: Any) -> Frax
     if unknown_overrides:
         raise ValueError(f"unknown FRAX option(s): {', '.join(unknown_overrides)}")
 
-    resolved_profile, merged = resolve_profile_settings(yaml_block=values, overrides=overrides)
-    explicit = frozenset(k for k in values if k != "profile") | frozenset(
-        k for k in overrides if k != "profile"
+    if scene:
+        # A preset can serve both pipelines. Its flat support constraints must
+        # never be applied to an object or terrain solve.
+        overrides["contact_mode"] = "off"
+    if default_profile is None:
+        default_profile = "legacy" if scene else "emr"
+    resolved_profile, merged = resolve_profile_settings(
+        yaml_block=values,
+        overrides=overrides,
+        default_profile=default_profile,
     )
-    return FraxConfig(profile=resolved_profile, _explicit_fields=explicit, **merged)
+    applied_overrides = {
+        k: v
+        for k, v in overrides.items()
+        if k != "profile" and (v is not None or k in _NULLABLE_OVERRIDE_KEYS)
+    }
+    explicit = frozenset(k for k in values if k != "profile") | frozenset(applied_overrides)
+    config = FraxConfig(
+        profile=resolved_profile,
+        _explicit_fields=explicit,
+        _contact_mode_implicit="contact_mode" not in explicit,
+        **merged,
+    )
+    if preset is not None and config.contact_mode != "off":
+        from .sole_capability import has_sole_geometry
+
+        if has_sole_geometry(preset, scene=scene) is False:
+            return config.without_sole_proxies(preset.name)
+    return config

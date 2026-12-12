@@ -33,8 +33,9 @@ __all__ = [
 FraxProfileName = Literal["legacy", "emr"]
 
 #: Explicit expansion of each named FRAX profile into concrete FraxConfig fields.
-#: Includes Phase 1 geometry/collision switches and Phase 2 multi-step,
-#: stance no-slip, arm frames, and SCA-local smoothing switches.
+#: Includes Phase 1 geometry/collision switches, Phase 2 multi-step,
+#: stance no-slip, arm frames, and SCA-local smoothing switches, and
+#: Phase 8 default EMR foot-support contact mode.
 PROFILE_EXPANSIONS: dict[str, dict[str, Any]] = {
     "legacy": {
         "floor_mode": "spheres",
@@ -48,6 +49,7 @@ PROFILE_EXPANSIONS: dict[str, dict[str, Any]] = {
         "steps_per_frame": 1,
         "arm_frames": False,
         "stance_contact": False,
+        "contact_mode": "off",
         "contact_speed_fade_mps": 0.0,
         "contact_speed_thresh_mps": 0.25,
         "self_collision_correction_steps": 0,
@@ -77,6 +79,7 @@ PROFILE_EXPANSIONS: dict[str, dict[str, Any]] = {
         "steps_per_frame": 2,
         "arm_frames": True,
         "stance_contact": True,
+        "contact_mode": "support",
         "contact_speed_fade_mps": 0.0,
         "contact_speed_thresh_mps": 0.25,
         "self_collision_correction_steps": 1,
@@ -203,6 +206,12 @@ def resolve_profile_settings(
     Returns ``(resolved_profile, merged_values)`` where ``merged_values`` omits
     the ``"profile"`` key itself (it is returned explicitly) and contains every
     expanded field ready to feed into :class:`~hhtools.retarget.frax_backend.config.FraxConfig`.
+
+    When ``contact_mode`` is not explicitly specified in ``yaml_block`` or
+    ``overrides``, EMR's implicit ``contact_mode="support"`` is downgraded to
+    ``"off"`` if an explicit setting disables a required prerequisite
+    (``floor=False``, ``stance_contact=False``, or ``floor_mode="spheres"``).
+    Explicit ``contact_mode`` values are never silently downgraded.
     """
     yaml_map = {
         k: v for k, v in (yaml_block or {}).items() if v is not None or k in _NULLABLE_OVERRIDE_KEYS
@@ -226,4 +235,18 @@ def resolve_profile_settings(
     for key, val in override_map.items():
         if key != "profile":
             merged[key] = val
+
+    contact_mode_explicit = "contact_mode" in yaml_map or "contact_mode" in override_map
+    if (
+        not contact_mode_explicit
+        and merged.get("contact_mode") == "support"
+        and (
+            profile != "emr"
+            or merged.get("floor") is False
+            or merged.get("stance_contact") is False
+            or merged.get("floor_mode") == "spheres"
+        )
+    ):
+        merged["contact_mode"] = "off"
+
     return profile, merged

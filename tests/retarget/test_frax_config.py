@@ -70,6 +70,10 @@ def test_yaml_block_overrides_defaults_and_cli_overrides_win(tmp_path: Path) -> 
         ({"regularization": -1}, "regularization"),
         ({"floor": "yes"}, "floor"),
         ({"frame_bucket": 0}, "frame_bucket"),
+        ({"window_repair_weak_support": 1}, "window_repair_weak_support"),
+        ({"window_repair_lazy_qp": "true"}, "window_repair_lazy_qp"),
+        ({"support_liftoff_velocity_weight": -1}, "support_liftoff_velocity_weight"),
+        ({"window_repair_ankle_jerk_weight": -1}, "window_repair_ankle_jerk_weight"),
         ({"joint_limit_overrides": {"j": [1.0, 0.5]}}, "lower < upper"),
         ({"joint_regularization": ["j"]}, "joint_regularization"),
     ],
@@ -79,10 +83,29 @@ def test_invalid_yaml_values_name_the_key(tmp_path: Path, block, message: str) -
         frax_config_for_preset(_preset(tmp_path, block))
 
 
+def test_contact_experiments_are_independent_and_opt_in(tmp_path: Path) -> None:
+    base = FraxConfig.from_profile("emr")
+    assert not base.window_repair_weak_support
+    assert not base.window_repair_lazy_qp
+    assert base.support_liftoff_velocity_weight == 0.0
+    assert base.window_repair_ankle_jerk_weight == 0.0
+    opts = dict(
+        window_repair_weak_support=True,
+        window_repair_lazy_qp=True,
+        support_liftoff_velocity_weight=4.0,
+        window_repair_ankle_jerk_weight=12.0,
+    )
+    cfg = frax_config_for_preset(_preset(tmp_path, opts))
+    assert cfg == base.with_overrides(**opts)
+    assert not cfg.window_repair
+    no_weak = cfg.with_overrides(window_repair_weak_support=False)
+    assert no_weak.window_repair_ankle_jerk_weight == 12
+
+
 def test_unknown_yaml_keys_are_logged(tmp_path: Path, caplog) -> None:
     with caplog.at_level(logging.WARNING):
         config = frax_config_for_preset(_preset(tmp_path, {"regularisation": 0.2}))
-    assert config == FraxConfig()
+    assert config == FraxConfig.from_profile("emr")
     assert "regularisation" in caplog.text
 
 

@@ -104,6 +104,8 @@ from hhtools.retarget.frax_backend.solvers import (  # noqa: E402
     semantic_b_step_limits,
 )
 from hhtools.retarget.frax_backend.stance import (  # noqa: E402
+    SUPPORT_SWING,
+    build_foot_contact_plan,
     contact_weights,
     detect_foot_contact_modes,
     estimate_robot_hip_leg_reach,
@@ -158,6 +160,39 @@ _ROOT_SPEED_POLYTOPE_RADIUS = 1.1281
 # ---------------------------------------------------------------------------
 
 
+def _liftoff_xy_reference(
+    pos: NDArray,
+    modes: NDArray,
+    ankle_cols: tuple[int | None, int | None],
+    fps: float,
+    steps: int,
+    weight: float,
+) -> NDArray[np.float64]:
+    """Return (vx, vy, relative cost) on real frames of each new swing.
+
+    Use the target displacement, not the previous solve velocity. Each
+    relinearization integrates for a full frame, so split the displacement.
+    No synthetic transition at a clip boundary or during heel/toe rolling.
+    """
+    out = np.zeros(pos.shape, dtype=np.float64)
+    t = np.arange(len(pos))
+    duration = max(1, round(0.1 * fps))
+    # Match the position task's capped gain above its reference frame rate.
+    # This is a squared residual coefficient, not a velocity multiplier.
+    gain = fps_gain_policy(fps, profile="emr").tracking_gain
+    weight *= (gain / fps) ** 2
+    for side, col in enumerate(ankle_cols):
+        if col is None:
+            continue
+        swing = modes[:, side] == SUPPORT_SWING
+        last_stance = np.maximum.accumulate(np.where(swing, -1, t))
+        age = t - last_stance - 1
+        idx = np.flatnonzero(swing & (last_stance >= 0) & (age < duration))
+        out[idx, col, :2] = (pos[idx, col, :2] - pos[idx - 1, col, :2]) * (fps / steps)
+        out[idx, col, 2] = 0.5 * weight * (1.0 + np.cos(np.pi * age[idx] / duration))
+    return out
+
+
 @jax.tree_util.register_static
 class _WeightedFrameTask(FrameTask):
     """Position-only or rotation-only :class:`FrameTask` with per-step weights.
@@ -189,6 +224,17 @@ class _WeightedFrameTask(FrameTask):
         if self.offsets is not None:
             tfs_j, jv_j, jw_j = offset_transforms_and_jacobians(tfs_j, jv_j, jw_j, self.offsets)
         J, v_des, _ = self._pose_rows(tfs_j, jnp.concatenate([jv_j, jw_j], axis=1), ref)
+        if self.w_key == "w_pos" and "liftoff_xy" in ref:
+            # Complete the square in w²[(Jv-u)² + r(Jv-v_target)²].
+            # Preserve the position cost and the QP size. No floor anchor.
+            extra = ref["liftoff_xy"]
+            ratio = extra[:, 2:]
+            base = v_des.reshape(-1, 3)
+            xy = (base[:, :2] + ratio * extra[:, :2]) / (1.0 + ratio)
+            w = ref[self.w_key][:, None]
+            w_xy = jnp.repeat(w * jnp.sqrt(1.0 + ratio), 2, axis=1)
+            velocity = jnp.concatenate([xy, base[:, 2:]], axis=1)
+            return J, velocity.ravel(), jnp.concatenate([w_xy, w], axis=1).ravel()
         return J, v_des, jnp.repeat(ref[self.w_key], 3)
 
     def linearize(self, q, ref):
@@ -531,6 +577,7 @@ class _Solver:
     overflow_constraints: tuple[Any, ...] = ()
     resolved_qp_weights: ResolvedQPWeights | None = None
     has_no_slip_task: bool = False
+    contact_mode: str = "off"
     has_rich_diagnostics: bool = False
     use_packed_tape: bool = False
     steps_per_frame: int = 1
@@ -718,7 +765,7 @@ class _Solver:
                     "qp_ruiz_fallback_rate": 0.0,
                     "solver_fallback_frames": 0,
                     "solve_overflow_count": 0,
-                    "max_slack": 0.0,
+                    **dict.fromkeys(_SLACK_KEYS, 0.0),
                     "mean_active_rows": 0.0,
                     "packed_tape": True,
                     "tape_block": 0,
@@ -802,6 +849,7 @@ class _Solver:
             slack_blocks: list[NDArray] = []
             active_blocks: list[NDArray] = []
             ruiz_blocks: list[NDArray] = []
+            hierarchy_blocks: list[NDArray] = []
 
             for b in range(n_blocks):
                 s0 = b * tape_block
@@ -825,9 +873,11 @@ class _Solver:
                 iters_blocks.append(np.asarray(info_blk.qp_iters))
                 fb_blocks.append(np.asarray(info_blk.nonfinite_fallback))
                 ov_blocks.append(np.asarray(info_blk.overflow_count))
-                slack_blocks.append(np.asarray(info_blk.max_slack))
+                slack_blocks.append(_slack_values(info_blk))
                 active_blocks.append(np.asarray(info_blk.active_rows))
                 ruiz_blocks.append(np.asarray(info_blk.qp_ruiz_fallback))
+                if self.contact_mode == "hierarchical":
+                    hierarchy_blocks.append(_hierarchy_counts(info_blk))
 
             lane_q = np.concatenate(q_blocks, axis=0)
             lane_conv = np.concatenate(conv_blocks, axis=0)
@@ -837,6 +887,7 @@ class _Solver:
             lane_slack = np.concatenate(slack_blocks, axis=0)
             lane_active = np.concatenate(active_blocks, axis=0)
             lane_ruiz = np.concatenate(ruiz_blocks, axis=0)
+            hierarchy = np.concatenate(hierarchy_blocks) if hierarchy_blocks else None
 
             out_lane: list[tuple[int, NDArray[np.float64], dict[str, object]]] = []
             for clip_idx, span_off, t_len, pos_in_lane in clip_spans:
@@ -864,13 +915,15 @@ class _Solver:
                     + (int(np.sum(lane_fb[st_a:st_b])) if real_steps > 0 else 0),
                     "solve_overflow_count": int(init_ov)
                     + (int(np.sum(lane_ov[st_a:st_b])) if real_steps > 0 else 0),
-                    "max_slack": (float(np.max(lane_slack[st_a:st_b])) if real_steps > 0 else 0.0),
+                    **_slack_stats(lane_slack[st_a:st_b]),
                     "mean_active_rows": (
                         float(np.mean(lane_active[st_a:st_b])) if real_steps > 0 else 0.0
                     ),
                     "packed_tape": True,
                     "tape_block": int(tape_block),
                 }
+                if hierarchy is not None:
+                    diag_clip.update(_hierarchy_stats(hierarchy[st_a:st_b]))
                 out_lane.append((clip_idx, q_clip, diag_clip))
             return out_lane
 
@@ -900,7 +953,7 @@ class _Solver:
                     "qp_ruiz_fallback_rate": 0.0,
                     "solver_fallback_frames": 0,
                     "solve_overflow_count": 0,
-                    "max_slack": 0.0,
+                    **dict.fromkeys(_SLACK_KEYS, 0.0),
                     "mean_active_rows": 0.0,
                     "packed_tape": True,
                     "tape_block": int(tape_block),
@@ -964,7 +1017,7 @@ class _Solver:
                     qp_conv_np = np.asarray(infos_b.qp_converged)
                     qp_iters_np = np.asarray(infos_b.qp_iters)
                     step_fb_np = np.asarray(infos_b.nonfinite_fallback)
-                    max_slack_np = np.asarray(infos_b.max_slack)
+                    slack_np = _slack_values(infos_b)
                     active_rows_np = np.asarray(infos_b.active_rows)
                     step_ov_np = np.asarray(infos_b.overflow_count)
                     step_ruiz_np = (
@@ -973,6 +1026,9 @@ class _Solver:
                         else np.zeros_like(step_fb_np)
                     )
                     k_steps_b = max(1, int(self.steps_per_frame))
+                    hierarchy = (
+                        _hierarchy_counts(infos_b) if self.contact_mode == "hierarchical" else None
+                    )
                     for slot, clip_idx in enumerate(group):
                         t_len = lengths[clip_idx]
                         real_steps = max(t_len - 1, 0)
@@ -999,17 +1055,15 @@ class _Solver:
                             + int(np.sum(step_fb_np[slot, :real_steps])),
                             "solve_overflow_count": int(init_ov_np[slot])
                             + int(np.sum(step_ov_np[slot, :real_steps])),
-                            "max_slack": (
-                                float(np.max(max_slack_np[slot, :real_steps]))
-                                if real_steps > 0
-                                else 0.0
-                            ),
+                            **_slack_stats(slack_np[slot, :real_steps]),
                             "mean_active_rows": (
                                 float(np.mean(active_rows_np[slot, :real_steps]))
                                 if real_steps > 0
                                 else 0.0
                             ),
                         }
+                        if hierarchy is not None:
+                            diags[clip_idx].update(_hierarchy_stats(hierarchy[slot, :real_steps]))
                 elapsed = time.perf_counter() - start
                 return [q for q in qs if q is not None], diags, compile_s, elapsed
 
@@ -1536,6 +1590,7 @@ def _build_solver(
     cfg_mask = np.asarray([e.canonical_name not in auto_canons for e in entries], dtype=bool)
     w_pos_nominal = w_pos_eff[cfg_mask] if np.any(cfg_mask) else w_pos_eff
     resolved_weights: ResolvedQPWeights | None = None
+    scale_sq = 1.0
     if config.scale_normalize_weights:
         # Preserve exact config.damping at 30 Hz and scale as 1/gain^2 across frame rates.
         damping_unit = float(config.damping) * (30.0 * 30.0) if config.damping > 0.0 else 0.0
@@ -1610,11 +1665,13 @@ def _build_solver(
     ]
     names: list[str] = []
     has_no_slip_task = False
-    if config.stance_contact and (eff_no_slip > 0.0 or eff_plant > 0.0):
+    contact_mode = config.contact_mode
+    use_no_slip = config.stance_contact and (eff_no_slip > 0.0 or eff_plant > 0.0)
+    if use_no_slip or contact_mode != "off":
         foot_by_side = _foot_support_points_by_side(pipeline.robot, model)
         active_support = [s for s in foot_by_side if s is not None]
         active_side_idxs = tuple(i for i, s in enumerate(foot_by_side) if s is not None)
-        if active_support:
+        if active_support and use_no_slip:
             tasks.append(
                 make_no_slip_task(
                     robot,
@@ -1629,7 +1686,7 @@ def _build_solver(
             )
             has_no_slip_task = True
             names.append("no_slip+plant" if eff_plant > 0.0 else "no_slip")
-        else:
+        elif contact_mode == "off":
             _log.warning(
                 "robot %r: stance_contact enabled but left/right foot proxies unavailable; "
                 "skipping NoSlipTask",
@@ -1866,6 +1923,40 @@ def _build_solver(
             )
             names.append("self_collision")
 
+    if contact_mode != "off":
+        from .support import SupportContactConstraint, foot_forward
+
+        if not active_support:
+            raise ValueError(
+                f"robot {pipeline.robot.preset.name!r}: contact_mode={contact_mode!r} "
+                "requires real foot soles, but left/right foot proxies are unavailable"
+            )
+        constraint = SupportContactConstraint(
+            robot,
+            active_support,
+            side_indices=active_side_idxs,
+            forward_dirs=foot_forward(robot, active_support, pipeline.robot.preset.forward_axis),
+            contact_key="support_tangent_w",
+            rolling_tangent_scale=1.0,
+            # Preserve the original two-step flat calibration for every K:
+            # 2 * 0.60 m/s approach and 2 * 0.01 m/s tangential allowance.
+            max_approach_speed=1.20,
+            tangent_speed=0.02,
+            steps_per_frame=k_steps,
+            gain=plant_gain,
+            dt=dt,
+            gain_dt_cap=cap_eta,
+            floor_z=float(config.floor_margin),
+            scale_sq=scale_sq,
+        )
+        constraint.hierarchical = contact_mode == "hierarchical"
+        constraints.append(constraint)
+        names.append(
+            "support_contact_hierarchical"
+            if contact_mode == "hierarchical"
+            else "support_contact"
+        )
+
     eff_fast_qp = bool(config.fast_qp and config.packed_tape)
     if config.fast_qp and not config.packed_tape:
         _log.warning(
@@ -1881,6 +1972,7 @@ def _build_solver(
         or eff_sca_smooth > 0.0
         or eff_accel > 0.0
         or has_no_slip_task
+        or contact_mode != "off"
         or sc_corr_steps > 0
         or eff_fast_qp
         or bool(config.packed_tape)
@@ -1981,6 +2073,7 @@ def _build_solver(
         overflow_constraints=tuple(overflow_constraints),
         resolved_qp_weights=resolved_weights,
         has_no_slip_task=has_no_slip_task,
+        contact_mode=config.contact_mode,
         has_rich_diagnostics=has_rich_diag,
         use_packed_tape=bool(config.packed_tape and has_rich_diag),
         steps_per_frame=k_steps,
@@ -2025,7 +2118,13 @@ def _solver_for(pipeline: FraxPipeline, entries: tuple[IKMappingEntry, ...], fps
     solver_cfg_key = replace(
         pipeline.frax_config,
         input_rot_smooth_sigma_s=0.0,
+        support_liftoff_velocity_weight=float(
+            pipeline.frax_config.support_liftoff_velocity_weight > 0
+        ),
         window_repair=False,
+        window_repair_weak_support=False,
+        window_repair_lazy_qp=False,
+        window_repair_ankle_jerk_weight=0.0,
         window_repair_causes="constraint",
         window_repair_detect_mps3=1350.0,
         window_repair_detect_deg_per_s3=270_000.0,
@@ -2136,6 +2235,15 @@ def _pad_frames(frames: dict[str, NDArray], length: int) -> dict[str, NDArray]:
     return {
         k: np.concatenate([v, np.repeat(v[-1:], length - n, axis=0)]) for k, v in frames.items()
     }
+
+
+def _pad_real_clip_array(arr: NDArray, n_init: int, n_stab: int) -> NDArray:
+    """Edge-repeat a real-frame array across ``n_init`` warm-up and ``n_stab`` tail frames."""
+    if n_init <= 0 and n_stab <= 0:
+        return arr
+    pre_blk = np.repeat(arr[:1], n_init, axis=0) if n_init > 0 else arr[:0]
+    post_blk = np.repeat(arr[-1:], n_stab, axis=0) if n_stab > 0 else arr[:0]
+    return np.concatenate([pre_blk, arr, post_blk], axis=0)
 
 
 @dataclass
@@ -2282,13 +2390,13 @@ class FraxPipeline(IKPipelineBase):
         self._foot_ground_deficit_m: float = _foot_descendant_ground_deficit_m(
             self.robot, self.frax_model, self.frax_config
         )
-        self._ankle_target_to_sole_z_by_side: tuple[float | None, float | None] = (
-            _ankle_target_to_sole_z_by_side(
-                self.robot, self.frax_model, self.ik_mapping.entries, self.frax_config
-            )
-        )
         foot_support_sides = _foot_support_points_by_side(self.robot, self.frax_model)
+        self._ankle_target_to_sole_z_by_side, self._sole_radius_by_side = _sole_dimensions(
+            self.frax_model, self.ik_mapping.entries, foot_support_sides
+        )
         has_foot_support = any(s is not None for s in foot_support_sides)
+        if not has_foot_support:
+            self.frax_config = self.frax_config.without_sole_proxies(robot.preset.name)
         has_sole_datum = any(z is not None for z in self._ankle_target_to_sole_z_by_side)
 
         # Keep FeetStabilizer active if stance_contact was requested but foot proxies
@@ -2539,7 +2647,9 @@ class FraxPipeline(IKPipelineBase):
             "steps_per_frame": cfg.steps_per_frame,
             "arm_frames": cfg.arm_frames,
             "stance_contact": cfg.stance_contact,
+            "contact_mode": cfg.contact_mode,
             "contact_speed_fade_mps": cfg.contact_speed_fade_mps,
+            "support_liftoff_velocity_weight": cfg.support_liftoff_velocity_weight,
             "contact_speed_thresh_mps": cfg.contact_speed_thresh_mps,
             "self_collision_correction_steps": cfg.self_collision_correction_steps,
             "self_collision_correction_tol": cfg.self_collision_correction_tol,
@@ -2719,6 +2829,9 @@ class FraxPipeline(IKPipelineBase):
 
         # Phase 2 stance contact detection & C^2 target locking (with leg-reach attenuation).
         contact_w_padded: NDArray[np.float64] | None = None
+        plant_w_padded: NDArray[np.float64] | None = None
+        support_mode_padded: NDArray[np.int32] | None = None
+        tangent_w_padded: NDArray[np.float64] | None = None
         any_contacts_real: NDArray[np.bool_] | None = None
         ankle_contacts_real: NDArray[np.bool_] | None = None
         targets_modified = False
@@ -2739,6 +2852,7 @@ class FraxPipeline(IKPipelineBase):
             None,
         )
         if cfg.stance_contact:
+            use_contact_plan = cfg.contact_mode != "off"
             ankle_pos, toe_pos = extract_source_foot_positions(
                 motion,
                 source_to_canonical=self._source_to_canonical_override,
@@ -2771,6 +2885,25 @@ class FraxPipeline(IKPipelineBase):
                 )
                 any_contacts_real = modes.any_contact
                 ankle_contacts_real = modes.ankle_contact
+                if use_contact_plan:
+                    # Build support mode and normal confidence before leg-reach attenuation so
+                    # long strides can release XY anchors without losing vertical support.
+                    contact_plan = build_foot_contact_plan(
+                        modes,
+                        fps=float(motion.framerate),
+                        ankle_pos=ankle_pos,
+                        toe_pos=toe_pos,
+                        floor_z=0.0,
+                        max_ankle_above_floor=max_ank_cap,
+                    )
+                    any_contacts_real = contact_plan.any_contact
+                    ankle_contacts_real = contact_plan.ankle_contact
+                    plant_w_padded = _pad_real_clip_array(
+                        contact_plan.normal_confidence, n_init, n_stab
+                    )
+                    support_mode_padded = _pad_real_clip_array(
+                        contact_plan.support_mode, n_init, n_stab
+                    )
                 pushoff_gate = (
                     pushoff_speed_gate(
                         ankle_pos,
@@ -2788,6 +2921,10 @@ class FraxPipeline(IKPipelineBase):
                     gate=pushoff_gate,
                 )
 
+                if use_contact_plan:
+                    # An unreachable ankle anchor can release while the local pivot stays still.
+                    # Honour source push-off independently of the reach attenuation below.
+                    tangent_w_padded = _pad_real_clip_array(cw_real, n_init, n_stab)
                 if pre is not None and pre.enable_stance_target_lock:
                     locked_real, reach_w_real = lock_stance_targets(
                         targets[n_init : n_init + n_real],
@@ -2811,14 +2948,7 @@ class FraxPipeline(IKPipelineBase):
                     # or cross-height R2R never drag the pelvis.
                     cw_real = cw_real * reach_w_real
 
-                if n_init > 0 or n_stab > 0:
-                    pre_blk = np.repeat(cw_real[:1], n_init, axis=0) if n_init > 0 else cw_real[:0]
-                    post_blk = (
-                        np.repeat(cw_real[-1:], n_stab, axis=0) if n_stab > 0 else cw_real[:0]
-                    )
-                    contact_w_padded = np.concatenate([pre_blk, cw_real, post_blk], axis=0)
-                else:
-                    contact_w_padded = cw_real
+                contact_w_padded = _pad_real_clip_array(cw_real, n_init, n_stab)
             else:
                 _log.warning(
                     "motion %r: stance_contact enabled but source ankle positions unavailable "
@@ -2827,6 +2957,9 @@ class FraxPipeline(IKPipelineBase):
                     n_real,
                 )
                 contact_w_padded = np.zeros((n_total, 2), dtype=np.float64)
+                if use_contact_plan:
+                    plant_w_padded = np.zeros((n_total, 2), dtype=np.float64)
+                    support_mode_padded = np.full((n_total, 2), SUPPORT_SWING, dtype=np.int32)
 
         # Ground-datum Z alignment:
         # * When FeetStabilizer is disabled (EMR Phase 2), align credible stance frames
@@ -2916,7 +3049,45 @@ class FraxPipeline(IKPipelineBase):
         }
         if contact_w_padded is not None:
             frames["contact_w"] = contact_w_padded
-            frames["plant_w"] = contact_w_padded
+            frames["plant_w"] = (
+                plant_w_padded if plant_w_padded is not None else contact_w_padded
+            )
+        if support_mode_padded is not None:
+            if cfg.support_liftoff_velocity_weight > 0:
+                real = slice(n_init, n_init + n_real)
+                lift = np.zeros_like(pos, dtype=np.float64)
+                lift[real] = _liftoff_xy_reference(
+                    pos[real],
+                    support_mode_padded[real],
+                    (la_col, ra_col),
+                    float(motion.framerate),
+                    cfg.steps_per_frame,
+                    cfg.support_liftoff_velocity_weight,
+                )
+                frames["liftoff_xy"] = lift
+            # An unreachable horizontal anchor can still roll on a local pivot.
+            # Release support only beyond vertical reach, after ground alignment.
+            # Allow even a fully pointed toe by using the outer proxy radius.
+            vertical_gate = np.ones((n_total, 2), dtype=np.float64)
+            for side, hip in enumerate((lh_col, rh_col)):
+                if hip is None:
+                    continue
+                reach = self._hip_leg_reach[side]
+                radius = self._sole_radius_by_side[side]
+                if reach is None or radius is None:
+                    continue
+                hip_offset = np.linalg.norm(entries[hip].t_offset)
+                max_z = float(cfg.floor_margin) + reach + radius + hip_offset
+                x = np.clip((pos[:, hip, 2] - max_z) / (0.05 * reach), 0.0, 1.0)
+                vertical_gate[:, side] = 1.0 - x * x * (3.0 - 2.0 * x)
+            frames["contact_w"] = frames["contact_w"] * vertical_gate
+            frames["plant_w"] = frames["plant_w"] * vertical_gate
+            frames["support_mode"] = support_mode_padded
+            frames["support_tangent_w"] = (
+                tangent_w_padded * vertical_gate
+                if tangent_w_padded is not None
+                else frames["contact_w"]
+            )
         if cfg.root_smooth_weight > 0.0 or cfg.sca_smooth_weight > 0.0 or cfg.accel_weight > 0.0:
             root_vel_ref = np.zeros((n_total, 3), dtype=np.float64)
             if pelvis_col is not None and n_total > 1:
@@ -2988,8 +3159,24 @@ class FraxPipeline(IKPipelineBase):
         n_init = int(job.prepared.n_init)
         n_stab = int(job.prepared.n_stab)
         valid_range = (n_init, max(n_init, n_total - n_stab))
+        ankle_weight = float(self.frax_config.window_repair_ankle_jerk_weight)
+        ankle_frames = []
+        if ankle_weight and solver.contact_mode != "off":
+            # Measure the mapped link origin, independent of tracking offsets
+            # and of the material point currently touching the floor.
+            sides = {"left_ankle": 0, "right_ankle": 1}
+            for entry in job.ik_mapping.entries:
+                side = sides.get(entry.canonical_name)
+                if side is not None:
+                    joint, transform = solver.model.link_frame(entry.t_body_link)
+                    origin = tuple(float(v) for v in transform[:3, 3])
+                    ankle_frames.append((side, int(joint), origin))
         settings = WindowRepairSettings(
             causes=self.frax_config.window_repair_causes,
+            weak_support=self.frax_config.window_repair_weak_support,
+            lazy_qp=self.frax_config.window_repair_lazy_qp,
+            ankle_jerk_weight=ankle_weight,
+            ankle_frames=tuple(ankle_frames),
             detect_mps3=float(self.frax_config.window_repair_detect_mps3),
             detect_deg_per_s3=float(self.frax_config.window_repair_detect_deg_per_s3),
         )
@@ -3050,9 +3237,11 @@ class FraxPipeline(IKPipelineBase):
                 "promoted_shoulder_r_body": {
                     k: list(v) for k, v in sorted((job.promoted_shoulder_r_body or {}).items())
                 },
-                "max_slack": float(diag["max_slack"]),
+                **{k: float(diag[k]) for k in _SLACK_KEYS},
                 "mean_active_rows": float(diag["mean_active_rows"]),
             }
+            if solver.contact_mode == "hierarchical":
+                stats.update({k: diag.get(k, 0) for k in _HIERARCHY_COUNTERS})
             if solver.resolved_qp_weights is not None:
                 stats["resolved_qp_weights"] = solver.resolved_qp_weights.to_dict()
             q = self._maybe_window_repair(solver, q, job, stats)
@@ -3127,10 +3316,10 @@ class FraxPipeline(IKPipelineBase):
                 k: list(v) for k, v in sorted((job.promoted_shoulder_r_body or {}).items())
             },
         }
+        if solver.contact_mode == "hierarchical":
+            stats.update(_hierarchy_stats(_hierarchy_counts(infos)[:real_steps]))
         if hasattr(infos, "max_slack"):
-            stats["max_slack"] = (
-                float(np.max(np.asarray(infos.max_slack)[:real_steps])) if real_steps > 0 else 0.0
-            )
+            stats.update(_slack_stats(_slack_values(infos)[:real_steps]))
         if hasattr(infos, "active_rows"):
             stats["mean_active_rows"] = (
                 float(np.mean(np.asarray(infos.active_rows)[:real_steps]))
@@ -3342,13 +3531,15 @@ class FraxPipeline(IKPipelineBase):
                         batch_stats["init_fallback"] = diag["init_fallback"]
                         batch_stats["qp_converged_ratio"] = diag["qp_converged_ratio"]
                         batch_stats["qp_max_iterations"] = diag["qp_max_iterations"]
+                        if solver.contact_mode == "hierarchical":
+                            batch_stats.update({k: diag.get(k, 0) for k in _HIERARCHY_COUNTERS})
                         if "qp_ruiz_fallbacks" in diag:
                             batch_stats["qp_ruiz_fallbacks"] = diag["qp_ruiz_fallbacks"]
                         if "qp_ruiz_fallback_rate" in diag:
                             batch_stats["qp_ruiz_fallback_rate"] = diag["qp_ruiz_fallback_rate"]
                         if "tape_block" in diag:
                             batch_stats["tape_block"] = diag["tape_block"]
-                        batch_stats["max_slack"] = diag["max_slack"]
+                        batch_stats.update({k: diag[k] for k in _SLACK_KEYS})
                         batch_stats["mean_active_rows"] = diag["mean_active_rows"]
                     if solver.resolved_qp_weights is not None:
                         batch_stats["resolved_qp_weights"] = solver.resolved_qp_weights.to_dict()
@@ -3388,27 +3579,19 @@ class FraxPipeline(IKPipelineBase):
         ]
 
 
-def _ankle_target_to_sole_z_by_side(
-    robot: URDFRobotModel,
+def _sole_dimensions(
     model: FraxRobotModel,
     entries: tuple[IKMappingEntry, ...],
-    config: FraxConfig,
-) -> tuple[float | None, float | None]:
-    """Per-side zero-pose height (m) of tracked ankle IK target above true proxy sole.
-
-    Computed whenever foot proxies exist (regardless of ``floor_mode``) and kept
-    per-side so asymmetric feet never borrow the opposite side's sole offset.
-    """
-    _ = config
-    if model.proxies is None:
-        return None, None
-    sides = _foot_support_points_by_side(robot, model)
-    if not any(s is not None for s in sides):
-        return None, None
+    sides: tuple[tuple[NDArray[np.int64], NDArray[np.float64]] | None, ...],
+) -> tuple[tuple[float | None, float | None], tuple[float | None, float | None]]:
+    """Per-side ankle height at rest and maximum ankle-to-proxy radius in metres."""
+    if not any(side is not None for side in sides):
+        return (None, None), (None, None)
     q0 = jnp.asarray(model.robot.default_configuration, dtype=jnp.float64)
     tfs0 = np.asarray(model.robot.joint_to_world_transforms(q0), dtype=np.float64)
     by_canon = {e.canonical_name: e for e in entries}
     offsets: list[float | None] = [None, None]
+    radii: list[float | None] = [None, None]
     for side_idx, side in enumerate(("left", "right")):
         side_sup = sides[side_idx]
         if side_sup is None:
@@ -3421,13 +3604,13 @@ def _ankle_target_to_sole_z_by_side(
             continue
         j_t, T_t = frame
         p_t_local = T_t[:3, :3] @ np.asarray(entry.t_offset, dtype=np.float64) + T_t[:3, 3]
-        z_ankle = float((tfs0[j_t, :3, :3] @ p_t_local + tfs0[j_t, :3, 3])[2])
+        ankle = tfs0[j_t, :3, :3] @ p_t_local + tfs0[j_t, :3, 3]
         fj, fp = side_sup
-        z_sole = float(np.min(np.einsum("nab,nb->na", tfs0[fj, :3, :3], fp)[:, 2] + tfs0[fj, 2, 3]))
-        diff = z_ankle - z_sole
-        if np.isfinite(diff):
-            offsets[side_idx] = float(diff)
-    return offsets[0], offsets[1]
+        points = np.einsum("nab,nb->na", tfs0[fj, :3, :3], fp) + tfs0[fj, :3, 3]
+        if np.isfinite(points).all() and np.isfinite(ankle).all():
+            offsets[side_idx] = float(ankle[2] - np.min(points[:, 2]))
+            radii[side_idx] = float(np.max(np.linalg.norm(points - ankle, axis=1)))
+    return (offsets[0], offsets[1]), (radii[0], radii[1])
 
 
 def _foot_descendant_ground_deficit_m(
@@ -3497,6 +3680,32 @@ def _sanitize_nonfinite_frames(q: NDArray[np.float64], q_default: Any) -> int:
         q[t] = q[t - 1] if t > 0 else fallback
     _log.warning("FRAX solver produced %d non-finite frame(s); applied last-finite fallback", count)
     return count
+
+
+_SLACK_KEYS = ("max_slack", "safety_max_slack", "contact_max_slack")
+
+
+def _slack_values(infos: Any) -> NDArray:
+    total = np.asarray(infos.max_slack)
+    safety = getattr(infos, "safety_max_slack", total)
+    contact = getattr(infos, "contact_max_slack", np.zeros_like(total))
+    return np.stack((total, safety, contact), axis=-1)
+
+
+def _slack_stats(values: NDArray) -> dict[str, float]:
+    return dict(zip(_SLACK_KEYS, map(float, values.max(axis=0, initial=0.0)), strict=True))
+
+
+_HIERARCHY_COUNTERS = ("qp_hierarchy_attempts", "qp_hierarchy_fallbacks")
+
+
+def _hierarchy_counts(infos: Any) -> NDArray:
+    return np.stack([np.asarray(getattr(infos, k)) for k in _HIERARCHY_COUNTERS], axis=-1)
+
+
+def _hierarchy_stats(counts: NDArray) -> dict[str, int]:
+    """Count substeps in the clip span, excluding tape padding and initialization."""
+    return dict(zip(_HIERARCHY_COUNTERS, map(int, counts.sum(axis=0)), strict=True))
 
 
 def _notify(callback: Callable[[int, int], None] | None, done: int, total: int) -> None:

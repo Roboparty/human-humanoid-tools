@@ -6,6 +6,7 @@
 """Stance contact detection, C^2 stance target locking, and QP NoSlipTask.
 
 All preprocessing utilities (:func:`detect_foot_contacts`,
+:func:`detect_foot_contact_modes`, :func:`build_foot_contact_plan`,
 :func:`contact_weights`, :func:`lock_stance_targets`,
 :func:`estimate_robot_max_leg_reach`, :func:`extract_source_foot_positions`)
 are pure NumPy with zero JAX / MuJoCo / frax imports at module import time.
@@ -25,7 +26,14 @@ from numpy.typing import ArrayLike, NDArray
 from hhtools.core.motion import Motion
 
 __all__ = [
+    "SUPPORT_FLAT",
+    "SUPPORT_HEEL",
+    "SUPPORT_SWING",
+    "SUPPORT_TOE",
+    "SUPPORT_UNKNOWN",
+    "FootContactPlan",
     "FootContactResult",
+    "build_foot_contact_plan",
     "contact_weights",
     "detect_foot_contact_modes",
     "detect_foot_contacts",
@@ -36,6 +44,12 @@ __all__ = [
     "make_no_slip_task",
     "pushoff_speed_gate",
 ]
+
+SUPPORT_SWING: int = 0
+SUPPORT_HEEL: int = 1
+SUPPORT_FLAT: int = 2
+SUPPORT_TOE: int = 3
+SUPPORT_UNKNOWN: int = 4
 
 
 @dataclass(frozen=True)
@@ -53,6 +67,32 @@ class FootContactResult:
     any_contact: NDArray[np.bool_]
     ankle_contact: NDArray[np.bool_]
     toe_contact: NDArray[np.bool_] | None = None
+
+
+@dataclass(frozen=True)
+class FootContactPlan:
+    """Vectorized foot support classification and continuous normal confidence.
+
+    Attributes:
+        any_contact: ``(F, 2)`` bool — effective stance mask after vertical-jump
+            gating (always a subset of the input ``any_contact``).
+        ankle_contact: ``(F, 2)`` bool — effective ankle-support mask.
+        toe_contact: Optional ``(F, 2)`` bool — effective toe-support mask
+            (``None`` on ankle-only inputs).
+        support_mode: ``(F, 2)`` int32 — per-foot support mode code:
+            ``0`` swing, ``1`` heel, ``2`` flat, ``3`` toe, ``4`` unknown.
+        normal_confidence: ``(F, 2)`` float64 in ``[0, 1]`` — continuous faded
+            normal-support confidence for entry and exit transitions,
+            independent of leg-reach attenuation.
+        has_toe_signal: Whether toe masks or finite toe positions were available.
+    """
+
+    any_contact: NDArray[np.bool_]
+    ankle_contact: NDArray[np.bool_]
+    toe_contact: NDArray[np.bool_] | None
+    support_mode: NDArray[np.int32]
+    normal_confidence: NDArray[np.float64]
+    has_toe_signal: bool = False
 
 
 def _quintic_smoothstep(u: NDArray[np.float64] | float) -> NDArray[np.float64] | float:
@@ -492,6 +532,268 @@ def contact_weights(
                 w_out = 0.5 * (1.0 - np.cos(math.pi * np.clip(u, 0.0, 1.0)))
                 weights[start_out : b + 1, side] *= w_out
     return weights
+
+
+def _smoothstep_falloff(
+    val: NDArray[np.float64],
+    soft: float,
+    hard: float,
+) -> NDArray[np.float64]:
+    """Cubic smoothstep falling from ``1.0`` at ``<= soft`` to ``0.0`` at ``>= hard``."""
+    span = max(float(hard) - float(soft), 1e-9)
+    u = np.where(np.isfinite(val), np.clip((float(hard) - val) / span, 0.0, 1.0), 0.0)
+    return (u * u * (3.0 - 2.0 * u)).astype(np.float64, copy=False)
+
+
+def _point_vertical_kinematics(
+    pos: NDArray[np.float64],
+    *,
+    fps: float,
+    explicit_ground_z: float | None,
+    floor_z: float | None,
+    max_above_floor: float,
+) -> tuple[NDArray[np.bool_], NDArray[np.float64], NDArray[np.float64]]:
+    """Return ``(finite, height, vertical_score)`` each ``(F, 2)`` in ``[0, 1]``."""
+    n = int(pos.shape[0])
+    finite = np.all(np.isfinite(pos), axis=-1)
+    z0 = _resolve_ground_baseline(
+        pos,
+        explicit_ground_z=explicit_ground_z,
+        floor_z=floor_z,
+        max_above_floor=max_above_floor,
+    )
+    z_safe = np.where(finite, pos[:, :, 2], 0.0)
+    height = np.where(finite, z_safe - z0, np.inf)
+    s_height = _smoothstep_falloff(height, 0.020, 0.045)
+
+    if n <= 1:
+        return finite, height, np.where(finite, s_height, 0.0)
+
+    # Physical-time window (~1/30 s) keeps vertical-speed and ballistic-apex checks
+    # consistent across frame rates without amplifying high-fps mocap jitter.
+    win = min(n - 1, max(1, int(round(float(fps) / 30.0))))
+    idx = np.arange(n, dtype=np.int64)
+    prev_idx = np.maximum(idx - win, 0)
+    next_idx = np.minimum(idx + win, n - 1)
+    dt_prev = np.maximum(idx - prev_idx, 1).astype(np.float64) / float(fps)
+    dt_next = np.maximum(next_idx - idx, 1).astype(np.float64) / float(fps)
+
+    vz_prev = np.where(
+        (idx > 0)[:, None] & finite & finite[prev_idx],
+        (z_safe - z_safe[prev_idx]) / dt_prev[:, None],
+        0.0,
+    )
+    vz_next = np.where(
+        (idx < n - 1)[:, None] & finite & finite[next_idx],
+        (z_safe[next_idx] - z_safe) / dt_next[:, None],
+        0.0,
+    )
+    # At the boundaries use a second one-sided interval. Duplicating the first
+    # difference would treat one noisy sample as sustained vertical motion.
+    vz_prev[0] = vz_next[min(win, n - 2)]
+    vz_next[-1] = vz_prev[max(1, n - 1 - win)]
+
+    same_sign = (vz_prev * vz_next) > 0.0
+    vz_sustained = np.where(same_sign, np.minimum(np.abs(vz_prev), np.abs(vz_next)), 0.0)
+    s_vel = _smoothstep_falloff(vz_sustained, 0.15, 0.35)
+
+    # Reject ballistic hop arcs (downward free-fall acceleration above ground) so short
+    # vertical jumps whose apices stay under detect_foot_contact_modes' exit_height never latch.
+    dt_mid = 0.5 * (dt_prev + dt_next)[:, None]
+    a_down = (vz_prev - vz_next) / dt_mid
+    is_ballistic = (
+        (idx > 0)[:, None]
+        & (idx < n - 1)[:, None]
+        & (height > 0.015)
+        & (a_down >= 5.0)
+        & (np.maximum(vz_prev, -vz_next) >= 0.15)
+    )
+    score = np.where(finite & ~is_ballistic, s_height * s_vel, 0.0)
+    return finite, height, score
+
+
+def build_foot_contact_plan(
+    contacts: FootContactResult,
+    *,
+    fps: float,
+    ankle_pos: ArrayLike | None = None,
+    toe_pos: ArrayLike | None = None,
+    fade_s: float = 0.05,
+    ground_z_ankle: float | None = None,
+    ground_z_toe: float | None = None,
+    floor_z: float | None = None,
+    max_ankle_above_floor: float = 0.11,
+    max_toe_above_floor: float = 0.04,
+) -> FootContactPlan:
+    """Build a vectorized foot support mode and normal-confidence plan.
+
+    Derives per-frame ``support_mode`` (``0=swing``, ``1=heel``, ``2=flat``,
+    ``3=toe``, ``4=unknown``) and continuous entry/exit ``normal_confidence``
+    from ``contacts`` and optional raw source ``ankle_pos`` / ``toe_pos``:
+
+    * Strictly preserves swing (``any_contact == False`` always maps to
+      ``SUPPORT_SWING`` with ``0.0`` confidence).
+    * Gates out vertical jumps / hops that horizontal-only hysteresis can latch.
+    * Uses conservative ``SUPPORT_UNKNOWN`` on ankle-only inputs (never infers
+      a flat sole from low ankle velocity alone).
+    * Exposes continuous faded normal confidence independent of leg reach.
+    """
+    safe_fps = float(fps)
+    if not math.isfinite(safe_fps) or safe_fps <= 0.0:
+        raise ValueError(f"fps must be positive and finite, got {fps!r}")
+    if not math.isfinite(float(fade_s)) or float(fade_s) < 0.0:
+        raise ValueError(f"fade_s must be finite and >= 0, got {fade_s!r}")
+    any_in = np.asarray(contacts.any_contact, dtype=bool)
+    ank_raw = np.asarray(contacts.ankle_contact, dtype=bool)
+    if any_in.ndim != 2 or any_in.shape[1] != 2:
+        raise ValueError(f"any_contact must have shape (F, 2), got {any_in.shape}")
+    if ank_raw.shape != any_in.shape:
+        raise ValueError(f"ankle_contact shape {ank_raw.shape} must match {any_in.shape}")
+    n = int(any_in.shape[0])
+    toe_raw = None if contacts.toe_contact is None else np.asarray(contacts.toe_contact, dtype=bool)
+    if toe_raw is not None and toe_raw.shape != (n, 2):
+        raise ValueError(f"toe_contact shape {toe_raw.shape} must match {(n, 2)}")
+
+    ank = None if ankle_pos is None else np.asarray(ankle_pos, dtype=np.float64)
+    if ank is not None and ank.shape != (n, 2, 3):
+        raise ValueError(f"ankle_pos must have shape {(n, 2, 3)}, got {ank.shape}")
+    toe = None if toe_pos is None else np.asarray(toe_pos, dtype=np.float64)
+    if toe is not None and toe.shape != (n, 2, 3):
+        raise ValueError(f"toe_pos must have shape {(n, 2, 3)}, got {toe.shape}")
+
+    has_toe_input = (toe_raw is not None) or (toe is not None)
+    if n == 0:
+        empty_b = np.zeros((0, 2), dtype=bool)
+        return FootContactPlan(
+            any_contact=empty_b,
+            ankle_contact=empty_b.copy(),
+            toe_contact=None if not has_toe_input else empty_b.copy(),
+            support_mode=np.zeros((0, 2), dtype=np.int32),
+            normal_confidence=np.zeros((0, 2), dtype=np.float64),
+            has_toe_signal=has_toe_input,
+        )
+
+    ank_in = ank_raw & any_in
+    toe_in = None if toe_raw is None else (toe_raw & any_in)
+
+    eff_max_ankle = float(max_ankle_above_floor)
+    if ank is not None and toe is not None and floor_z is not None and ground_z_ankle is None:
+        foot_dz = ank[:, :, 2] - toe[:, :, 2]
+        finite_dz = foot_dz[np.isfinite(foot_dz)]
+        if finite_dz.size > 0:
+            eff_max_ankle = min(
+                eff_max_ankle,
+                float(max_toe_above_floor) + max(0.0, float(np.median(finite_dz))),
+            )
+
+    if ank is not None:
+        ank_fin, h_a, s_a = _point_vertical_kinematics(
+            ank,
+            fps=safe_fps,
+            explicit_ground_z=ground_z_ankle,
+            floor_z=floor_z,
+            max_above_floor=eff_max_ankle,
+        )
+    else:
+        ank_fin = np.zeros((n, 2), dtype=bool)
+        h_a = np.zeros((n, 2), dtype=np.float64)
+        s_a = np.ones((n, 2), dtype=np.float64)
+
+    if toe is not None:
+        toe_fin, h_t, s_t = _point_vertical_kinematics(
+            toe,
+            fps=safe_fps,
+            explicit_ground_z=ground_z_toe,
+            floor_z=floor_z,
+            max_above_floor=float(max_toe_above_floor),
+        )
+    else:
+        toe_fin = np.zeros((n, 2), dtype=bool)
+        h_t = np.zeros((n, 2), dtype=np.float64)
+        s_t = np.zeros((n, 2), dtype=np.float64)
+
+    has_toe_signal = bool((toe_in is not None) or (toe is not None and np.any(toe_fin)))
+
+    both_fin = ank_fin & toe_fin
+    only_ank_fin = ank_fin & ~toe_fin
+    only_toe_fin = ~ank_fin & toe_fin
+    foot_v_score = np.where(
+        both_fin,
+        np.maximum(s_a, s_t),
+        np.where(only_ank_fin, s_a, np.where(only_toe_fin, s_t, 1.0)),
+    )
+    if ank is not None or toe is not None:
+        foot_v_score = np.where(ank_fin | toe_fin, foot_v_score, 0.0)
+    eff_any = any_in & (foot_v_score > 0.0)
+
+    if toe is not None:
+        can_classify_toe = toe_fin & (ank_fin if ank is not None else np.ones((n, 2), dtype=bool))
+    elif toe_in is not None:
+        can_classify_toe = np.ones((n, 2), dtype=bool)
+    else:
+        can_classify_toe = np.zeros((n, 2), dtype=bool)
+
+    h_a_safe = np.where(ank_fin, h_a, 0.0)
+    h_t_safe = np.where(toe_fin, h_t, 0.0)
+    dh = h_t_safe - h_a_safe
+    p_th = 0.020  # heel/toe relative elevation in metres
+    ank_pitched_up = (dh < -p_th) & (s_t > 0.0) & (h_a_safe > p_th)
+    toe_pitched_up = (dh > p_th) & (s_a > 0.0) & (h_t_safe > p_th)
+
+    ank_kin = np.where(
+        both_fin,
+        (s_a > 0.0) & ~ank_pitched_up,
+        np.where(ank_fin, s_a > 0.0, True),
+    )
+    toe_kin = np.where(
+        both_fin,
+        (s_t > 0.0) & ~toe_pitched_up,
+        np.where(toe_fin, s_t > 0.0, True),
+    )
+
+    if toe_in is not None:
+        a_prim = ank_in & ank_kin
+        t_prim = toe_in & toe_kin
+        use_fallback = eff_any & can_classify_toe & ~(a_prim | t_prim) & both_fin
+        a_sup = np.where(use_fallback, ank_kin & ~toe_kin, a_prim)
+        t_sup = np.where(use_fallback, toe_kin & ~ank_kin, t_prim)
+    else:
+        a_sup = ank_kin
+        t_sup = toe_kin
+
+    classify = eff_any & can_classify_toe
+    is_flat = classify & a_sup & t_sup
+    is_heel = classify & a_sup & ~t_sup
+    is_toe = classify & ~a_sup & t_sup
+    is_unknown = eff_any & ~(is_flat | is_heel | is_toe)
+
+    mode = np.full((n, 2), SUPPORT_SWING, dtype=np.int32)
+    mode = np.where(is_heel, SUPPORT_HEEL, mode)
+    mode = np.where(is_flat, SUPPORT_FLAT, mode)
+    mode = np.where(is_toe, SUPPORT_TOE, mode)
+    mode = np.where(is_unknown, SUPPORT_UNKNOWN, mode)
+
+    s_a_eff = np.where(ank_fin, s_a, 1.0)
+    s_t_eff = np.where(toe_fin, s_t, 1.0)
+    kin_conf = np.zeros((n, 2), dtype=np.float64)
+    kin_conf = np.where(is_heel, s_a_eff, kin_conf)
+    kin_conf = np.where(is_toe, s_t_eff, kin_conf)
+    kin_conf = np.where(is_flat, np.maximum(s_a_eff, s_t_eff), kin_conf)
+    kin_conf = np.where(is_unknown, foot_v_score, kin_conf)
+
+    w_fade = contact_weights(eff_any, fps=safe_fps, fade_s=float(fade_s))
+    normal_confidence = np.where(eff_any, np.clip(w_fade * kin_conf, 0.0, 1.0), 0.0)
+
+    eff_ank = is_heel | is_flat | (is_unknown & ank_in)
+    eff_toe = None if not has_toe_input else (is_flat | is_toe)
+    return FootContactPlan(
+        any_contact=eff_any,
+        ankle_contact=eff_ank,
+        toe_contact=eff_toe,
+        support_mode=mode,
+        normal_confidence=normal_confidence,
+        has_toe_signal=has_toe_signal,
+    )
 
 
 def extract_source_foot_positions(

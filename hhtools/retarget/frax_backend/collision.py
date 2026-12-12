@@ -718,14 +718,9 @@ def _fit_link_spheres(
 
 
 def _foot_links(preset) -> list[str]:
-    feet = preset.feet if isinstance(getattr(preset, "feet", None), dict) else {}
-    ik_map = preset.ik_map or {}
-    out = []
-    for side in ("left", "right"):
-        link = feet.get(f"{side}_contact_link") or ik_map.get(f"{side}_ankle")
-        if link and link not in out:
-            out.append(str(link))
-    return out
+    from .sole_capability import foot_seed_links
+
+    return list(foot_seed_links(preset))
 
 
 def _slot_segments(ik_map: dict[str, str], urdf_root: ET.Element) -> dict[str, set[str]]:

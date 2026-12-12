@@ -566,7 +566,7 @@ def retarget(
         None,
         "--frax-profile",
         help=(
-            "Flat FRAX only: solver profile ('legacy' or 'emr'; default: robot.yaml / legacy). "
+            "Flat FRAX only: solver profile ('legacy' or 'emr'; default: robot.yaml / emr). "
             "Scene clips use FraxScenePipeline."
         ),
     ),
@@ -838,7 +838,7 @@ def retarget(
                     motion,
                     str(cal_path),
                     human_height=human_height,
-                    frax_config=frax_config,
+                    frax_config=frax_config_for_preset(preset, scene=True, **overrides),
                 ).run(motion, progress_callback=_scene_progress_echo("frax-scene"))
             except Exception as err:  # noqa: BLE001
                 errors.append((src, f"solve: {err}"))
@@ -1253,7 +1253,7 @@ def interaction_mesh_run(
             if hand_retarget_mode is not None:
                 frax_overrides["hand_retarget_mode"] = hand_retarget_mode
             if frax_overrides:
-                frax_cfg = frax_config_for_preset(robot_model.preset, **frax_overrides)
+                frax_cfg = frax_config_for_preset(robot_model.preset, scene=True, **frax_overrides)
             pipe = FraxScenePipeline.from_calibration(
                 robot_model,
                 motion,

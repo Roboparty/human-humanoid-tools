@@ -30,6 +30,29 @@ def _setup_toy(tmp_path):
     return toy, build_frax_robot_model(toy)
 
 
+def test_liftoff_cost_preserves_original_tracking_and_vertical_rows(tmp_path):
+    _, model = _setup_toy(tmp_path)
+    import jax.numpy as jnp
+
+    from hhtools.retarget.frax_backend.pipeline import _WeightedFrameTask
+
+    robot = model.robot
+    joints = [robot.nv_floating - 1, robot.nv - 1]
+    task = _WeightedFrameTask(
+        robot, joints, gain=30, offsets=None, pos_key="pos", rot_key=None, w_key="w_pos"
+    )
+    q = jnp.asarray(robot.default_configuration)
+    targets = robot.joint_to_world_transforms(q)[np.asarray(joints), :3, 3] + 0.04
+    ref = {"pos": targets, "w_pos": jnp.array([2.0, 3.0])}
+    j0, v0, w0 = task.linearize(q, ref)
+    ref["liftoff_xy"] = jnp.array([[0.0, 0.0, 0.0], [-1.0, 0.25, 4.0]])
+    jac, vel, weight = task.linearize(q, ref)
+    np.testing.assert_array_equal(jac, j0)
+    np.testing.assert_allclose(weight**2, w0**2 * np.array([1, 1, 1, 5, 5, 1]))
+    extra = np.array([0, 0, 0, -1.0, 0.25, 0])
+    np.testing.assert_allclose(weight**2 * vel, w0**2 * (v0 + 4.0 * extra))
+
+
 def test_semantic_b_multistep_enforces_net_frame_velocity_and_root_caps(tmp_path):
     """Under Semantic B (K=2), net per-frame joint delta & root angular speed stay <= caps."""
     _toy, model = _setup_toy(tmp_path)
