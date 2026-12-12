@@ -13,6 +13,7 @@ from hhtools.core.hierarchy import Hierarchy
 from hhtools.core.math import quaternion as Q
 from hhtools.core.motion import Motion
 from hhtools.retarget.frax_backend.arms import (
+    _emr_soft_hinge_batch,
     apply_bone_arm_rotations,
     bone_arm_rotations_for_side,
     compute_dual_arm_rest_basis,
@@ -297,6 +298,61 @@ def test_geodesic_blend_has_no_180_antipodal_branch_discontinuity():
     max_step_fo = max(_geodesic_angle_rad(r_fo[t], r_fo[t - 1]) for t in range(1, n))
     assert max_step_up < math.radians(2.0)
     assert max_step_fo < math.radians(2.0)
+
+
+@pytest.mark.parametrize("bend_deg", [45.0, 50.0, 55.0])
+@pytest.mark.parametrize("direction", [-1.0, 1.0])
+def test_deep_bend_twist_crossing_antipode_is_continuous(bend_deg, direction):
+    """A 0.02° twist across ±π must not flip either arm frame at fixed flexion."""
+    ps = np.array([0.0, 0.2, 1.4])
+    pe = np.array([0.0, 0.5, 1.4])
+    pw = np.array([0.0, 0.8, 1.4])
+    basis = compute_dual_arm_rest_basis(ps, pe, pw, np.eye(3), np.eye(3))
+    bend = _rot_axis(np.array([0.0, 0.0, -1.0]), math.radians(bend_deg))
+    twist = 180.0 + direction * np.array([-0.03, -0.01, 0.01, 0.0, -0.01, 0.01, 0.03])
+    rs = np.stack([_rot_axis(np.array([0.0, 1.0, 0.0]), math.radians(d)) for d in twist])
+    n = len(twist)
+    upper, fore = bone_arm_rotations_for_side(
+        np.tile(ps, (n, 1)),
+        np.tile(pe, (n, 1)),
+        np.tile(pe + bend @ (pw - pe), (n, 1)),
+        rs,
+        np.tile(bend, (n, 1, 1)),
+        basis=basis,
+    )
+    for frames in (upper, fore):
+        assert max(
+            _geodesic_angle_rad(prev, cur)
+            for prev, cur in zip(frames[:-1], frames[1:], strict=True)
+        ) < math.radians(0.1)
+
+
+@pytest.mark.parametrize("reset_bend", [20.0, 80.0])
+def test_deep_bend_arc_resets_and_mirrors_at_trust_boundary(reset_bend):
+    """Cross the nearest-plane trust boundary, then start a separate opposite arc."""
+    # The two arcs start on different sides of the ±π cut. An unwrap over
+    # the whole clip would carry a full turn through the intervening frame.
+    sweep = np.linspace(119.0, 121.0, 41)
+    twist = np.deg2rad(np.r_[sweep, 180.0, -sweep])
+    bends = np.full_like(twist, 50.0)
+    bends[len(sweep)] = reset_bend
+    beta = np.deg2rad(bends)
+    u = np.tile([1.0, 0.0, 0.0], (len(beta), 1))
+    v = np.column_stack([np.cos(beta), np.sin(beta), np.zeros_like(beta)])
+    own = np.column_stack([np.zeros_like(twist), np.sin(twist), np.cos(twist)])
+
+    mirror = np.diag([1.0, -1.0, 1.0])
+    left = _emr_soft_hinge_batch(u, v, own, tie_sign=1.0)
+    right = _emr_soft_hinge_batch(u @ mirror, v @ mirror, -own @ mirror, tie_sign=-1.0)
+    for a, b in zip(left[:2], right[:2], strict=True):
+        np.testing.assert_allclose(b, -a @ mirror, atol=1e-12)
+    for part in (slice(None, len(sweep)), slice(len(sweep) + 1, None)):
+        alone = _emr_soft_hinge_batch(u[part], v[part], own[part])
+        reverse = _emr_soft_hinge_batch(u[part][::-1], v[part][::-1], own[part][::-1])
+        for full, segment, backward in zip(left[:2], alone[:2], reverse[:2], strict=True):
+            np.testing.assert_allclose(full[part], segment, atol=1e-12)
+            np.testing.assert_allclose(segment, backward[::-1], atol=1e-12)
+            assert np.max(np.linalg.norm(np.diff(segment, axis=0), axis=1)) < 0.01
 
 
 def test_hyperextension_entering_blend_band_stays_continuous():

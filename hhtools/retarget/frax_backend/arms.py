@@ -15,8 +15,8 @@ Implements Section 3 Invariant 4 of the EMR-in-hhtools architecture:
 * Blends between the raw shoulder twist fallback and the kinematic elbow-plane
   hinge axis via exact **spherical geodesic (angular) interpolation** on the
   unit circle orthogonal to the upper-arm axis ``u`` (never linear matrix
-  blending), paired with **temporal sign hysteresis** to prevent 180° flips
-  near full elbow extension or slight hyperextension.
+  blending). Resolve opposite hinge directions symmetrically and keep the
+  interpolation arc continuous inside each deep-bend transition.
 * Pure NumPy (zero JAX / MuJoCo / frax imports) so it stays safe on all
   supported Python versions.
 """
@@ -59,7 +59,7 @@ def _emr_soft_hinge_batch(
     blend_deg: float = _DEFAULT_BLEND_DEG,
     tie_sign: float = 1.0,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
-    """Stateless EMR soft signed-angle blend for the elbow hinge axis ``(F, 3)``.
+    """EMR soft signed-angle blend for the elbow hinge axis ``(F, 3)``.
 
     Returns ``(h_upper, h_fore, up)`` where ``h_upper`` is strictly unit and
     orthogonal to ``u``, and ``h_fore`` is guarded orthogonal to ``v`` (falling
@@ -96,11 +96,7 @@ def _emr_soft_hinge_batch(
 
     cos_c = np.clip(np.sum(up * own_u, axis=-1, keepdims=True), -1.0, 1.0)
     sin_c = np.sum(up * e_perp, axis=-1, keepdims=True)
-    # Exact signed angle from own_u to +up on S^1 ⟂ u; break exact 180 deg antipodal
-    # ties deterministically with tie_sign (+1 left / -1 right for exact mirror symmetry).
-    antipodal = (cos_c < 0.0) & (np.abs(sin_c) < 1e-12)
-    tie_dir = 1.0 if float(tie_sign) >= 0.0 else -1.0
-    delta_pos = np.where(antipodal, tie_dir * math.pi, np.arctan2(sin_c, cos_c))
+    delta_pos = np.arctan2(sin_c, cos_c)
 
     # EMR nearest-plane signed angle in [-pi/2, +pi/2], scaled by trust = clip(|cos|/0.5, 0, 1)
     # so it stays smooth across cos == 0 (90 deg) and immune to straight-arm hyperextension flips.
@@ -124,7 +120,27 @@ def _emr_soft_hinge_batch(
         0.0,
     )
     g_deep = u_deep * u_deep * (3.0 - 2.0 * u_deep)
-    theta = (1.0 - g_deep) * theta_emr + g_deep * delta_pos
+    # Resolve antipodal ties between the two *interpolated endpoints*. With a
+    # trusted nearest plane, theta_emr points exactly opposite +up even when
+    # the raw shoulder axis is only nearly antipodal. Choosing the arc from
+    # the raw twist then turns a harmless ±π wrap into a π flip at 50°.
+    turn = delta_pos - theta_emr
+    tied = np.abs(np.abs(turn) - math.pi) < 1e-12
+    turn = np.where(tied, math.copysign(math.pi, tie_sign), turn)
+
+    # At the edge of the tied region the chosen arc can differ from its
+    # neighbour by a full turn. Unwrap only within a continuous blend and
+    # anchor at the least ambiguous frame. Neither endpoint carries history.
+    blending = (g_deep[:, 0] > 0.0) & (g_deep[:, 0] < 1.0)
+    wraps = np.abs(np.diff(turn[:, 0])) > math.pi
+    if np.any(blending[1:] & blending[:-1] & wraps):
+        edges = np.flatnonzero(np.diff(blending, prepend=False, append=False))
+        for start, stop in edges.reshape(-1, 2):
+            arc = turn[start:stop, 0]
+            anchor = np.argmin(np.abs(arc))
+            continuous = np.unwrap(arc)
+            arc[:] = continuous + (arc[anchor] - continuous[anchor])
+    theta = theta_emr + g_deep * turn
 
     hinge = np.cos(theta) * own_u + np.sin(theta) * e_perp
 
@@ -560,7 +576,11 @@ def bone_arm_rotations_for_side(
     straight_blend_hi_deg: float | None = None,
     tie_sign: float = 1.0,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Compute stateless EMR soft-blended upper-arm and forearm rotation matrices.
+    """Compute EMR soft-blended upper-arm and forearm rotation matrices.
+
+    Pass frames in temporal order. If the signed arc wraps within a continuous
+    40–60° elbow-bend transition, adjacent frames disambiguate the turn. Splitting
+    a clip inside that transition can therefore select a different arc.
 
     Args:
         p_shoulder, p_elbow, p_wrist: ``(F, 3)`` world positions.
@@ -772,9 +792,7 @@ def _resolve_canonical_indices(
     *,
     hierarchy: object | None = None,
 ) -> dict[str, int]:
-    return resolve_canonical_bone_indices(
-        bone_names, source_to_canonical, hierarchy=hierarchy
-    )
+    return resolve_canonical_bone_indices(bone_names, source_to_canonical, hierarchy=hierarchy)
 
 
 def _is_position_only_quats(quats: NDArray) -> bool:
